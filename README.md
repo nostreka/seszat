@@ -4,7 +4,7 @@
 
 Seszat is an **unofficial fork of [T3 Code](https://github.com/pingdotgg/t3code)**, based on [v0.1.16](https://github.com/pingdotgg/t3code/tree/v0.1.16). It is developed independently by Nostreka. T3 Tools, Inc. is not affiliated with Seszat and does not maintain or endorse it.
 
-> **Source release · 1.2.4** · [Build and run locally](#build-and-run-locally). The packages are not yet published on npm.
+> **Seszat 1.2.5** · [Install from GitHub Releases](#install-from-github-releases) or [build from source](#build-from-source).
 
 ## Why we forked T3 Code
 
@@ -27,9 +27,24 @@ A single host stores history in SQLite and can run on its own. Seszat sends no p
 
 If you want a ready-to-use app for working with agents today, we recommend [T3 Code](https://t3.codes).
 
-## Build and run locally
+## Install from GitHub Releases
 
-Use Node.js 24.13.1 or later and pnpm 12.14.0. To run your first agent, install a supported provider such as Codex CLI, sign in through that provider, and make sure its executable is on your `PATH`.
+Use Node.js 24.13.1 or later. Each [GitHub Release](https://github.com/nostreka/seszat/releases) includes `@seszat/server` (with the `seszat` CLI), `@seszat/sdk`, `@seszat/contracts`, the source archive `seszat-1.2.5-source.tar.gz`, and `SHA256SUMS`. Install the three `.tgz` packages together. The packages are not published on npm.
+
+With a current, authenticated GitHub CLI and `sha256sum`, download the release into a new directory. Verify GitHub's signed build provenance for the checksum file and check the archives before installing.
+
+```sh
+mkdir seszat-client && cd seszat-client &&
+  gh release download v1.2.5 --repo nostreka/seszat --pattern '*.tgz' --pattern '*-source.tar.gz' --pattern SHA256SUMS &&
+  gh attestation verify SHA256SUMS --repo nostreka/seszat \
+    --signer-workflow nostreka/seszat/.github/workflows/ci.yml --source-ref refs/tags/v1.2.5 &&
+  sha256sum --check SHA256SUMS &&
+  npm install ./seszat-server-1.2.5.tgz ./seszat-sdk-1.2.5.tgz ./seszat-contracts-1.2.5.tgz
+```
+
+## Build from source
+
+For a local build, use pnpm 12.14.0 with Node.js 24.13.1 or later.
 
 ```sh
 git clone https://github.com/nostreka/seszat.git
@@ -37,14 +52,16 @@ cd seszat
 pnpm install --frozen-lockfile
 pnpm run build
 pnpm run pack
-```
-
-This produces three local packages in `artifacts/` — `@seszat/server` (including the `seszat` CLI), `@seszat/sdk`, and `@seszat/contracts`. Install them together in a fresh directory next to the checkout.
-
-```sh
 mkdir ../seszat-client
 cd ../seszat-client
 npm install ../seszat/artifacts/*.tgz
+```
+
+## Run locally
+
+Install a supported provider such as Codex CLI, sign in through that provider, and make sure its executable is on your `PATH`. From `seszat-client`, start the server.
+
+```sh
 ./node_modules/.bin/seszat serve
 ```
 
@@ -100,6 +117,8 @@ try {
 
 Search covers accessible history, including archived conversations. A title hit can have no message ID. Message hits identify the exact passage even when the title also matches. Reading a conversation grants neither permission to control it nor access to its files. The corresponding agent tools are `seszat_thread_search`, `seszat_thread_context`, `seszat_thread_read`, `seszat_thread_wait` and `seszat_thread_send`.
 
+For a location panel, pass `acceptLocationChanges: true` to `connection.subscribeThread(threadId, options)`. An authorized subscriber receives `{ kind: "locations-changed", threadId }` when it subscribes, reconnects or the stored selection changes. Refresh the location list on this hint. It has no sequence number and leaves the replay cursor unchanged. The list reports the last recorded repository and branch when available. Use VCS status for a visible checkout’s current branch.
+
 ## Delegation and coordination
 
 An agent can use `delegate_task`, `task_status`, `task_cancel` and `task_close`. To continue with the same child, pass its `taskId` to `delegate_task`. A child cannot delegate again. A routing policy can select models by complexity, remaining capacity and model family exclusions. The local coordinator uses SQLite.
@@ -111,6 +130,8 @@ An optional shared service can supply preferences and coordinate allocations. It
 ## Development
 
 Run `pnpm run typecheck` and `pnpm run test` in the repository root. The server build includes dependency licenses in `dist/server/THIRD_PARTY_NOTICES`.
+
+GitHub Actions runs the checks, build, and packaging on pull requests and branch pushes. Pushing a `vMAJOR.MINOR.PATCH` tag to `nostreka/seszat` runs the same steps and requires all workspace package versions to match the tag. A separate job checks that the tag still points to the tested commit and that the commit belongs to `main`. It attests all four archives and `SHA256SUMS` from that run and publishes them as a GitHub Release.
 
 ## Credits and license
 
