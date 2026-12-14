@@ -476,10 +476,17 @@ export const layer = Layer.effect(
                   return yield* fail(
                     "Ordinary folders can be attached directly for work; they do not have Git worktrees.",
                   );
-                const remoteName = yield* git.resolvePrimaryRemoteName(sourceLocation.cwd);
+                const pinnedTargetRef = operation.preparation?.targetRef;
+                const remoteName =
+                  pinnedTargetRef === undefined
+                    ? yield* git.resolvePrimaryRemoteName(sourceLocation.cwd)
+                    : undefined;
                 const baseRef =
+                  pinnedTargetRef ??
                   change.baseRef ??
-                  (yield* git.resolveDefaultBranchName(sourceLocation.cwd, remoteName));
+                  (remoteName === undefined
+                    ? null
+                    : yield* git.resolveDefaultBranchName(sourceLocation.cwd, remoteName));
                 if (baseRef === null)
                   return yield* fail("Select the repository branch to prepare.");
                 source = {
@@ -487,6 +494,7 @@ export const layer = Layer.effect(
                   repositoryRoot: sourceLocation.cwd,
                   baseRef,
                   remoteName,
+                  pinnedTargetRef,
                   ...(change.branch === undefined ? {} : { branch: change.branch }),
                   ...(operation.preparation?.baseCommit
                     ? { pinnedCommit: operation.preparation.baseCommit }
@@ -802,6 +810,7 @@ export const layer = Layer.effect(
               ? {}
               : { branch: input.branch }),
           ...(state.baseCommit === null ? {} : { pinnedCommit: state.baseCommit }),
+          pinnedTargetRef: state.targetRef,
           ...(state.cwd === null ? {} : { knownPath: state.cwd }),
         },
         ...(projectId === null ? {} : { projectId }),
@@ -814,6 +823,7 @@ export const layer = Layer.effect(
               (input.branch === undefined && resolved.createsBranch === true),
             branch: resolved.branch,
             baseCommit: resolved.baseCommit,
+            targetRef: resolved.targetRef,
           }),
         onWorktreeClaimed: (claimedPath) =>
           saveState({

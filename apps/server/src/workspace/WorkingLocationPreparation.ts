@@ -42,6 +42,8 @@ export interface WorkingLocationPreparationInput {
         readonly startFromOrigin?: boolean | undefined;
         /** An already captured immutable base. */
         readonly pinnedCommit?: string | undefined;
+        /** The corresponding review target, resolved before checkout. */
+        readonly pinnedTargetRef?: string | undefined;
         readonly knownPath?: string | undefined;
       };
   readonly project?: ProjectSetupScriptRunnerInput["project"];
@@ -54,6 +56,7 @@ export interface WorkingLocationPreparationInput {
   readonly onResolved?: (
     location: Pick<PreparedWorkingLocation, "cwd" | "worktreePath" | "branch" | "baseCommit"> & {
       readonly createsBranch?: boolean;
+      readonly targetRef?: string;
     },
   ) => Effect.Effect<void, Error>;
   /** Persist the captured initial baseline before setup starts. */
@@ -239,7 +242,9 @@ export const layer = Layer.effect(
                 source.pinnedCommit ?? (yield* stdout(cwd, ["rev-parse", "HEAD^{commit}"]));
               if ((yield* stdout(cwd, ["rev-parse", "HEAD^{commit}"])) !== baseCommit)
                 return yield* fail(`Prepared worktree ${cwd} is at an unexpected commit.`);
-              if (source.remoteName !== undefined) {
+              if (source.pinnedCommit !== undefined) {
+                targetRef = source.pinnedTargetRef ?? source.pinnedCommit;
+              } else if (source.remoteName !== undefined) {
                 const remoteNames = parseRemoteNames(yield* stdout(root, ["remote"]));
                 const remoteRef = parseRemoteRefWithRemoteNames(source.baseRef, remoteNames);
                 targetRef =
@@ -265,7 +270,8 @@ export const layer = Layer.effect(
                 if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(source.pinnedCommit))
                   return yield* fail("A prepared base must be a full commit SHA.");
                 baseCommit = yield* stdout(root, ["rev-parse", `${source.pinnedCommit}^{commit}`]);
-                targetRef = source.baseRef;
+                targetRef = source.pinnedTargetRef ?? source.pinnedCommit;
+                baseRefName = targetRef;
               } else if (localCommit?.commitSha.startsWith(source.baseRef.toLowerCase())) {
                 baseCommit = localCommit.commitSha;
                 targetRef = source.baseRef;
@@ -396,6 +402,7 @@ export const layer = Layer.effect(
                   worktreePath: cwd,
                   branch,
                   baseCommit,
+                  targetRef,
                   createsBranch: branchRef.exitCode !== 0,
                 }) ?? Effect.void
               );
@@ -433,6 +440,7 @@ export const layer = Layer.effect(
                 worktreePath: source.type === "worktree" ? cwd : null,
                 branch,
                 baseCommit,
+                ...(targetRef === null ? {} : { targetRef }),
               }) ?? Effect.void
             );
           // Captures adopted dirty/untracked input before any bootstrap writes.
@@ -442,6 +450,9 @@ export const layer = Layer.effect(
             cwd,
             baselineKey: input.operationId,
             ...(targetRef === null ? {} : { targetRef }),
+            ...(source.type === "worktree" && source.pinnedCommit !== undefined
+              ? { pinnedTargetCommit: source.pinnedCommit }
+              : {}),
           });
           yield* input.onBaselineCaptured?.(baseline) ?? Effect.void;
           const runSetup =

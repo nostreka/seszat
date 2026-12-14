@@ -128,6 +128,7 @@ export const ConversationLocationPreparation = Schema.Struct({
   worktreePath: Schema.NullOr(TrimmedNonEmptyString),
   branch: Schema.NullOr(TrimmedNonEmptyString),
   baseCommit: Schema.NullOr(TrimmedNonEmptyString),
+  targetRef: Schema.optional(TrimmedNonEmptyString),
 });
 export type ConversationLocationPreparation = typeof ConversationLocationPreparation.Type;
 

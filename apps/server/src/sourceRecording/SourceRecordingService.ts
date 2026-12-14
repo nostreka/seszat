@@ -57,6 +57,8 @@ export interface PrepareSourceInput {
   readonly cwd: string;
   readonly baselineKey: string;
   readonly targetRef?: string | null;
+  /** A resumed checkout keeps the original commit even if the review target moved. */
+  readonly pinnedTargetCommit?: string;
   /**
    * The working location already registered at `cwd`. It is verified in place under the
    * repository lock instead of being adopted again, and the baseline never names another
@@ -777,7 +779,7 @@ export const layer = Layer.effect(
             }
             const targetCommit =
               targetRef && location.kind === "git-worktree"
-                ? yield* resolve(location, targetRef)
+                ? yield* resolve(location, input.pinnedTargetCommit ?? targetRef)
                 : null;
             if (input.targetRef && targetCommit === null)
               return yield* new SourceRecordingError({

@@ -30,6 +30,7 @@ export const DelegatedWorkspacePreparationState = Schema.Struct({
   cwd: Schema.NullOr(TrimmedNonEmptyString),
   branch: Schema.NullOr(TrimmedNonEmptyString),
   baseCommit: Schema.NullOr(TrimmedNonEmptyString),
+  targetRef: Schema.optional(TrimmedNonEmptyString),
   worktreeClaimed: Schema.Boolean,
   locationId: Schema.NullOr(LocationId),
   baselineId: Schema.NullOr(TrimmedNonEmptyString),

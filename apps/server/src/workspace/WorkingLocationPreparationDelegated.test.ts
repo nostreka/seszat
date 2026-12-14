@@ -1,6 +1,6 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, it } from "@effect/vitest";
+import { assert, it, vi } from "@effect/vitest";
 import {
   CommandId,
   EnvironmentId,
@@ -44,6 +44,7 @@ import {
   SourceLocationStore,
   layer as sourceLocationStoreLayer,
 } from "../sourceRecording/SourceLocationStore.ts";
+import { SourceRecordingService } from "../sourceRecording/SourceRecordingService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { layer as workingLocationPreparationLayer } from "./WorkingLocationPreparation.ts";
 import type * as ProviderAdapter from "@seszat/provider-core/server/ProviderAdapter";
@@ -168,6 +169,75 @@ const setupSourceRepoAndAttachment = Effect.fn(
   });
   return { repo: repoReal, sourceLocation };
 });
+
+// A crash on either side of worktree creation must not reselect the base or run setup twice.
+for (const existing of [false, true]) {
+  it.effect(
+    `resumes a pinned ${existing ? "tracked" : "remote-only"} base ${existing ? "after" : "before"} checkout`,
+    () => {
+      let setups = 0;
+      const layer = makeTestLayer(() => {
+        setups++;
+        return Effect.succeed({ status: "no-script" });
+      });
+      return Effect.scoped(
+        Effect.gen(function* () {
+          const service = yield* ConversationLocationService;
+          const git = yield* GitVcsDriver.GitVcsDriver;
+          const recorder = yield* SourceRecordingService;
+          const store = yield* SourceLocationStore;
+          const parentThreadId = ThreadId.make("thread:interrupted");
+          const { repo, sourceLocation } = yield* setupSourceRepoAndAttachment(
+            parentThreadId,
+            "interrupted",
+          );
+          const run = (...args: string[]) =>
+            git
+              .execute({ cwd: repo, operation: "test.git", args })
+              .pipe(Effect.map((r) => r.stdout.trim()));
+          const pinned = yield* run("rev-parse", "HEAD");
+          yield* run("branch", "-m", existing ? "stable" : "local");
+          if (existing) {
+            yield* run("remote", "rename", "origin", "upstream");
+            yield* run("push", "-u", "upstream", "stable:release");
+          }
+          const input = {
+            operationId: CommandId.make("delegate-workspace:node:interrupted"),
+            parentThreadId,
+            sourceLocationId: sourceLocation.id,
+            baseRef: existing ? "stable" : "main",
+          };
+          const fetch = vi.spyOn(git, "fetchRemoteTrackingBranch");
+          const stop = existing
+            ? vi.spyOn(recorder, "prepare").mockReturnValueOnce(Effect.interrupt)
+            : vi.spyOn(git, "createWorktree").mockReturnValueOnce(Effect.interrupt);
+          const first = yield* Effect.exit(service.prepareDelegatedWorkspace(input));
+          assert.equal(first._tag, "Failure");
+          assert.equal(stop.mock.calls.length, 1);
+          assert.equal(setups, 0);
+          const target = existing ? "upstream/release" : "origin/main";
+          yield* run("commit", "--allow-empty", "-m", "moved");
+          yield* run("update-ref", `refs/remotes/${target}`, "HEAD");
+          if (existing) yield* run("branch", "--unset-upstream");
+          const resumed = yield* service.prepareDelegatedWorkspace(input);
+          const baseline = yield* store.baseline(resumed.baselineId!);
+          assert.include(baseline, {
+            targetRef: target,
+            targetCommit: pinned,
+            baseCommit: pinned,
+            headCommit: pinned,
+          });
+          assert.equal(
+            (yield* service.prepareDelegatedWorkspace(input)).baselineId,
+            resumed.baselineId,
+          );
+          assert.equal(fetch.mock.calls.length, 1);
+          assert.equal(setups, 1);
+        }),
+      ).pipe(Effect.provide(layer));
+    },
+  );
+}
 
 // Catches retries either repeating already-confirmed setup scripts or wrongly skipping setup
 // that failed or was never confirmed completed.
