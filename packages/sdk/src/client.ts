@@ -119,6 +119,7 @@ export interface CreateThreadInput {
   readonly title?: string;
   /** Defaults to null (project-free conversation). */
   readonly projectId?: ProjectId | null;
+  /** Pass the user's exact selection, including their default. Omit for automatic standard routing. */
   readonly modelSelection?: NewThreadModelSelection;
   readonly runtimeMode?: RuntimeMode;
   readonly interactionMode?: ProviderInteractionMode;

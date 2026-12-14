@@ -13,6 +13,8 @@ import {
   type ServerSettings,
   ModelRoutingAllocation,
   modelRoutingCandidateId,
+  modelRoutingPoolModel,
+  modelRoutingUsesProxyPool,
   type ServerProvider,
   type ModelRoutingLocalBudget,
   ModelRoutingAllocationResponse,
@@ -402,6 +404,49 @@ const make = Effect.gen(function* () {
     (store) => store.readState(environmentId),
     "GET",
   );
+  // A person chose the account, model and options. Check that exact offer without
+  // consulting a task tier or advancing the coordinator's rotation.
+  const checkThreadModel = Effect.fn("ModelRoutingService.checkThreadModel")(function* (
+    job: IndependentJob & {
+      readonly pin: ModelSelection;
+      readonly context: ModelRoutingContextRequirements;
+    },
+  ) {
+    const now = yield* Clock.currentTimeMillis;
+    const { offer, skipped } = buildDefaultModelRoutingOffer({
+      providers: jobProviders(job, yield* providers.getProviders, now),
+      parentSelection: job.pin,
+      context: { ...job.context, budgetCheckAt: now },
+    });
+    const target = offer[0];
+    if (!target) {
+      const skip = skipped[0];
+      return yield* skip?.reasonCode === "model-exhausted"
+        ? exhaustedError(skip.reason)
+        : routingError(skip?.reason ?? "The selected provider is unavailable for this thread.");
+    }
+    if (local === null && modelRoutingUsesProxyPool(target.harness)) {
+      const { pools, poolBudgetFresh } = yield* getState;
+      let served = false;
+      for (const pool of pools) {
+        const model = modelRoutingPoolModel(pool.models, job.pin.model);
+        if (model === null || !pool.published) continue;
+        served = true;
+        if (
+          pool.windows.some(
+            (window) =>
+              window.exhausted && (window.scope === "account" || window.models.includes(model)),
+          )
+        )
+          return yield* exhaustedError(
+            "The shared usage limit for the selected model has been reached.",
+          );
+      }
+      if (poolBudgetFresh && !served)
+        return yield* routingError("No shared pool serves the selected model.");
+    }
+    return job.pin;
+  });
   const publishPolicy = (input: Omit<ModelRoutingPolicyPutRequest, "environmentId">) =>
     request(
       MODEL_ROUTING_PATHS.policy,
@@ -815,6 +860,7 @@ const make = Effect.gen(function* () {
     getPolicy,
     publishPolicy,
     getState,
+    checkThreadModel,
     independent: (input: Parameters<typeof independent>[0]) =>
       independent(input).pipe(Effect.mapError(normalize)),
     prepare: (input: ModelRoutingRequirement) =>

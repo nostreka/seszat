@@ -4,7 +4,7 @@
 
 Seszat is an **unofficial fork of [T3 Code](https://github.com/pingdotgg/t3code)**, based on [v0.1.16](https://github.com/pingdotgg/t3code/tree/v0.1.16). It is developed independently by Nostreka. T3 Tools, Inc. is not affiliated with Seszat and does not maintain or endorse it.
 
-> **Source release 路 1.2.1** 路 [Build and run locally](#build-and-run-locally). The packages are not yet published on npm.
+> **Source release 路 1.2.2** 路 [Build and run locally](#build-and-run-locally). The packages are not yet published on npm.
 
 ## Why we forked T3 Code
 
@@ -19,6 +19,7 @@ We built Seszat to give developers that foundation as a standalone service. We鈥
 - **Bring your own interface.** The server runs headless. Use the CLI from a terminal or the TypeScript SDK and protocol definitions to build a client. Your app decides how to present conversations, approvals, and results.
 - **Start a thread before choosing a repository.** Each new conversation can start in a scratch directory. Attach a folder or Git worktree when the task needs one, then detach it without losing the conversation.
 - **Search across conversations.** A client or agent can find a message in an accessible thread, including an archived one, and read the exchange around it. Permission to read a thread does not grant access to its files or control of its agents.
+- **Choose the model for a conversation.** Pass `modelSelection` to keep the specified model and its options. Omit it to let the host choose automatically.
 - **Delegate across machines.** An agent can hand a task to another agent on the same host or a paired host, follow up with the same agent, and collect the result. The receiving host chooses a model under its own routing rules.
 
 A single host stores history in SQLite and can run on its own. Seszat sends no product telemetry. Model providers and tools you authorize may still send data to their own services.

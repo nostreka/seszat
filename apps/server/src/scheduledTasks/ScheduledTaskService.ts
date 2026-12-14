@@ -1340,7 +1340,7 @@ export const layer = Layer.effect(
                           "complexity" in active.modelSelection
                             ? { complexity: active.modelSelection.complexity }
                             : active.modelSelection,
-                        independent: true,
+                        admission: "scheduled",
                         runtimeMode: active.runtimeMode,
                         interactionMode: active.interactionMode,
                         workspaceStrategy,

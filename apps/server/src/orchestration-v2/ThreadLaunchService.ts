@@ -122,8 +122,8 @@ export interface ThreadLaunchInput {
   /** The caller chose `title`, so a first message keeps it. */
   readonly titleRenamed?: boolean;
   readonly modelSelection: NewThreadModelSelection;
-  /** Fresh client and scheduled jobs need admission even with a concrete model pin. */
-  readonly independent?: boolean;
+  /** Client picks are checked as given. Scheduled jobs still require a routing allocation. */
+  readonly admission?: "client" | "scheduled";
   readonly runtimeMode: RuntimeMode;
   readonly interactionMode: ProviderInteractionMode;
   readonly toolOverrides?: ThreadToolOverrides;
@@ -1668,26 +1668,34 @@ const make = Effect.gen(function* () {
       // A retry replays the accepted selection, even after a policy or budget change.
       const modelSelection =
         recorded?.modelSelection ??
-        (input.independent || "complexity" in choice
+        (input.admission || "complexity" in choice
           ? yield* Effect.gen(function* () {
               const settings = yield* serverSettings.getSettings.pipe(
                 Effect.mapError(mapError(input, "select-model")),
               );
-              const decision = yield* routing
-                .independent({
-                  settings: resolveProjectSettings(settings, input.projectId, project).settings,
-                  projectId: input.projectId,
-                  runtimeMode: input.runtimeMode,
-                  context: {
-                    repositoryFree: input.projectId === null,
-                    locationContext: !!input.attachLocation,
-                  },
-                  ...("complexity" in choice
-                    ? choice
-                    : { complexity: "standard" as const, pin: choice }),
-                })
-                .pipe(Effect.mapError((error) => mapError(input, "select-model")(error.message)));
-              return decision.selection;
+              const job = {
+                settings: resolveProjectSettings(settings, input.projectId, project).settings,
+                projectId: input.projectId,
+                runtimeMode: input.runtimeMode,
+                context: {
+                  repositoryFree: input.projectId === null,
+                  locationContext: !!input.attachLocation,
+                },
+              };
+              const selection =
+                input.admission === "client" && !("complexity" in choice)
+                  ? routing.checkThreadModel({ ...job, pin: choice })
+                  : routing
+                      .independent({
+                        ...job,
+                        ...("complexity" in choice
+                          ? choice
+                          : { complexity: "standard" as const, pin: choice }),
+                      })
+                      .pipe(Effect.map((decision) => decision.selection));
+              return yield* selection.pipe(
+                Effect.mapError((error) => mapError(input, "select-model")(error.message)),
+              );
             }).pipe(Effect.interruptible)
           : choice);
       yield* threads.assertProviderInstanceEnabled({

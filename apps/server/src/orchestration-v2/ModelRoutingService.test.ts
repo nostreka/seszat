@@ -7,6 +7,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
+  MODEL_ROUTING_PATHS,
   ModelRoutingPolicy,
   type ServerSettings,
   ModelRoutingAllocationRequest,
@@ -92,6 +93,19 @@ const provider = Schema.decodeSync(ServerProvider)({
     },
   ],
 });
+const threadChoice = {
+  settings: {
+    ...DEFAULT_SERVER_SETTINGS,
+    providerInstances: { [provider.instanceId]: { driver: provider.driver, enabled: true } },
+  },
+  projectId: null,
+  context: { repositoryFree: false, locationContext: false },
+  pin: {
+    instanceId: provider.instanceId,
+    model: "test-model",
+    options: [{ id: "fast", value: true }],
+  },
+};
 
 it.effect("terminates malformed family exclusions for new and persisted allocations", () =>
   Effect.gen(function* () {
@@ -136,18 +150,14 @@ it.effect("terminates malformed family exclusions for new and persisted allocati
   ),
 );
 
-// Catches a default that escapes to another account, drops options, or ignores the parent's exhausted quota.
-it.effect("pins every unconfigured tier to the parent and honors local limits and exclusions", () =>
+// Catches a user pick being replaced or rejected by the task palette, or escaping an exhausted account.
+it.effect("uses the palette for delegation but keeps the user's exact thread model", () =>
   Effect.gen(function* () {
     const other = { ...provider, instanceId: ProviderInstanceId.make("another-account") };
     let snapshots: readonly ServerProvider[] = [other, provider];
     yield* Effect.gen(function* () {
       const routing = yield* ModelRoutingService;
-      const parentSelection = {
-        instanceId: provider.instanceId,
-        model: "test-model",
-        options: [{ id: "fast", value: true }],
-      };
+      const parentSelection = threadChoice.pin;
       const request = { complexity: "standard", role: "implementer", parentSelection } as const;
       for (const complexity of ["routine", "standard", "complex", "all_in"] as const) {
         const decision = yield* routing.allocate({
@@ -167,7 +177,7 @@ it.effect("pins every unconfigured tier to the parent and honors local limits an
         .allocate({ role: "implementer", complexity: "standard", executionId: "ambiguous" })
         .pipe(Effect.flip);
       expect(ambiguous.retryable).toBe(false);
-      snapshots = [
+      const limited = [
         other,
         {
           ...provider,
@@ -177,6 +187,7 @@ it.effect("pins every unconfigured tier to the parent and honors local limits an
           },
         },
       ];
+      snapshots = limited;
       const exhausted = yield* routing
         .allocate({ ...request, executionId: "limited" })
         .pipe(Effect.flip);
@@ -207,6 +218,11 @@ it.effect("pins every unconfigured tier to the parent and honors local limits an
         model: "test-model",
         options: [],
       });
+      snapshots = [other, provider];
+      const manual = routing.checkThreadModel(threadChoice);
+      expect(yield* manual).toEqual(parentSelection);
+      snapshots = limited;
+      expect((yield* manual.pipe(Effect.flip)).exhausted).toBe(true);
     }).pipe(
       Effect.provide(
         layer.pipe(
@@ -301,8 +317,8 @@ it.effect("admits a one-shot run only to the host's ephemeral text model", () =>
   ),
 );
 
-// Catches a configured coordinator outage silently authorizing local work against a separate budget.
-it.effect("keeps an explicit coordinator authoritative when it cannot allocate", () =>
+// Catches a manual pick bypassing the shared budget or being blocked by another model's limit.
+it.effect("checks shared capacity for an exact thread model even without a task palette", () =>
   Effect.gen(function* () {
     const config = yield* ServerConfig;
     const tokenFile = NodePath.join(config.stateDir, "token");
@@ -313,6 +329,18 @@ it.effect("keeps an explicit coordinator authoritative when it cannot allocate",
         json({ url: "http://127.0.0.1:1234", tokenFile }),
       ),
     );
+    const store = yield* Effect.acquireRelease(
+      Effect.promise(() => openModelRoutingStore({ dataDir: config.stateDir })),
+      (store) => Effect.sync(() => store.close()),
+    );
+    let online = false;
+    const http = HttpClient.make((request) => {
+      const response =
+        online && request.url.includes(MODEL_ROUTING_PATHS.state)
+          ? Response.json(store.readState(null))
+          : Response.json({}, { status: 503 });
+      return Effect.succeed(HttpClientResponse.fromWeb(request, response));
+    });
     yield* Effect.gen(function* () {
       const routing = yield* ModelRoutingService;
       const failure = yield* routing
@@ -320,7 +348,39 @@ it.effect("keeps an explicit coordinator authoritative when it cannot allocate",
         .pipe(Effect.flip);
       expect(isModelRoutingWaiting(failure)).toBe(true);
       expect(failure.message).toContain("503");
-    }).pipe(Effect.provide(layer));
+      const manual = routing.checkThreadModel(threadChoice);
+      expect((yield* manual.pipe(Effect.flip)).message).toContain("503");
+      online = true;
+      store.ingestPoolBudgets({ pools: [] });
+      expect((yield* manual.pipe(Effect.flip)).message).toContain("No shared pool");
+      const exhaust = (models: string[]) =>
+        store.ingestPoolBudgets({
+          pools: [
+            {
+              name: "openai",
+              declared_members: 1,
+              models: ["test-model", "other"],
+              windows: [
+                {
+                  id: "weekly",
+                  kind: "weekly",
+                  state: "exhausted",
+                  capacity_share: 1,
+                  members: 1,
+                  scope: models.length ? "model" : "account",
+                  models,
+                },
+              ],
+            },
+          ],
+        });
+      exhaust(["other"]);
+      expect(yield* manual).toEqual(threadChoice.pin);
+      exhaust(["test-model"]);
+      expect((yield* manual.pipe(Effect.flip)).exhausted).toBe(true);
+      exhaust([]);
+      expect((yield* manual.pipe(Effect.flip)).exhausted).toBe(true);
+    }).pipe(Effect.provide(layer), Effect.provideService(HttpClient.HttpClient, http));
   }).pipe(
     Effect.provide(
       Layer.mergeAll(
@@ -330,12 +390,6 @@ it.effect("keeps an explicit coordinator authoritative when it cannot allocate",
           getEnvironmentId: Effect.succeed(EnvironmentId.make("remote-test")),
         }),
         Layer.mock(ProviderRegistry)({ getProviders: Effect.succeed([provider]) }),
-        Layer.succeed(
-          HttpClient.HttpClient,
-          HttpClient.make((request) =>
-            Effect.succeed(HttpClientResponse.fromWeb(request, Response.json({}, { status: 503 }))),
-          ),
-        ),
       ).pipe(Layer.provideMerge(NodeServices.layer)),
     ),
   ),
