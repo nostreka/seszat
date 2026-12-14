@@ -1,0 +1,300 @@
+import {
+  SettingsSyncError,
+  SettingsSyncSnapshot,
+  SharedPreferenceValues,
+  SharedPreferenceWrite,
+  type ServerSettingsPatch,
+  type ProviderInstanceMutation,
+  type ServerUpsertKeybindingInput,
+  type ServerRemoveKeybindingInput,
+} from "@seszat/contracts";
+import * as Context from "effect/Context";
+import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+import * as Schedule from "effect/Schedule";
+import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
+import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
+import { applyServerSettingsPatch } from "@seszat/shared/serverSettings";
+import { ServerConfig } from "./config.ts";
+import {
+  Keybindings,
+  upsertCustomKeybindingRules,
+  removeCustomKeybindingRules,
+} from "./keybindings.ts";
+import { ServerSettingsService } from "./serverSettings.ts";
+import {
+  changedServerPreferences,
+  decodeSharedKeybindings,
+  samePreference,
+  serverPatchFromPreferences,
+  validateClientPreferenceWrite,
+} from "./sharedPreferences.ts";
+
+export const SettingsSyncConnection = Schema.Struct({
+  url: Schema.String,
+  tokenFile: Schema.String,
+});
+export function isSafeSettingsSyncUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return (
+      (url.protocol === "https:" ||
+        (url.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname))) &&
+      url.username === "" &&
+      url.password === "" &&
+      url.search === "" &&
+      url.hash === ""
+    );
+  } catch {
+    return false;
+  }
+}
+const Document = Schema.Struct({
+  revision: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  values: SharedPreferenceValues,
+  acknowledgedSequence: Schema.optionalKey(Schema.Int),
+});
+const LocalState = Schema.Struct({
+  version: Schema.Literal(1),
+  writerId: Schema.String,
+  sequence: Schema.Int,
+  revision: Schema.Int,
+  values: SharedPreferenceValues,
+  queue: Schema.Array(SharedPreferenceWrite),
+});
+type LocalState = typeof LocalState.Type;
+const encodeLocalState = Schema.encodeEffect(Schema.fromJsonString(LocalState));
+const decodeValues = Schema.decodeUnknownEffect(SharedPreferenceValues);
+
+const syncError = (message: string) => new SettingsSyncError({ message });
+
+/** One coordinator per server process, shared by every authenticated client session. */
+const make = Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const random = yield* SecureRandom.SecureRandom;
+  const http = yield* HttpClient.HttpClient;
+  const config = yield* ServerConfig;
+  const settings = yield* ServerSettingsService;
+  const keybindings = yield* Keybindings;
+  const lock = yield* Semaphore.make(1);
+  const connectionPath = path.join(config.stateDir, "settings-sync.json");
+  const statePath = path.join(config.stateDir, "settings-sync-state.json");
+  const connection = (yield* fs.exists(connectionPath))
+    ? yield* fs
+        .readFileString(connectionPath)
+        .pipe(
+          Effect.flatMap(Schema.decodeUnknownEffect(Schema.fromJsonString(SettingsSyncConnection))),
+        )
+    : null;
+  if (connection !== null) {
+    if (!isSafeSettingsSyncUrl(connection.url))
+      return yield* syncError("Shared settings require HTTPS or a loopback endpoint.");
+  }
+  let state: LocalState = (yield* fs.exists(statePath))
+    ? yield* fs
+        .readFileString(statePath)
+        .pipe(Effect.flatMap(Schema.decodeUnknownEffect(Schema.fromJsonString(LocalState))))
+    : {
+        version: 1,
+        writerId: yield* random.uuidV4(),
+        sequence: 0,
+        revision: 0,
+        values: {},
+        queue: [],
+      };
+  let error: string | null = null;
+
+  // Persist both the immutable requests and their cached acknowledgement before replying to a UI.
+  const persist = Effect.fn(function* (next: LocalState) {
+    const contents = yield* encodeLocalState(next);
+    yield* Effect.scoped(
+      Effect.gen(function* () {
+        yield* fs.makeDirectory(config.stateDir, { recursive: true });
+        const temporary = yield* fs.makeTempDirectoryScoped({
+          directory: config.stateDir,
+          prefix: "settings-sync-",
+        });
+        const filePath = path.join(temporary, "state.json");
+        const file = yield* fs.open(filePath, { flag: "wx", mode: 0o600 });
+        yield* file.writeAll(new TextEncoder().encode(contents));
+        yield* file.sync;
+        yield* fs.rename(filePath, statePath);
+        const directory = yield* fs.open(config.stateDir, { flag: "r" });
+        yield* directory.sync;
+      }),
+    );
+    state = next;
+  }, Effect.uninterruptible);
+  const effectiveValues = (): SharedPreferenceValues =>
+    Object.assign({}, state.values, ...state.queue.map((write) => write.changes));
+  const snapshot = (): SettingsSyncSnapshot => ({
+    enabled: connection !== null,
+    revision: state.revision,
+    values: effectiveValues(),
+    pending: state.queue.length > 0,
+    error,
+  });
+  const applyLocal = Effect.gen(function* () {
+    const values = effectiveValues();
+    const patch = yield* serverPatchFromPreferences(yield* settings.getSettings, values);
+    if (Object.keys(patch).length > 0) yield* settings.updateSettings(patch);
+    if (values["keybindings.rules"] !== undefined) {
+      const rules = yield* decodeSharedKeybindings(values["keybindings.rules"]);
+      if (!samePreference(rules, yield* keybindings.getCustomRules)) {
+        yield* keybindings.replaceCustomRules(rules);
+      }
+    }
+  });
+  const request = Effect.fn(function* (write?: SharedPreferenceWrite) {
+    if (connection === null) return yield* syncError("Shared settings are not configured.");
+    const token = (yield* fs.readFileString(connection.tokenFile)).trim();
+    if (!token) return yield* syncError("Shared settings credentials are unavailable.");
+    const endpoint = `${connection.url.replace(/\/$/, "")}/v1/preferences`;
+    const base = (write ? HttpClientRequest.post(endpoint) : HttpClientRequest.get(endpoint)).pipe(
+      HttpClientRequest.bearerToken(token),
+      HttpClientRequest.acceptJson,
+    );
+    const req = write ? yield* HttpClientRequest.bodyJson(base, write) : base;
+    const response = yield* http.execute(req);
+    if (response.status !== 200)
+      return yield* syncError(`Shared settings returned HTTP ${response.status}.`);
+    const document = yield* HttpClientResponse.schemaBodyJson(Document)(response);
+    if (write && (document.acknowledgedSequence ?? -1) < write.sequence) {
+      return yield* syncError("Shared settings did not acknowledge the saved change.");
+    }
+    return document;
+  });
+  const synchronize = Effect.gen(function* () {
+    if (connection === null) return;
+    // Freeze each request until acknowledged: a lost response never turns a retry into a new edit.
+    while (state.queue.length > 0) {
+      const document = yield* request(state.queue[0]);
+      yield* persist({
+        ...state,
+        revision: document.revision,
+        values: document.values,
+        queue: state.queue.slice(1),
+      });
+    }
+    const document = yield* request();
+    if (document.revision !== state.revision || !samePreference(document.values, state.values)) {
+      yield* persist({ ...state, revision: document.revision, values: document.values });
+    }
+    yield* applyLocal;
+    error = null;
+  }).pipe(
+    Effect.timeout("5 seconds"),
+    Effect.catch(() =>
+      Effect.sync(() => {
+        error = "Settings sync is unavailable; saved changes will retry automatically.";
+      }),
+    ),
+  );
+  const queueWrite = Effect.fn(function* (write: SharedPreferenceWrite) {
+    const existing = state.queue.find(
+      (item) => item.writerId === write.writerId && item.sequence === write.sequence,
+    );
+    if (existing) {
+      if (!samePreference(existing.changes, write.changes))
+        return yield* syncError(
+          "A saved settings edit cannot be changed while awaiting acknowledgement.",
+        );
+      return;
+    }
+    yield* persist({ ...state, queue: [...state.queue, write] });
+  });
+  const queueServerChanges = Effect.fn(function* (changes: SharedPreferenceValues) {
+    if (connection === null || Object.keys(changes).length === 0) return;
+    const sequence = state.sequence + 1;
+    yield* persist({
+      ...state,
+      sequence,
+      queue: [...state.queue, { writerId: state.writerId, sequence, changes }],
+    });
+  });
+  const guarded = <A, E>(action: Effect.Effect<A, E>) => lock.withPermits(1)(action);
+
+  if (connection !== null) {
+    yield* Effect.gen(function* () {
+      yield* settings.ready;
+      yield* keybindings.ready;
+      yield* guarded(applyLocal).pipe(Effect.ignore);
+      yield* guarded(synchronize).pipe(Effect.repeat(Schedule.spaced("15 seconds")));
+    }).pipe(Effect.forkScoped);
+  }
+  return {
+    get: guarded(synchronize.pipe(Effect.map(snapshot))),
+    update: (write: SharedPreferenceWrite) =>
+      guarded(
+        Effect.gen(function* () {
+          if (connection === null) return yield* syncError("Shared settings are not configured.");
+          yield* validateClientPreferenceWrite(write.changes);
+          yield* queueWrite(write);
+          // The queue is the acknowledgement boundary. Background polling delivers it to the configured endpoint.
+          return snapshot();
+        }),
+      ).pipe(Effect.mapError(() => syncError("Unable to save the shared preference."))),
+    updateServer: (
+      patch: ServerSettingsPatch,
+      providerInstanceMutation?: ProviderInstanceMutation,
+    ) =>
+      guarded(
+        Effect.gen(function* () {
+          const before = yield* settings.getSettings;
+          if (providerInstanceMutation !== undefined) {
+            const after = yield* settings.updateProviderInstance(providerInstanceMutation, patch);
+            yield* queueServerChanges(changedServerPreferences(before, after));
+            return after;
+          }
+          if (connection !== null) {
+            const intended = applyServerSettingsPatch(before, patch);
+            yield* queueServerChanges(changedServerPreferences(before, intended));
+          }
+          const after = yield* settings.updateSettings(patch);
+          return after;
+        }),
+      ).pipe(Effect.mapError(() => syncError("Unable to save server settings."))),
+    upsertKeybinding: (input: ServerUpsertKeybindingInput) =>
+      guarded(
+        Effect.gen(function* () {
+          const rules = upsertCustomKeybindingRules(yield* keybindings.getCustomRules, input);
+          yield* queueServerChanges(
+            yield* decodeValues({
+              "keybindings.rules": rules.map(({ key, command, when }) => ({
+                key,
+                command,
+                ...(when === undefined ? {} : { when }),
+              })),
+            }),
+          );
+          return yield* keybindings.replaceCustomRules(rules);
+        }),
+      ).pipe(Effect.mapError(() => syncError("Unable to save shared keybindings."))),
+    removeKeybinding: (input: ServerRemoveKeybindingInput) =>
+      guarded(
+        Effect.gen(function* () {
+          const rules = removeCustomKeybindingRules(yield* keybindings.getCustomRules, input);
+          yield* queueServerChanges(
+            yield* decodeValues({
+              "keybindings.rules": rules.map(({ key, command, when }) => ({
+                key,
+                command,
+                ...(when === undefined ? {} : { when }),
+              })),
+            }),
+          );
+          return yield* keybindings.replaceCustomRules(rules);
+        }),
+      ).pipe(Effect.mapError(() => syncError("Unable to save shared keybindings."))),
+  };
+});
+
+export class SettingsSync extends Context.Service<SettingsSync, Effect.Success<typeof make>>()(
+  "@seszat/server/settingsSync",
+) {}
+export const layer = Layer.effect(SettingsSync, make);

@@ -1,0 +1,1098 @@
+// @effect-diagnostics nodeBuiltinImport:off
+// Node fs provides the fsync/rename durability boundary shared with the standalone Git hook.
+import * as NodeCrypto from "node:crypto";
+import * as NodeFSP from "node:fs/promises";
+import * as NodePath from "node:path";
+import {
+  CheckpointRef,
+  LocationId,
+  SourceBaseline,
+  SourceRecordingEvent,
+  type SourceLocation,
+  type SourceRecordingHealth,
+  type SourceRecordingPage,
+  type RunId,
+  type ThreadId,
+} from "@seszat/contracts";
+import * as KeyedLock from "@seszat/shared/KeyedLock";
+import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
+import { CheckpointStore } from "../checkpointing/CheckpointStore.ts";
+import { ServerConfig } from "../config.ts";
+import { RepositoryIdentityResolver } from "../project/RepositoryIdentityResolver.ts";
+import { GitVcsDriver } from "../vcs/GitVcsDriver.ts";
+import { SourceLocationRegistry, SourceLocationRegistryError } from "./SourceLocationRegistry.ts";
+import { SourceLocationStore, type StoredSourceLocation } from "./SourceLocationStore.ts";
+import {
+  gitRecordingCallbackOwnerExited,
+  installGitRecordingHooks,
+  checkGitRecordingHooks,
+  unbindGitRecordingHooks,
+  gitRecordingRefPrefix,
+  readGitRecordingLocation,
+} from "./GitRecordingHooks.ts";
+
+export class SourceRecordingError extends Schema.TaggedError<SourceRecordingError>()(
+  "SourceRecordingError",
+  {
+    message: Schema.String,
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {}
+
+export interface PrepareSourceInput {
+  readonly threadId: ThreadId;
+  readonly runId: RunId | null;
+  readonly cwd: string;
+  readonly baselineKey: string;
+  readonly targetRef?: string | null;
+}
+
+export class SourceRecordingService extends Context.Service<
+  SourceRecordingService,
+  {
+    readonly prepare: (
+      input: PrepareSourceInput,
+    ) => Effect.Effect<SourceBaseline, SourceRecordingError>;
+    readonly capture: (input: {
+      readonly threadId: ThreadId;
+      readonly runId: RunId | null;
+    }) => Effect.Effect<void, SourceRecordingError>;
+    /** Capture one owned location; a stable key preserves its first successful checkpoint on retry. */
+    readonly checkpoint: (input: {
+      readonly threadId: ThreadId;
+      readonly locationId: LocationId;
+      readonly key: string;
+    }) => Effect.Effect<SourceRecordingEvent, SourceRecordingError>;
+    readonly beforeRemove: (input: {
+      readonly path: string;
+    }) => Effect.Effect<void, SourceRecordingError>;
+    readonly releaseThread: (threadId: ThreadId) => Effect.Effect<void, SourceRecordingError>;
+    readonly reconcile: () => Effect.Effect<void, SourceRecordingError>;
+    readonly list: (
+      threadId: ThreadId,
+    ) => Effect.Effect<ReadonlyArray<StoredSourceLocation>, SourceRecordingError>;
+    readonly read: (input: {
+      readonly threadId: ThreadId;
+      readonly locationId: LocationId;
+      readonly afterSequence?: number;
+      readonly limit?: number;
+    }) => Effect.Effect<SourceRecordingPage, SourceRecordingError>;
+    readonly diff: (input: {
+      readonly threadId: ThreadId;
+      readonly locationId: LocationId;
+      readonly from: string;
+      readonly to: string;
+    }) => Effect.Effect<string, SourceRecordingError>;
+  }
+>()("@seszat/server/sourceRecording/SourceRecordingService") {}
+
+const isSourceRecordingError = Schema.is(SourceRecordingError);
+const isSourceLocationRegistryError = Schema.is(SourceLocationRegistryError);
+const hash = (value: string) => NodeCrypto.createHash("sha256").update(value).digest("hex");
+const eventJson = Schema.fromJsonString(SourceRecordingEvent);
+const baselineJson = Schema.fromJsonString(SourceBaseline);
+const encodeBaseline = Schema.encodeSync(baselineJson);
+const decodeBaseline = Schema.decodeEffect(baselineJson);
+const decodeEvent = Schema.decodeUnknownSync(eventJson);
+const decodeCallbackOwner = Schema.decodeUnknownSync(
+  Schema.fromJsonString(
+    Schema.Struct({
+      pid: Schema.Int.check(Schema.isGreaterThan(0)),
+      launchFile: Schema.String,
+    }),
+  ),
+);
+const decodeCallbackError = Schema.decodeUnknownSync(
+  Schema.fromJsonString(
+    Schema.Struct({
+      pending: Schema.String,
+    }),
+  ),
+);
+const oidPattern = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
+const RECORDING_PERMITS = Number.MAX_SAFE_INTEGER;
+const isOid = (value: string | null): value is string =>
+  value !== null && oidPattern.test(value) && !/^0+$/.test(value);
+const within = (parent: string, child: string) => {
+  const relative = NodePath.relative(parent, child);
+  return (
+    relative === "" ||
+    (!NodePath.isAbsolute(relative) &&
+      relative !== ".." &&
+      !relative.startsWith(`..${NodePath.sep}`))
+  );
+};
+const readOptional = async (path: string) => {
+  try {
+    return await NodeFSP.readFile(path, "utf8");
+  } catch (cause) {
+    if (cause instanceof Error && "code" in cause && cause.code === "ENOENT") return null;
+    throw cause;
+  }
+};
+// Resolve the surviving parent too: removed paths can still arrive through a symlink.
+const canonicalRemovalPath = async (path: string): Promise<string> => {
+  try {
+    return await NodeFSP.realpath(path);
+  } catch (cause) {
+    if (!(cause instanceof Error && "code" in cause && cause.code === "ENOENT")) throw cause;
+    const parent = NodePath.dirname(path);
+    if (parent === path) throw cause;
+    return NodePath.join(await canonicalRemovalPath(parent), NodePath.basename(path));
+  }
+};
+const pathMissing = async (path: string) => {
+  try {
+    await NodeFSP.lstat(path);
+    return false;
+  } catch (cause) {
+    if (cause instanceof Error && "code" in cause && cause.code === "ENOENT") return true;
+    throw cause;
+  }
+};
+const durableWrite = async (path: string, text: string) => {
+  await NodeFSP.mkdir(NodePath.dirname(path), { recursive: true });
+  const temp = `${path}.${NodeCrypto.randomUUID()}.tmp`;
+  const file = await NodeFSP.open(temp, "wx", 0o600);
+  try {
+    await file.writeFile(text);
+    await file.sync();
+  } finally {
+    await file.close();
+  }
+  await NodeFSP.rename(temp, path);
+  const directory = await NodeFSP.open(NodePath.dirname(path), "r");
+  try {
+    await directory.sync();
+  } finally {
+    await directory.close();
+  }
+};
+
+export const layer = Layer.effect(
+  SourceRecordingService,
+  Effect.gen(function* () {
+    const store = yield* SourceLocationStore;
+    const registry = yield* SourceLocationRegistry;
+    const git = yield* GitVcsDriver;
+    const checkpoints = yield* CheckpointStore;
+    const identities = yield* RepositoryIdentityResolver;
+    const config = yield* ServerConfig;
+    const preparationLocks = yield* KeyedLock.make<string>();
+    const admission = yield* Semaphore.make(1);
+    const activity = yield* Semaphore.make(RECORDING_PERMITS);
+    const now = DateTime.now.pipe(Effect.map(DateTime.formatIso));
+    const wrap = <A, E, R>(message: string, action: Effect.Effect<A, E, R>) =>
+      action.pipe(
+        Effect.mapError((cause) =>
+          isSourceRecordingError(cause)
+            ? cause
+            : new SourceRecordingError({
+                message: isSourceLocationRegistryError(cause) ? cause.message : message,
+                cause,
+              }),
+        ),
+      );
+    const io = <A>(action: () => Promise<A>) =>
+      Effect.tryPromise({
+        try: action,
+        catch: (cause) =>
+          new SourceRecordingError({
+            message: "Source recording filesystem operation failed.",
+            cause,
+          }),
+      });
+    const spool = (location: SourceLocation) =>
+      NodePath.join(config.stateDir, "source-recording", encodeURIComponent(location.id));
+    const prefix = (location: SourceLocation) => gitRecordingRefPrefix(location.id);
+    const health = Effect.fn("SourceRecordingService.health")(function* (
+      location: SourceLocation,
+      state: SourceRecordingHealth["state"],
+      error: string | null = null,
+    ) {
+      yield* store.setHealth({ locationId: location.id, state, error, checkedAt: yield* now });
+    });
+    const failLocation = <A, E, R>(location: SourceLocation, action: Effect.Effect<A, E, R>) =>
+      wrap("Source recording failed.", action).pipe(
+        Effect.tapError((error) => health(location, "incomplete", error.message)),
+      );
+    const recordGap = Effect.fn("SourceRecordingService.recordGap")(function* (
+      location: SourceLocation,
+      key: string,
+      reason: string,
+    ) {
+      yield* store.append([
+        {
+          id: hash(`${location.id}\ngap\n${key}`),
+          locationId: location.id,
+          observedAt: yield* now,
+          payload: { type: "coverage-gap", reason, evidence: [] },
+        },
+      ]);
+    });
+    const command = (
+      location: SourceLocation,
+      args: ReadonlyArray<string>,
+      allowNonZeroExit = false,
+    ) =>
+      git
+        .execute({
+          operation: "SourceRecording",
+          cwd: location.cwd,
+          args,
+          allowNonZeroExit,
+          maxOutputBytes: 8 * 1024 * 1024,
+        })
+        .pipe(
+          Effect.filterOrFail(
+            (result) => !result.stdoutTruncated,
+            () =>
+              new SourceRecordingError({
+                message: "Source recording Git output exceeded its limit.",
+              }),
+          ),
+        );
+    const repositoryCommand = Effect.fn("SourceRecordingService.repositoryCommand")(function* (
+      location: SourceLocation,
+      args: ReadonlyArray<string>,
+    ) {
+      yield* registry.validateRepository(location);
+      return yield* git.execute({
+        operation: "SourceRecording.history",
+        cwd: location.gitCommonDirectory!,
+        args: [`--git-dir=${location.gitCommonDirectory}`, ...args],
+        maxOutputBytes: 8 * 1024 * 1024,
+      });
+    });
+    const resolve = (location: SourceLocation, ref: string) =>
+      command(
+        location,
+        ["rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`],
+        true,
+      ).pipe(
+        Effect.map((result) =>
+          result.exitCode === 0 && isOid(result.stdout.trim()) ? result.stdout.trim() : null,
+        ),
+      );
+    const pin = Effect.fn("SourceRecordingService.pin")(function* (
+      location: SourceLocation,
+      key: string,
+      values: ReadonlyArray<string | null>,
+    ) {
+      const oids = [...new Set(values.filter(isOid))];
+      if (!oids.length) return;
+      const emptyHooks = NodePath.join(config.stateDir, "source-recording", "no-hooks");
+      yield* io(() => NodeFSP.mkdir(emptyHooks, { recursive: true }));
+      yield* registry.validateRepository(location);
+      yield* git.execute({
+        operation: "SourceRecording.pin",
+        cwd: location.gitCommonDirectory!,
+        args: [
+          `--git-dir=${location.gitCommonDirectory}`,
+          "-c",
+          `core.hooksPath=${emptyHooks}`,
+          "update-ref",
+          "--stdin",
+        ],
+        stdin:
+          oids.map((oid) => `update ${prefix(location)}${key}/${oid} ${oid}`).join("\n") + "\n",
+      });
+    });
+    const importSpool = (location: SourceLocation) =>
+      io(async () => {
+        await NodeFSP.mkdir(spool(location), { recursive: true });
+        const files = await NodeFSP.readdir(spool(location));
+        const events: Array<SourceRecordingEvent> = [];
+        for (const file of files.sort()) {
+          if (!file.endsWith(".json")) continue;
+          const event = decodeEvent(
+            await NodeFSP.readFile(NodePath.join(spool(location), file), "utf8"),
+          );
+          if (event.locationId !== location.id || file !== `${event.id}.json`)
+            throw new Error("Source recorder spool identity mismatch.");
+          events.push(event);
+        }
+        return events.sort(
+          (left, right) =>
+            left.observedAt.localeCompare(right.observedAt) || left.id.localeCompare(right.id),
+        );
+      }).pipe(
+        Effect.flatMap((events) =>
+          Effect.gen(function* () {
+            yield* store.append(events);
+            yield* io(async () => {
+              for (const event of events) {
+                // Import before deletion; after a crash the unique event ID makes replay harmless.
+                await NodeFSP.rm(NodePath.join(spool(location), `${event.id}.pending`), {
+                  force: true,
+                });
+                await NodeFSP.rm(NodePath.join(spool(location), `${event.id}.json`), {
+                  force: true,
+                });
+                await NodeFSP.rm(NodePath.join(spool(location), `${event.id}.owner`), {
+                  force: true,
+                });
+              }
+            });
+            const observedAt = yield* now;
+            const recovered = yield* io(async () => {
+              const directory = spool(location);
+              const files = await NodeFSP.readdir(directory);
+              const handled = new Set<string>();
+              const result: Array<{ event: SourceRecordingEvent; files: string[] }> = [];
+              // A failed callback is final; unfinished callbacks need proof that their
+              // shell exited. Never take a live human Git invocation away from it.
+              const ids = new Set(
+                files
+                  .filter((name) => name.endsWith(".owner") || name.endsWith(".error"))
+                  .map((name) => name.slice(0, -6)),
+              );
+              for (const id of ids) {
+                const ownerText = await readOptional(NodePath.join(directory, `${id}.owner`));
+                const errorText = await readOptional(NodePath.join(directory, `${id}.error`));
+                if (ownerText === null && errorText === null) continue;
+                const names = [`${id}.owner`, `${id}.pending`, `${id}.error`];
+                if (ownerText !== null) {
+                  const owner = decodeCallbackOwner(ownerText);
+                  if (!/^launch-[1-9][0-9]*-[^/]+$/.test(owner.launchFile))
+                    throw new Error("Invalid callback launch identity.");
+                  handled.add(owner.launchFile);
+                  if (
+                    errorText === null &&
+                    !(await gitRecordingCallbackOwnerExited(
+                      owner.pid,
+                      NodePath.join(directory, `${id}.owner`),
+                    ))
+                  )
+                    continue;
+                  names.push(owner.launchFile);
+                } else if (errorText !== null) {
+                  const pending = NodePath.basename(decodeCallbackError(errorText).pending);
+                  if (pending !== `${id}.pending` && !/^launch-[1-9][0-9]*-[^/]+$/.test(pending))
+                    throw new Error("Invalid failed callback identity.");
+                  names.push(pending);
+                }
+                const completed = await readOptional(NodePath.join(directory, `${id}.json`));
+                const evidence = [];
+                for (const name of new Set(names)) {
+                  const contents = await readOptional(NodePath.join(directory, name));
+                  if (contents !== null) evidence.push({ name, contents });
+                  handled.add(name);
+                }
+                let event: SourceRecordingEvent;
+                if (completed !== null) {
+                  event = decodeEvent(completed);
+                  if (event.locationId !== location.id || event.id !== id)
+                    throw new Error("Source recorder spool identity mismatch.");
+                  names.push(`${id}.json`);
+                } else {
+                  event = {
+                    id: hash(`${location.id}\ncallback-gap\n${id}`),
+                    locationId: location.id,
+                    observedAt,
+                    payload: {
+                      type: "coverage-gap",
+                      reason:
+                        "A Git callback failed or its process exited before recording completed.",
+                      evidence,
+                    },
+                  };
+                }
+                result.push({ event, files: [...new Set(names)] });
+              }
+              for (const name of files) {
+                if (handled.has(name)) continue;
+                const launch = /^launch-([1-9][0-9]*)-[^/]+$/.exec(name);
+                if (
+                  !launch ||
+                  !(await gitRecordingCallbackOwnerExited(
+                    Number(launch[1]),
+                    NodePath.join(directory, name),
+                  ))
+                )
+                  continue;
+                const contents = await readOptional(NodePath.join(directory, name));
+                if (contents === null) continue;
+                result.push({
+                  files: [name],
+                  event: {
+                    id: hash(`${location.id}\ncallback-gap\n${name}`),
+                    locationId: location.id,
+                    observedAt,
+                    payload: {
+                      type: "coverage-gap",
+                      reason:
+                        "The Git recorder process did not start or exited before publishing its callback identity.",
+                      evidence: [{ name, contents }],
+                    },
+                  },
+                });
+              }
+              return result;
+            });
+            yield* store.append(recovered.map((item) => item.event));
+            const unresolved = yield* io(async () => {
+              for (const item of recovered)
+                for (const name of item.files)
+                  await NodeFSP.rm(NodePath.join(spool(location), name), { force: true });
+              const remaining = await NodeFSP.readdir(spool(location));
+              return remaining.some(
+                (file) =>
+                  file.endsWith(".pending") ||
+                  file.endsWith(".error") ||
+                  file.endsWith(".owner") ||
+                  file.startsWith("launch-"),
+              );
+            });
+            if (unresolved)
+              return yield* new SourceRecordingError({
+                message:
+                  "Git recorder has active or unidentified callback evidence. Retry when Git finishes.",
+              });
+          }),
+        ),
+      );
+    const reflogText = (location: SourceLocation) =>
+      io(() => readOptional(NodePath.join(location.gitDirectory!, "logs", "HEAD")));
+    const initializeCursor = Effect.fn("SourceRecordingService.initializeCursor")(function* (
+      location: SourceLocation,
+    ) {
+      if (yield* store.cursor(location.id)) return;
+      const text = (yield* reflogText(location)) ?? "";
+      const lines = text.split("\n").filter(Boolean);
+      yield* store.setCursor(location.id, {
+        lastEntry: lines.at(-1) ?? "",
+        observedLength: lines.length,
+      });
+    });
+    const importReflog = Effect.fn("SourceRecordingService.importReflog")(function* (
+      location: SourceLocation,
+    ) {
+      const cursor = yield* store.cursor(location.id);
+      if (!cursor) return yield* initializeCursor(location);
+      const text = (yield* reflogText(location)) ?? "";
+      const lines = text.split("\n").filter(Boolean);
+      let start = cursor.observedLength;
+      if (start > 0 && lines[start - 1] !== cursor.lastEntry) {
+        const retained = lines.lastIndexOf(cursor.lastEntry);
+        if (retained < 0) {
+          yield* recordGap(
+            location,
+            `reflog-${hash(cursor.lastEntry)}-${cursor.observedLength}`,
+            "The worktree HEAD reflog was removed or rewritten before reconciliation.",
+          );
+          start = 0;
+        } else start = retained + 1;
+      }
+      const events: Array<SourceRecordingEvent> = [];
+      const retainedOids: Array<string> = [];
+      const observedAt = yield* now;
+      for (let i = start; i < lines.length; i++) {
+        const line = lines[i]!;
+        // Git omits the tab when an entry has no message (e.g. worktree creation).
+        const match = /^([a-f0-9]+) ([a-f0-9]+) [^\t]*(?:\t(.*))?$/.exec(line);
+        if (!match)
+          return yield* new SourceRecordingError({
+            message: "The worktree HEAD reflog contains an unreadable entry.",
+          });
+        const id = hash(`${location.id}\n${i}\n${line}`);
+        const oldOid = match[1]!,
+          newOid = match[2]!;
+        retainedOids.push(oldOid, newOid);
+        events.push({
+          id,
+          locationId: location.id,
+          observedAt,
+          payload: { type: "reflog", oldOid, newOid, message: match[3] ?? "" },
+        });
+      }
+      yield* pin(location, "reflog", retainedOids);
+      yield* store.append(events);
+      yield* store.setCursor(location.id, {
+        lastEntry: lines.at(-1) ?? "",
+        observedLength: lines.length,
+      });
+    });
+    const installHooks = (location: SourceLocation) =>
+      io(() =>
+        installGitRecordingHooks({
+          environmentId: location.environmentId,
+          locationId: location.id,
+          cwd: location.cwd,
+          gitDirectory: location.gitDirectory!,
+          gitCommonDirectory: location.gitCommonDirectory!,
+          spoolDirectory: spool(location),
+        }),
+      );
+    const reconcileLocation = (location: SourceLocation, refreshHooks = false) =>
+      failLocation(
+        location,
+        Effect.gen(function* () {
+          // Registry adoption marks reference-only resources read-only until working adoption.
+          if ((yield* store.get(location.id))?.health.state === "read-only") return;
+          const available = yield* Effect.result(registry.validate(location));
+          if (available._tag === "Failure") {
+            const previous = yield* store.get(location.id);
+            if (
+              previous?.health.state !== "retained" &&
+              !(yield* io(() => pathMissing(location.cwd)))
+            )
+              return yield* available.failure;
+            if (location.kind === "git-worktree") {
+              yield* registry.validateRepository(location);
+              yield* importSpool(location);
+              if (previous?.health.state !== "retained")
+                yield* recordGap(
+                  location,
+                  "directory-removed",
+                  "The directory was removed outside Seszat before its final source snapshot.",
+                );
+            }
+            return yield* health(location, "retained");
+          }
+          if (location.kind !== "git-worktree") {
+            return yield* health(
+              location,
+              location.kind === "forge-mirror" ? "read-only" : "not-git",
+            );
+          }
+          yield* importSpool(location);
+          yield* importReflog(location);
+          const hookLocation = {
+            cwd: location.cwd,
+            gitDirectory: location.gitDirectory!,
+            gitCommonDirectory: location.gitCommonDirectory!,
+          };
+          let status = yield* io(() => checkGitRecordingHooks(hookLocation));
+          // Wrappers name this process's interpreter, which a restart or update removes
+          // (an AppImage mounts it per launch). importSpool has proved the spool clear;
+          // re-point only this location's existing binding.
+          if (
+            !status.ready &&
+            refreshHooks &&
+            (yield* io(() => readGitRecordingLocation(hookLocation))) === location.id
+          ) {
+            yield* installHooks(location);
+            status = yield* io(() => checkGitRecordingHooks(hookLocation));
+          }
+          if (!status.ready)
+            return yield* new SourceRecordingError({
+              message: status.error ?? "Git source recording is incomplete.",
+            });
+          yield* health(location, "ready");
+        }),
+      );
+    const snapshot = Effect.fn("SourceRecordingService.snapshot")(function* (
+      location: SourceLocation,
+      key: string,
+      cleanHead: string | null = null,
+    ) {
+      const input = {
+        cwd: location.cwd,
+        checkpointRef: CheckpointRef.make(`${prefix(location)}${key}/snapshot`),
+      };
+      if (cleanHead === null) {
+        yield* checkpoints.captureCheckpoint(input);
+      } else {
+        yield* checkpoints.captureHeadCheckpoint({ ...input, head: cleanHead });
+      }
+      const result = yield* resolve(location, input.checkpointRef);
+      if (result === null)
+        return yield* new SourceRecordingError({ message: "Source snapshot was not retained." });
+      return result;
+    });
+    const prepareLocation = Effect.fn("SourceRecordingService.prepareLocation")(function* (
+      input: PrepareSourceInput,
+      expectedRecordingRoot: string,
+    ) {
+      const location = yield* registry.adopt({
+        cwd: input.cwd,
+        mode: "working",
+        expectedRecordingRoot,
+      });
+      return yield* failLocation(
+        location,
+        Effect.gen(function* () {
+          const id = hash(`${input.threadId}\n${input.baselineKey}\n${location.id}`);
+          if ((yield* store.get(location.id))?.releasePending)
+            return yield* new SourceRecordingError({
+              message:
+                "This source location is still being released. Retry after retention completes.",
+            });
+          if (location.kind === "git-worktree") {
+            yield* initializeCursor(location);
+            yield* importSpool(location);
+            const boundId = yield* io(() =>
+              readGitRecordingLocation({
+                gitDirectory: location.gitDirectory!,
+                gitCommonDirectory: location.gitCommonDirectory!,
+              }),
+            );
+            if (boundId !== null && boundId !== location.id) {
+              const old = yield* store.get(LocationId.make(boundId));
+              if (
+                !old ||
+                old.location.gitDirectory !== location.gitDirectory ||
+                (yield* Effect.result(registry.validate(old.location)))._tag === "Success"
+              ) {
+                return yield* new SourceRecordingError({
+                  message: "The Git recorder belongs to another active or unknown location.",
+                });
+              }
+              yield* registry.validateRepository(old.location);
+              yield* importSpool(old.location);
+              // Retire the old claim before changing the manifest, so a crash cannot
+              // leave it blocking cleanup of the replacement at the same path.
+              if (old.health.state !== "retained")
+                yield* recordGap(
+                  old.location,
+                  "location-superseded",
+                  "The recorded location binding was superseded before its final source snapshot could be confirmed.",
+                );
+              yield* health(old.location, "retained");
+              yield* io(() =>
+                unbindGitRecordingHooks({
+                  environmentId: old.location.environmentId,
+                  locationId: old.location.id,
+                  cwd: old.location.cwd,
+                  gitDirectory: old.location.gitDirectory!,
+                  gitCommonDirectory: old.location.gitCommonDirectory!,
+                }),
+              );
+            }
+            yield* installHooks(location);
+          }
+          yield* reconcileLocation(location);
+          const prior = yield* store.baseline(id);
+          if (prior) return prior;
+          if (location.kind === "forge-mirror")
+            return yield* new SourceRecordingError({
+              message: "Forge mirrors are read-only. Prepare a worktree before editing.",
+            });
+          const journalPath = NodePath.join(spool(location), "baselines", `${id}.json`);
+          const journal = yield* io(() => readOptional(journalPath));
+          let baseline: SourceBaseline;
+          if (journal !== null) {
+            baseline = yield* decodeBaseline(journal);
+            if (
+              baseline.id !== id ||
+              baseline.locationId !== location.id ||
+              baseline.threadId !== input.threadId
+            )
+              return yield* new SourceRecordingError({
+                message: "Source baseline journal identity mismatch.",
+              });
+          } else {
+            const headCommit =
+              location.kind === "git-worktree" ? yield* resolve(location, "HEAD") : null;
+            const branch =
+              location.kind === "git-worktree"
+                ? (yield* command(
+                    location,
+                    ["symbolic-ref", "--quiet", "--short", "HEAD"],
+                    true,
+                  )).stdout.trim() || null
+                : null;
+            let targetRef = input.targetRef ?? null;
+            if (location.kind === "git-worktree" && input.targetRef === undefined) {
+              const remote = yield* git
+                .resolvePrimaryRemoteName(location.cwd)
+                .pipe(Effect.orElseSucceed(() => null));
+              if (remote) {
+                const name = yield* git.resolveDefaultBranchName(location.cwd, remote);
+                if (name) targetRef = `refs/remotes/${remote}/${name}`;
+              }
+            }
+            const targetCommit =
+              targetRef && location.kind === "git-worktree"
+                ? yield* resolve(location, targetRef)
+                : null;
+            if (input.targetRef && targetCommit === null)
+              return yield* new SourceRecordingError({
+                message: `Source target ${input.targetRef} could not be resolved.`,
+              });
+            const mergeBase =
+              headCommit && targetCommit
+                ? (yield* command(
+                    location,
+                    ["merge-base", targetCommit, headCommit],
+                    true,
+                  )).stdout.trim()
+                : "";
+            const existingSnapshot =
+              location.kind === "git-worktree"
+                ? yield* resolve(location, `${prefix(location)}baseline-${id}/snapshot`)
+                : null;
+            if (existingSnapshot)
+              return yield* new SourceRecordingError({
+                message:
+                  "A source baseline snapshot survived without its metadata. Refusing to reinterpret it as the current working tree.",
+              });
+            const cleanHead =
+              location.kind === "git-worktree"
+                ? yield* checkpoints
+                    .resolveCleanHead(location.cwd)
+                    .pipe(Effect.orElseSucceed(() => null))
+                : null;
+            const snapshotHead = cleanHead === headCommit ? cleanHead : null;
+            const dirtyStatus =
+              location.kind === "git-worktree" && snapshotHead === null
+                ? (yield* command(location, [
+                    "status",
+                    "--porcelain=v1",
+                    "-z",
+                    "--untracked-files=all",
+                  ])).stdout
+                : "";
+            const snapshotCommit =
+              location.kind === "git-worktree"
+                ? yield* snapshot(location, `baseline-${id}`, snapshotHead)
+                : null;
+            baseline = {
+              id,
+              locationId: location.id,
+              threadId: input.threadId,
+              runId: input.runId,
+              cwd: input.cwd,
+              capturedAt: yield* now,
+              repository:
+                location.kind === "git-worktree"
+                  ? yield* identities.resolve(location.cwd, { refresh: true })
+                  : null,
+              branch,
+              targetRef,
+              targetCommit,
+              headCommit,
+              baseCommit:
+                headCommit && targetCommit ? (isOid(mergeBase) ? mergeBase : null) : headCommit,
+              snapshotCommit,
+              dirtyStatus,
+              eventSequence: yield* store.latestSequence(location.id),
+            };
+            if (location.kind === "git-worktree")
+              yield* pin(location, `baseline-${id}`, [
+                headCommit,
+                targetCommit,
+                baseline.baseCommit,
+                snapshotCommit,
+              ]);
+            yield* io(() => durableWrite(journalPath, encodeBaseline(baseline)));
+          }
+          yield* store.addBaseline(baseline);
+          return baseline;
+        }),
+      );
+    });
+    const captureLocation = (
+      location: SourceLocation,
+      runId: RunId | null,
+      key: string,
+      stableId?: string,
+    ) =>
+      failLocation(
+        location,
+        Effect.gen(function* () {
+          // Historical storage may survive the worktree. It never authorizes a snapshot
+          // of another directory which later occupies that path.
+          const id = stableId ?? hash(`${location.id}\n${key}\n${NodeCrypto.randomUUID()}`);
+          const observedAt = yield* now;
+          const result = yield* Effect.result(
+            Effect.gen(function* () {
+              yield* registry.validate(location);
+              yield* reconcileLocation(location);
+              const headCommit =
+                location.kind === "git-worktree" ? yield* resolve(location, "HEAD") : null;
+              const snapshotCommit =
+                location.kind === "git-worktree" ? yield* snapshot(location, id) : null;
+              return { headCommit, snapshotCommit };
+            }),
+          );
+          const event: SourceRecordingEvent = {
+            id:
+              stableId !== undefined && result._tag === "Failure"
+                ? hash(`${id}\nfailed\n${NodeCrypto.randomUUID()}`)
+                : id,
+            locationId: location.id,
+            observedAt,
+            payload: {
+              type: "checkpoint",
+              runId,
+              headCommit: result._tag === "Success" ? result.success.headCommit : null,
+              snapshotCommit: result._tag === "Success" ? result.success.snapshotCommit : null,
+              error: result._tag === "Failure" ? String(result.failure) : null,
+            },
+          };
+          yield* store.append([event]);
+          if (result._tag === "Failure")
+            return yield* new SourceRecordingError({
+              message: "A source checkpoint failed; retained coverage is incomplete.",
+              cause: result.failure,
+            });
+          yield* reconcileLocation(location);
+          return event;
+        }),
+      );
+    const authorizedLocation = Effect.fn("SourceRecordingService.authorizedLocation")(function* (
+      threadId: ThreadId,
+      locationId: LocationId,
+    ) {
+      const locations = yield* store.forThread(threadId);
+      const item = locations.find((item) => item.location.id === locationId);
+      if (!item)
+        return yield* new SourceRecordingError({
+          message: "This source location is not attached to the requested conversation history.",
+        });
+      return item;
+    });
+    // Close admission while draining active preparations so new work cannot overtake maintenance.
+    const guarded = <A, E>(action: Effect.Effect<A, E>) =>
+      admission.withPermit(
+        activity.withPermits(RECORDING_PERMITS)(wrap("Source recording failed.", action)),
+      );
+    return SourceRecordingService.of({
+      checkpoint: Effect.fn("SourceRecordingService.checkpoint")((input) =>
+        guarded(
+          Effect.gen(function* () {
+            const { location, releasePending } = yield* authorizedLocation(
+              input.threadId,
+              input.locationId,
+            );
+            if (releasePending)
+              return yield* new SourceRecordingError({
+                message: "This source location is being released.",
+              });
+            const id = hash(`checkpoint\n${input.threadId}\n${input.locationId}\n${input.key}`);
+            const existing = yield* store.event(id);
+            if (
+              existing?.payload.type === "checkpoint" &&
+              existing.payload.error === null &&
+              existing.payload.snapshotCommit !== null
+            )
+              return existing;
+            // Restore resets staging to HEAD. Keep staging-only blobs as source-owned
+            // trees too, rather than losing versions absent from the visible files.
+            if (location.kind === "git-worktree") {
+              yield* registry.validate(location);
+              const index = (yield* command(location, ["write-tree"])).stdout.trim();
+              yield* pin(location, `${id}/index`, [index]);
+            }
+            return yield* captureLocation(location, null, input.key, id);
+          }),
+        ),
+      ),
+      prepare: Effect.fn("SourceRecordingService.prepare")(
+        function* (input) {
+          const root = yield* registry.recordingRoot(input.cwd);
+          return yield* preparationLocks.withLock(
+            root,
+            admission
+              .withPermit(Effect.void)
+              .pipe(Effect.andThen(activity.withPermit(prepareLocation(input, root)))),
+          );
+        },
+        (effect) => wrap("Source recording failed.", effect),
+      ),
+      capture: Effect.fn("SourceRecordingService.capture")((input) =>
+        guarded(
+          Effect.gen(function* () {
+            const baselines = yield* store.forRun(input.threadId, input.runId);
+            const failures: Array<unknown> = [];
+            for (const locationId of new Set(baselines.map((baseline) => baseline.locationId))) {
+              const item = yield* store.get(locationId);
+              if (item)
+                yield* captureLocation(
+                  item.location,
+                  input.runId,
+                  `run-${input.runId ?? NodeCrypto.randomUUID()}`,
+                ).pipe(
+                  Effect.catch((error) =>
+                    Effect.sync(() => {
+                      failures.push(error);
+                    }),
+                  ),
+                );
+            }
+            if (failures.length)
+              return yield* new SourceRecordingError({
+                message: "Source capture failed for one or more locations.",
+                cause: failures,
+              });
+          }),
+        ),
+      ),
+      beforeRemove: Effect.fn("SourceRecordingService.beforeRemove")((input) =>
+        guarded(
+          Effect.gen(function* () {
+            const path = yield* io(() => canonicalRemovalPath(NodePath.resolve(input.path)));
+            for (const { location, health: previousHealth } of yield* store.list()) {
+              if (!within(path, location.cwd)) continue;
+              if (previousHealth.state === "read-only") continue;
+              const validation = yield* Effect.result(registry.validate(location));
+              if (validation._tag === "Failure") {
+                const missing = yield* io(() => pathMissing(location.cwd));
+                if (previousHealth.state === "retained" || missing) {
+                  if (location.kind === "git-worktree") {
+                    yield* registry.validateRepository(location);
+                    yield* importSpool(location);
+                  }
+                  if (previousHealth.state !== "retained")
+                    yield* recordGap(
+                      location,
+                      "directory-removed",
+                      "The directory was removed outside Seszat before its final source snapshot.",
+                    );
+                  yield* health(location, "retained");
+                  continue;
+                }
+                return yield* validation.failure;
+              }
+              yield* captureLocation(location, null, `remove-${NodeCrypto.randomUUID()}`);
+              if (location.kind === "git-worktree") yield* health(location, "retained");
+            }
+          }),
+        ),
+      ),
+      releaseThread: Effect.fn("SourceRecordingService.releaseThread")((threadId) =>
+        guarded(
+          Effect.gen(function* () {
+            const disposable = yield* store.releasableForThread(threadId);
+            for (const location of disposable) {
+              const stored = yield* store.get(location.id);
+              // Reference-only adoption never installs a recorder. Recorded sources
+              // keep their recording state after their last baseline is purged.
+              const recorded =
+                location.kind === "git-worktree" && stored?.health.state !== "read-only";
+              if (!stored?.releasePending) {
+                if (recorded) yield* reconcileLocation(location);
+                yield* store.beginRelease(location.id, threadId);
+              }
+              if (!recorded) continue;
+              yield* importSpool(location);
+              yield* registry.validateRepository(location);
+              // Expiry releases only this instance. No deletion occurs in a Git callback.
+              const refs = (yield* repositoryCommand(location, [
+                "for-each-ref",
+                "--format=%(refname)",
+                prefix(location),
+              ])).stdout
+                .trim()
+                .split("\n")
+                .filter(Boolean);
+              const emptyHooks = NodePath.join(config.stateDir, "source-recording", "no-hooks");
+              yield* io(() => NodeFSP.mkdir(emptyHooks, { recursive: true }));
+              if (refs.length)
+                yield* git.execute({
+                  operation: "SourceRecording.expire",
+                  cwd: location.gitCommonDirectory!,
+                  args: [
+                    `--git-dir=${location.gitCommonDirectory}`,
+                    "-c",
+                    `core.hooksPath=${emptyHooks}`,
+                    "update-ref",
+                    "--stdin",
+                  ],
+                  stdin: refs.map((ref) => `delete ${ref}`).join("\n") + "\n",
+                });
+              yield* io(() =>
+                unbindGitRecordingHooks({
+                  environmentId: location.environmentId,
+                  locationId: location.id,
+                  cwd: location.cwd,
+                  gitDirectory: location.gitDirectory!,
+                  gitCommonDirectory: location.gitCommonDirectory!,
+                }),
+              );
+            }
+            // Keep bindings until resource cleanup succeeds, so a failed purge is retryable.
+            for (const location of disposable) {
+              yield* io(() => NodeFSP.rm(spool(location), { recursive: true, force: true }));
+            }
+            yield* store.forgetThread(
+              threadId,
+              disposable.map((location) => location.id),
+            );
+          }),
+        ),
+      ),
+      reconcile: Effect.fn("SourceRecordingService.reconcile")(() =>
+        guarded(
+          Effect.gen(function* () {
+            for (const { location } of yield* store.list())
+              yield* reconcileLocation(location, true).pipe(
+                Effect.catch((error) =>
+                  Effect.logWarning(error.message, { locationId: location.id }),
+                ),
+              );
+          }),
+        ),
+      ),
+      list: Effect.fn("SourceRecordingService.list")((threadId) =>
+        guarded(store.forThread(threadId)),
+      ),
+      read: Effect.fn("SourceRecordingService.read")((input) =>
+        guarded(
+          Effect.gen(function* () {
+            const { location } = yield* authorizedLocation(input.threadId, input.locationId);
+            yield* reconcileLocation(location).pipe(Effect.ignore);
+            const current = yield* store.get(location.id);
+            if (!current)
+              return yield* new SourceRecordingError({ message: "Source history expired." });
+            return {
+              ...current,
+              baselines: yield* store.baselines(input.threadId, location.id),
+              baselineCount: yield* store.baselineCount(input.threadId, location.id),
+              ...(yield* store.events(location.id, input.afterSequence ?? 0, input.limit ?? 100)),
+              latestSequence: yield* store.latestSequence(location.id),
+            };
+          }),
+        ),
+      ),
+      diff: Effect.fn("SourceRecordingService.diff")((input) =>
+        guarded(
+          Effect.gen(function* () {
+            const { location } = yield* authorizedLocation(input.threadId, input.locationId);
+            if (location.kind !== "git-worktree")
+              return yield* new SourceRecordingError({
+                message: "This location has no Git source coverage.",
+              });
+            if (!isOid(input.from) || !isOid(input.to))
+              return yield* new SourceRecordingError({
+                message: "Source diff revisions must be recorded full object IDs.",
+              });
+            const retained = new Set(
+              (yield* repositoryCommand(location, [
+                "for-each-ref",
+                "--format=%(objectname)",
+                prefix(location),
+              ])).stdout
+                .trim()
+                .split("\n"),
+            );
+            if (!retained.has(input.from) || !retained.has(input.to))
+              return yield* new SourceRecordingError({
+                message: "The requested revisions are not retained for this source location.",
+              });
+            const result = yield* repositoryCommand(location, [
+              "diff",
+              "--no-ext-diff",
+              "--no-textconv",
+              input.from,
+              input.to,
+              "--",
+            ]);
+            if (result.stdoutTruncated)
+              return yield* new SourceRecordingError({
+                message: "Source diff exceeded its output limit.",
+              });
+            return result.stdout;
+          }),
+        ),
+      ),
+    });
+  }),
+);

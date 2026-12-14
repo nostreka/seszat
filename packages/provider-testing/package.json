@@ -1,0 +1,23 @@
+{
+  "name": "@seszat/provider-testing",
+  "version": "1.2.1",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    "./replayGate": {
+      "types": "./src/replayGate.ts",
+      "import": "./src/replayGate.ts"
+    },
+    "./replayWorkspace": {
+      "types": "./src/replayWorkspace.ts",
+      "import": "./src/replayWorkspace.ts"
+    }
+  },
+  "dependencies": {
+    "@effect/platform-node": "4.2.0",
+    "@seszat/shared": "workspace:*",
+    "@types/node": "24.12.4",
+    "effect": "4.2.0"
+  }
+}

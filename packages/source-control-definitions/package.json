@@ -1,0 +1,25 @@
+{
+  "name": "@seszat/source-control-definitions",
+  "version": "1.2.1",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    "./registry": {
+      "types": "./src/registry.ts",
+      "import": "./src/registry.ts"
+    }
+  },
+  "dependencies": {
+    "@seszat/source-control-azure-devops": "workspace:*",
+    "@seszat/source-control-bitbucket": "workspace:*",
+    "@seszat/source-control-core": "workspace:*",
+    "@seszat/source-control-cursor-origin": "workspace:*",
+    "@seszat/source-control-forgejo": "workspace:*",
+    "@seszat/source-control-gitcafe": "workspace:*",
+    "@seszat/source-control-github": "workspace:*",
+    "@seszat/source-control-gitlab": "workspace:*",
+    "@seszat/source-control-onedev": "workspace:*",
+    "@seszat/source-control-tanstack-source": "workspace:*"
+  }
+}

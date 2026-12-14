@@ -1,0 +1,1203 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { assert, it } from "@effect/vitest";
+import {
+  CommandId,
+  ConversationLocationError,
+  ConversationLocationChange,
+  EnvironmentId,
+  EventId,
+  LocationId,
+  MessageId,
+  ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ProviderSessionId,
+  ProviderTurnId,
+  RunId,
+  ThreadId,
+  type SourceLocation,
+} from "@seszat/contracts";
+import * as Effect from "effect/Effect";
+import * as Stream from "effect/Stream";
+import * as Duration from "effect/Duration";
+import * as TestClock from "effect/testing/TestClock";
+import * as DateTime from "effect/DateTime";
+import * as FileSystem from "effect/FileSystem";
+import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
+import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import { layerTest as configLayer } from "../config.ts";
+import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
+import { EffectOutboxV2, layer as outboxLayer } from "../orchestration-v2/EffectOutbox.ts";
+import type * as ProviderAdapter from "@seszat/provider-core/server/ProviderAdapter";
+import { layerFromAdapters as adapterLayer } from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import { EventSinkV2 } from "../orchestration-v2/EventSink.ts";
+import {
+  ThreadManagementService,
+  layer as threadLayer,
+} from "../orchestration-v2/ThreadManagementService.ts";
+import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
+import {
+  SourceLocationRegistry,
+  SourceLocationRegistryError,
+} from "../sourceRecording/SourceLocationRegistry.ts";
+import {
+  SourceLocationStore,
+  layer as sourceStoreLayer,
+} from "../sourceRecording/SourceLocationStore.ts";
+import { SourceRecordingLive } from "../sourceRecording/runtimeLayer.ts";
+import { ServerEnvironmentIdentity } from "../environment/ServerEnvironment.ts";
+import { SourceRecordingService } from "../sourceRecording/SourceRecordingService.ts";
+import { sourceRecordingTestService } from "../testkit/SourceRecording.ts";
+import { GitVcsDriver, layer as gitLayer } from "../vcs/GitVcsDriver.ts";
+import { RepositoryIdentityResolver } from "../project/RepositoryIdentityResolver.ts";
+import { ManagedProjectFolders } from "../project/ManagedProjectFolders.ts";
+import {
+  WorkingLocationPreparation,
+  WorkingLocationPreparationError,
+  type WorkingLocationPreparationInput,
+} from "../workspace/WorkingLocationPreparation.ts";
+import { ConversationLocationStore, layer as storeLayer } from "./ConversationLocationStore.ts";
+import { ConversationLocationService, layer } from "./ConversationLocationService.ts";
+import { LocationInstructions } from "./LocationInstructions.ts";
+import { McpInvocationContext } from "../mcp/McpInvocationContext.ts";
+import { ConversationLocationsHandlersLive } from "../mcp/toolkits/conversationLocations/handlers.ts";
+import { ConversationLocationsToolkit } from "../mcp/toolkits/conversationLocations/tools.ts";
+import { ConversationContextService, layer as contextLayer } from "./ConversationContextService.ts";
+
+const decodeJson = Schema.decodeUnknownSync(Schema.Json);
+
+const threadId = ThreadId.make("thread:locations-service");
+const modelSelection = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.1-codex" };
+const antigravitySelection = {
+  instanceId: ProviderInstanceId.make("antigravity"),
+  model: "gemini-test",
+};
+const adapter = {
+  instanceId: modelSelection.instanceId,
+  driver: ProviderDriverKind.make("codex"),
+  getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+  planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+  openSession: () => Effect.die("Provider execution is outside this persistence fixture"),
+} as ProviderAdapter.ProviderAdapterV2["Service"];
+
+function makeHarness(
+  options: {
+    readonly preparedPaths?: ReadonlyMap<string, string>;
+    readonly recordSources?: boolean;
+  } = {},
+) {
+  const preparations: WorkingLocationPreparationInput[] = [];
+  const baselinePaths: string[] = [];
+  const instructionPaths: string[] = [];
+  const unreadableInstructions = new Set<string>();
+  const canonicalPaths = new Map<string, string>();
+  let failSetup = options.preparedPaths === undefined;
+  let instructionText = "First instruction";
+  const missingLocations = new Set<LocationId>();
+  // Folders whose Git repository was initialized after their attachment.
+  const repositoryFolders = new Set<string>();
+  const locationIdFor = (cwd: string) =>
+    LocationId.make(repositoryFolders.has(cwd) ? `${cwd}:repository` : cwd);
+  const providers = adapterLayer([
+    adapter,
+    {
+      ...adapter,
+      instanceId: antigravitySelection.instanceId,
+      driver: ProviderDriverKind.make("antigravity"),
+    },
+  ]);
+  const persistence = Layer.mergeAll(storeLayer, sourceStoreLayer, outboxLayer).pipe(
+    Layer.provideMerge(SqlitePersistence.layerMemory),
+  );
+  const orchestrator = ProviderReplayHarness.layerWithRegistry(
+    { name: "conversation-locations" },
+    providers,
+    { layerDatabase: SqlitePersistence.layerMemory, runEffectWorker: false },
+  );
+  const threadsLayer = threadLayer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        ServerSettings.layerTest({
+          providerInstances: {
+            [antigravitySelection.instanceId]: { driver: "antigravity", enabled: true },
+          },
+        }),
+        CommandReceiptStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
+      ),
+    ),
+    Layer.provideMerge(orchestrator),
+  );
+  const registry = Layer.effect(
+    SourceLocationRegistry,
+    Effect.gen(function* () {
+      const sources = yield* SourceLocationStore;
+      const registry: SourceLocationRegistry["Service"] = SourceLocationRegistry.of({
+        isForgeMirror: () => Effect.succeed(false),
+        recordingRoot: (cwd) => Effect.succeed(cwd),
+        isRetainedMissing: (location) =>
+          Effect.gen(function* () {
+            const stored = yield* sources.get(location.id);
+            return stored?.health.state === "retained" && missingLocations.has(location.id);
+          }).pipe(Effect.orDie),
+        validate: (location) =>
+          missingLocations.has(location.id)
+            ? Effect.fail(
+                new SourceLocationRegistryError({
+                  operation: "validate",
+                  cwd: location.cwd,
+                  message: "Directory unavailable",
+                  cause: "Fixture directory removed",
+                }),
+              )
+            : Effect.void,
+        validateRepository: () => Effect.void,
+        resolveCurrent: (location, mode) =>
+          location.id === locationIdFor(location.cwd)
+            ? registry.validate(location).pipe(Effect.as(location))
+            : registry.adopt({ cwd: location.cwd, mode }),
+        adopt: (input) =>
+          Effect.gen(function* () {
+            const cwd = canonicalPaths.get(input.cwd) ?? input.cwd;
+            const location: SourceLocation = {
+              id: locationIdFor(cwd),
+              cwd,
+              environmentId: EnvironmentId.make("test"),
+              directoryIdentity: cwd,
+              kind: "git-worktree",
+              gitDirectory: `${cwd}/.git`,
+              gitCommonDirectory: `${cwd}/.git`,
+              gitCommonDirectoryIdentity: cwd,
+              registeredAt: "2026-09-21T00:00:00.000Z",
+            };
+            yield* sources
+              .register({
+                location,
+                health: {
+                  locationId: location.id,
+                  state: "ready",
+                  checkedAt: location.registeredAt,
+                  error: null,
+                  hasCoverageGaps: false,
+                },
+              })
+              .pipe(Effect.orDie);
+            return location;
+          }),
+      });
+      return registry;
+    }),
+  );
+  const recording = Layer.succeed(SourceRecordingService, {
+    ...sourceRecordingTestService,
+    prepare: (input) =>
+      sourceRecordingTestService.prepare(input).pipe(
+        Effect.map((baseline) => {
+          baselinePaths.push(input.cwd);
+          return { ...baseline, locationId: locationIdFor(input.cwd) };
+        }),
+      ),
+  });
+  const prepare = Layer.succeed(WorkingLocationPreparation, {
+    prepare: (input) =>
+      Effect.gen(function* () {
+        preparations.push(input);
+        const worktree = input.source.type === "worktree";
+        const cwd = worktree
+          ? (input.source.knownPath ??
+            options.preparedPaths?.get(input.source.branch ?? "") ??
+            "/prepared")
+          : input.source.path;
+        const resolved = {
+          cwd,
+          worktreePath: worktree ? cwd : null,
+          branch: worktree ? "topic" : null,
+          baseCommit: worktree ? "pinned-base" : null,
+        };
+        if (input.onResolved)
+          yield* input
+            .onResolved(resolved)
+            .pipe(
+              Effect.mapError(
+                (cause) =>
+                  new WorkingLocationPreparationError({ message: "Resolve failed", cause }),
+              ),
+            );
+        if (worktree && failSetup) {
+          failSetup = false;
+          return yield* new WorkingLocationPreparationError({ message: "Required setup failed" });
+        }
+        return {
+          ...resolved,
+          baseline: null,
+          created: worktree,
+          setupScript: input.source.type === "reference" ? null : { status: "no-script" as const },
+        };
+      }),
+  });
+  const dependencies = Layer.mergeAll(
+    providers,
+    threadsLayer,
+    options.recordSources
+      ? SourceRecordingLive.pipe(
+          Layer.provide(
+            Layer.succeed(ServerEnvironmentIdentity, {
+              getEnvironmentId: Effect.succeed(EnvironmentId.make("locations-test")),
+            }),
+          ),
+          Layer.provide(NodeCrypto.layer),
+        )
+      : Layer.merge(registry, recording),
+    prepare,
+    Layer.effect(
+      ManagedProjectFolders,
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "locations-scratch-" });
+        return ManagedProjectFolders.of({
+          scratchRoot: Effect.succeedSome(root),
+          settledScratchRoot: Effect.succeedSome(root),
+          ensureScratchProject: Effect.succeed({ projectId: ProjectId.make("project:scratch") }),
+          isScratchProject: (projectId) => Effect.succeed(projectId === "project:scratch"),
+          folderForThread: ({ threadId }) =>
+            Effect.succeedSome(path.join(root, encodeURIComponent(threadId))),
+          namedProjectsRoot: path.join(root, "projects"),
+          createNamedProject: () => Effect.die("unused"),
+        });
+      }),
+    ),
+    Layer.mock(LocationInstructions)({
+      read: (location) => {
+        instructionPaths.push(location.cwd);
+        if (unreadableInstructions.has(location.cwd))
+          return Effect.fail(
+            new ConversationLocationError({
+              message: `Instruction discovery in ${location.cwd} exceeded the folder limit (25000 entries, depth 64). Attach a narrower directory.`,
+            }),
+          );
+        return Effect.succeed([
+          {
+            sourcePath: `${location.cwd}/AGENTS.md`,
+            scopePath: location.cwd,
+            content: instructionText,
+            kind: "agents",
+            paths: [],
+            importedFrom: null,
+          },
+          ...(options.recordSources
+            ? [
+                {
+                  sourcePath: `${location.cwd}/subtree/AGENTS.md`,
+                  scopePath: `${location.cwd}/subtree`,
+                  content: "Subtree instructions",
+                  kind: "agents" as const,
+                  paths: [],
+                  importedFrom: null,
+                },
+              ]
+            : []),
+        ]);
+      },
+    }),
+    Layer.succeed(RepositoryIdentityResolver, {
+      resolve: () =>
+        Effect.succeed({
+          canonicalKey: "forge.example/team/project",
+          displayName: "team/project",
+          locator: {
+            source: "git-remote",
+            remoteName: "origin",
+            remoteUrl: "https://forge.example/team/project.git",
+          },
+        }),
+    }),
+    Layer.mock(GitVcsDriver)({
+      execute: () =>
+        Effect.succeed({
+          exitCode: ChildProcessSpawner.ExitCode(128),
+          stdout: "",
+          stderr: "fatal: not a git repository",
+          stdoutTruncated: false,
+          stderrTruncated: false,
+        }),
+      resolvePrimaryRemoteName: () => Effect.succeed("upstream"),
+      resolveDefaultBranchName: () => Effect.succeed("main"),
+    }),
+  ).pipe(Layer.provideMerge(persistence));
+  return {
+    preparations,
+    baselinePaths,
+    instructionPaths,
+    setCanonicalPath: (alias: string, cwd: string) => {
+      canonicalPaths.set(alias, cwd);
+    },
+    setUnreadableInstructions: (cwd: string) => {
+      unreadableInstructions.add(cwd);
+    },
+    setReadableInstructions: (cwd: string) => {
+      unreadableInstructions.delete(cwd);
+    },
+    setMissingLocation: (id: LocationId) => {
+      missingLocations.add(id);
+    },
+    setInstruction: (text: string) => {
+      instructionText = text;
+    },
+    initializeRepository: (cwd: string) => {
+      repositoryFolders.add(cwd);
+    },
+    layer: Layer.merge(layer, contextLayer).pipe(
+      Layer.provideMerge(dependencies),
+      Layer.provide(configLayer(process.cwd(), { prefix: "location-service-" })),
+      Layer.provideMerge(NodeServices.layer),
+    ),
+  };
+}
+
+// Catches: the first attachment moving a historical or Scratch conversation away
+// from its files, or adopting its neutral folder as a working location.
+it.effect("keeps recorded neutral directories when their first location is attached", () => {
+  const harness = makeHarness();
+  return Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const scratch = yield* ManagedProjectFolders;
+    const scratchRoot = Option.getOrThrow(yield* scratch.scratchRoot);
+    const threads = yield* ThreadManagementService;
+    const service = yield* ConversationLocationService;
+    const store = yield* ConversationLocationStore;
+    for (const kind of ["historical", "scratch"] as const) {
+      const threadId = ThreadId.make(`recorded-${kind}`);
+      const cwd =
+        kind === "historical"
+          ? yield* fs.makeTempDirectoryScoped({ prefix: "historical-neutral-" })
+          : path.join(scratchRoot, "2026-10-01-recorded-scratch-leaf");
+      yield* fs.makeDirectory(cwd, { recursive: true });
+      const output = path.join(cwd, "result.txt");
+      yield* fs.writeFileString(output, "Existing conversation output");
+      yield* threads.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make(`create-${kind}-neutral`),
+        threadId,
+        projectId: kind === "historical" ? null : ProjectId.make("project:scratch"),
+        workspaceRoot: cwd,
+        title: "Recorded neutral conversation",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const commandId = CommandId.make(`attach-${kind}-reference`);
+      yield* service.request({
+        commandId,
+        threadId,
+        change: { type: "attach", role: "reference", source: { type: "path", cwd: "/reference" } },
+      });
+      yield* service.execute(commandId);
+      assert.equal((yield* store.current(threadId))?.executionCwd, cwd);
+      assert.equal((yield* threads.getThreadProjection(threadId)).thread.workspaceRoot, cwd);
+      assert.equal(yield* fs.readFileString(output), "Existing conversation output");
+      assert.lengthOf((yield* store.current(threadId))!.locations, 1);
+    }
+    assert.deepEqual(harness.baselinePaths, []);
+  }).pipe(Effect.provide(harness.layer));
+});
+
+// Catches: detaching an unreadable location failing after a turn stops before native startup.
+it.effect("detaches context after a turn fails before creating a native thread", () => {
+  const harness = makeHarness();
+  return Effect.gen(function* () {
+    const threads = yield* ThreadManagementService;
+    const sink = yield* EventSinkV2;
+    const service = yield* ConversationLocationService;
+    const store = yield* ConversationLocationStore;
+    const context = yield* ConversationContextService;
+    const folder = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+    yield* threads.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create-before-native-start"),
+      threadId,
+      projectId: null,
+      workspaceRoot: folder,
+      title: "Context recovery",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    const attachId = CommandId.make("attach-before-native-start");
+    yield* service.request({
+      commandId: attachId,
+      threadId,
+      change: { type: "attach", role: "reference", source: { type: "path", cwd: "/reference" } },
+    });
+    yield* service.execute(attachId);
+    const attachment = (yield* store.attachments(threadId))[0]!;
+    yield* threads.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("start-unreadable-context"),
+      threadId,
+      messageId: MessageId.make("start-unreadable-context"),
+      text: "Continue",
+      attachments: [],
+      createdBy: "user",
+      creationSource: "web",
+      dispatchMode: { type: "start_immediately" },
+    });
+    const projection = yield* threads.getThreadProjection(threadId);
+    const run = projection.runs[0]!;
+    const now = yield* DateTime.now;
+    harness.setUnreadableInstructions("/reference");
+    assert.isTrue(
+      Result.isFailure(yield* Effect.result(context.captureForRun({ threadId, runId: run.id }))),
+    );
+    yield* sink.write({
+      events: [
+        {
+          id: EventId.make("fail-before-native-start"),
+          threadId,
+          occurredAt: now,
+          type: "run.updated",
+          payload: { ...run, status: "failed", completedAt: now },
+        },
+      ],
+    });
+    const detachId = CommandId.make("detach-after-failed-start");
+    yield* service.request({
+      commandId: detachId,
+      threadId,
+      change: { type: "detach", attachmentId: attachment.id },
+    });
+    yield* service.execute(detachId);
+    assert.equal((yield* store.operation(detachId))?.status, "ready");
+    assert.deepEqual((yield* store.current(threadId))?.locations, []);
+    assert.lengthOf((yield* threads.getThreadProjection(threadId)).runs, 1);
+    assert.isNotNull(
+      yield* context.captureForRun({ threadId, runId: RunId.make("recovered-context") }),
+    );
+  }).pipe(Effect.provide(harness.layer));
+});
+
+// Catches: an oversized legacy binding disappearing after failed conversion, making exact
+// detach impossible, or a subdirectory binding replacing its canonical identity/baseline on retry.
+it.effect("exposes the existing binding after failed discovery so it can be detached", () => {
+  const harness = makeHarness();
+  return Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const cwd = yield* fs.makeTempDirectoryScoped();
+    const subdirectory = path.join(cwd, "nested");
+    yield* fs.makeDirectory(subdirectory);
+    harness.setCanonicalPath(subdirectory, cwd);
+    const output = path.join(cwd, "extracted-source.txt");
+    yield* fs.writeFileString(output, "Preserve existing source");
+    const threads = yield* ThreadManagementService;
+    const service = yield* ConversationLocationService;
+    const store = yield* ConversationLocationStore;
+    const context = yield* ConversationContextService;
+    yield* threads.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create-oversized-legacy"),
+      threadId,
+      projectId: ProjectId.make("project:existing-folder"),
+      workspaceRoot: subdirectory,
+      title: "Oversized legacy folder",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    harness.setUnreadableInstructions(cwd);
+    const commandId = CommandId.make("attach-narrow-reference");
+    yield* service.request({
+      commandId,
+      threadId,
+      change: { type: "attach", role: "reference", source: { type: "path", cwd: "/reference" } },
+    });
+    const failure = yield* Effect.flip(service.execute(commandId));
+    assert.include(failure.message, "exceeded the folder limit");
+    const failed = yield* service.read(threadId);
+    assert.isNull(failed.desiredRevision);
+    assert.isNull(failed.appliedRevision);
+    assert.equal(failed.operations[0]?.status, "failed");
+    assert.isNull(failed.operations[0]?.revision);
+    assert.lengthOf(failed.attachments, 1);
+    const existing = failed.attachments[0]!;
+    assert.equal(existing.location.cwd, cwd);
+    assert.equal(existing.attachment.role, "working");
+    assert.equal(existing.attachment.projectId, "project:existing-folder");
+    assert.isNotNull(existing.attachment.baselineId);
+    assert.equal((yield* threads.getThreadProjection(threadId)).thread.workspaceRoot, subdirectory);
+    assert.isNull(yield* store.current(threadId));
+    yield* TestClock.adjust(Duration.seconds(1));
+    yield* service.retry({ threadId, commandId });
+    const retryFailure = yield* Effect.flip(service.execute(commandId));
+    assert.include(retryFailure.message, "exceeded the folder limit");
+    assert.deepEqual((yield* service.read(threadId)).attachments, failed.attachments);
+    const refresh = CommandId.make("refresh-canonical-legacy");
+    yield* service.request({ commandId: refresh, threadId, change: { type: "refresh" } });
+    const refreshFailure = yield* Effect.flip(service.execute(refresh));
+    assert.include(refreshFailure.message, "exceeded the folder limit");
+    assert.deepEqual((yield* service.read(threadId)).attachments, failed.attachments);
+    assert.deepEqual(harness.baselinePaths, [cwd]);
+    const readsBeforeDetach = [...harness.instructionPaths];
+    yield* fs.remove(subdirectory, { recursive: true });
+    harness.setMissingLocation(existing.location.id);
+    const detach = CommandId.make("detach-oversized-legacy");
+    yield* service.request({
+      commandId: detach,
+      threadId,
+      change: { type: "detach", attachmentId: existing.attachment.id },
+    });
+    yield* service.execute(detach);
+    assert.deepEqual(harness.instructionPaths, readsBeforeDetach);
+    assert.lengthOf((yield* service.read(threadId)).attachments, 0);
+    assert.deepEqual((yield* store.current(threadId))?.locations, []);
+    assert.notEqual((yield* store.current(threadId))?.executionCwd, cwd);
+    const history = yield* store.attachments(threadId, true);
+    assert.lengthOf(history, 1);
+    assert.isNotNull(history[0]?.detachedAt);
+    assert.deepEqual({ ...history[0]!, detachedAt: null }, existing.attachment);
+    yield* service.retry({ threadId, commandId });
+    yield* service.execute(commandId);
+    const next = yield* context.captureForRun({ threadId, runId: RunId.make("after-narrowing") });
+    assert.deepEqual(
+      next?.locations.map((entry) => entry.location.cwd),
+      ["/reference"],
+    );
+    assert.equal(next?.locations[0]?.instructions[0]?.content, "First instruction");
+    assert.deepEqual(harness.baselinePaths, [cwd]);
+    assert.equal(yield* fs.readFileString(output), "Preserve existing source");
+  }).pipe(Effect.provide(harness.layer));
+});
+
+// Catches: retrying a failed conversion after legacy handoff loses the new bound worktree,
+// reuses the old attachment/baseline identity, or publishes its instructions as empty on detach.
+it.effect("preserves a legacy handoff made after failed location conversion", () => {
+  const harness = makeHarness();
+  return Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const oldCwd = yield* fs.makeTempDirectoryScoped();
+    const worktree = yield* fs.makeTempDirectoryScoped();
+    for (const cwd of [oldCwd, worktree])
+      yield* fs.writeFileString(path.join(cwd, "source.txt"), cwd);
+    const threads = yield* ThreadManagementService;
+    const service = yield* ConversationLocationService;
+    const store = yield* ConversationLocationStore;
+    const context = yield* ConversationContextService;
+    yield* threads.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create-before-handoff"),
+      threadId,
+      projectId: ProjectId.make("project:existing-folder"),
+      workspaceRoot: oldCwd,
+      title: "Legacy handoff",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    harness.setUnreadableInstructions(oldCwd);
+    const commandId = CommandId.make("attach-before-handoff");
+    yield* service.request({
+      commandId,
+      threadId,
+      change: { type: "attach", role: "reference", source: { type: "path", cwd: "/reference" } },
+    });
+    yield* Effect.flip(service.execute(commandId));
+    const original = (yield* service.read(threadId)).attachments[0]!;
+    // The supported legacy handoff uses this metadata command while current() is null.
+    yield* threads.dispatch({
+      type: "thread.metadata.update",
+      commandId: CommandId.make("legacy-handoff-after-failure"),
+      threadId,
+      branch: "topic",
+      worktreePath: worktree,
+      workspaceRoot: worktree,
+      expectedWorktreePath: null,
+    });
+    yield* service.retry({ threadId, commandId });
+    yield* Effect.flip(service.execute(commandId));
+    const preserved = yield* service.read(threadId);
+    assert.lengthOf(preserved.attachments, 2);
+    const moved = preserved.attachments.find((entry) => entry.location.cwd === worktree)!;
+    assert.equal(moved.attachment.worktreePath, worktree);
+    assert.notEqual(moved.attachment.id, original.attachment.id);
+    assert.isNotNull(moved.attachment.baselineId);
+    assert.notEqual(moved.attachment.baselineId, original.attachment.baselineId);
+    assert.isNull(preserved.desiredRevision);
+    assert.isNull(preserved.appliedRevision);
+    assert.equal((yield* threads.getThreadProjection(threadId)).thread.workspaceRoot, worktree);
+    yield* service.retry({ threadId, commandId });
+    yield* Effect.flip(service.execute(commandId));
+    assert.deepEqual((yield* service.read(threadId)).attachments, preserved.attachments);
+    assert.deepEqual(harness.baselinePaths, [oldCwd, worktree]);
+    const oldReads = harness.instructionPaths.filter((cwd) => cwd === oldCwd).length;
+    const detach = CommandId.make("detach-old-root-after-handoff");
+    harness.setUnreadableInstructions(worktree);
+    yield* service.request({
+      commandId: detach,
+      threadId,
+      change: { type: "detach", attachmentId: original.attachment.id },
+    });
+    const failure = yield* Effect.flip(service.execute(detach));
+    assert.include(failure.message, "exceeded the folder limit");
+    assert.isNull(yield* store.current(threadId));
+    assert.deepEqual((yield* service.read(threadId)).attachments, preserved.attachments);
+    assert.equal((yield* store.operation(detach))?.status, "failed");
+    assert.isNull((yield* store.operation(detach))?.revision);
+    assert.equal(harness.instructionPaths.filter((cwd) => cwd === oldCwd).length, oldReads);
+    harness.setReadableInstructions(worktree);
+    yield* service.retry({ threadId, commandId: detach });
+    yield* service.execute(detach);
+    assert.equal(harness.instructionPaths.filter((cwd) => cwd === oldCwd).length, oldReads);
+    const current = (yield* store.current(threadId))!;
+    assert.deepEqual(
+      current.locations.map((entry) => entry.location.cwd),
+      [worktree],
+    );
+    assert.equal(current.locations[0]?.baselineId, moved.attachment.baselineId);
+    assert.equal(current.locations[0]?.instructions[0]?.content, "First instruction");
+    const history = yield* store.attachments(threadId, true);
+    const previous = history.find((entry) => entry.id === original.attachment.id)!;
+    assert.isNotNull(previous.detachedAt);
+    assert.deepEqual({ ...previous, detachedAt: null }, original.attachment);
+    assert.deepEqual(
+      history.find((entry) => entry.id === moved.attachment.id),
+      moved.attachment,
+    );
+    assert.deepEqual(harness.baselinePaths, [oldCwd, worktree]);
+    const next = yield* context.captureForRun({ threadId, runId: RunId.make("after-handoff") });
+    assert.deepEqual(
+      next?.locations.map((entry) => entry.location.cwd),
+      [worktree],
+    );
+    for (const cwd of [oldCwd, worktree])
+      assert.equal(yield* fs.readFileString(path.join(cwd, "source.txt")), cwd);
+  }).pipe(Effect.provide(harness.layer));
+});
+
+// Catches: failed setup losing its pinned retry identity, rerunning the active directory's setup,
+// or detaching a location erasing the conversation's retained attachment history.
+it.effect(
+  "preserves the old binding and retries preparation before publishing a new context",
+  () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const existingCwd = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+      const threads = yield* ThreadManagementService;
+      const service = yield* ConversationLocationService;
+      const store = yield* ConversationLocationStore;
+      yield* threads.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-locations"),
+        threadId,
+        createdBy: "user",
+        creationSource: "web",
+        projectId: ProjectId.make("project:existing-repository"),
+        workspaceRoot: existingCwd,
+        title: "Locations",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+      });
+      const reference = CommandId.make("reference");
+      yield* service.request({
+        commandId: reference,
+        threadId,
+        change: { type: "attach", role: "reference", source: { type: "path", cwd: "/reference" } },
+      });
+      yield* service.execute(reference);
+      assert.deepEqual(harness.baselinePaths, [existingCwd]);
+      assert.deepEqual(
+        harness.preparations.map((entry) => entry.source),
+        [{ type: "reference", path: "/reference" }],
+      );
+      assert.equal((yield* store.current(threadId))?.locations.length, 2);
+      // Reference attachments have no source baseline, but still need repository identity in Workspace.
+      const attachedReference = (yield* service.read(threadId)).attachments.find(
+        ({ attachment }) => attachment.id === reference,
+      );
+      assert.equal(attachedReference?.repository?.canonicalKey, "forge.example/team/project");
+
+      const commandId = CommandId.make("prepare");
+      yield* service.request({
+        commandId,
+        threadId,
+        change: { type: "prepare", sourceLocationId: LocationId.make("/reference") },
+      });
+      assert.isTrue(Result.isFailure(yield* Effect.result(service.execute(commandId))));
+      assert.equal((yield* store.operation(commandId))?.preparation?.baseCommit, "pinned-base");
+      assert.equal((yield* store.current(threadId))?.revision, 1);
+      yield* service.retry({ commandId, threadId });
+      yield* service.execute(commandId);
+      assert.deepInclude(harness.preparations.at(-1)?.source, {
+        knownPath: "/prepared",
+        pinnedCommit: "pinned-base",
+        remoteName: "upstream",
+      });
+      assert.equal((yield* store.current(threadId))?.locations.length, 3);
+      yield* service.execute(commandId);
+      assert.equal(harness.preparations.length, 3);
+
+      harness.setMissingLocation(LocationId.make("/reference"));
+      harness.setMissingLocation(LocationId.make(existingCwd));
+      const detach = CommandId.make("detach-reference");
+      yield* service.request({
+        commandId: detach,
+        threadId,
+        change: { type: "detach", attachmentId: reference },
+      });
+      yield* service.execute(detach);
+      assert.equal((yield* store.attachments(threadId)).length, 2);
+      assert.equal((yield* store.attachments(threadId, true)).length, 3);
+      assert.equal((yield* store.snapshot(threadId, 1))?.locations.length, 2);
+      const retainedId = ThreadId.make("expired-worktree-thread");
+      yield* threads.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-expired"),
+        threadId: retainedId,
+        projectId: null,
+        workspaceRoot: `${existingCwd}/removed`,
+        title: "Expired location",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const refresh = CommandId.make("refresh-expired");
+      yield* service.request({
+        commandId: refresh,
+        threadId: retainedId,
+        change: { type: "refresh" },
+      });
+      yield* service.execute(refresh);
+      assert.deepEqual((yield* store.current(retainedId))?.locations, []);
+    }).pipe(Effect.provide(harness.layer));
+  },
+);
+
+// Catches: resuming a run with today's instructions instead of its captured context.
+it.effect("binds exact instructions per run", () => {
+  const harness = makeHarness();
+  return Effect.gen(function* () {
+    const existingCwd = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+    const threads = yield* ThreadManagementService;
+    const service = yield* ConversationLocationService;
+    const store = yield* ConversationLocationStore;
+    const context = yield* ConversationContextService;
+    yield* threads.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create-context"),
+      threadId,
+      createdBy: "user",
+      creationSource: "web",
+      projectId: ProjectId.make("project:existing-repository"),
+      workspaceRoot: existingCwd,
+      title: "Context",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+    });
+    const commandId = CommandId.make("capture-context");
+    yield* service.request({ commandId, threadId, change: { type: "refresh" } });
+    yield* service.execute(commandId);
+    const runId = RunId.make("first-run");
+    const first = yield* context.captureForRun({ threadId, runId });
+    harness.setInstruction("Changed instruction");
+    assert.deepEqual(yield* context.captureForRun({ threadId, runId }), first);
+    const next = yield* context.captureForRun({ threadId, runId: RunId.make("next-run") });
+    assert.equal(next?.revision, 2);
+    assert.equal(next?.locations[0]?.instructions[0]?.content, "Changed instruction");
+    assert.equal(
+      (yield* store.forRun(threadId, runId))?.locations[0]?.instructions[0]?.content,
+      "First instruction",
+    );
+  }).pipe(Effect.provide(harness.layer));
+});
+
+// Records the deferred source run as a running provider turn, as a live turn calling the location tool.
+const runSourceTurn = Effect.gen(function* () {
+  const threads = yield* ThreadManagementService;
+  const sink = yield* EventSinkV2;
+  const projection = yield* threads.getThreadProjection(threadId);
+  const source = projection.runs.at(-1)!;
+  const providerThread = projection.providerThreads.find(
+    (entry) => entry.id === source.providerThreadId,
+  )!;
+  const attempt = projection.attempts.find((entry) => entry.id === source.activeAttemptId)!;
+  const now = yield* DateTime.now;
+  const providerTurnId = ProviderTurnId.make(`active-turn:${source.id}`);
+  const events = [
+    {
+      type: "thread.metadata-updated",
+      payload: { ...projection.thread, activeProviderThreadId: providerThread.id },
+    },
+    { type: "run.updated", payload: { ...source, status: "running", startedAt: now } },
+    {
+      type: "provider-session.attached",
+      driver: providerThread.driver,
+      providerInstanceId: providerThread.providerInstanceId,
+      payload: {
+        id: ProviderSessionId.make("active-session"),
+        driver: providerThread.driver,
+        providerInstanceId: providerThread.providerInstanceId,
+        status: "running",
+        cwd: projection.thread.workspaceRoot ?? "/workspace",
+        model: projection.thread.modelSelection.model,
+        capabilities: CodexProviderCapabilitiesV2,
+        createdAt: now,
+        updatedAt: now,
+        lastError: null,
+      },
+    },
+    {
+      type: "provider-thread.updated",
+      payload: {
+        ...providerThread,
+        status: "active",
+        providerSessionId: ProviderSessionId.make("active-session"),
+        nativeThreadRef: {
+          driver: providerThread.driver,
+          nativeId: "native-conversation",
+          strength: "strong",
+        },
+      },
+    },
+    {
+      type: "run-attempt.updated",
+      payload: { ...attempt, status: "running", providerTurnId },
+    },
+    {
+      type: "provider-turn.updated",
+      payload: {
+        id: providerTurnId,
+        providerThreadId: providerThread.id,
+        nodeId: source.rootNodeId!,
+        runAttemptId: attempt.id,
+        nativeTurnRef: null,
+        ordinal: projection.providerTurns.length + 1,
+        status: "running",
+        startedAt: now,
+        completedAt: null,
+      },
+    },
+  ] as const;
+  yield* sink.write({
+    events: events.map((event, index) => ({
+      ...event,
+      id: EventId.make(`start-active:${source.id}:${index}`),
+      threadId,
+      occurredAt: now,
+    })),
+  });
+  return source.id;
+});
+
+// Catches location tool calls interrupting one another, or same-turn edits and instructions lacking a run binding.
+it.effect("attaches and prepares locations through MCP while the original run stays active", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+    const repo = path.join(root, "repo");
+    const existing = path.join(root, "existing");
+    const reference = path.join(root, "reference");
+    const preparedPaths = new Map([
+      ["one", path.join(root, "one")],
+      ["two", path.join(root, "two")],
+    ]);
+    const git = Effect.fn("ConversationLocationService.test.git")(
+      function* (cwd: string, args: ReadonlyArray<string>) {
+        const driver = yield* GitVcsDriver;
+        return (yield* driver.execute({
+          operation: "locations test",
+          cwd,
+          args: [
+            "-c",
+            "user.name=Locations Test",
+            "-c",
+            "user.email=locations@example.test",
+            "-c",
+            "commit.gpgsign=false",
+            ...args,
+          ],
+        })).stdout.trim();
+      },
+      Effect.provide(
+        gitLayer.pipe(Layer.provide(configLayer(process.cwd(), { prefix: "locations-git-" }))),
+      ),
+    );
+    yield* fs.makeDirectory(repo);
+    yield* fs.makeDirectory(existing);
+    yield* fs.makeDirectory(reference);
+    yield* git(repo, ["init", "-b", "main"]);
+    yield* git(repo, ["commit", "--allow-empty", "-m", "initial"]);
+    for (const [branch, cwd] of preparedPaths) {
+      yield* git(repo, ["worktree", "add", "-b", branch, cwd]);
+    }
+    const harness = makeHarness({ preparedPaths, recordSources: true });
+    yield* Effect.gen(function* () {
+      const threads = yield* ThreadManagementService;
+      const store = yield* ConversationLocationStore;
+      const sources = yield* SourceLocationStore;
+      const locations = yield* ConversationLocationService;
+      const recording = yield* SourceRecordingService;
+      yield* threads.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("mcp-create"),
+        threadId,
+        createdBy: "user",
+        creationSource: "web",
+        projectId: ProjectId.make("project:mcp"),
+        workspaceRoot: existing,
+        title: "MCP locations",
+        modelSelection: antigravitySelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: "main",
+        worktreePath: null,
+      });
+      yield* threads.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("mcp-message"),
+        threadId,
+        messageId: MessageId.make("mcp-message"),
+        text: "Work in two checkouts",
+        attachments: [],
+        dispatchMode: { type: "defer_start" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const runId = yield* runSourceTurn;
+      const outbox = yield* EffectOutboxV2;
+      const workerId = "location-test";
+      const applyNextLocation = Effect.gen(function* () {
+        const next = yield* outbox.claimNext({ workerId });
+        if (Option.isNone(next) || next.value.request.type !== "conversation.location.change")
+          return yield* Effect.die("Expected a pending location effect");
+        const overlapping = yield* outbox.claimNext({ workerId: "other-worker" });
+        assert.isTrue(Option.isNone(overlapping));
+        yield* locations.execute(next.value.request.operationId);
+        yield* outbox.succeed({ effectId: next.value.id, workerId });
+      });
+      const caller = Layer.succeed(McpInvocationContext, {
+        environmentId: EnvironmentId.make("locations-test"),
+        requestNamespace: "session",
+        thread: {
+          threadId,
+          providerInstanceId: antigravitySelection.instanceId,
+          providerSessionId: "active-session",
+        },
+        client: undefined,
+        capabilities: new Set(["orchestration", "worktree"] as const),
+        issuedAt: 1,
+      });
+      const toolkit = yield* ConversationLocationsToolkit.pipe(
+        Effect.provide(ConversationLocationsHandlersLive),
+      );
+      const change = (clientRequestId: string, input: ConversationLocationChange) =>
+        toolkit.handle("t3_location_change", { clientRequestId, change: decodeJson(input) }).pipe(
+          Stream.unwrap,
+          Stream.runCollect,
+          Effect.provide(caller),
+          Effect.map((results) => results.at(-1)?.result),
+        );
+      const submit = Effect.fn("ConversationLocationService.test.submit")(function* (
+        clientRequestId: string,
+        input: ConversationLocationChange,
+      ) {
+        // Persist admission before draining the worker so the test needs no timing or polling.
+        yield* locations.request({
+          threadId,
+          commandId: CommandId.make(
+            `command:location:mcp:${encodeURIComponent(threadId)}:${clientRequestId}`,
+          ),
+          change: input,
+        });
+        return yield* change(clientRequestId, input).pipe(Effect.forkScoped);
+      });
+      const attaching = yield* submit("reference", {
+        type: "attach",
+        role: "reference",
+        source: { type: "path", cwd: reference },
+      });
+      yield* applyNextLocation;
+      const attached = yield* Fiber.join(attaching);
+      assert.include(attached, { status: "ready", revision: 1, sourceRunId: runId });
+      assert.include(
+        attached && "context" in attached ? attached.context : "",
+        "First instruction",
+      );
+
+      const preparing = yield* Effect.forEach(
+        [...preparedPaths],
+        ([branch]) =>
+          submit(branch, { type: "prepare", source: { type: "path", cwd: repo }, branch }),
+        { concurrency: "unbounded" },
+      );
+      yield* applyNextLocation;
+      yield* applyNextLocation;
+      const prepared = yield* Effect.forEach(preparing, Fiber.join);
+      assert.deepEqual(
+        yield* change("one", {
+          type: "prepare",
+          source: { type: "path", cwd: repo },
+          branch: "one",
+        }),
+        prepared[0],
+      );
+      const snapshot = (yield* store.forRun(threadId, runId))!;
+      assert.equal(snapshot.revision, 3);
+      assert.sameMembers(
+        prepared.map((result) => (result && "revision" in result ? result.revision : null)),
+        [2, 3],
+      );
+      const run = yield* threads.getThreadProjection(threadId);
+      assert.deepEqual(
+        run.runs.map(({ id, status }) => ({ id, status })),
+        [{ id: runId, status: "running" }],
+      );
+      assert.equal(run.thread.workspaceRoot, snapshot.executionCwd);
+      assert.equal(run.thread.projectId, "project:mcp");
+      assert.isNull(run.thread.branch);
+      assert.deepEqual(
+        run.providerSessions.map(({ id, status }) => ({ id, status })),
+        [{ id: ProviderSessionId.make("active-session"), status: "running" }],
+      );
+      for (const [index, [, cwd]] of [...preparedPaths].entries()) {
+        const operation = prepared[index];
+        assert.include(operation, { status: "ready", sourceRunId: runId });
+        const context = operation && "context" in operation ? operation.context : "";
+        assert.include(context, "First instruction");
+        assert.include(context, path.join(cwd, "subtree"));
+        assert.notInclude(context, "Subtree instructions");
+        const entry = snapshot.locations.find(({ location }) => location.cwd === cwd)!;
+        const instructions = yield* toolkit
+          .handle("t3_location_instructions", {
+            locationId: entry.location.id,
+            path: "subtree/source.ts",
+          })
+          .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(caller));
+        assert.deepNestedInclude(instructions.at(-1)?.result, {
+          revision: 3,
+          "instructions[0].content": "Subtree instructions",
+        });
+        const baseline = (yield* sources.forRun(threadId, runId)).find(
+          (item) => item.locationId === entry.location.id,
+        );
+        assert.isDefined(baseline?.snapshotCommit);
+        yield* fs.writeFileString(path.join(cwd, "same-turn.txt"), "added after preparation");
+      }
+      yield* recording.capture({ threadId, runId });
+      for (const entry of snapshot.locations.filter(({ location }) =>
+        [...preparedPaths.values()].includes(location.cwd),
+      )) {
+        const history = yield* recording.read({ threadId, locationId: entry.location.id });
+        const captured = history.events.find(
+          ({ payload }) => payload.type === "checkpoint" && payload.runId === runId,
+        );
+        assert.isDefined(captured);
+        if (captured?.payload.type !== "checkpoint") return yield* Effect.die("Missing checkpoint");
+        assert.equal(
+          yield* git(entry.location.cwd, [
+            "show",
+            `${captured.payload.snapshotCommit}:same-turn.txt`,
+          ]),
+          "added after preparation",
+        );
+      }
+    }).pipe(Effect.provide(harness.layer));
+  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+// Catches: a folder that became a Git repository blocking later turns and location changes,
+// or leaving its folder attachment active beside the repository.
+it.effect("continues a folder attachment as the repository initialized in it", () => {
+  const harness = makeHarness();
+  return Effect.gen(function* () {
+    const folder = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+    const threads = yield* ThreadManagementService;
+    const service = yield* ConversationLocationService;
+    const store = yield* ConversationLocationStore;
+    const context = yield* ConversationContextService;
+    yield* threads.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create-folder"),
+      threadId,
+      createdBy: "user",
+      creationSource: "web",
+      projectId: null,
+      workspaceRoot: folder,
+      title: "Folder",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+    });
+    const attachFolder = CommandId.make("attach-folder");
+    yield* service.request({
+      commandId: attachFolder,
+      threadId,
+      change: { type: "attach", role: "working", source: { type: "path", cwd: folder } },
+    });
+    yield* service.execute(attachFolder);
+    harness.initializeRepository(folder);
+    const repository = LocationId.make(`${folder}:repository`);
+    const captured = yield* context.captureForRun({ threadId, runId: RunId.make("after-init") });
+    assert.deepEqual(
+      captured?.locations.map((entry) => entry.location.id),
+      [repository],
+    );
+    const attachReference = CommandId.make("attach-after-init");
+    yield* service.request({
+      commandId: attachReference,
+      threadId,
+      change: { type: "attach", role: "reference", source: { type: "path", cwd: "/reference" } },
+    });
+    yield* service.execute(attachReference);
+    assert.deepEqual(
+      (yield* store.current(threadId))?.locations.map((entry) => entry.location.id),
+      [repository, LocationId.make("/reference")],
+    );
+    const history = yield* store.attachments(threadId, true);
+    assert.deepEqual(
+      history.map((entry) => [entry.locationId, entry.detachedAt === null]),
+      [
+        [LocationId.make(folder), false],
+        [repository, true],
+        [LocationId.make("/reference"), true],
+      ],
+    );
+  }).pipe(Effect.provide(harness.layer));
+});

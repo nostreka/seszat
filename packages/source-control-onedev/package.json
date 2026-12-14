@@ -1,0 +1,35 @@
+{
+  "name": "@seszat/source-control-onedev",
+  "version": "1.2.1",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    "./server/driver": {
+      "types": "./src/server/driver.ts",
+      "import": "./src/server/driver.ts"
+    },
+    "./server/OneDevCli": {
+      "types": "./src/server/OneDevCli.ts",
+      "import": "./src/server/OneDevCli.ts"
+    },
+    "./server/OneDevPullRequestProvider": {
+      "types": "./src/server/OneDevPullRequestProvider.ts",
+      "import": "./src/server/OneDevPullRequestProvider.ts"
+    },
+    "./server/OneDevSourceControlProvider": {
+      "types": "./src/server/OneDevSourceControlProvider.ts",
+      "import": "./src/server/OneDevSourceControlProvider.ts"
+    },
+    "./shared/definition": {
+      "types": "./src/shared/definition.ts",
+      "import": "./src/shared/definition.ts"
+    }
+  },
+  "dependencies": {
+    "@seszat/contracts": "workspace:*",
+    "@seszat/source-control-core": "workspace:*",
+    "@types/node": "24.12.4",
+    "effect": "4.2.0"
+  }
+}

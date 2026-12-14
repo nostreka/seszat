@@ -1,0 +1,17 @@
+{
+  "name": "@seszat/secret-provider-definitions",
+  "version": "1.2.1",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    "./registry": {
+      "types": "./src/registry.ts",
+      "import": "./src/registry.ts"
+    }
+  },
+  "dependencies": {
+    "@seszat/secret-provider-core": "workspace:*",
+    "@seszat/secret-provider-onepassword": "workspace:*"
+  }
+}

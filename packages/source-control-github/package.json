@@ -1,0 +1,27 @@
+{
+  "name": "@seszat/source-control-github",
+  "version": "1.2.1",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    "./shared/definition": {
+      "types": "./src/shared/definition.ts",
+      "import": "./src/shared/definition.ts"
+    },
+    "./server/driver": {
+      "types": "./src/server/driver.ts",
+      "import": "./src/server/driver.ts"
+    }
+  },
+  "dependencies": {
+    "@effect/platform-node": "4.2.0",
+    "@seszat/contracts": "workspace:*",
+    "@seszat/provider-core": "workspace:*",
+    "@seszat/shared": "workspace:*",
+    "@seszat/source-control-core": "workspace:*",
+    "@types/node": "24.12.4",
+    "effect": "4.2.0",
+    "yaml": "2.9.0"
+  }
+}

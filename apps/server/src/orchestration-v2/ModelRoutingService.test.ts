@@ -1,0 +1,512 @@
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
+// @effect-diagnostics nodeBuiltinImport:off - Isolated temporary homes owned by this test.
+import * as NodeFSP from "node:fs/promises";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  EnvironmentId,
+  ModelRoutingPolicy,
+  type ServerSettings,
+  ModelRoutingAllocationRequest,
+  ProviderInstanceId,
+  RunId,
+  ThreadId,
+  ServerProvider,
+  CommandId,
+} from "@seszat/contracts";
+import { expect, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
+import * as Option from "effect/Option";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as TestClock from "effect/testing/TestClock";
+import { HttpClient, HttpClientResponse } from "effect/http";
+import { openModelRoutingStore } from "@seszat/shared/modelRoutingStore";
+import { ServerConfig, layerTest as configLayerTest } from "../config.ts";
+import { ServerEnvironmentIdentity } from "../environment/ServerEnvironment.ts";
+import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
+import {
+  ModelRoutingService,
+  ModelRoutingError,
+  isModelRoutingWaiting,
+  layer,
+} from "./ModelRoutingService.ts";
+import { EffectOutboxV2, layer as outboxLayer } from "./EffectOutbox.ts";
+import { ProviderTurnStartRunStateMissingError } from "./ProviderTurnStartService.ts";
+import {
+  OrchestrationEffectExecutorV2,
+  OrchestrationEffectWorkerV2,
+  OrchestrationEffectExecutionError,
+  layerWithOptions,
+} from "./EffectWorker.ts";
+
+const noHttp = Layer.succeed(
+  HttpClient.HttpClient,
+  HttpClient.make(() => Effect.die("Unexpected HTTP request during local routing")),
+);
+const json = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+const decodeAllocation = Schema.decodeUnknownSync(ModelRoutingAllocationRequest);
+const decodePolicy = Schema.decodeSync(ModelRoutingPolicy);
+const policy = Schema.decodeSync(ModelRoutingPolicy)({
+  schemaVersion: 2,
+  classes: Object.fromEntries(
+    ["routine", "standard", "complex", "all_in"].map((tier) => [
+      tier,
+      { enabled: true, targets: [{ harness: "codex", model: "test-model" }] },
+    ]),
+  ),
+});
+const provider = Schema.decodeSync(ServerProvider)({
+  instanceId: "local-codex",
+  driver: "codex",
+  enabled: true,
+  installed: true,
+  version: null,
+  status: "ready",
+  auth: { status: "authenticated", email: "test@example.com" },
+  checkedAt: "2026-09-08T00:00:00.000Z",
+  usageLimits: {
+    checkedAt: "2026-09-08T00:00:00.000Z",
+    windows: [
+      {
+        id: "weekly",
+        kind: "weekly",
+        label: "Week",
+        usedPercent: 20,
+        resetsAt: "2026-09-15T00:00:00.000Z",
+      },
+    ],
+  },
+  models: [
+    {
+      slug: "test-model",
+      name: "Test",
+      isCustom: false,
+      capabilities: {
+        modelFamily: "gpt",
+        optionDescriptors: [{ type: "boolean", id: "fast", label: "Fast" }],
+      },
+    },
+  ],
+});
+
+it.effect("terminates malformed family exclusions for new and persisted allocations", () =>
+  Effect.gen(function* () {
+    const routing = yield* ModelRoutingService;
+    const sql = yield* SqlClient.SqlClient;
+    const request = {
+      complexity: "standard",
+      role: "reviewer",
+      excludeFamilies: ["gpt-6.1"],
+    } as const;
+    yield* sql`INSERT INTO model_routing_allocations (execution_id, wire_execution_id, request_json)
+      VALUES ('persisted-invalid-family', ${"f".repeat(64)}, ${json(request)})`;
+
+    for (const executionId of ["new-invalid-family", "persisted-invalid-family"]) {
+      const error = yield* routing.allocate({ ...request, executionId }).pipe(Effect.flip);
+      expect(error).toMatchObject({
+        _tag: "ModelRoutingError",
+        retryable: false,
+        message:
+          "Excluded model families must be normalized identifiers such as openai or anthropic.",
+      });
+      expect(isModelRoutingWaiting(error)).toBe(false);
+    }
+    expect(yield* sql`SELECT execution_id, allocation_json FROM model_routing_allocations`).toEqual(
+      [{ execution_id: "persisted-invalid-family", allocation_json: null }],
+    );
+  }).pipe(
+    Effect.provide(
+      layer.pipe(
+        Layer.provideMerge(SqlitePersistence.layerMemory),
+        Layer.provideMerge(configLayerTest("/test", { prefix: "seszat-invalid-family-" })),
+        Layer.provide(
+          Layer.mock(ServerEnvironmentIdentity)({
+            getEnvironmentId: Effect.succeed(EnvironmentId.make("client-invalid-family")),
+          }),
+        ),
+        Layer.provide(Layer.mock(ProviderRegistry)({ getProviders: Effect.succeed([provider]) })),
+        Layer.provide(noHttp),
+        Layer.provide(NodeServices.layer),
+      ),
+    ),
+  ),
+);
+
+// Catches a default that escapes to another account, drops options, or ignores the parent's exhausted quota.
+it.effect("pins every unconfigured tier to the parent and honors local limits and exclusions", () =>
+  Effect.gen(function* () {
+    const other = { ...provider, instanceId: ProviderInstanceId.make("another-account") };
+    let snapshots: readonly ServerProvider[] = [other, provider];
+    yield* Effect.gen(function* () {
+      const routing = yield* ModelRoutingService;
+      const parentSelection = {
+        instanceId: provider.instanceId,
+        model: "test-model",
+        options: [{ id: "fast", value: true }],
+      };
+      const request = { complexity: "standard", role: "implementer", parentSelection } as const;
+      for (const complexity of ["routine", "standard", "complex", "all_in"] as const) {
+        const decision = yield* routing.allocate({
+          ...request,
+          complexity,
+          executionId: complexity,
+        });
+        expect(decision.selection).toEqual(parentSelection);
+        yield* routing.release(decision.allocationId);
+      }
+      expect((yield* routing.getPolicy).document).toBeNull();
+      const excluded = yield* routing
+        .allocate({ ...request, executionId: "excluded", excludeFamilies: ["gpt"] })
+        .pipe(Effect.flip);
+      expect(excluded.retryable).toBe(false);
+      const ambiguous = yield* routing
+        .allocate({ role: "implementer", complexity: "standard", executionId: "ambiguous" })
+        .pipe(Effect.flip);
+      expect(ambiguous.retryable).toBe(false);
+      snapshots = [
+        other,
+        {
+          ...provider,
+          usageLimits: {
+            checkedAt: provider.checkedAt,
+            windows: [{ ...provider.usageLimits!.windows[0]!, exhausted: true }],
+          },
+        },
+      ];
+      const exhausted = yield* routing
+        .allocate({ ...request, executionId: "limited" })
+        .pipe(Effect.flip);
+      expect(isModelRoutingWaiting(exhausted)).toBe(true);
+      snapshots = [other];
+      const missing = yield* routing
+        .allocate({ ...request, executionId: "limited" })
+        .pipe(Effect.flip);
+      expect(missing.retryable).toBe(false);
+      expect((yield* routing.getState).allocations).toEqual([]);
+      snapshots = [{ ...provider, models: [{ ...provider.models[0]!, capabilities: null }] }];
+      const unclassified = {
+        ...request,
+        parentSelection: { instanceId: provider.instanceId, model: "test-model" },
+      };
+      const unknown = yield* routing.allocate({ ...unclassified, executionId: "unclassified" });
+      expect(unknown.modelFamily).toBe("unknown");
+      yield* routing.release(unknown.allocationId);
+      const constrained = yield* routing
+        .allocate({ ...unclassified, executionId: "unclassified-review", excludeFamilies: ["gpt"] })
+        .pipe(Effect.flip);
+      expect(constrained.retryable).toBe(false);
+      snapshots = [other];
+      yield* routing.publishPolicy({ expectedRevision: null, policy });
+      const configured = yield* routing.allocate({ ...request, executionId: "configured" });
+      expect(configured.selection).toEqual({
+        instanceId: other.instanceId,
+        model: "test-model",
+        options: [],
+      });
+    }).pipe(
+      Effect.provide(
+        layer.pipe(
+          Layer.provide(SqlitePersistence.layerMemory),
+          Layer.provide(configLayerTest("/test", { prefix: "seszat-local-routing-" })),
+          Layer.provide(
+            Layer.mock(ServerEnvironmentIdentity)({
+              getEnvironmentId: Effect.succeed(EnvironmentId.make("local-test")),
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(ProviderRegistry)({ getProviders: Effect.sync(() => snapshots) }),
+          ),
+          Layer.provide(noHttp),
+          Layer.provide(NodeServices.layer),
+        ),
+      ),
+    );
+  }),
+);
+
+// Catches a one-shot prompt being admitted to a model other than the host's ephemeral choice.
+it.effect("admits a one-shot run only to the host's ephemeral text model", () =>
+  Effect.gen(function* () {
+    const routing = yield* ModelRoutingService;
+    const generator = ProviderInstanceId.make("home-text");
+    const settings: ServerSettings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      textGenerators: {
+        [generator]: {
+          kind: "openaiCompatible",
+          baseUrl: "https://text.test/v1",
+          apiKey: "",
+          enabled: true,
+        },
+      },
+      textGenerationModelSelection: { instanceId: provider.instanceId, model: "test-model" },
+      ephemeralModelSelection: { instanceId: generator, model: "luna" },
+    };
+    const run = (job: Partial<Parameters<typeof routing.independent>[0]> = {}) =>
+      routing
+        .independent({
+          projectId: null,
+          settings,
+          ephemeral: new Set(),
+          complexity: "standard",
+          ...job,
+        })
+        .pipe(Effect.scoped);
+    const admitted = { instanceId: generator, model: "luna", options: [] };
+    expect((yield* run()).selection).toEqual(admitted);
+    yield* run({ pin: { instanceId: generator, model: "other" } }).pipe(Effect.flip);
+    // Cleared, it follows the text model, which cannot run tool-free here.
+    yield* run({ settings: { ...settings, ephemeralModelSelection: null } }).pipe(Effect.flip);
+
+    const targeting = (model: string) =>
+      decodePolicy({
+        schemaVersion: 2,
+        classes: Object.fromEntries(
+          ["routine", "standard", "complex", "all_in"].map((tier) => [
+            tier,
+            { enabled: true, targets: [{ harness: "openaiCompatible", model }] },
+          ]),
+        ),
+      });
+    const unapproved = yield* routing.publishPolicy({
+      expectedRevision: null,
+      policy: targeting("other"),
+    });
+    yield* run().pipe(Effect.flip);
+    yield* routing.publishPolicy({
+      expectedRevision: unapproved.document!.revision,
+      policy: targeting("luna"),
+    });
+    expect((yield* run()).selection).toEqual(admitted);
+    expect((yield* routing.getState).allocations).toEqual([]);
+  }).pipe(
+    Effect.provide(
+      layer.pipe(
+        Layer.provide(SqlitePersistence.layerMemory),
+        Layer.provide(configLayerTest("/test", { prefix: "seszat-ephemeral-routing-" })),
+        Layer.provide(
+          Layer.mock(ServerEnvironmentIdentity)({
+            getEnvironmentId: Effect.succeed(EnvironmentId.make("local-test")),
+          }),
+        ),
+        Layer.provide(Layer.mock(ProviderRegistry)({ getProviders: Effect.succeed([provider]) })),
+        Layer.provide(noHttp),
+        Layer.provide(NodeServices.layer),
+      ),
+    ),
+  ),
+);
+
+// Catches a configured coordinator outage silently authorizing local work against a separate budget.
+it.effect("keeps an explicit coordinator authoritative when it cannot allocate", () =>
+  Effect.gen(function* () {
+    const config = yield* ServerConfig;
+    const tokenFile = NodePath.join(config.stateDir, "token");
+    yield* Effect.promise(() => NodeFSP.writeFile(tokenFile, "test-token", { mode: 0o600 }));
+    yield* Effect.promise(() =>
+      NodeFSP.writeFile(
+        NodePath.join(config.stateDir, "settings-sync.json"),
+        json({ url: "http://127.0.0.1:1234", tokenFile }),
+      ),
+    );
+    yield* Effect.gen(function* () {
+      const routing = yield* ModelRoutingService;
+      const failure = yield* routing
+        .allocate({ complexity: "standard", role: "implementer", executionId: "remote" })
+        .pipe(Effect.flip);
+      expect(isModelRoutingWaiting(failure)).toBe(true);
+      expect(failure.message).toContain("503");
+    }).pipe(Effect.provide(layer));
+  }).pipe(
+    Effect.provide(
+      Layer.mergeAll(
+        SqlitePersistence.layerMemory,
+        configLayerTest("/test", { prefix: "seszat-remote-routing-" }),
+        Layer.mock(ServerEnvironmentIdentity)({
+          getEnvironmentId: Effect.succeed(EnvironmentId.make("remote-test")),
+        }),
+        Layer.mock(ProviderRegistry)({ getProviders: Effect.succeed([provider]) }),
+        Layer.succeed(
+          HttpClient.HttpClient,
+          HttpClient.make((request) =>
+            Effect.succeed(HttpClientResponse.fromWeb(request, Response.json({}, { status: 503 }))),
+          ),
+        ),
+      ).pipe(Layer.provideMerge(NodeServices.layer)),
+    ),
+  ),
+);
+
+it.effect("retains a durable selection across client restart and stops counting idle work", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const directory = yield* Effect.acquireRelease(
+        Effect.promise(() =>
+          NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "seszat-routing-client-")),
+        ),
+        (path) => Effect.promise(() => NodeFSP.rm(path, { recursive: true, force: true })),
+      );
+      const stateDir = NodePath.join(directory, "userdata");
+      const deps = Layer.mergeAll(
+        configLayerTest(directory, directory).pipe(Layer.provide(NodeServices.layer)),
+        Layer.mock(ServerEnvironmentIdentity)({
+          getEnvironmentId: Effect.succeed(EnvironmentId.make("client-test")),
+        }),
+        Layer.mock(ProviderRegistry)({ getProviders: Effect.succeed([provider]) }),
+        noHttp,
+        NodeServices.layer,
+      );
+      const boot = layer.pipe(Layer.provide(deps));
+      yield* Effect.gen(function* () {
+        const first = yield* Effect.gen(function* () {
+          const routing = yield* ModelRoutingService;
+          expect((yield* routing.getPolicy).document).toBeNull();
+          return yield* routing.allocate({
+            executionId: "sticky-child",
+            complexity: "standard",
+            role: "implementer",
+          });
+        }).pipe(Effect.provide(boot));
+        expect(first.selection.instanceId).toBe(provider.instanceId);
+        yield* Effect.gen(function* () {
+          const routing = yield* ModelRoutingService;
+          const again = yield* routing.allocate({
+            executionId: "sticky-child",
+            complexity: "standard",
+            role: "implementer",
+          });
+          expect(again).toEqual(first);
+          expect((yield* routing.getPolicy).document).toBeNull();
+          expect((yield* routing.getState).pools).toEqual([]);
+          yield* routing.beforeStart({
+            allocationId: again.allocationId,
+            threadId: ThreadId.make("child"),
+            runId: RunId.make("first-turn"),
+          });
+          expect((yield* routing.getState).allocations).toHaveLength(1);
+          expect((yield* routing.getState).allocations[0]?.state).toBe("active");
+          // Canonical projection contains no open run: reconciliation ends the activity.
+          yield* routing.reconcile;
+          expect((yield* routing.getState).allocations[0]?.state).toBe("idle");
+          yield* routing.beforeStart({
+            allocationId: again.allocationId,
+            threadId: ThreadId.make("child"),
+            runId: RunId.make("follow-up"),
+          });
+          expect((yield* routing.getState).allocations[0]?.allocationId).toBe(first.allocationId);
+          expect((yield* routing.getState).allocations[0]?.state).toBe("active");
+          yield* routing.release(first.allocationId);
+          const cancelled = yield* routing
+            .beforeStart({
+              allocationId: again.allocationId,
+              threadId: ThreadId.make("child"),
+              runId: RunId.make("late-turn"),
+            })
+            .pipe(Effect.result);
+          expect(cancelled._tag).toBe("Failure");
+          expect((yield* routing.getState).allocations).toHaveLength(0);
+          yield* routing.releaseExecution("cancelled-before-allocation");
+          const lateAllocation = yield* routing
+            .allocate({
+              executionId: "cancelled-before-allocation",
+              complexity: "standard",
+              role: "implementer",
+            })
+            .pipe(Effect.result);
+          expect(lateAllocation._tag).toBe("Failure");
+          expect((yield* routing.getState).allocations).toHaveLength(0);
+          // An admission can finish after cancellation settled "absent",
+          // with the original process lost before it handled the late reply.
+          const sql = yield* SqlClient.SqlClient;
+          const [cancelledRow] = yield* sql<{
+            readonly wire_execution_id: string;
+          }>`SELECT wire_execution_id
+            FROM model_routing_allocations WHERE execution_id = 'cancelled-before-allocation'`;
+          expect(cancelledRow).toBeDefined();
+          yield* routing.publishPolicy({ expectedRevision: null, policy });
+          const concurrent = yield* Effect.acquireRelease(
+            Effect.promise(() => openModelRoutingStore({ dataDir: stateDir })),
+            (store) => Effect.sync(() => store.close()),
+          );
+          concurrent.allocate(
+            decodeAllocation({
+              environmentId: "client-test",
+              executionId: cancelledRow!.wire_execution_id,
+              complexity: "standard",
+              role: "implementer",
+              candidates: [
+                {
+                  candidateId: "codex/test-model",
+                  modelFamily: "gpt",
+                  localTargetRef: provider.instanceId,
+                },
+              ],
+            }),
+          );
+          expect((yield* routing.getState).allocations).toHaveLength(1);
+          yield* routing.reconcile;
+          expect((yield* routing.getState).allocations).toHaveLength(0);
+        }).pipe(Effect.provide(Layer.fresh(boot)));
+      }).pipe(
+        Effect.provide(SqlitePersistence.layerMemory.pipe(Layer.provide(NodeServices.layer))),
+      );
+    }),
+  ),
+);
+
+it.effect("waiting for model capacity does not spend the durable effect retry budget", () =>
+  Effect.gen(function* () {
+    let waiting = true;
+    const executor = Layer.succeed(OrchestrationEffectExecutorV2, {
+      execute: (effect) =>
+        Effect.fail(
+          new OrchestrationEffectExecutionError({
+            effectId: effect.id,
+            effectType: effect.request.type,
+            cause: waiting
+              ? new ModelRoutingError({ message: "Capacity unavailable", retryable: true })
+              : new ProviderTurnStartRunStateMissingError({ runId: RunId.make("capacity-test") }),
+          }),
+        ),
+    });
+    yield* Effect.gen(function* () {
+      const outbox = yield* EffectOutboxV2;
+      const worker = yield* OrchestrationEffectWorkerV2;
+      yield* outbox.enqueue([
+        {
+          id: "capacity-test",
+          commandId: CommandId.make("capacity-test"),
+          threadId: ThreadId.make("capacity-test"),
+          request: { type: "provider-turn.start", runId: RunId.make("capacity-test") },
+        },
+      ]);
+      for (let index = 0; index < 7; index++) {
+        expect(yield* worker.runOnce()).toBe(true);
+        const row = yield* outbox.get("capacity-test");
+        expect(Option.getOrThrow(row).status).toBe("pending");
+        expect(Option.getOrThrow(row).attemptCount).toBe(0);
+        yield* TestClock.adjust("30 seconds");
+      }
+      waiting = false;
+      for (let index = 1; index <= 5; index++) {
+        expect(yield* worker.runOnce()).toBe(true);
+        const row = Option.getOrThrow(yield* outbox.get("capacity-test"));
+        expect(row.attemptCount).toBe(index);
+        expect(row.status).toBe(index === 5 ? "failed" : "pending");
+        yield* TestClock.adjust("30 seconds");
+      }
+    }).pipe(
+      Effect.provide(
+        layerWithOptions({ maxAttempts: 5 }).pipe(
+          Layer.provideMerge(outboxLayer),
+          Layer.provide(executor),
+          Layer.provide(SqlitePersistence.layerMemory.pipe(Layer.provide(NodeServices.layer))),
+        ),
+      ),
+    );
+  }),
+);

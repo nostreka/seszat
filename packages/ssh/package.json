@@ -1,0 +1,26 @@
+{
+  "name": "@seszat/ssh",
+  "version": "1.2.1",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    "./auth": {
+      "types": "./src/auth.ts",
+      "import": "./src/auth.ts"
+    },
+    "./command": {
+      "types": "./src/command.ts",
+      "import": "./src/command.ts"
+    },
+    "./errors": {
+      "types": "./src/errors.ts",
+      "import": "./src/errors.ts"
+    }
+  },
+  "dependencies": {
+    "@seszat/shared": "workspace:*",
+    "@types/node": "24.12.4",
+    "effect": "4.2.0"
+  }
+}

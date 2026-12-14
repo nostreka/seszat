@@ -1,0 +1,26 @@
+{
+  "name": "@seszat/secret-provider-core",
+  "version": "1.2.1",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    "./shared/definition": {
+      "types": "./src/shared/definition.ts",
+      "import": "./src/shared/definition.ts"
+    },
+    "./server/driver": {
+      "types": "./src/server/driver.ts",
+      "import": "./src/server/driver.ts"
+    },
+    "./server/SecretResolver": {
+      "types": "./src/server/SecretResolver.ts",
+      "import": "./src/server/SecretResolver.ts"
+    }
+  },
+  "dependencies": {
+    "@seszat/contracts": "workspace:*",
+    "@types/node": "24.12.4",
+    "effect": "4.2.0"
+  }
+}

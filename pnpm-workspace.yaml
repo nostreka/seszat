@@ -1,0 +1,40 @@
+packages:
+  - apps/server
+  - packages/*
+
+allowBuilds:
+  bufferutil: false
+  core-js: false
+  esbuild: true
+  koffi: false
+  node-pty: true
+  utf-8-validate: false
+
+overrides:
+  "@anthropic-ai/sdk": 0.93.0
+  "@effect/vitest>vitest": "-"
+  "@opencode/protocol>effect": 4.2.0
+  "@opencode/schema>effect": 4.2.0
+  "@effect/platform-node-shared": 4.2.0
+  "@effect/platform-node": 4.2.0
+  "effect": 4.2.0
+  "micromark": 4.0.2
+  "mdast-util-to-hast": 13.2.1
+  "vite-plus": 1.8.0
+  "@types/node": 24.12.4
+
+packageExtensions:
+  "@effect/vitest@*":
+    dependencies:
+      vite-plus: 1.8.0
+
+patchedDependencies:
+  "@effect/vitest@4.2.0": patches/@effect__vitest@4.2.0.patch
+  "@effect/platform-node-shared@4.2.0": patches/@effect__platform-node-shared@4.2.0.patch
+  "@ff-labs/fff-node@0.11.0": patches/@ff-labs__fff-node@0.11.0.patch
+  "@muse-code/sdk@1.4.6": patches/@muse-code__sdk@1.4.6.patch
+  "@opencode-ai/sdk@1.15.13": patches/@opencode-ai__sdk@1.15.13.patch
+  effect@4.2.0: patches/effect@4.2.0.patch
+  mdast-util-to-hast@13.2.1: patches/mdast-util-to-hast@13.2.1.patch
+  micromark@4.0.2: patches/micromark@4.0.2.patch
+  node-pty@1.2.0-beta.15: patches/node-pty@1.2.0-beta.15.patch

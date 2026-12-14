@@ -1,0 +1,39 @@
+{
+  "name": "@seszat/provider-acp-registry",
+  "version": "1.2.1",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    "./client": {
+      "types": "./src/client.ts",
+      "import": "./src/client.ts"
+    },
+    "./settings": {
+      "types": "./src/settings.ts",
+      "import": "./src/settings.ts"
+    },
+    "./server": {
+      "types": "./src/server.ts",
+      "import": "./src/server.ts"
+    },
+    "./server/AcpRegistrySupport": {
+      "types": "./src/server/AcpRegistrySupport.ts",
+      "import": "./src/server/AcpRegistrySupport.ts"
+    },
+    "./server/AcpRegistryRuntimeCoordinator": {
+      "types": "./src/server/AcpRegistryRuntimeCoordinator.ts",
+      "import": "./src/server/AcpRegistryRuntimeCoordinator.ts"
+    }
+  },
+  "dependencies": {
+    "@noble/hashes": "1.8.0",
+    "@seszat/contracts": "workspace:*",
+    "@seszat/effect-acp": "workspace:*",
+    "@seszat/provider-acp": "workspace:*",
+    "@seszat/provider-core": "workspace:*",
+    "@seszat/shared": "workspace:*",
+    "@types/node": "24.12.4",
+    "effect": "4.2.0"
+  }
+}

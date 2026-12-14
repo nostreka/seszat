@@ -1,0 +1,387 @@
+import { ConversationLocationService } from "../conversationLocations/ConversationLocationService.ts";
+import { AutomaticWorkAdmission } from "../maintenance/AutomaticWorkAdmission.ts";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Effect's Crypto has no incremental digest.
+import * as NodeCrypto from "node:crypto";
+import {
+  CommandId,
+  type DelegationRouting,
+  type LocationId,
+  type OrchestrationV2PreparedWorkspace,
+  type ProjectId,
+  ProviderInstanceId,
+  type ThreadId,
+} from "@seszat/contracts";
+import { modelSelectionsEqual } from "@seszat/shared/model";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
+import {
+  OrchestrationEffectExecutorV2,
+  OrchestrationEffectExecutionError,
+} from "./EffectWorker.ts";
+import {
+  ModelRoutingService,
+  REMOTE_DELEGATE_PREFIX,
+  ModelRoutingError,
+  isModelRoutingWaiting,
+  isModelRoutingError,
+} from "./ModelRoutingService.ts";
+import { ThreadManagementService } from "./ThreadManagementService.ts";
+import { ConversationLocationStore } from "../conversationLocations/ConversationLocationStore.ts";
+import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
+import { ProviderTurnStartServiceV2 } from "./ProviderTurnStartService.ts";
+import type { OrchestrationEffectV2 } from "./EffectOutbox.ts";
+
+const isExecutionError = Schema.is(OrchestrationEffectExecutionError);
+const digest = (value: string) => NodeCrypto.createHash("sha256").update(value).digest("hex");
+
+/** Allocating is an outbox operation; provider execution starts only after its durable decision. */
+export const layer = Layer.effect(
+  OrchestrationEffectExecutorV2,
+  Effect.gen(function* () {
+    const admission = yield* AutomaticWorkAdmission;
+    const base = yield* OrchestrationEffectExecutorV2;
+    const routing = yield* ModelRoutingService;
+    const threads = yield* ThreadManagementService;
+    const providers = yield* ProviderRegistry;
+    const conversationLocations = yield* ConversationLocationStore;
+    const locationService = yield* ConversationLocationService;
+    const starts = yield* ProviderTurnStartServiceV2;
+
+    /**
+     * What the child will hand its adapter once it starts, read the same way
+     * child creation reads it. An adapter that cannot accept this must lose the
+     * allocation rather than the child: a committed child with an unusable
+     * provider can only fail at start, after it already holds the allocation.
+     */
+    const childContext = Effect.fn("ModelRoutingEffects.childContext")(function* (input: {
+      readonly parentThreadId: ThreadId;
+      readonly parentProjectId: ProjectId | null;
+      readonly locationIds: ReadonlyArray<LocationId> | undefined;
+      readonly contextRevision: number | null | undefined;
+      readonly preparedWorkspace: OrchestrationV2PreparedWorkspace | undefined;
+    }) {
+      // A separately prepared worktree replaces inherited context entirely:
+      // the child owns that one location, under whichever project its
+      // repository belongs to rather than the parent's. The parent's project
+      // and snapshot describe a workspace this child never sees.
+      if (input.preparedWorkspace !== undefined)
+        return {
+          repositoryFree: input.preparedWorkspace.projectId === null,
+          locationContext: true,
+        };
+      // Judge the provider against the revision the delegation was decided
+      // against, so the child cannot start on a context this never checked.
+      // An absent revision predates that record and reads the parent's
+      // current context, as it always did.
+      const snapshot =
+        input.contextRevision === undefined
+          ? yield* conversationLocations.current(input.parentThreadId)
+          : input.contextRevision === null
+            ? null
+            : yield* conversationLocations.snapshot(input.parentThreadId, input.contextRevision);
+      // An explicit selection — including the empty one — publishes a neutral
+      // child context, so both requirements hold even without a parent snapshot.
+      const emptySelection = input.locationIds !== undefined && input.locationIds.length === 0;
+      return {
+        repositoryFree: input.parentProjectId === null || emptySelection,
+        locationContext: snapshot !== null || input.locationIds !== undefined,
+      };
+    });
+
+    const allocate = Effect.fn("ModelRoutingEffects.allocate")(function* (
+      effect: OrchestrationEffectV2 & {
+        readonly request: Extract<
+          OrchestrationEffectV2["request"],
+          { type: "model-routing.allocate" }
+        >;
+      },
+      terminalAutomaticAttempt: boolean,
+    ) {
+      const request = effect.request;
+      const parent = yield* threads.getThreadProjection(effect.threadId);
+      const task = parent.subagents.find((task) => task.id === request.taskId);
+      if (task === undefined || task.closedAt !== undefined || task.status === "cancelled") {
+        yield* routing.releaseExecution(request.taskId);
+        return;
+      }
+      if (task.childThreadId !== null || task.status === "failed") return;
+      const changeStatus = (state: "pending" | "unavailable", reason: string) =>
+        threads.dispatch({
+          type: "delegated_task.routing.update",
+          parentThreadId: effect.threadId,
+          taskId: request.taskId,
+          commandId: CommandId.make(
+            `command:routing-status:${request.taskId}:${digest(state + reason)}`,
+          ),
+          state,
+          reason,
+        });
+      yield* Effect.gen(function* () {
+        const storageReason = yield* admission.blockedReason;
+        if (storageReason !== null)
+          return yield* new ModelRoutingError({ message: storageReason, retryable: true });
+        const workspace = task.workspaceRequest;
+        const preparedWorkspace =
+          workspace === undefined
+            ? task.preparedWorkspace
+            : yield* locationService
+                .prepareDelegatedWorkspace({
+                  operationId: CommandId.make(`delegate-workspace:${task.id}`),
+                  parentThreadId: effect.threadId,
+                  sourceLocationId: workspace.locationId,
+                  ...(workspace.branch === undefined ? {} : { branch: workspace.branch }),
+                  ...(workspace.baseRef === undefined ? {} : { baseRef: workspace.baseRef }),
+                })
+                .pipe(
+                  Effect.mapError(
+                    (error) => new ModelRoutingError({ message: error.message, retryable: false }),
+                  ),
+                );
+        const excluded = new Set(request.requirements.excludeFamilies);
+        const snapshots = yield* providers.getProviders;
+        for (const reference of request.requirements.differentFromTaskIds) {
+          const source = parent.subagents.find((candidate) => candidate.id === reference);
+          if (source === undefined || reference === task.id)
+            return yield* new ModelRoutingError({
+              message: `Unknown or self-referencing delegated task ${reference}.`,
+              retryable: false,
+            });
+          if (source.model === null)
+            return yield* new ModelRoutingError({
+              message: `The referenced task ${reference} has no selected model.`,
+              retryable:
+                source.closedAt === undefined &&
+                !["failed", "cancelled", "completed", "interrupted"].includes(source.status),
+            });
+          const family =
+            source.routing?.modelFamily ??
+            (source.remoteChild === undefined
+              ? snapshots
+                  .find((provider) => provider.instanceId === source.providerInstanceId)
+                  ?.models.find((model) => model.slug === source.model)?.capabilities?.modelFamily
+              : undefined);
+          if (family === undefined || family === "unknown")
+            return yield* new ModelRoutingError({
+              message: `The model family of ${reference} is unavailable.`,
+              retryable: false,
+            });
+          excluded.add(family);
+        }
+        const context = yield* childContext({
+          parentThreadId: effect.threadId,
+          parentProjectId: parent.thread.projectId,
+          locationIds: task.locationIds,
+          contextRevision: task.contextRevision,
+          preparedWorkspace,
+        }).pipe(
+          Effect.mapError(
+            () =>
+              new ModelRoutingError({
+                message: "The parent's attached location context is unreadable; retrying.",
+                retryable: true,
+              }),
+          ),
+        );
+        const decision = yield* routing.allocate({
+          executionId: request.taskId,
+          parentSelection:
+            parent.runs.find((run) => run.id === request.parentRunId)?.modelSelection ??
+            parent.thread.modelSelection,
+          complexity: request.requirements.complexity,
+          role: request.requirements.role ?? "implementer",
+          context,
+          // Capabilities advertise family exclusions as hard constraints, so
+          // an unsatisfiable set is reported rather than quietly honoured by
+          // running on the very family the parent excluded.
+          excludeFamilies: [...excluded],
+        });
+        yield* routing.bind(decision.allocationId, task.id, effect.threadId);
+        const evidence: DelegationRouting = {
+          requirements: request.requirements,
+          state: "selected",
+          modelFamily: decision.modelFamily,
+          allocationId: decision.allocationId,
+          selection: decision.selection,
+          reason: decision.reason,
+        };
+        yield* threads.dispatch({
+          type: "delegated_task.request",
+          ...(preparedWorkspace === undefined ? {} : { preparedWorkspace }),
+          ...(task.completionWake === undefined ? {} : { completionWake: task.completionWake }),
+          commandId: CommandId.make(`command:routing-start:${request.taskId}`),
+          parentThreadId: effect.threadId,
+          parentRunId: request.parentRunId,
+          parentNodeId: request.parentNodeId,
+          createdBy: "agent",
+          creationSource: "mcp",
+          task: task.prompt,
+          ...(task.title === null ? {} : { title: task.title }),
+          modelSelection: decision.selection,
+          runtimeMode: request.runtimeMode,
+          interactionMode: request.interactionMode,
+          allocation: { sourceCommandId: request.sourceCommandId, routing: evidence },
+        });
+        const current = yield* threads.getThreadProjection(effect.threadId);
+        if (!current.subagents.find((candidate) => candidate.id === task.id)?.childThreadId)
+          yield* routing.release(decision.allocationId);
+      }).pipe(
+        Effect.catch((error) =>
+          Effect.gen(function* () {
+            if (!isModelRoutingError(error) && !terminalAutomaticAttempt) return yield* error;
+            const current = yield* threads.getThreadProjection(effect.threadId);
+            const settledTask = current.subagents.find((candidate) => candidate.id === task.id);
+            // A lost dispatch reply must never release a child that was committed.
+            if (settledTask?.childThreadId != null) return;
+            if (
+              settledTask === undefined ||
+              settledTask.closedAt !== undefined ||
+              settledTask.status === "cancelled"
+            ) {
+              yield* routing.releaseExecution(task.id);
+              return;
+            }
+            const failure = isModelRoutingError(error)
+              ? error
+              : new ModelRoutingError({
+                  message:
+                    "The delegated task could not be started after repeated dispatch failures.",
+                  retryable: false,
+                });
+            if (failure.retryable) {
+              yield* changeStatus("pending", failure.message);
+              return yield* failure;
+            }
+            // Remote settlement can fail for the same reason the child cannot start;
+            // the local release is durable and reconciliation settles it later, so
+            // recording the failure must not depend on the coordinator.
+            yield* routing
+              .releaseExecution(task.id, "startFailed")
+              .pipe(Effect.ignore({ log: true }));
+            yield* changeStatus("unavailable", failure.message);
+          }),
+        ),
+      );
+    });
+
+    return OrchestrationEffectExecutorV2.of({
+      execute: Effect.fn("ModelRoutingEffects.execute")(
+        function* (effect, execution) {
+          if (effect.request.type === "model-routing.allocate") {
+            return yield* allocate(
+              { ...effect, request: effect.request },
+              execution?.willRetry === false,
+            );
+          }
+          if (
+            effect.request.type === "provider-turn.start" ||
+            effect.request.type === "provider-turn.restart"
+          ) {
+            const runId = effect.request.runId;
+            const child = yield* threads.getThreadProjection(effect.threadId);
+            if (child.runs.find((run) => run.id === runId)?.status !== "starting")
+              return yield* base.execute(effect, execution);
+            const run = child.runs.find((run) => run.id === runId);
+            const message = child.messages.find((message) => message.id === run?.userMessageId);
+            const automatic =
+              child.thread.lineage.relationshipToParent === "subagent" ||
+              message?.createdBy !== "user" ||
+              message?.creationSource === "server" ||
+              message?.scheduledTaskId !== undefined;
+            if (automatic) {
+              const reason = yield* admission.blockedReason;
+              if ((run?.resourceWaitReason ?? null) !== reason)
+                yield* threads.dispatch({
+                  type: "run.resources.update",
+                  commandId: CommandId.make(`resources:${effect.id}:${digest(reason ?? "ready")}`),
+                  threadId: effect.threadId,
+                  runId,
+                  reason,
+                });
+              if (reason !== null)
+                return yield* new ModelRoutingError({ message: reason, retryable: true });
+            }
+            let allocationId: string | undefined;
+            if (
+              child.thread.delegatedFrom != null &&
+              effect.threadId.startsWith(REMOTE_DELEGATE_PREFIX)
+            ) {
+              const allocation = yield* routing.remoteAllocation(effect.threadId);
+              if (
+                allocation?.localTargetRef == null ||
+                run === undefined ||
+                !modelSelectionsEqual(run.modelSelection, {
+                  instanceId: ProviderInstanceId.make(allocation.localTargetRef),
+                  model: allocation.model,
+                  options: allocation.options,
+                })
+              ) {
+                const cause = new ModelRoutingError({
+                  message:
+                    "The remote child's allocated model is no longer available for this run.",
+                  retryable: false,
+                });
+                yield* starts.failStart({ threadId: effect.threadId, runId, cause });
+                return;
+              }
+              allocationId = allocation.allocationId;
+            } else if (
+              child.thread.lineage.relationshipToParent === "subagent" &&
+              child.thread.lineage.parentThreadId !== null
+            ) {
+              const parent = yield* threads.getThreadProjection(
+                child.thread.lineage.parentThreadId,
+              );
+              const task = parent.subagents.find((task) => task.childThreadId === effect.threadId);
+              if (task?.routing?.allocationId !== undefined) {
+                allocationId = task.routing.allocationId;
+                yield* routing.bind(allocationId, task.id, parent.thread.id);
+              }
+            }
+            if (allocationId !== undefined) {
+              yield* routing
+                .beforeStart({
+                  allocationId,
+                  threadId: effect.threadId,
+                  runId,
+                })
+                .pipe(
+                  Effect.tapError((error) =>
+                    execution?.willRetry === false && !isModelRoutingWaiting(error)
+                      ? starts
+                          .failStart({ threadId: effect.threadId, runId, cause: error })
+                          .pipe(Effect.andThen(routing.release(allocationId, "startFailed")))
+                      : Effect.void,
+                  ),
+                );
+              return yield* base
+                .execute(effect, execution)
+                .pipe(
+                  Effect.tapError((error) =>
+                    execution?.willRetry === false && !isModelRoutingWaiting(error)
+                      ? routing
+                          .release(allocationId, "startFailed")
+                          .pipe(Effect.ignore({ log: true }))
+                      : Effect.void,
+                  ),
+                );
+            }
+          }
+          return yield* base.execute(effect, execution);
+        },
+        (run, effect) =>
+          run.pipe(
+            Effect.mapError((cause) =>
+              isExecutionError(cause)
+                ? cause
+                : new OrchestrationEffectExecutionError({
+                    effectId: effect.id,
+                    effectType: effect.request.type,
+                    cause,
+                  }),
+            ),
+          ),
+      ),
+    });
+  }),
+);

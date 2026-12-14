@@ -1,0 +1,15 @@
+[
+  "@anthropic-ai/claude-agent-sdk",
+  "@anthropic-ai/sdk",
+  "@breezystack/lamejs",
+  "@cursor/sdk",
+  "@modelcontextprotocol/sdk",
+  "ffi-rs",
+  "katex",
+  "node-pty",
+  "playwright-core",
+  "speech-rule-engine",
+  "transcribe-cpp",
+  "undici",
+  "zod"
+]

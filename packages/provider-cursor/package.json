@@ -1,0 +1,63 @@
+{
+  "name": "@seszat/provider-cursor",
+  "version": "1.2.1",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    "./client": {
+      "types": "./src/client.ts",
+      "import": "./src/client.ts"
+    },
+    "./settings": {
+      "types": "./src/settings.ts",
+      "import": "./src/settings.ts"
+    },
+    "./server": {
+      "types": "./src/server.ts",
+      "import": "./src/server.ts"
+    },
+    "./server/CursorAgentSdk": {
+      "types": "./src/server/CursorAgentSdk.ts",
+      "import": "./src/server/CursorAgentSdk.ts"
+    },
+    "./server/CursorAgentSdkProcessRunner": {
+      "types": "./src/server/CursorAgentSdkProcessRunner.ts",
+      "import": "./src/server/CursorAgentSdkProcessRunner.ts"
+    },
+    "./server/worker": {
+      "types": "./src/server/CursorAgentSdkWorker.ts",
+      "import": "./src/server/CursorAgentSdkWorker.ts"
+    },
+    "./server/accountUsage": {
+      "types": "./src/server/accountUsage.ts",
+      "import": "./src/server/accountUsage.ts"
+    },
+    "./server/CursorAccountReader": {
+      "types": "./src/server/CursorAccountReader.ts",
+      "import": "./src/server/CursorAccountReader.ts"
+    },
+    "./server/CursorUsageAccounts": {
+      "types": "./src/server/CursorUsageAccounts.ts",
+      "import": "./src/server/CursorUsageAccounts.ts"
+    },
+    "./server/CursorSdk": {
+      "types": "./src/server/CursorSdk.ts",
+      "import": "./src/server/CursorSdk.ts"
+    },
+    "./server/adapter": {
+      "types": "./src/server/adapter.ts",
+      "import": "./src/server/adapter.ts"
+    }
+  },
+  "dependencies": {
+    "@cursor/sdk": "1.5.5",
+    "@seszat/contracts": "workspace:*",
+    "@seszat/provider-core": "workspace:*",
+    "@seszat/shared": "workspace:*",
+    "@types/node": "24.12.4",
+    "effect": "4.2.0",
+    "jsonc-parser": "3.3.1",
+    "yaml": "2.9.0"
+  }
+}

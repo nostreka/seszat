@@ -4,7 +4,7 @@
 
 Seszat is an **unofficial fork of [T3 Code](https://github.com/pingdotgg/t3code)**, based on [v0.1.16](https://github.com/pingdotgg/t3code/tree/v0.1.16). It is developed independently by Nostreka. T3 Tools, Inc. is not affiliated with Seszat and does not maintain or endorse it.
 
-> **Project status** · Only this overview and the MIT license are public so far. The engine source and npm packages are still unpublished.
+> **Source release · 1.2.1** · [Build and run locally](#build-and-run-locally). The packages are not yet published on npm.
 
 ## Why we forked T3 Code
 
@@ -24,6 +24,91 @@ We built Seszat to give developers that foundation as a standalone service. We�
 A single host stores history in SQLite and can run on its own. Seszat sends no product telemetry. Model providers and tools you authorize may still send data to their own services.
 
 If you want a ready-to-use app for working with agents today, we recommend [T3 Code](https://t3.codes).
+
+## Build and run locally
+
+Use Node.js 24.13.1 or later and pnpm 12.14.0. To run your first agent, install a supported provider such as Codex CLI, sign in through that provider, and make sure its executable is on your `PATH`.
+
+```sh
+git clone https://github.com/nostreka/seszat.git
+cd seszat
+pnpm install --frozen-lockfile
+pnpm run build
+pnpm run pack
+```
+
+This produces three local packages in `artifacts/` — `@seszat/server` (including the `seszat` CLI), `@seszat/sdk`, and `@seszat/contracts`. Install them together in a fresh directory next to the checkout.
+
+```sh
+mkdir ../seszat-client
+cd ../seszat-client
+npm install ../seszat/artifacts/*.tgz
+./node_modules/.bin/seszat serve
+```
+
+Leave the server running. In another terminal, open the same `seszat-client` directory and run the following commands.
+
+```sh
+./node_modules/.bin/seszat thread start "Explain what a Git worktree is." --wait
+./node_modules/.bin/seszat thread list --json
+```
+
+The server exposes its descriptor at `/.well-known/seszat/environment`. It has no web page at `/`. In the examples below, use `./node_modules/.bin/seszat` for `seszat` when working from the local installation.
+
+Use `seszat thread show <thread-id>` to read a conversation and `seszat thread send <thread-id> 'Give me an example.' --wait` to continue it. With no `--project`, a new thread starts in its own scratch folder. Attach or detach locations later. A worktree needs a repository. Use `seszat thread start --help` for explicit model and workspace options.
+
+State defaults to `~/.seszat`. Select another installation with `SESZAT_HOME` or pass the same `--base-dir` to each command. Keep the data directory private. A scratch folder sets the working directory. Isolation depends on the operating system and provider configuration. Review the agent's runtime permissions before granting access to files or commands.
+
+## Connect a client
+
+Run `seszat pair` on the server machine. Treat full access to a host as shell access under the account running Seszat. Its pairing URL is a one-time credential. Give it only to the client you intend to authorize. The default loopback address works on the same machine. For another device, use an address it can reach and protect the connection with HTTPS. Use `seszat auth --help` to inspect and revoke access.
+
+The local installation already includes the SDK and contracts. Save this example as `client.mjs` in `seszat-client`, run `node client.mjs` and supply the pairing URL on standard input, followed by end of input. For subsequent connections keep the returned credential in the client's private credential store.
+
+```js
+import { text } from "node:stream/consumers";
+import { authFromPairedConnection, connectSeszat, pairDirectHost } from "@seszat/sdk";
+
+const paired = await pairDirectHost({ pairingUrl: (await text(process.stdin)).trim() });
+const client = await connectSeszat({
+  url: paired.httpBaseUrl,
+  auth: authFromPairedConnection(paired),
+});
+try {
+  const { threadId } = await client.threads.create();
+  const { messageId } = await client.threads.send(threadId, { text: "Explain retention periods." });
+  const result = await client.threads.wait(threadId, { messageId });
+  console.log(result.status, result.latestAssistantMessage?.text);
+
+  const { matches } = await client.threads.search({ query: "retention" });
+  for (const hit of matches) {
+    if (!hit.messageId) continue;
+    const context = await client.threads.readMessageContext({
+      threadId: hit.threadId,
+      messageId: hit.messageId,
+      before: 2,
+      after: 2,
+    });
+    console.log(hit.threadId, hit.messageId, context.target.text);
+  }
+} finally {
+  await client.close();
+}
+```
+
+Search covers accessible history, including archived conversations. A title hit can have no message ID. Message hits identify the exact passage even when the title also matches. Reading a conversation grants neither permission to control it nor access to its files. The corresponding agent tools are `seszat_thread_search`, `seszat_thread_context`, `seszat_thread_read`, `seszat_thread_wait` and `seszat_thread_send`.
+
+## Delegation and coordination
+
+An agent can use `delegate_task`, `task_status`, `task_cancel` and `task_close`. To continue with the same child, pass its `taskId` to `delegate_task`. A child cannot delegate again. A routing policy can select models by complexity, remaining capacity and model family exclusions. The local coordinator uses SQLite.
+
+To link another host, generate a fresh pairing code there. Run `seszat environment link --from -` here and supply one line with the remote base URL, a space and the code, then end input. Check `seszat environment list`. Passing the linked `environmentId` to `delegate_task` lets that host select the model within the link's access limits. `seszat environment unlink <environment-id>` removes the link.
+
+An optional shared service can supply preferences and coordinate allocations. It must implement `/v1/preferences` and the `/v1/model-routing` protocol from `@seszat/contracts`. Configure it with `seszat settings-sync connect --url <https-url> --token-file <private-file>`, then restart the server. `seszat settings-sync status` checks the connection. `seszat settings-sync disconnect` restores local operation after restart.
+
+## Development
+
+Run `pnpm run typecheck` and `pnpm run test` in the repository root. The server build includes dependency licenses in `dist/server/THIRD_PARTY_NOTICES`.
 
 ## Credits and license
 

@@ -1,0 +1,8 @@
+node_modules/
+.vite-plus/
+dist/
+artifacts/
+.env
+.env.*
+*.log
+*.tsbuildinfo

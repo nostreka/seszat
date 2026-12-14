@@ -1,0 +1,29 @@
+{
+  "name": "@seszat/contracts",
+  "version": "1.2.1",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    "./t3McpNaming": {
+      "types": "./src/t3McpNaming.ts",
+      "import": "./src/t3McpNaming.ts"
+    },
+    ".": {
+      "types": "./src/index.ts",
+      "import": "./src/index.ts"
+    },
+    "./settings": {
+      "types": "./src/settings.ts",
+      "import": "./src/settings.ts"
+    },
+    "./modelRouting": {
+      "types": "./src/modelRouting.ts",
+      "import": "./src/modelRouting.ts"
+    }
+  },
+  "dependencies": {
+    "effect": "4.2.0",
+    "vite-plus": "1.8.0"
+  }
+}

@@ -1,0 +1,157 @@
+import {
+  CommandId,
+  ConversationLocationError,
+  ConversationContextLocation,
+  type ConversationContextSnapshot,
+  type ConversationLocationAttachment,
+  type RunId,
+  type SourceLocation,
+  type ThreadId,
+} from "@seszat/contracts";
+import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
+
+import { SourceLocationRegistry } from "../sourceRecording/SourceLocationRegistry.ts";
+import { SourceRecordingService } from "../sourceRecording/SourceRecordingService.ts";
+import { ConversationLocationStore } from "./ConversationLocationStore.ts";
+import { LocationInstructions } from "./LocationInstructions.ts";
+
+const locationsEqual = Schema.toEquivalence(Schema.Array(ConversationContextLocation));
+
+const isLocationError = Schema.is(ConversationLocationError);
+
+/**
+ * An ordinary folder that became a Git repository continues as that repository under a new
+ * attachment. The folder's attachment stays as history with its baseline; the repository's
+ * next run captures its own.
+ */
+export const continueAsRepository = (
+  attachment: ConversationLocationAttachment,
+  repository: SourceLocation,
+  now: string,
+) => ({
+  detached: { ...attachment, detachedAt: now },
+  attachment: {
+    ...attachment,
+    id: CommandId.make(`${attachment.id}:repository`),
+    locationId: repository.id,
+    baselineId: null,
+    attachedAt: now,
+    detachedAt: null,
+  },
+});
+
+export class ConversationContextService extends Context.Service<
+  ConversationContextService,
+  {
+    readonly captureForRun: (input: {
+      readonly threadId: ThreadId;
+      readonly runId: RunId;
+    }) => Effect.Effect<ConversationContextSnapshot | null, ConversationLocationError>;
+  }
+>()("@seszat/server/conversationLocations/ConversationContextService") {}
+
+export const layer = Layer.effect(
+  ConversationContextService,
+  Effect.gen(function* () {
+    const store = yield* ConversationLocationStore;
+    const registry = yield* SourceLocationRegistry;
+    const sources = yield* SourceRecordingService;
+    const instructions = yield* LocationInstructions;
+    const fs = yield* FileSystem.FileSystem;
+    const wrap = <A, E>(effect: Effect.Effect<A, E>) =>
+      effect.pipe(
+        Effect.mapError((error) =>
+          isLocationError(error)
+            ? error
+            : new ConversationLocationError({ message: String(error) }),
+        ),
+      );
+
+    const refresh = Effect.fn("ConversationContextService.refresh")(function* (
+      snapshot: ConversationContextSnapshot,
+    ) {
+      const now = DateTime.formatIso(yield* DateTime.now);
+      const attachments: Array<ConversationLocationAttachment> = [];
+      const currentAttachments = yield* store.attachments(snapshot.threadId);
+      const locations = yield* Effect.forEach(snapshot.locations, (entry) =>
+        Effect.gen(function* () {
+          const attachment = currentAttachments.find((item) => item.id === entry.attachmentId);
+          if (!attachment)
+            return yield* new ConversationLocationError({
+              message: `Attachment '${entry.attachmentId}' is no longer active.`,
+            });
+          // Maintenance keeps source history but expires inactive worktrees. Remove
+          // their selection so the next turn can prepare a fresh workspace normally.
+          if (entry.role === "working" && (yield* registry.isRetainedMissing(entry.location))) {
+            attachments.push({ ...attachment, detachedAt: now });
+            return null;
+          }
+          const location = yield* registry.resolveCurrent(entry.location, entry.role);
+          if (location.id === entry.location.id)
+            return { ...entry, instructions: yield* instructions.read(location) };
+          const next = continueAsRepository(attachment, location, now);
+          attachments.push(next.detached, next.attachment);
+          return {
+            attachmentId: next.attachment.id,
+            location,
+            role: entry.role,
+            baselineId: null,
+            instructions: yield* instructions.read(location),
+          };
+        }),
+      );
+      return { locations: locations.filter((entry) => entry !== null), attachments };
+    });
+
+    return ConversationContextService.of({
+      captureForRun: Effect.fn("ConversationContextService.captureForRun")((input) =>
+        wrap(
+          Effect.gen(function* () {
+            const recorded = yield* store.forRun(input.threadId, input.runId);
+            let snapshot = recorded ?? (yield* store.current(input.threadId));
+            if (snapshot === null) return null;
+            // Inherited contexts are published atomically with thread creation, without
+            // filesystem writes. Materialize their neutral runtime directory on first use.
+            yield* fs.makeDirectory(snapshot.executionCwd, { recursive: true });
+            if (recorded === null) {
+              const refreshed = yield* refresh(snapshot);
+              if (!locationsEqual(refreshed.locations, snapshot.locations)) {
+                snapshot = {
+                  ...snapshot,
+                  locations: refreshed.locations,
+                  revision: snapshot.revision + 1,
+                  createdAt: DateTime.formatIso(yield* DateTime.now),
+                };
+                yield* store.publish({ snapshot, attachments: refreshed.attachments });
+              }
+            }
+            // A resumed run keeps its exact instruction evidence, but never trusts a reused
+            // path. Each conversation/run observes its own baseline even in a shared worktree.
+            for (const entry of snapshot.locations) {
+              yield* registry.validate(entry.location);
+              if (entry.role === "working") {
+                const baseline = yield* sources.prepare({
+                  threadId: input.threadId,
+                  runId: input.runId,
+                  cwd: entry.location.cwd,
+                  baselineKey: `context:${entry.attachmentId}:${input.runId}`,
+                });
+                if (baseline.locationId !== entry.location.id)
+                  return yield* new ConversationLocationError({
+                    message: `Working location '${entry.location.cwd}' was replaced. Attach its new instance explicitly.`,
+                  });
+              }
+            }
+            yield* store.bindRun({ ...input, revision: snapshot.revision });
+            return snapshot;
+          }),
+        ),
+      ),
+    });
+  }),
+);

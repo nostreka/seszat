@@ -1,0 +1,346 @@
+import {
+  OrchestratorMcpEnvironmentTarget,
+  ReactionEmoji,
+  reactionMeanings,
+  ScheduledTaskId,
+  ScheduledTask,
+  MessageId,
+  OrchestrationSearchThreadsInput,
+  OrchestrationV2GetMessageContextInput,
+  OrchestrationThreadSearchMatch,
+  OrchestrationV2ThreadForkSourcePoint,
+  OrchestrationV2ContextTransfer,
+  TrimmedNonEmptyString,
+  ModelSelection,
+  RuntimeMode,
+  ProviderInteractionMode,
+  RuntimeRequestId,
+  ProviderUserInputAnswers,
+  IsoDateTime,
+  OrchestratorMcpFailure,
+  OrchestratorMcpModelSelection,
+  OrchestrationV2DispatchCommandResult,
+  ThreadGroup,
+  ThreadId,
+  RunId,
+  NonNegativeInt,
+  ProjectId,
+  clampedPositiveInt,
+} from "@seszat/contracts";
+import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Schema from "effect/Schema";
+import { McpSchema, Tool, Toolkit } from "effect/ai";
+
+import * as ThreadSearch from "../../../orchestration-v2/ThreadSearch.ts";
+import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
+import * as ScheduledTaskService from "../../../scheduledTasks/ScheduledTaskService.ts";
+import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
+import * as ThreadPeople from "../../../orchestration-v2/ThreadPeople.ts";
+import * as McpInvocationContext from "../../McpInvocationContext.ts";
+
+const ThreadOrganizeTool = Tool.make("t3_thread_organize", {
+  description:
+    "Pin, snooze, un-settle, archive, share, or mark a thread unread. Omit `threadId` for this thread. `snooze` needs `snoozedUntil`. Use `share` or `unshare` with an admitted person’s `subject` to grant or revoke read access. The environment owner retains access. Pin, snooze and unread act for your thread’s owner.",
+  parameters: Schema.Struct({
+    environmentId: OrchestratorMcpEnvironmentTarget,
+    threadId: Schema.optional(ThreadId),
+    action: Schema.Literals([
+      "pin",
+      "unpin",
+      "snooze",
+      "unsnooze",
+      "unsettle",
+      "archive",
+      "unarchive",
+      "mark_unread",
+      "share",
+      "unshare",
+    ]),
+    snoozedUntil: Schema.optional(IsoDateTime),
+    subject: Schema.optional(TrimmedNonEmptyString),
+  }),
+  success: OrchestrationV2DispatchCommandResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return" as const,
+  dependencies: [
+    McpInvocationContext.McpInvocationContext,
+    ThreadManagementService.ThreadManagementService,
+    ThreadPeople.ThreadPeople,
+    SecureRandom.SecureRandom,
+  ],
+})
+  .annotate(Tool.Title, "Organize a thread")
+  .annotate(Tool.Strict, true)
+  .annotate(Tool.Destructive, true);
+
+const commandTool = {
+  success: OrchestrationV2DispatchCommandResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return" as const,
+  dependencies: [
+    McpInvocationContext.McpInvocationContext,
+    ThreadManagementService.ThreadManagementService,
+    SecureRandom.SecureRandom,
+  ],
+};
+// Its own tool, so a machine with Labs → Thread groups off advertises nothing about groups.
+const ThreadGroupTool = Tool.make("t3_thread_group", {
+  ...commandTool,
+  description:
+    "Put a thread in a group, or take it out. Omit `threadId` for this thread. `group` needs `group` {id, name}: threads that share an id form one group across projects and machines. Reuse a group that `t3_thread_list` shows, or use a new UUID and a short topic name. To organize loose threads, omit the `projectId` filter when listing and group only threads that have no group. A thread in another group needs `ungroup` first.",
+  parameters: Schema.Struct({
+    environmentId: OrchestratorMcpEnvironmentTarget,
+    threadId: Schema.optional(ThreadId),
+    action: Schema.Literals(["group", "ungroup"]),
+    group: Schema.optional(ThreadGroup),
+  }),
+})
+  .annotate(Tool.Title, "Group a thread")
+  .annotate(Tool.Strict, true)
+  .annotate(Tool.Destructive, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenWhileThreadGroupsOff);
+
+const queueEntry = Schema.Struct({
+  queuedRunId: RunId,
+  text: Schema.String,
+  truncated: Schema.Boolean,
+});
+const QUEUE_READ_ACTIONS = ["list", "read"] as const;
+const QueueTool = Tool.make("t3_queue", {
+  ...commandTool,
+  description:
+    "Manage a thread's queued messages. Omit `threadId` for this thread. list: send order, paged by `cursor` and `limit`. read: up to 16,000 chars of one. edit: replace its `text`; attachments stay. cancel. reorder: before `beforeRunId` (null: end). promote_to_steer: steer active `targetRunId` with it now. Writes fail after it leaves the queue.",
+  parameters: Schema.Struct({
+    action: Schema.Literals([
+      ...QUEUE_READ_ACTIONS,
+      "edit",
+      "cancel",
+      "reorder",
+      "promote_to_steer",
+    ]),
+    environmentId: OrchestratorMcpEnvironmentTarget,
+    threadId: Schema.optional(ThreadId),
+    queuedRunId: Schema.optional(RunId),
+    text: Schema.optional(Schema.String.check(Schema.isMaxLength(100000))),
+    beforeRunId: Schema.optional(Schema.NullOr(RunId)).annotateKey({ advertiseNull: true }),
+    targetRunId: Schema.optional(RunId),
+    cursor: Schema.optional(NonNegativeInt),
+    limit: Schema.optional(clampedPositiveInt(100)),
+  }),
+  success: Schema.Union([
+    Schema.Struct({ items: Schema.Array(queueEntry), nextCursor: Schema.NullOr(NonNegativeInt) }),
+    queueEntry,
+    OrchestrationV2DispatchCommandResult,
+  ]),
+}).annotate(Tool.Destructive, true);
+
+const question = Schema.Struct({
+  id: Schema.String,
+  header: Schema.String,
+  question: Schema.String,
+  options: Schema.Array(
+    Schema.Struct({
+      label: Schema.String,
+      description: Schema.String,
+      value: Schema.optional(Schema.String),
+      preview: Schema.optional(Schema.String),
+    }),
+  ),
+  multiSelect: Schema.optional(Schema.Boolean),
+  allowCustomAnswer: Schema.optional(Schema.Boolean),
+  initialAnswer: Schema.optional(Schema.String),
+  required: Schema.optional(Schema.Boolean),
+});
+const PendingRequestTool = Tool.make("t3_pending_request", {
+  ...commandTool,
+  description:
+    "Pending user questions in a thread. Omit `threadId` for this thread. list: their ids; approvals are not listed. read: one by `requestId`. respond: answer one with `answers`; this cannot approve a permission request.",
+  parameters: Schema.Struct({
+    action: Schema.Literals(["list", "read", "respond"]),
+    environmentId: OrchestratorMcpEnvironmentTarget,
+    threadId: Schema.optional(ThreadId),
+    requestId: Schema.optional(RuntimeRequestId),
+    answers: Schema.optional(ProviderUserInputAnswers),
+  }),
+  success: Schema.Union([
+    Schema.Struct({ requestIds: Schema.Array(RuntimeRequestId) }),
+    Schema.Struct({ requestId: RuntimeRequestId, questions: Schema.Array(question) }),
+    OrchestrationV2DispatchCommandResult,
+  ]),
+})
+  .annotate(Tool.Destructive, true)
+  .annotate(Tool.OpenWorld, true);
+
+const threadConfiguration = Schema.Struct({
+  threadId: ThreadId,
+  modelSelection: ModelSelection,
+  runtimeMode: RuntimeMode,
+  interactionMode: ProviderInteractionMode,
+});
+const ThreadConfigureTool = Tool.make("t3_thread_configure", {
+  ...commandTool,
+  description:
+    "Read a thread's provider, model, and modes, or set its provider, model, and options with `modelSelection`. Omit `threadId` for this thread. Permission modes stay. Values from `orchestrator_capabilities`.",
+  parameters: Schema.Struct({
+    environmentId: OrchestratorMcpEnvironmentTarget,
+    threadId: Schema.optional(ThreadId),
+    modelSelection: Schema.optional(OrchestratorMcpModelSelection),
+  }),
+  success: Schema.Union([threadConfiguration, OrchestrationV2DispatchCommandResult]),
+  dependencies: [...commandTool.dependencies, ProviderRegistry.ProviderRegistry],
+}).annotate(Tool.Destructive, true);
+
+const ThreadTransferTool = Tool.make("t3_thread_transfer", {
+  ...commandTool,
+  description:
+    "Move context between threads. Omit `threadId` for this thread. fork: copy it from `sourcePoint` (default latest stable run) into a new thread with the same setup; no turn runs yet. merge_back: merge it from `sourcePoint` into a related `targetThreadId` in the same project. status: its context transfers.",
+  parameters: Schema.Struct({
+    action: Schema.Literals(["fork", "merge_back", "status"]),
+    environmentId: OrchestratorMcpEnvironmentTarget,
+    threadId: Schema.optional(ThreadId),
+    sourcePoint: Schema.optional(OrchestrationV2ThreadForkSourcePoint),
+    targetThreadId: Schema.optional(ThreadId),
+    title: Schema.optional(TrimmedNonEmptyString),
+  }),
+  success: Schema.Union([
+    Schema.Struct({ sequence: NonNegativeInt, targetThreadId: ThreadId }),
+    Schema.Struct({
+      transfers: Schema.Array(
+        Schema.Struct({
+          id: OrchestrationV2ContextTransfer.fields.id,
+          sourceThreadId: OrchestrationV2ContextTransfer.fields.sourceThreadId,
+          targetThreadId: OrchestrationV2ContextTransfer.fields.targetThreadId,
+          status: OrchestrationV2ContextTransfer.fields.status,
+        }),
+      ),
+    }),
+  ]),
+}).annotate(Tool.Destructive, true);
+
+const ThreadSearchTool = Tool.make("t3_thread_search", {
+  ...commandTool,
+  description:
+    "Find readable conversations by title, branch, PR, project or message, including older, settled and archived threads. Omit projectId to search across projects and conversations without repositories. Pass a hit’s threadId and messageId to t3_thread_context to read nearby messages.",
+  parameters: Schema.Struct({
+    environmentId: OrchestratorMcpEnvironmentTarget,
+    ...OrchestrationSearchThreadsInput.fields,
+    projectId: Schema.optional(ProjectId),
+  }),
+  success: Schema.Struct({
+    currentThreadId: Schema.optional(Schema.NullOr(ThreadId)),
+    matches: Schema.Array(
+      Schema.Struct({
+        threadId: OrchestrationThreadSearchMatch.fields.threadId,
+        projectId: OrchestrationThreadSearchMatch.fields.projectId,
+        title: Schema.String,
+        link: Schema.optional(Schema.String),
+        source: Schema.Literals(["title", "user", "assistant"]),
+        snippet: Schema.optional(OrchestrationThreadSearchMatch.fields.snippet),
+        messageId: Schema.optional(MessageId),
+        createdAt: Schema.optional(IsoDateTime),
+        messageCreatedAt: Schema.optional(OrchestrationThreadSearchMatch.fields.messageCreatedAt),
+      }),
+    ),
+  }),
+  dependencies: [...commandTool.dependencies, ThreadSearch.ThreadSearch],
+})
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false);
+
+const ThreadContextTool = Tool.make("t3_thread_context", {
+  ...commandTool,
+  description:
+    "Read a message found by t3_thread_search and nearby messages in chronological order. Defaults to 3 before and 3 after, at most 10 each. Long messages are cut at 16,000 characters.",
+  parameters: Schema.Struct({
+    environmentId: OrchestratorMcpEnvironmentTarget,
+    threadId: ThreadId,
+    messageId: MessageId,
+    before: OrchestrationV2GetMessageContextInput.fields.before,
+    after: OrchestrationV2GetMessageContextInput.fields.after,
+  }),
+  success: Schema.Struct({
+    threadId: ThreadId,
+    messageId: MessageId,
+    link: Schema.String,
+    messages: Schema.Array(
+      Schema.Struct({
+        messageId: MessageId,
+        role: Schema.Literals(["user", "assistant"]),
+        text: Schema.String,
+        createdAt: IsoDateTime,
+      }),
+    ),
+  }),
+  dependencies: [...commandTool.dependencies, ThreadSearch.ThreadSearch],
+})
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false);
+
+const ScheduledTaskRunTool = Tool.make("run_scheduled_task_now", {
+  ...commandTool,
+  description:
+    "Run one scheduled task now. Needs a live full-access/default thread in the task's project, or a full-access client. Returns its thread, or null if not started. Success means started, not finished.",
+  parameters: Schema.Struct({
+    environmentId: OrchestratorMcpEnvironmentTarget,
+    taskId: ScheduledTaskId,
+  }),
+  success: Schema.Struct({
+    taskId: ScheduledTaskId,
+    threadId: ScheduledTask.fields.threadId,
+    link: Schema.optional(Schema.String),
+    lastRunStatus: ScheduledTask.fields.lastRunStatus,
+    lastRunError: ScheduledTask.fields.lastRunError,
+    runCount: NonNegativeInt,
+    nextRunAt: ScheduledTask.fields.nextRunAt,
+  }),
+  dependencies: [...commandTool.dependencies, ScheduledTaskService.ScheduledTaskService],
+})
+  .annotate(Tool.Destructive, true)
+  .annotate(Tool.OpenWorld, true);
+
+const ReactToMessageTool = Tool.make("react_to_message", {
+  ...commandTool,
+  description:
+    "React to the latest user message in this thread. For an earlier one, give a short exact, unique quote. One reaction per message. A reaction never grants approval. " +
+    Object.entries(reactionMeanings)
+      .map(([emoji, meaning]) => `${emoji} ${meaning}`)
+      .join(" "),
+  parameters: Schema.Struct({
+    emoji: Schema.Union([ReactionEmoji, Schema.Literal("remove")]),
+    quote: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(400))),
+  }),
+})
+  // Like send_to_user, this is a reply inside the caller’s thread. It cannot change
+  // message text, answer an approval, target another thread or act outside the chat.
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.OpenWorld, false)
+  .annotate(Tool.Destructive, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
+const SubmitOutputTool = Tool.make("t3_submit_output", {
+  ...commandTool,
+  description:
+    "Return this turn's result as data, when the message asked for one. `json`: JSON text matching the schema it gave. A rejection says what did not fit; fix it and call again.",
+  // Stored on the run, which every client of the thread holds.
+  parameters: Schema.Struct({ json: Schema.String.check(Schema.isMaxLength(200000)) }),
+  success: Schema.Struct({ runId: RunId }),
+})
+  // It writes only the caller's own run, so a read-only or plan-mode agent can still answer.
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
+export const ThreadToolkit = Toolkit.make(
+  ScheduledTaskRunTool,
+  ThreadSearchTool,
+  ThreadContextTool,
+  ThreadConfigureTool,
+  ThreadTransferTool,
+  ThreadOrganizeTool,
+  ThreadGroupTool,
+  PendingRequestTool,
+  QueueTool,
+  SubmitOutputTool,
+  ReactToMessageTool,
+);
