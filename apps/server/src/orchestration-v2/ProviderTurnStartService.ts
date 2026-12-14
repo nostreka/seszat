@@ -1650,6 +1650,12 @@ export const layer: Layer.Layer<
         return;
       }
       const session = sessionResult.success;
+      // Source preparation runs after the checkpoint baseline and can outlast the idle timer.
+      yield* providerSessions.holdForTurnStart({
+        providerSessionId,
+        providerThreadId: providerThread.id,
+        runOrdinal: run.ordinal,
+      });
       if (!(yield* isCurrentAttemptInStatus("starting"))) return;
       // A compaction carries no inline history, so with a full summary still pending the native
       // session holds none of the conversation: compacting it would summarize nothing.
@@ -3484,14 +3490,7 @@ export const layer: Layer.Layer<
         providerThread: runningProviderThread,
         attempt: runningAttempt,
         attemptId: attempt.id,
-        baseline: providerSessions.holdForTurnStart(
-          {
-            providerSessionId,
-            providerThreadId: runningProviderThread.id,
-            runOrdinal: runningRun.ordinal,
-          },
-          baseline,
-        ),
+        baseline,
         ...(application ? { application } : { recoverLostNativeSession }),
         loadInheritedBackgroundTurnItems: runControls.loadInheritedBackgroundTurnItems,
         relatedThreadIds: routableSubagents.flatMap((subagent) =>
@@ -3701,6 +3700,7 @@ export const layer: Layer.Layer<
             );
           }
         }).pipe(
+          Effect.scoped,
           Effect.catchCauseIf(
             (cause) => !Cause.hasInterruptsOnly(cause),
             (cause) =>

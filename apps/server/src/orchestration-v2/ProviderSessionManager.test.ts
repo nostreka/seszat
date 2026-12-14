@@ -1532,25 +1532,43 @@ it.effect(
             nativeThreadId: `native-${threadId}`,
           });
         const runId = idAllocator.derive.run({ threadId: sibling, ordinal: 1 });
-        yield* runtime.startTurn({
-          appThread: (yield* projectionStore.getThreadProjection(sibling)).thread,
-          threadId: sibling,
-          runId,
-          runOrdinal: 1,
-          providerTurnOrdinal: 1,
-          attemptId: idAllocator.derive.runAttempt({ runId, attemptOrdinal: 1 }),
-          rootNodeId: idAllocator.derive.rootNode({ runId }),
-          providerThread: providerThreadOf(sibling),
-          message: {
-            createdBy: "user",
-            creationSource: "web",
-            messageId: yield* idAllocator.allocate.message({ threadId: sibling, ordinal: 1 }),
-            text: "turn",
-            attachments: [],
-          },
-          modelSelection,
-          runtimePolicy,
-        });
+        // A slow source prepare must not unload a resumed native thread. Closing the
+        // startup scope must then leave the accepted turn busy until its terminal event.
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            yield* manager.holdForTurnStart({
+              providerSessionId,
+              providerThreadId: providerThreadOf(sibling).id,
+              runOrdinal: 1,
+            });
+            yield* runtime.resumeThread({
+              providerThread: providerThreadOf(sibling),
+              threadId: sibling,
+            });
+            yield* TestClock.adjust("2 hours");
+            assert.isTrue(yield* manager.isLive(providerSessionId));
+            assert.deepEqual((yield* Ref.get(state)).unloadedNativeThreadIds, []);
+            yield* runtime.startTurn({
+              appThread: (yield* projectionStore.getThreadProjection(sibling)).thread,
+              threadId: sibling,
+              runId,
+              runOrdinal: 1,
+              providerTurnOrdinal: 1,
+              attemptId: idAllocator.derive.runAttempt({ runId, attemptOrdinal: 1 }),
+              rootNodeId: idAllocator.derive.rootNode({ runId }),
+              providerThread: providerThreadOf(sibling),
+              message: {
+                createdBy: "user",
+                creationSource: "web",
+                messageId: yield* idAllocator.allocate.message({ threadId: sibling, ordinal: 1 }),
+                text: "turn",
+                attachments: [],
+              },
+              modelSelection,
+              runtimePolicy,
+            });
+          }),
+        );
         const release = (own: ThreadId) =>
           manager.releaseUnlessBusy({
             providerSessionId,
@@ -1689,14 +1707,15 @@ it.effect.each(["completed", "interrupted"] as const)(
         });
         const baselineDone = yield* Deferred.make<void>();
         const baselineStarted = yield* Deferred.make<void>();
-        const waiting = yield* manager
-          .holdForTurnStart(
-            { providerSessionId, providerThreadId: providerThread.id, runOrdinal: 1 },
-            Deferred.succeed(baselineStarted, undefined).pipe(
-              Effect.andThen(Deferred.await(baselineDone)),
-            ),
-          )
-          .pipe(Effect.forkChild);
+        const waiting = yield* Effect.gen(function* () {
+          yield* manager.holdForTurnStart({
+            providerSessionId,
+            providerThreadId: providerThread.id,
+            runOrdinal: 1,
+          });
+          yield* Deferred.succeed(baselineStarted, undefined);
+          yield* Deferred.await(baselineDone);
+        }).pipe(Effect.scoped, Effect.forkChild);
 
         yield* Deferred.await(baselineStarted);
         yield* TestClock.adjust("5 seconds");

@@ -125,7 +125,8 @@ const isOwnBusyTurn = (turnKey: string, own: OwnBusyTurns) =>
   own.providerThreadIds.some((id) => {
     const prefix = busyTurnPrefix(id);
     return (
-      turnKey.startsWith(prefix) && Number(turnKey.slice(prefix.length)) <= own.throughRunOrdinal
+      turnKey.startsWith(prefix) &&
+      Number(turnKey.slice(prefix.length).replace(/:start$/, "")) <= own.throughRunOrdinal
     );
   });
 const UNLOAD_THREAD_TIMEOUT_MS = 10 * 1000;
@@ -322,18 +323,12 @@ export interface ProviderSessionManagerV2Shape {
     readonly releaseWhenIdle?: boolean;
     readonly handoffProviderThread?: OrchestrationV2ProviderThread;
   }) => Effect.Effect<void, ProviderSessionManagerV2Error>;
-  /**
-   * Holds the session busy for the run's turn while `effect` runs, so a start still waiting on
-   * its checkpoint baseline is not released as idle.
-   */
-  readonly holdForTurnStart: <A, E, R>(
-    input: {
-      readonly providerSessionId: ProviderSessionId;
-      readonly providerThreadId: ProviderThreadId;
-      readonly runOrdinal: number;
-    },
-    effect: Effect.Effect<A, E, R>,
-  ) => Effect.Effect<A, E, R>;
+  /** Keep a loaded session through startup until the adapter takes over, or startup exits. */
+  readonly holdForTurnStart: (input: {
+    readonly providerSessionId: ProviderSessionId;
+    readonly providerThreadId: ProviderThreadId;
+    readonly runOrdinal: number;
+  }) => Effect.Effect<void, never, Scope.Scope>;
   /**
    * Releases the session unless, at the moment of removal, a turn is busy on it other than one
    * of `ownProviderThreadIds` from a run up to `throughRunOrdinal`. Checked atomically with turn
@@ -2348,6 +2343,7 @@ export const layerWithOptions = (
         providerSessionId: ProviderSessionId,
         providerThreadId: ProviderThreadId,
         runOrdinal: number,
+        startingRuntime?: ProviderAdapter.ProviderAdapterV2SessionRuntime,
       ) =>
         withActivityError(
           providerSessionId,
@@ -2355,11 +2351,13 @@ export const layerWithOptions = (
             const key = sessionKey(providerSessionId);
             yield* Ref.update(sessions, (current) => {
               const entry = current.get(key);
-              if (entry === undefined) {
+              if (entry === undefined || (startingRuntime && entry.runtime !== startingRuntime)) {
                 return current;
               }
               const busyTurns = new Set(entry.busyTurns);
-              busyTurns.delete(busyTurnKey(providerThreadId, runOrdinal));
+              busyTurns.delete(
+                busyTurnKey(providerThreadId, runOrdinal) + (startingRuntime ? ":start" : ""),
+              );
               const updated = new Map(current);
               updated.set(key, {
                 ...entry,
@@ -2620,6 +2618,7 @@ export const layerWithOptions = (
                   const latest = current.get(key);
                   if (
                     latest?.runtime !== entry.runtime ||
+                    hasBusyTurn(latest, input.providerThreadId) ||
                     latest.idleThreadUnloads.get(input.providerThreadId)?.generation !==
                       input.generation
                   ) {
@@ -4056,28 +4055,24 @@ export const layerWithOptions = (
             ),
         ),
         release: releaseEntry,
-        holdForTurnStart: Effect.fn("ProviderSessionManager.holdForTurnStart")(function* <A, E, R>(
-          input: {
-            readonly providerSessionId: ProviderSessionId;
-            readonly providerThreadId: ProviderThreadId;
-            readonly runOrdinal: number;
-          },
-          effect: Effect.Effect<A, E, R>,
-        ): Effect.fn.Return<A, E, R> {
-          return yield* Effect.acquireUseRelease(
+        holdForTurnStart: Effect.fn("ProviderSessionManager.holdForTurnStart")(function* (input) {
+          // The adapter claims its own busy turn before this scope closes. Releasing the
+          // startup reservation must never clear that turn, even with the same ordinal.
+          const { providerSessionId, providerThreadId, runOrdinal } = input;
+          yield* Effect.acquireRelease(
             Effect.gen(function* () {
-              const entry = (yield* Ref.get(sessions)).get(sessionKey(input.providerSessionId));
-              if (entry === undefined) return false;
-              return yield* markBusy(
-                input.providerSessionId,
-                busyTurnKey(input.providerThreadId, input.runOrdinal),
+              const entry = (yield* Ref.get(sessions)).get(sessionKey(providerSessionId));
+              if (!entry) return;
+              const held = yield* markBusy(
+                providerSessionId,
+                `${busyTurnKey(providerThreadId, runOrdinal)}:start`,
                 entry.runtime,
               );
-            }).pipe(Effect.orElseSucceed(() => false)),
-            () => effect,
-            (marked) =>
-              marked
-                ? markIdle(input.providerSessionId, input.providerThreadId, input.runOrdinal).pipe(
+              return held ? entry.runtime : undefined;
+            }).pipe(Effect.orElseSucceed(() => undefined)),
+            (runtime) =>
+              runtime
+                ? markIdle(providerSessionId, providerThreadId, runOrdinal, runtime).pipe(
                     Effect.ignore,
                   )
                 : Effect.void,
