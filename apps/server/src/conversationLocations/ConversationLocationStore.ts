@@ -4,12 +4,18 @@ import {
   ConversationLocationChangeInput,
   ConversationLocationOperation,
   type CommandId,
+  type LocationId,
+  type ConversationLocationsResult,
+  SourceLocation,
+  RepositoryIdentity,
   type RunId,
   type ThreadId,
 } from "@seszat/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as PubSub from "effect/PubSub";
+import * as Stream from "effect/Stream";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
@@ -32,6 +38,11 @@ type Publication = {
 export class ConversationLocationStore extends Context.Service<
   ConversationLocationStore,
   {
+    readonly changes: (threadId: ThreadId) => Stream.Stream<void>;
+    readonly notify: (threadId: ThreadId) => Effect.Effect<void>;
+    readonly list: (threadId: ThreadId) => Stored<ConversationLocationsResult["attachments"]>;
+    readonly attachedCwd: (threadId: ThreadId, locationId: LocationId) => Stored<string | null>;
+    readonly latestRevision: (threadId: ThreadId) => Stored<number | null>;
     readonly current: (threadId: ThreadId) => Stored<Snapshot | null>;
     readonly snapshot: (threadId: ThreadId, revision: number) => Stored<Snapshot | null>;
     readonly attachments: (
@@ -50,14 +61,33 @@ export class ConversationLocationStore extends Context.Service<
     readonly continuations: (
       threadId: ThreadId,
     ) => Stored<ReadonlyArray<{ readonly sourceRunId: RunId; readonly continuationRunId: RunId }>>;
-    readonly createOperation: (operation: Operation) => Stored<void>;
+    readonly createOperation: (operation: Operation) => Stored<boolean>;
     readonly updateOperation: (operation: Operation) => Stored<void>;
     /** Record the legacy binding without publishing a new instruction context. */
     readonly preserveExistingBinding: (attachment: Attachment) => Stored<void>;
     readonly publish: (input: Publication) => Stored<void>;
     readonly bindRun: (input: RunBinding) => Stored<void>;
+    /**
+     * The newest revision bound to the run, whether or not its agent has received it. Only a
+     * turn start or resume reads this, because it is about to deliver that revision.
+     */
     readonly forRun: (threadId: ThreadId, runId: RunId) => Stored<Snapshot | null>;
+    /**
+     * The revision the run's agent was actually given: the newest one delivered (by `at`, in
+     * epoch milliseconds, when given), otherwise the context the run started under. A change
+     * published during the run stays out until it is delivered.
+     */
+    readonly deliveredForRun: (
+      threadId: ThreadId,
+      runId: RunId,
+      at?: number,
+    ) => Stored<Snapshot | null>;
     readonly markApplied: (input: RunBinding & { readonly appliedAt: string }) => Stored<void>;
+    /**
+     * Bind a revision to the run and record its delivery in one write, for a reply that hands
+     * the context to the run's agent mid-turn. Call it outside a transaction: it notifies.
+     */
+    readonly deliver: (input: RunBinding & { readonly appliedAt: string }) => Stored<void>;
     readonly appliedRevision: (threadId: ThreadId) => Stored<number | null>;
     readonly removeThread: (threadId: ThreadId) => Stored<void>;
   }
@@ -77,6 +107,8 @@ const PublicationJson = Schema.fromJsonString(
 const encodeSnapshot = Schema.encodeEffect(SnapshotJson);
 const decodeSnapshot = Schema.decodeEffect(SnapshotJson);
 const encodeAttachment = Schema.encodeEffect(AttachmentJson);
+const decodeSource = Schema.decodeEffect(Schema.fromJsonString(SourceLocation));
+const decodeRepository = Schema.decodeEffect(Schema.fromJsonString(RepositoryIdentity));
 const decodeAttachment = Schema.decodeEffect(AttachmentJson);
 const encodeOperation = Schema.encodeEffect(OperationJson);
 const decodeOperation = Schema.decodeEffect(OperationJson);
@@ -165,7 +197,84 @@ export const layer = Layer.effect(
         ON CONFLICT (attachment_id) DO UPDATE SET detached_at = excluded.detached_at, payload_json = excluded.payload_json`;
     });
 
+    const changes = yield* PubSub.unbounded<ThreadId>();
+    const notify = (threadId: ThreadId) => PubSub.publish(changes, threadId).pipe(Effect.asVoid);
     return ConversationLocationStore.of({
+      notify,
+      changes: (threadId) =>
+        Stream.unwrap(
+          Effect.gen(function* () {
+            // Register before the initial refresh so a concurrent commit cannot be lost.
+            const subscription = yield* PubSub.subscribe(changes);
+            return Stream.make(undefined).pipe(
+              Stream.concat(
+                Stream.fromSubscription(subscription).pipe(
+                  Stream.filter((id) => id === threadId),
+                  Stream.map(() => undefined),
+                ),
+              ),
+            );
+          }),
+        ),
+      latestRevision: (threadId) =>
+        wrap(
+          "latestRevision",
+          sql<{ revision: number | null }>`
+          SELECT MAX(revision) AS revision FROM conversation_context_snapshots
+          WHERE thread_id = ${threadId}`.pipe(Effect.map((rows) => rows[0]?.revision ?? null)),
+        ),
+      attachedCwd: (threadId, locationId) =>
+        wrap(
+          "attachedCwd",
+          sql<{ cwd: string }>`
+          SELECT s.cwd FROM conversation_location_attachments a
+          JOIN source_locations s ON s.location_id = a.location_id
+          WHERE a.thread_id = ${threadId} AND a.location_id = ${locationId}
+            AND a.detached_at IS NULL AND s.release_pending = 0 LIMIT 1
+        `.pipe(Effect.map((rows) => rows[0]?.cwd ?? null)),
+        ),
+      list: (threadId) =>
+        wrap(
+          "list",
+          Effect.gen(function* () {
+            // The last observation in this conversation is a hint. Live branches use VCS status.
+            const rows = yield* sql<{
+              attachment: string;
+              source: string | null;
+              repository: string | null;
+              branch: string | null;
+            }>`
+            SELECT a.payload_json AS attachment, s.payload_json AS source,
+              json_extract(b.payload_json, '$.repository') AS repository,
+              json_extract(b.payload_json, '$.branch') AS branch
+            FROM conversation_location_attachments a
+            LEFT JOIN source_locations s ON s.location_id = a.location_id
+            LEFT JOIN source_baselines b ON b.rowid = (
+              SELECT rowid FROM source_baselines
+              WHERE thread_id = a.thread_id AND location_id = a.location_id
+              ORDER BY rowid DESC LIMIT 1
+            )
+            WHERE a.thread_id = ${threadId} AND a.detached_at IS NULL ORDER BY a.rowid`;
+            return yield* Effect.forEach(rows, (row) =>
+              Effect.gen(function* () {
+                const attachment = yield* decodeAttachment(row.attachment);
+                if (row.source === null)
+                  return yield* conflict(
+                    `Recorded location '${attachment.locationId}' is missing.`,
+                  );
+                return {
+                  attachment,
+                  location: yield* decodeSource(row.source),
+                  repository:
+                    row.repository === null
+                      ? (attachment.referenceRepository ?? null)
+                      : yield* decodeRepository(row.repository),
+                  branch: row.branch,
+                };
+              }),
+            );
+          }),
+        ),
       current: Effect.fn("ConversationLocationStore.current")((threadId) =>
         wrap(
           "current",
@@ -211,9 +320,12 @@ export const layer = Layer.effect(
         wrap(
           "operations",
           Effect.gen(function* () {
+            // A failure after publication blocks file restore until retried, so it never ages out.
             const rows =
               yield* sql<JsonRow>`SELECT payload_json FROM conversation_location_operations
-          WHERE thread_id = ${threadId} AND (status NOT IN ('ready', 'failed') OR command_id IN (
+          WHERE thread_id = ${threadId} AND (status NOT IN ('ready', 'failed')
+            OR (status = 'failed' AND json_extract(payload_json, '$.revision') IS NOT NULL)
+            OR command_id IN (
             SELECT command_id FROM conversation_location_operations WHERE thread_id = ${threadId}
             ORDER BY requested_at DESC, rowid DESC LIMIT 50
           )) ORDER BY requested_at DESC, rowid DESC`;
@@ -247,14 +359,16 @@ export const layer = Layer.effect(
             Effect.gen(function* () {
               const payload = yield* encodeOperation(value);
               const request = yield* encodeRequest(value);
-              yield* sql`INSERT INTO conversation_location_operations
+              const inserted = yield* sql`INSERT INTO conversation_location_operations
           (command_id, thread_id, requested_at, status, request_json, payload_json)
           VALUES (${value.commandId}, ${value.threadId}, ${value.requestedAt}, ${value.status}, ${request}, ${payload})
-          ON CONFLICT (command_id) DO NOTHING`;
+          ON CONFLICT (command_id) DO NOTHING RETURNING command_id`;
+              if (inserted.length) return true;
               const rows = yield* sql<{ readonly request_json: string }>`SELECT request_json
           FROM conversation_location_operations WHERE command_id = ${value.commandId}`;
               if (rows[0]?.request_json !== request)
                 return yield* conflict("Command ID already belongs to a different request");
+              return false;
             }),
           ),
         ),
@@ -348,6 +462,46 @@ export const layer = Layer.effect(
           }),
         ),
       ),
+      deliveredForRun: Effect.fn("ConversationLocationStore.deliveredForRun")(
+        (threadId, runId, at) =>
+          wrap(
+            "deliveredForRun",
+            Effect.gen(function* () {
+              const bindings = yield* sql<{
+                readonly revision: number;
+                readonly applied_at: string | null;
+              }>`SELECT revision, applied_at FROM conversation_context_runs
+          WHERE thread_id = ${threadId} AND run_id = ${runId} ORDER BY revision`;
+              const delivered = bindings.findLast(
+                (binding) =>
+                  binding.applied_at !== null &&
+                  (at === undefined || Date.parse(binding.applied_at) <= at),
+              );
+              if (delivered) return yield* snapshot(threadId, delivered.revision);
+              const first = bindings[0];
+              if (!first) return null;
+              // A run can start with no locations. Its first binding may be a later MCP
+              // reply or a selection made by an older panel, never its initial context.
+              const rows = yield* sql<JsonRow>`
+                SELECT payload_json FROM conversation_context_snapshots
+                WHERE thread_id = ${threadId} AND revision = ${first.revision}
+                  AND json_extract(publication_json, '$.operation.sourceRunId') IS NOT ${runId}`;
+              return rows[0] ? yield* decodeSnapshot(rows[0].payload_json) : null;
+            }),
+          ),
+      ),
+      deliver: Effect.fn("ConversationLocationStore.deliver")((binding) =>
+        wrap(
+          "deliver",
+          sql`INSERT INTO conversation_context_runs (thread_id, run_id, revision, applied_at)
+          VALUES (${binding.threadId}, ${binding.runId}, ${binding.revision}, ${binding.appliedAt})
+          ON CONFLICT (thread_id, run_id, revision)
+          DO UPDATE SET applied_at = COALESCE(applied_at, excluded.applied_at)`.pipe(
+            // One statement commits on its own, so listeners never see an unwritten delivery.
+            Effect.andThen(notify(binding.threadId)),
+          ),
+        ),
+      ),
       markApplied: Effect.fn("ConversationLocationStore.markApplied")((binding) =>
         wrap(
           "markApplied",
@@ -358,7 +512,7 @@ export const layer = Layer.effect(
           RETURNING run_id`;
             if (rows.length !== 1)
               return yield* conflict("Applied context requires an existing matching run binding");
-          }),
+          }).pipe(Effect.tap(() => notify(binding.threadId))),
         ),
       ),
       appliedRevision: Effect.fn("ConversationLocationStore.appliedRevision")((threadId) =>

@@ -86,10 +86,11 @@ export const layer = Layer.effect(
           const scan = Effect.fnUntraced(function* (directory: string) {
             if (walked.has(directory)) return;
             // Nested clones and worktrees own their instructions, whether .git is a folder or file.
-            if (directory !== root && (yield* fs.exists(path.join(directory, ".git")))) return;
+            const entries = yield* fs.readDirectoryEntries(directory);
+            if (directory !== root && entries.some((entry) => entry.name === ".git")) return;
             walked.add(directory);
             const inRules = (directory + path.sep).includes(ruleMarker);
-            for (const { name, type } of yield* fs.readDirectoryEntries(directory)) {
+            for (const { name, type } of entries) {
               if (excludedDirectories.has(name)) continue;
               if (type === "Directory") {
                 pending.push(path.join(directory, name));
@@ -101,11 +102,18 @@ export const layer = Layer.effect(
               }
             }
           });
-          // Bound concurrency across the whole level, even in a deeply branching tree.
+          // Reuse a bounded set of workers. Wide build trees can have thousands of siblings.
           while (pending.length > 0) {
             const directories = pending;
             pending = [];
-            yield* Effect.forEach(directories, scan, { concurrency: 8, discard: true });
+            let next = 0;
+            const worker = Effect.gen(function* () {
+              while (next < directories.length) yield* scan(directories[next++]!);
+            });
+            yield* Effect.replicateEffect(worker, Math.min(8, directories.length), {
+              concurrency: 8,
+              discard: true,
+            });
           }
         });
 

@@ -31,9 +31,9 @@ export const conversationContextTestLayer = Layer.merge(
   Layer.mock(ConversationLocationStore)({
     markApplied: () => Effect.void,
     operations: () => Effect.succeed([]),
-    // Rollback safety also asks what context a run recorded, and what the
+    // Rollback safety also asks what context a run was given, and what the
     // conversation holds now; these conversations hold none.
-    forRun: () => Effect.succeed(null),
+    deliveredForRun: () => Effect.succeed(null),
     current: () => Effect.succeed(null),
   }),
 );

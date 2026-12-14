@@ -4,7 +4,7 @@ import * as Path from "effect/Path";
 import { instructionsForConversationPath } from "@seszat/shared/conversationContext";
 import { ConversationLocationStore } from "../../../conversationLocations/ConversationLocationStore.ts";
 import { ConversationLocationService } from "../../../conversationLocations/ConversationLocationService.ts";
-import { requireMcpCapability, requireThreadScope } from "../../McpInvocationContext.ts";
+import { requireMcpCapability } from "../../McpInvocationContext.ts";
 import { readThreadCaller, readThreadForFiles } from "../../threadAccess.ts";
 import { ConversationLocationsToolkit } from "./tools.ts";
 
@@ -16,7 +16,7 @@ export const ConversationLocationsHandlersLive = ConversationLocationsToolkit.to
     if (caller.activeRunId === null)
       return yield* failure({ message: "No active run has recorded location instructions." });
     const snapshot = yield* (yield* ConversationLocationStore)
-      .forRun(caller.id, caller.activeRunId)
+      .deliveredForRun(caller.id, caller.activeRunId)
       .pipe(Effect.mapError(() => failure({ message: "Cannot read the run's location context." })));
     const entry = snapshot?.locations.find((location) => location.location.id === input.locationId);
     if (!snapshot || !entry)
@@ -40,14 +40,15 @@ export const ConversationLocationsHandlersLive = ConversationLocationsToolkit.to
       .pipe(Effect.mapError(failure));
   }),
   t3_location_change: Effect.fn("mcp.t3_location_change")(function* (input) {
-    const scope = yield* requireMcpCapability("worktree").pipe(Effect.mapError(failure));
-    const caller = (yield* requireThreadScope(scope, "Changing locations")).thread;
+    yield* requireMcpCapability("worktree").pipe(Effect.mapError(failure));
+    const { caller } = yield* readThreadCaller("Changing locations");
     const locations = yield* ConversationLocationService;
     const commandId = CommandId.make(
-      `command:location:mcp:${encodeURIComponent(caller.threadId)}:${encodeURIComponent(input.clientRequestId)}`,
+      `command:location:mcp:${encodeURIComponent(caller.id)}:${encodeURIComponent(input.clientRequestId)}`,
     );
+    // The tool result carries the context, so the calling run is the one that receives it.
     return yield* locations
-      .change({ threadId: caller.threadId, commandId, change: input.change })
+      .change({ threadId: caller.id, commandId, change: input.change }, caller.activeRunId)
       .pipe(Effect.mapError(failure));
   }),
 });

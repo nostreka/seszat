@@ -3,6 +3,7 @@ import {
   CommandId,
   RunId,
   ConversationLocationError,
+  type ConversationContextSnapshot,
   type ConversationLocationAttachment,
   type ConversationLocationChangeInput,
   type ConversationLocationOperation,
@@ -10,6 +11,7 @@ import {
   type SourceLocation,
   type LocationId,
   type OrchestrationV2PreparedWorkspace,
+  type ProjectId,
   type ProviderInstanceId,
   type ThreadId,
 } from "@seszat/contracts";
@@ -25,6 +27,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { ServerConfig } from "../config.ts";
 import { ManagedProjectFolders } from "../project/ManagedProjectFolders.ts";
 import { EffectOutboxV2 } from "../orchestration-v2/EffectOutbox.ts";
 import { ProviderAdapterRegistryV2 } from "../orchestration-v2/ProviderAdapterRegistry.ts";
@@ -37,8 +40,13 @@ import {
   WorkingLocationPreparation,
   type WorkingLocationPreparationInput,
 } from "../workspace/WorkingLocationPreparation.ts";
-import { GitVcsDriver } from "../vcs/GitVcsDriver.ts";
+import {
+  cleanupUnfinishedDelegatedWorkspace,
+  makeDelegatedWorkspacePreparationStore,
+  type DelegatedWorkspacePreparationState,
+} from "../workspace/WorkingLocationPreparationDelegatedState.ts";
 import { RepositoryIdentityResolver } from "../project/RepositoryIdentityResolver.ts";
+import { GitVcsDriver } from "../vcs/GitVcsDriver.ts";
 import { continueAsRepository } from "./ConversationContextService.ts";
 import { ConversationLocationStore } from "./ConversationLocationStore.ts";
 import { LocationInstructions } from "./LocationInstructions.ts";
@@ -51,10 +59,18 @@ export class ConversationLocationService extends Context.Service<
     readonly requireProviderSupport: (
       instanceId: ProviderInstanceId,
     ) => Effect.Effect<void, ConversationLocationError>;
+    /**
+     * Applies the change and returns the conversation's current location context. The reply
+     * is the delivery: `runId` names the run whose agent receives `contextRevision`.
+     */
     readonly change: (
       input: ConversationLocationChangeInput,
+      runId: RunId | null,
     ) => Effect.Effect<
-      ConversationLocationOperation & { readonly context: string },
+      ConversationLocationOperation & {
+        readonly context: string;
+        readonly contextRevision: number;
+      },
       ConversationLocationError
     >;
     readonly request: (
@@ -64,20 +80,52 @@ export class ConversationLocationService extends Context.Service<
       readonly threadId: ThreadId;
       readonly commandId: CommandId;
     }) => Effect.Effect<ConversationLocationOperation, ConversationLocationError>;
+    readonly changes: ConversationLocationStore["Service"]["changes"];
+    readonly attachedCwd: (
+      threadId: ThreadId,
+      locationId: LocationId,
+    ) => Effect.Effect<string | null, ConversationLocationError>;
+    readonly operation: (
+      threadId: ThreadId,
+      commandId: CommandId,
+    ) => Effect.Effect<ConversationLocationOperation | null, ConversationLocationError>;
     readonly read: (
       threadId: ThreadId,
     ) => Effect.Effect<ConversationLocationsResult, ConversationLocationError>;
     /**
+     * Validate a delegated worktree request from SQLite metadata before model allocation,
+     * without fetching or creating a worktree on disk.
+     */
+    readonly resolveDelegatedWorkspaceMetadata: (input: {
+      readonly parentThreadId: ThreadId;
+      readonly sourceLocationId: LocationId;
+      readonly contextRevision?: number | null | undefined;
+    }) => Effect.Effect<{ readonly projectId: ProjectId | null }, ConversationLocationError>;
+    /**
      * Prepare a child-owned worktree without attaching it to the parent; siblings
-     * must not share a Git index. `operationId` makes retries reuse verified preparation.
+     * must not share a Git index. `operationId` makes retries reuse verified preparation
+     * and resume from the last completed step without repeating confirmed setup.
      */
     readonly prepareDelegatedWorkspace: (input: {
       readonly operationId: CommandId;
       readonly parentThreadId: ThreadId;
       readonly sourceLocationId: LocationId;
+      readonly contextRevision?: number | null | undefined;
       readonly branch?: string | undefined;
       readonly baseRef?: string | undefined;
     }) => Effect.Effect<OrchestrationV2PreparedWorkspace, ConversationLocationError>;
+    /** Drop saved preparation progress once the created child thread owns the workspace. */
+    readonly completeDelegatedWorkspace: (input: {
+      readonly operationId: CommandId;
+    }) => Effect.Effect<void, ConversationLocationError>;
+    /**
+     * Clean up an unfinished delegated workspace preparation after cancellation or permanent
+     * failure, removing only a worktree created by this operation that remains unowned and unmodified.
+     */
+    readonly cleanupDelegatedWorkspace: (input: {
+      readonly operationId: CommandId;
+      readonly parentThreadId: ThreadId;
+    }) => Effect.Effect<void, ConversationLocationError>;
     readonly execute: (operationId: CommandId) => Effect.Effect<void, ConversationLocationError>;
     readonly awaitResult: (
       operationId: CommandId,
@@ -107,9 +155,11 @@ export const layer = Layer.effect(
     const sql = yield* SqlClient.SqlClient;
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
+    const config = yield* ServerConfig;
     const scratch = yield* ManagedProjectFolders;
     const git = yield* GitVcsDriver;
     const repositories = yield* RepositoryIdentityResolver;
+    const delegatedState = makeDelegatedWorkspacePreparationStore({ config, fs, path });
     const waiters = new Map<CommandId, Deferred.Deferred<void>>();
     const settled = Effect.fn("ConversationLocationService.settled")(function* (id: CommandId) {
       const waiter = waiters.get(id);
@@ -120,7 +170,7 @@ export const layer = Layer.effect(
     const loadThread = Effect.fn("ConversationLocationService.loadThread")(function* (
       threadId: ThreadId,
     ) {
-      const projection = yield* threads.getThreadProjection(threadId);
+      const projection = yield* threads.getThreadRecords(threadId, []);
       if (projection.thread.deletedAt !== null || projection.thread.archivedAt !== null)
         return yield* fail("Reopen this conversation before changing its locations.");
       return projection;
@@ -163,6 +213,34 @@ export const layer = Layer.effect(
         },
       ]);
 
+    // A run observes its own baseline of every working location it is given.
+    const ensureRunBaselines = Effect.fn("ConversationLocationService.ensureRunBaselines")(
+      function* (snapshot: ConversationContextSnapshot, runId: RunId) {
+        const recorded = new Set(
+          (yield* sourceStore.locationsForRun(snapshot.threadId, runId)).map(
+            (location) => location.id,
+          ),
+        );
+        yield* Effect.forEach(
+          snapshot.locations,
+          (entry) =>
+            Effect.gen(function* () {
+              if (entry.role !== "working" || recorded.has(entry.location.id)) return;
+              const baseline = yield* recording.prepare({
+                threadId: snapshot.threadId,
+                runId,
+                cwd: entry.location.cwd,
+                location: entry.location,
+                baselineKey: `context:${entry.attachmentId}:${runId}`,
+              });
+              if (baseline.locationId !== entry.location.id)
+                return yield* fail("The working location changed while its baseline was captured.");
+            }),
+          { concurrency: 4, discard: true },
+        );
+      },
+    );
+
     const request = Effect.fn("ConversationLocationService.request")(
       (input: ConversationLocationChangeInput) =>
         wrap(
@@ -179,13 +257,14 @@ export const layer = Layer.effect(
               continuationRunId: null,
               error: null,
             };
-            yield* sql.withTransaction(
+            const created = yield* sql.withTransaction(
               Effect.gen(function* () {
-                yield* store.createOperation(operation);
-                if ((yield* store.operation(input.commandId))?.status === "pending")
-                  yield* enqueue(operation, "initial");
+                if (!(yield* store.createOperation(operation))) return false;
+                yield* enqueue(operation, "initial");
+                return true;
               }),
             );
+            if (created) yield* store.notify(input.threadId);
             yield* outbox.notifyAvailable();
             return (yield* store.operation(input.commandId))!;
           }),
@@ -202,7 +281,7 @@ export const layer = Layer.effect(
           const threadId = operation.threadId;
           const update = (patch: Partial<ConversationLocationOperation>) => {
             operation = { ...operation!, ...patch };
-            return store.updateOperation(operation);
+            return store.updateOperation(operation).pipe(Effect.tap(() => store.notify(threadId)));
           };
           const projection = yield* loadThread(threadId);
           yield* requireProviderSupport(projection.thread.modelSelection.instanceId);
@@ -310,6 +389,7 @@ export const layer = Layer.effect(
                           threadId,
                           runId: null,
                           cwd: location.cwd,
+                          location,
                           baselineKey: `context:${attachmentId}`,
                         });
                   if (baseline && baseline.locationId !== location.id)
@@ -322,6 +402,9 @@ export const layer = Layer.effect(
                     locationId: location.id,
                     role,
                     projectId: projection.thread.projectId,
+                    ...(role === "reference" && location.gitDirectory !== null
+                      ? { referenceRepository: yield* repositories.resolve(location.cwd) }
+                      : {}),
                     baselineId: baseline?.id ?? null,
                     worktreePath: projection.thread.worktreePath,
                     attachedAt: now,
@@ -426,52 +509,78 @@ export const layer = Layer.effect(
                 return yield* fail(
                   "Forge mirrors are reference-only. Prepare a separate worktree for changes.",
                 );
-              const prepared = yield* preparation.prepare({
-                operationId,
-                threadId,
-                source,
-                ...(change.type === "attach" && change.preparedWorktree ? { runSetup: false } : {}),
-                ...(projectId === null ? {} : { projectId }),
-                onResolved: (resolved) => update({ preparation: resolved }),
-              });
-              const location = yield* registry.adopt({ cwd: prepared.cwd, mode: role });
-              if (prepared.baseline && prepared.baseline.locationId !== location.id)
+              const extra = change.type === "attach" ? (change.additionalCheckouts ?? []) : [];
+              const preparedWorktree = change.type === "attach" && change.preparedWorktree;
+              if (
+                extra.length &&
+                (!preparedWorktree || role !== "working" || source.type !== "directory")
+              )
                 return yield* fail(
-                  "The prepared location changed during setup. Retry after checking the directory.",
+                  "Only a prepared working directory can include other checkouts.",
                 );
-              const existing = attachments.find(
-                (entry) =>
-                  entry.locationId === location.id &&
-                  entry.role === role &&
-                  entry.detachedAt === null,
+              const checkouts = yield* Effect.forEach(
+                [source, ...extra.map((path) => ({ type: "directory" as const, path }))],
+                (checkout, index) =>
+                  Effect.gen(function* () {
+                    const id =
+                      index === 0
+                        ? operationId
+                        : CommandId.make(`${operationId}:checkout:${index}`);
+                    const prepared = yield* preparation.prepare({
+                      operationId: id,
+                      threadId,
+                      source: checkout,
+                      ...(preparedWorktree ? { runSetup: false } : {}),
+                      ...(projectId === null ? {} : { projectId }),
+                      ...(index === 0
+                        ? { onResolved: (resolved) => update({ preparation: resolved }) }
+                        : {}),
+                    });
+                    const location = yield* registry.adopt({ cwd: prepared.cwd, mode: role });
+                    if (prepared.baseline && prepared.baseline.locationId !== location.id)
+                      return yield* fail(
+                        "The prepared location changed during setup. Retry after checking the directory.",
+                      );
+                    return { id, prepared, location };
+                  }),
+                { concurrency: 4 },
               );
-              // A location has one current role in this conversation. Preserve the old
-              // link as history when the caller explicitly changes that role.
-              attachments = attachments.map((entry) =>
-                entry.locationId === location.id && entry.role !== role
-                  ? { ...entry, detachedAt: now }
-                  : entry,
-              );
-              const attachment: ConversationLocationAttachment = existing ?? {
-                id: operationId,
-                threadId,
-                locationId: location.id,
-                role,
-                projectId,
-                baselineId: prepared.baseline?.id ?? null,
-                worktreePath:
-                  prepared.worktreePath ??
-                  (change.type === "attach" &&
-                  change.preparedWorktree &&
-                  location.gitDirectory !== location.gitCommonDirectory
-                    ? location.cwd
-                    : null),
-                attachedAt: now,
-                detachedAt: null,
-              };
-              if (!existing) attachments.push(attachment);
-              locations.set(location.id, location);
-              yield* update({ attachmentId: attachment.id });
+              for (const { id, prepared, location } of checkouts) {
+                const existing = attachments.find(
+                  (entry) =>
+                    entry.locationId === location.id &&
+                    entry.role === role &&
+                    entry.detachedAt === null,
+                );
+                // A location has one current role in this conversation. Preserve the old
+                // link as history when the caller explicitly changes that role.
+                attachments = attachments.map((entry) =>
+                  entry.locationId === location.id && entry.role !== role
+                    ? { ...entry, detachedAt: now }
+                    : entry,
+                );
+                const attachment: ConversationLocationAttachment = existing ?? {
+                  id,
+                  threadId,
+                  locationId: location.id,
+                  role,
+                  projectId,
+                  ...(role === "reference" && location.gitDirectory !== null
+                    ? { referenceRepository: yield* repositories.resolve(location.cwd) }
+                    : {}),
+                  baselineId: prepared.baseline?.id ?? null,
+                  worktreePath:
+                    prepared.worktreePath ??
+                    (preparedWorktree && location.gitDirectory !== location.gitCommonDirectory
+                      ? location.cwd
+                      : null),
+                  attachedAt: now,
+                  detachedAt: null,
+                };
+                if (!existing) attachments.push(attachment);
+                locations.set(location.id, location);
+                if (id === operationId) yield* update({ attachmentId: attachment.id });
+              }
             }
             snapshot = {
               threadId,
@@ -495,6 +604,7 @@ export const layer = Layer.effect(
                           : undefined) ?? (yield* instructions.read(location)),
                     };
                   }),
+                { concurrency: 4 },
               ),
             };
             const active = yield* sql<{ run_id: string }>`
@@ -502,26 +612,7 @@ export const layer = Layer.effect(
               WHERE thread_id = ${threadId} AND status IN ('preparing', 'starting', 'running', 'waiting')
               ORDER BY ordinal DESC LIMIT 1`;
             const sourceRunId = active[0] ? RunId.make(active[0].run_id) : null;
-            if (sourceRunId !== null) {
-              const recorded = new Set(
-                (yield* sourceStore.forRun(threadId, sourceRunId)).map(
-                  (baseline) => baseline.locationId,
-                ),
-              );
-              for (const entry of snapshot.locations) {
-                if (entry.role !== "working" || recorded.has(entry.location.id)) continue;
-                const baseline = yield* recording.prepare({
-                  threadId,
-                  runId: sourceRunId,
-                  cwd: entry.location.cwd,
-                  baselineKey: `context:${entry.attachmentId}:${sourceRunId}`,
-                });
-                if (baseline.locationId !== entry.location.id)
-                  return yield* fail(
-                    "The working location changed while its baseline was captured.",
-                  );
-              }
-            }
+            if (sourceRunId !== null) yield* ensureRunBaselines(snapshot, sourceRunId);
             const published = snapshot;
             yield* sql.withTransaction(
               Effect.gen(function* () {
@@ -532,15 +623,12 @@ export const layer = Layer.effect(
                   status: "applying",
                   error: null,
                 };
+                // Publishing selects the revision for later turns. The run active now is
+                // bound only when its agent receives the context, see `change`.
                 yield* store.publish({ operation, attachments, snapshot: published });
-                if (sourceRunId !== null)
-                  yield* store.bindRun({
-                    threadId,
-                    runId: sourceRunId,
-                    revision: published.revision,
-                  });
               }),
             );
+            yield* store.notify(threadId);
           }
 
           if (
@@ -549,7 +637,8 @@ export const layer = Layer.effect(
           ) {
             yield* threads.dispatch({
               type: "thread.metadata.update",
-              commandId: CommandId.make(`${operationId}:neutral`),
+              // A rejected command keeps its receipt, so each retry needs its own identity.
+              commandId: CommandId.make(`${operationId}:neutral:${operation.requestedAt}`),
               threadId,
               workspaceRoot: snapshot.executionCwd,
               worktreePath: null,
@@ -557,7 +646,10 @@ export const layer = Layer.effect(
             });
           }
           if (operation.continuationRunId !== null) {
-            const held = projection.runs.find(
+            const { runs } = yield* threads.getThreadRecords(threadId, ["runs"], {
+              runIds: [operation.continuationRunId],
+            });
+            const held = runs.find(
               (run) =>
                 run.id === operation!.continuationRunId &&
                 run.status === "queued" &&
@@ -578,11 +670,13 @@ export const layer = Layer.effect(
             Effect.gen(function* () {
               const operation = yield* store.operation(operationId);
               if (operation !== null && operation.status !== "ready")
-                yield* store.updateOperation({
-                  ...operation,
-                  status: "failed",
-                  error: errorText(error),
-                });
+                yield* store
+                  .updateOperation({
+                    ...operation,
+                    status: "failed",
+                    error: errorText(error),
+                  })
+                  .pipe(Effect.tap(() => store.notify(operation.threadId)));
             }),
           ),
           Effect.ensuring(settled(operationId)),
@@ -590,62 +684,202 @@ export const layer = Layer.effect(
       ),
     );
 
+    const readDelegatedSourceContext = (
+      parentThreadId: ThreadId,
+      contextRevision?: number | null,
+    ) =>
+      contextRevision === undefined
+        ? store.current(parentThreadId)
+        : contextRevision === null
+          ? Effect.succeed(null)
+          : store.snapshot(parentThreadId, contextRevision);
+
+    const resolveDelegatedWorkspaceMetadata = Effect.fn(
+      "ConversationLocationService.resolveDelegatedWorkspaceMetadata",
+    )(function* (input: {
+      readonly parentThreadId: ThreadId;
+      readonly sourceLocationId: LocationId;
+      readonly contextRevision?: number | null | undefined;
+    }) {
+      // The parent can only hand out a repository it actually holds, so the
+      // choice stays inside the context the parent can see.
+      const context = yield* readDelegatedSourceContext(
+        input.parentThreadId,
+        input.contextRevision,
+      );
+      const entry = context?.locations.find(
+        (candidate) => candidate.location.id === input.sourceLocationId,
+      );
+      if (entry === undefined)
+        return yield* fail("Select a location attached to this conversation to prepare.");
+      const row = yield* sourceStore.get(input.sourceLocationId);
+      if (row === null || row.releasePending)
+        return yield* fail(`Location '${input.sourceLocationId}' is unavailable.`);
+      if (row.location.gitDirectory === null)
+        return yield* fail(
+          "Ordinary folders have no Git worktrees; delegate them as a shared location instead.",
+        );
+      const attachment = (yield* store.attachments(input.parentThreadId, true)).find(
+        (candidate) => candidate.id === entry.attachmentId,
+      );
+      return { projectId: attachment?.projectId ?? null };
+    });
+
     const prepareDelegatedWorkspace = Effect.fn(
       "ConversationLocationService.prepareDelegatedWorkspace",
     )(function* (input: {
       readonly operationId: CommandId;
       readonly parentThreadId: ThreadId;
       readonly sourceLocationId: LocationId;
+      readonly contextRevision?: number | null | undefined;
       readonly branch?: string | undefined;
       readonly baseRef?: string | undefined;
     }) {
-      // The parent can only hand out a repository it actually holds, so the
-      // choice stays inside the context the parent can see.
-      const context = yield* store.current(input.parentThreadId);
-      const entry = context?.locations.find(
-        (candidate) => candidate.location.id === input.sourceLocationId,
-      );
-      if (entry === undefined)
-        return yield* fail("Select a location attached to this conversation to prepare.");
+      const saved = yield* delegatedState.read(input.operationId);
+      if (
+        saved !== null &&
+        (saved.operationId !== input.operationId ||
+          saved.parentThreadId !== input.parentThreadId ||
+          saved.sourceLocationId !== input.sourceLocationId)
+      ) {
+        return yield* fail("Delegated workspace preparation identity mismatch.");
+      }
+
+      const metadata =
+        saved === null
+          ? yield* resolveDelegatedWorkspaceMetadata(input)
+          : { projectId: saved.projectId };
       const sourceLocation = yield* locationById(input.sourceLocationId);
       if (sourceLocation.gitDirectory === null)
         return yield* fail(
           "Ordinary folders have no Git worktrees; delegate them as a shared location instead.",
         );
-      const attachment = (yield* store.attachments(input.parentThreadId)).find(
-        (candidate) => candidate.id === entry.attachmentId,
-      );
-      const remoteName = yield* git.resolvePrimaryRemoteName(sourceLocation.cwd);
+      const remoteName =
+        saved !== null ? saved.remoteName : yield* git.resolvePrimaryRemoteName(sourceLocation.cwd);
       const baseRef =
-        input.baseRef ?? (yield* git.resolveDefaultBranchName(sourceLocation.cwd, remoteName));
+        saved !== null
+          ? saved.baseRef
+          : (input.baseRef ??
+            (remoteName === null
+              ? null
+              : yield* git.resolveDefaultBranchName(sourceLocation.cwd, remoteName)));
       if (baseRef === null) return yield* fail("Select the repository branch to prepare.");
-      const projectId = attachment?.projectId ?? null;
+      const projectId = metadata.projectId;
+      let state: DelegatedWorkspacePreparationState = saved ?? {
+        operationId: input.operationId,
+        parentThreadId: input.parentThreadId,
+        sourceLocationId: input.sourceLocationId,
+        repositoryRoot: sourceLocation.cwd,
+        projectId,
+        baseRef,
+        remoteName,
+        generatedBranch: false,
+        cwd: null,
+        branch: input.branch ?? null,
+        baseCommit: null,
+        worktreeClaimed: false,
+        locationId: null,
+        baselineId: null,
+        setupCompleted: false,
+      };
+      const saveState = (patch: Partial<DelegatedWorkspacePreparationState>) =>
+        Effect.gen(function* () {
+          state = { ...state, ...patch };
+          yield* delegatedState.save(state);
+        });
+
       const prepared = yield* preparation.prepare({
         operationId: input.operationId,
         threadId: input.parentThreadId,
         source: {
           type: "worktree",
-          repositoryRoot: sourceLocation.cwd,
-          baseRef,
-          remoteName,
-          ...(input.branch === undefined ? {} : { branch: input.branch }),
+          repositoryRoot: state.repositoryRoot,
+          baseRef: state.baseRef,
+          ...(state.remoteName === null ? {} : { remoteName: state.remoteName }),
+          ...(state.branch !== null
+            ? { branch: state.branch }
+            : input.branch === undefined
+              ? {}
+              : { branch: input.branch }),
+          ...(state.baseCommit === null ? {} : { pinnedCommit: state.baseCommit }),
+          ...(state.cwd === null ? {} : { knownPath: state.cwd }),
         },
         ...(projectId === null ? {} : { projectId }),
+        skipSetupIfExisting: state.setupCompleted,
+        onResolved: (resolved) =>
+          saveState({
+            cwd: resolved.cwd,
+            generatedBranch:
+              state.generatedBranch ||
+              (input.branch === undefined && resolved.createsBranch === true),
+            branch: resolved.branch,
+            baseCommit: resolved.baseCommit,
+          }),
+        onWorktreeClaimed: (claimedPath) =>
+          saveState({
+            cwd: claimedPath,
+            worktreeClaimed: true,
+          }).pipe(Effect.ignore({ log: true })),
+        onBaselineCaptured: (baseline) =>
+          state.locationId !== null && baseline.locationId !== state.locationId
+            ? Effect.fail(new Error("The prepared worktree has been replaced."))
+            : saveState({
+                locationId: baseline.locationId,
+                baselineId: baseline.id,
+              }),
       });
       const location = yield* registry.adopt({ cwd: prepared.cwd, mode: "working" });
       if (prepared.baseline && prepared.baseline.locationId !== location.id)
         return yield* fail(
           "The prepared location changed during setup. Retry after checking the directory.",
         );
-      return {
+      const result: OrchestrationV2PreparedWorkspace = {
         location,
         executionCwd: prepared.cwd,
         projectId,
         baselineId: prepared.baseline?.id ?? null,
         worktreePath: prepared.worktreePath,
         branch: prepared.branch,
-      } satisfies OrchestrationV2PreparedWorkspace;
+      };
+      // Only mark setup completed when setup was confirmed done on this run or on a prior
+      // run for the exact same reused worktree.
+      const setupConfirmed =
+        prepared.setupScript !== null
+          ? prepared.setupScript.status !== "started"
+          : state.setupCompleted && !prepared.created;
+      yield* saveState({
+        cwd: prepared.cwd,
+        branch: prepared.branch,
+        baseCommit: prepared.baseCommit ?? state.baseCommit,
+        worktreeClaimed: state.worktreeClaimed || prepared.created,
+        locationId: location.id,
+        baselineId: result.baselineId,
+        setupCompleted: setupConfirmed,
+      });
+      return result;
     });
+
+    const completeDelegatedWorkspace = Effect.fn(
+      "ConversationLocationService.completeDelegatedWorkspace",
+    )((input: { readonly operationId: CommandId }) => delegatedState.clear(input.operationId));
+
+    const cleanupDelegatedWorkspace = Effect.fn(
+      "ConversationLocationService.cleanupDelegatedWorkspace",
+    )((input: { readonly operationId: CommandId; readonly parentThreadId: ThreadId }) =>
+      cleanupUnfinishedDelegatedWorkspace(
+        {
+          config,
+          fs,
+          path,
+          git,
+          sql,
+          sourceStore,
+          recording,
+          stateStore: delegatedState,
+        },
+        input,
+      ).pipe(Effect.asVoid),
+    );
 
     const awaitResult = Effect.fn("ConversationLocationService.awaitResult")(
       (operationId: CommandId) =>
@@ -690,6 +924,7 @@ export const layer = Layer.effect(
                 return next;
               }),
             );
+            yield* store.notify(input.threadId);
             yield* outbox.notifyAvailable();
             return next;
           }),
@@ -697,7 +932,7 @@ export const layer = Layer.effect(
     );
 
     const change = Effect.fn("ConversationLocationService.change")(
-      (input: ConversationLocationChangeInput) =>
+      (input: ConversationLocationChangeInput, runId: RunId | null) =>
         wrap(
           Effect.gen(function* () {
             const requested = yield* request(input);
@@ -705,10 +940,24 @@ export const layer = Layer.effect(
             const operation = yield* awaitResult(input.commandId);
             if (operation.status !== "ready" || operation.revision === null)
               return yield* fail(operation.error ?? "Location change failed.");
-            const snapshot = yield* store.snapshot(input.threadId, operation.revision);
+            // A retried older operation must not hand the agent a context that later changes replaced.
+            const snapshot = yield* store.current(input.threadId);
             if (snapshot === null)
               return yield* fail("The prepared location context is unavailable.");
-            return { ...operation, context: formatConversationContext(snapshot) };
+            if (runId !== null) {
+              yield* ensureRunBaselines(snapshot, runId);
+              yield* store.deliver({
+                threadId: input.threadId,
+                runId,
+                revision: snapshot.revision,
+                appliedAt: DateTime.formatIso(yield* DateTime.now),
+              });
+            }
+            return {
+              ...operation,
+              context: formatConversationContext(snapshot),
+              contextRevision: snapshot.revision,
+            };
           }),
         ),
     );
@@ -720,63 +969,48 @@ export const layer = Layer.effect(
       execute,
       retry,
       awaitResult,
+      resolveDelegatedWorkspaceMetadata: Effect.fn(
+        "ConversationLocationService.resolveDelegatedWorkspaceMetadata",
+      )((input) => wrap(resolveDelegatedWorkspaceMetadata(input))),
       prepareDelegatedWorkspace: Effect.fn("ConversationLocationService.prepareDelegatedWorkspace")(
         (input) => wrap(prepareDelegatedWorkspace(input)),
       ),
+      completeDelegatedWorkspace: Effect.fn(
+        "ConversationLocationService.completeDelegatedWorkspace",
+      )((input) => wrap(completeDelegatedWorkspace(input))),
+      cleanupDelegatedWorkspace: Effect.fn("ConversationLocationService.cleanupDelegatedWorkspace")(
+        (input) => wrap(cleanupDelegatedWorkspace(input)),
+      ),
+      changes: store.changes,
+      attachedCwd: (threadId, locationId) =>
+        wrap(
+          Effect.gen(function* () {
+            yield* threads.getThreadRecords(threadId, []);
+            return yield* store.attachedCwd(threadId, locationId);
+          }),
+        ),
+      operation: (threadId, commandId) =>
+        wrap(
+          Effect.gen(function* () {
+            const operation = yield* store.operation(commandId);
+            return operation?.threadId === threadId ? operation : null;
+          }),
+        ),
       read: Effect.fn("ConversationLocationService.read")((threadId) =>
         wrap(
           Effect.gen(function* () {
-            yield* threads.getThreadProjection(threadId);
-            // Read one revision before leaving SQLite to inspect the working directories.
-            const { attachments, ...snapshot } = yield* sql.withTransaction(
+            yield* threads.getThreadRecords(threadId, []);
+            return yield* sql.withTransaction(
               Effect.gen(function* () {
-                const attachments = yield* Effect.forEach(
-                  yield* store.attachments(threadId),
-                  (attachment) =>
-                    Effect.gen(function* () {
-                      const row = yield* sourceStore.get(attachment.locationId);
-                      if (!row)
-                        return yield* fail(
-                          `Recorded location '${attachment.locationId}' is missing.`,
-                        );
-                      return { attachment, location: row.location };
-                    }),
-                );
                 return {
-                  attachments,
-                  desiredRevision: (yield* store.current(threadId))?.revision ?? null,
+                  threadId,
+                  attachments: yield* store.list(threadId),
+                  desiredRevision: yield* store.latestRevision(threadId),
                   appliedRevision: yield* store.appliedRevision(threadId),
                   operations: yield* store.operations(threadId),
                 };
               }),
             );
-            const rows = yield* Effect.forEach(
-              attachments,
-              ({ attachment, location }) =>
-                Effect.gen(function* () {
-                  const inspectGit =
-                    attachment.detachedAt === null && location.gitDirectory !== null;
-                  const repository = inspectGit ? yield* repositories.resolve(location.cwd) : null;
-                  const branch = !inspectGit
-                    ? null
-                    : yield* git
-                        .execute({
-                          operation: "workspace branch",
-                          cwd: location.cwd,
-                          args: ["symbolic-ref", "--quiet", "--short", "HEAD"],
-                          allowNonZeroExit: true,
-                        })
-                        .pipe(
-                          Effect.map((result) =>
-                            result.exitCode === 0 ? result.stdout.trim() || null : null,
-                          ),
-                          Effect.orElseSucceed(() => null),
-                        );
-                  return { attachment, location, repository, branch };
-                }),
-              { concurrency: 4 },
-            );
-            return { threadId, attachments: rows, ...snapshot };
           }),
         ),
       ),

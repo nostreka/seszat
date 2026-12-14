@@ -28,6 +28,7 @@ export const sourceRecordingTestService = {
   checkpoint: () => Effect.die("Keyed source checkpoints are not expected in this caller test"),
   beforeRemove: () => Effect.void,
   releaseThread: () => Effect.void,
+  releasePreparedLocation: () => Effect.succeed(true),
   reconcile: () => Effect.void,
   list: () => Effect.succeed([]),
   read: () => Effect.die("Source reads are not expected in this caller test"),

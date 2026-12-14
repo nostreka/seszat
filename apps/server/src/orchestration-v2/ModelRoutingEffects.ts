@@ -60,6 +60,7 @@ export const layer = Layer.effect(
       readonly locationIds: ReadonlyArray<LocationId> | undefined;
       readonly contextRevision: number | null | undefined;
       readonly preparedWorkspace: OrchestrationV2PreparedWorkspace | undefined;
+      readonly preparedWorkspaceProjectId?: ProjectId | null | undefined;
     }) {
       // A separately prepared worktree replaces inherited context entirely:
       // the child owns that one location, under whichever project its
@@ -68,6 +69,11 @@ export const layer = Layer.effect(
       if (input.preparedWorkspace !== undefined)
         return {
           repositoryFree: input.preparedWorkspace.projectId === null,
+          locationContext: true,
+        };
+      if (input.preparedWorkspaceProjectId !== undefined)
+        return {
+          repositoryFree: input.preparedWorkspaceProjectId === null,
           locationContext: true,
         };
       // Judge the provider against the revision the delegation was decided
@@ -99,13 +105,40 @@ export const layer = Layer.effect(
       terminalAutomaticAttempt: boolean,
     ) {
       const request = effect.request;
-      const parent = yield* threads.getThreadProjection(effect.threadId);
-      const task = parent.subagents.find((task) => task.id === request.taskId);
+      const parent = yield* threads.getThreadRecords(effect.threadId, ["subagents", "runs"], {
+        subagentIds: [request.taskId, ...request.requirements.differentFromTaskIds],
+        runIds: [request.parentRunId],
+      });
+      const task = parent.subagents.find((candidate) => candidate.id === request.taskId);
+      const workspaceOperationId = CommandId.make(`delegate-workspace:${request.taskId}`);
+      const cleanupPreparedWorkspace = () =>
+        task !== undefined && task.workspaceRequest === undefined
+          ? Effect.void
+          : locationService
+              .cleanupDelegatedWorkspace({
+                operationId: workspaceOperationId,
+                parentThreadId: effect.threadId,
+              })
+              .pipe(Effect.ignore({ log: true }));
+      const completePreparedWorkspace = () =>
+        task?.workspaceRequest === undefined
+          ? Effect.void
+          : locationService
+              .completeDelegatedWorkspace({ operationId: workspaceOperationId })
+              .pipe(Effect.ignore({ log: true }));
       if (task === undefined || task.closedAt !== undefined || task.status === "cancelled") {
+        yield* cleanupPreparedWorkspace();
         yield* routing.releaseExecution(request.taskId);
         return;
       }
-      if (task.childThreadId !== null || task.status === "failed") return;
+      if (task.childThreadId !== null) {
+        yield* completePreparedWorkspace();
+        return;
+      }
+      if (task.status === "failed") {
+        yield* cleanupPreparedWorkspace();
+        return;
+      }
       const changeStatus = (state: "pending" | "unavailable", reason: string) =>
         threads.dispatch({
           type: "delegated_task.routing.update",
@@ -121,23 +154,6 @@ export const layer = Layer.effect(
         const storageReason = yield* admission.blockedReason;
         if (storageReason !== null)
           return yield* new ModelRoutingError({ message: storageReason, retryable: true });
-        const workspace = task.workspaceRequest;
-        const preparedWorkspace =
-          workspace === undefined
-            ? task.preparedWorkspace
-            : yield* locationService
-                .prepareDelegatedWorkspace({
-                  operationId: CommandId.make(`delegate-workspace:${task.id}`),
-                  parentThreadId: effect.threadId,
-                  sourceLocationId: workspace.locationId,
-                  ...(workspace.branch === undefined ? {} : { branch: workspace.branch }),
-                  ...(workspace.baseRef === undefined ? {} : { baseRef: workspace.baseRef }),
-                })
-                .pipe(
-                  Effect.mapError(
-                    (error) => new ModelRoutingError({ message: error.message, retryable: false }),
-                  ),
-                );
         const excluded = new Set(request.requirements.excludeFamilies);
         const snapshots = yield* providers.getProviders;
         for (const reference of request.requirements.differentFromTaskIds) {
@@ -168,12 +184,30 @@ export const layer = Layer.effect(
             });
           excluded.add(family);
         }
+        const workspace = task.workspaceRequest;
+        // Validate workspace eligibility and resolve its project from SQLite metadata
+        // before model allocation, so unavailable/excluded allocations never touch Git or setup.
+        const workspaceMetadata =
+          workspace === undefined || task.preparedWorkspace !== undefined
+            ? undefined
+            : yield* locationService
+                .resolveDelegatedWorkspaceMetadata({
+                  parentThreadId: effect.threadId,
+                  sourceLocationId: workspace.locationId,
+                  contextRevision: task.contextRevision,
+                })
+                .pipe(
+                  Effect.mapError(
+                    (error) => new ModelRoutingError({ message: error.message, retryable: false }),
+                  ),
+                );
         const context = yield* childContext({
           parentThreadId: effect.threadId,
           parentProjectId: parent.thread.projectId,
           locationIds: task.locationIds,
           contextRevision: task.contextRevision,
-          preparedWorkspace,
+          preparedWorkspace: task.preparedWorkspace,
+          preparedWorkspaceProjectId: workspaceMetadata?.projectId,
         }).pipe(
           Effect.mapError(
             () =>
@@ -197,6 +231,41 @@ export const layer = Layer.effect(
           excludeFamilies: [...excluded],
         });
         yield* routing.bind(decision.allocationId, task.id, effect.threadId);
+        const preparedWorkspace =
+          workspace === undefined || task.preparedWorkspace !== undefined
+            ? task.preparedWorkspace
+            : yield* locationService
+                .prepareDelegatedWorkspace({
+                  operationId: workspaceOperationId,
+                  parentThreadId: effect.threadId,
+                  sourceLocationId: workspace.locationId,
+                  contextRevision: task.contextRevision,
+                  ...(workspace.branch === undefined ? {} : { branch: workspace.branch }),
+                  ...(workspace.baseRef === undefined ? {} : { baseRef: workspace.baseRef }),
+                })
+                .pipe(
+                  Effect.mapError(
+                    (error) => new ModelRoutingError({ message: error.message, retryable: false }),
+                  ),
+                );
+        if (workspace !== undefined) {
+          const latest = (yield* threads.getThreadRecords(effect.threadId, ["subagents"], {
+            subagentIds: [task.id],
+          })).subagents.find((candidate) => candidate.id === task.id);
+          if (
+            latest === undefined ||
+            latest.closedAt !== undefined ||
+            latest.status === "cancelled"
+          ) {
+            yield* cleanupPreparedWorkspace();
+            yield* routing.releaseExecution(task.id);
+            return;
+          }
+          if (latest.childThreadId !== null) {
+            yield* completePreparedWorkspace();
+            return;
+          }
+        }
         const evidence: DelegationRouting = {
           requirements: request.requirements,
           state: "selected",
@@ -222,22 +291,42 @@ export const layer = Layer.effect(
           interactionMode: request.interactionMode,
           allocation: { sourceCommandId: request.sourceCommandId, routing: evidence },
         });
-        const current = yield* threads.getThreadProjection(effect.threadId);
-        if (!current.subagents.find((candidate) => candidate.id === task.id)?.childThreadId)
+        const current = yield* threads.getThreadRecords(effect.threadId, ["subagents"], {
+          subagentIds: [task.id],
+        });
+        const created = current.subagents.find((candidate) => candidate.id === task.id);
+        if (!created?.childThreadId) {
           yield* routing.release(decision.allocationId);
+          if (
+            created === undefined ||
+            created.closedAt !== undefined ||
+            created.status === "cancelled" ||
+            created.status === "failed"
+          ) {
+            yield* cleanupPreparedWorkspace();
+          }
+        } else {
+          yield* completePreparedWorkspace();
+        }
       }).pipe(
         Effect.catch((error) =>
           Effect.gen(function* () {
             if (!isModelRoutingError(error) && !terminalAutomaticAttempt) return yield* error;
-            const current = yield* threads.getThreadProjection(effect.threadId);
+            const current = yield* threads.getThreadRecords(effect.threadId, ["subagents"], {
+              subagentIds: [task.id],
+            });
             const settledTask = current.subagents.find((candidate) => candidate.id === task.id);
             // A lost dispatch reply must never release a child that was committed.
-            if (settledTask?.childThreadId != null) return;
+            if (settledTask?.childThreadId != null) {
+              yield* completePreparedWorkspace();
+              return;
+            }
             if (
               settledTask === undefined ||
               settledTask.closedAt !== undefined ||
               settledTask.status === "cancelled"
             ) {
+              yield* cleanupPreparedWorkspace();
               yield* routing.releaseExecution(task.id);
               return;
             }
@@ -255,6 +344,7 @@ export const layer = Layer.effect(
             // Remote settlement can fail for the same reason the child cannot start;
             // the local release is durable and reconciliation settles it later, so
             // recording the failure must not depend on the coordinator.
+            yield* cleanupPreparedWorkspace();
             yield* routing
               .releaseExecution(task.id, "startFailed")
               .pipe(Effect.ignore({ log: true }));
@@ -278,11 +368,17 @@ export const layer = Layer.effect(
             effect.request.type === "provider-turn.restart"
           ) {
             const runId = effect.request.runId;
-            const child = yield* threads.getThreadProjection(effect.threadId);
-            if (child.runs.find((run) => run.id === runId)?.status !== "starting")
-              return yield* base.execute(effect, execution);
-            const run = child.runs.find((run) => run.id === runId);
-            const message = child.messages.find((message) => message.id === run?.userMessageId);
+            const child = yield* threads.getThreadRecords(effect.threadId, ["runs"], {
+              runIds: [runId],
+            });
+            const run = child.runs.find((candidate) => candidate.id === runId);
+            if (run?.status !== "starting") return yield* base.execute(effect, execution);
+            const message =
+              child.thread.lineage.relationshipToParent === "subagent" || run.userMessageId === null
+                ? undefined
+                : (yield* threads.getThreadRecords(effect.threadId, ["messages"], {
+                    messageIds: [run.userMessageId],
+                  })).messages.find((candidate) => candidate.id === run.userMessageId);
             const automatic =
               child.thread.lineage.relationshipToParent === "subagent" ||
               message?.createdBy !== "user" ||
@@ -329,10 +425,14 @@ export const layer = Layer.effect(
               child.thread.lineage.relationshipToParent === "subagent" &&
               child.thread.lineage.parentThreadId !== null
             ) {
-              const parent = yield* threads.getThreadProjection(
+              const parent = yield* threads.getThreadRecords(
                 child.thread.lineage.parentThreadId,
+                ["subagents"],
+                { subagentChildThreadIds: [effect.threadId] },
               );
-              const task = parent.subagents.find((task) => task.childThreadId === effect.threadId);
+              const task = parent.subagents.find(
+                (candidate) => candidate.childThreadId === effect.threadId,
+              );
               if (task?.routing?.allocationId !== undefined) {
                 allocationId = task.routing.allocationId;
                 yield* routing.bind(allocationId, task.id, parent.thread.id);

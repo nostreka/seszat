@@ -346,10 +346,7 @@ import {
   SOCKET_FRAME_PARTS_QUERY_PARAM,
   splitLargeSocketFrames,
 } from "@seszat/shared/socketFrameParts";
-import {
-  sameUsageLimitCommandCoverage,
-  withUsageLimitsCommands,
-} from "@seszat/shared/usageLimits";
+import { sameUsageLimitCommandCoverage, withUsageLimitsCommands } from "@seszat/shared/usageLimits";
 import * as AgentSessionScanner from "./project/AgentSessionScanner.ts";
 import * as AgentSessionImporter from "./project/AgentSessionImporter.ts";
 import * as UsageLimitSources from "./usage/UsageLimitSources.ts";
@@ -381,15 +378,10 @@ const resolveEditorLocationCwd = (
 ): Effect.Effect<string, EditorSessionLocationError> => {
   const locationId = input.locationId;
   if (!locationId) return Effect.succeed(input.cwd);
-  return conversationLocations.read(input.threadId).pipe(
-    // A read that cannot answer is not evidence of attachment.
-    Effect.catchCause(() => Effect.succeed(null)),
-    Effect.flatMap((result) => {
-      const attached = result?.attachments.find(
-        (entry) =>
-          entry.attachment.locationId === locationId && entry.attachment.detachedAt === null,
-      );
-      if (attached === undefined || attached === null) {
+  return conversationLocations.attachedCwd(input.threadId, locationId).pipe(
+    Effect.orElseSucceed(() => null),
+    Effect.flatMap((cwd) => {
+      if (cwd === null) {
         return Effect.fail(
           new EditorSessionLocationError({
             reason: "not-attached",
@@ -398,9 +390,8 @@ const resolveEditorLocationCwd = (
           }),
         );
       }
-      return normalizeProjectPathForComparison(attached.location.cwd) ===
-        normalizeProjectPathForComparison(input.cwd)
-        ? Effect.succeed(attached.location.cwd)
+      return normalizeProjectPathForComparison(cwd) === normalizeProjectPathForComparison(input.cwd)
+        ? Effect.succeed(cwd)
         : Effect.fail(
             new EditorSessionLocationError({
               reason: "cwd-mismatch",
@@ -3170,6 +3161,29 @@ export const layerWsRpc = (
             Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
               Effect.andThen(threadViewers.view(input.threadId)),
               Effect.andThen(subscribeOrchestrationV2Thread(input)),
+              Effect.flatMap((stream) =>
+                Effect.gen(function* () {
+                  if (!input.acceptLocationChanges) return stream;
+                  // Viewing a shared thread does not grant access to its workspace.
+                  if (
+                    person !== null &&
+                    !(yield* threadPeople
+                      .owns(person, [input.threadId])
+                      .pipe(Effect.orElseSucceed(() => false)))
+                  )
+                    return stream;
+                  return Stream.merge(
+                    stream,
+                    conversationLocations.changes(input.threadId).pipe(
+                      Stream.map(() => ({
+                        kind: "locations-changed" as const,
+                        threadId: input.threadId,
+                      })),
+                    ),
+                    { haltStrategy: "left" },
+                  );
+                }),
+              ),
             ),
           ),
         [ORCHESTRATION_V2_WS_METHODS.subscribeCommandOutput]: (input) =>

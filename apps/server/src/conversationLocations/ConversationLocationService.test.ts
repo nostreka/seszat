@@ -363,6 +363,63 @@ function makeHarness(
   };
 }
 
+// A task folder must not publish the prefix of a failed batch or rescan earlier checkouts.
+it.effect("publishes prepared checkouts together and refreshes the subscribed thread", () => {
+  const harness = makeHarness();
+  return Effect.gen(function* () {
+    const threads = yield* ThreadManagementService;
+    const service = yield* ConversationLocationService;
+    const root = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+    yield* threads.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create-batch"),
+      threadId,
+      projectId: null,
+      workspaceRoot: root,
+      title: "Task",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    const commandId = CommandId.make("batch");
+    const changes = yield* service.changes(threadId).pipe(Stream.toPull);
+    yield* changes;
+    const checkouts = ["/first", "/second", "/third"];
+    harness.setUnreadableInstructions("/third");
+    yield* service.request({
+      commandId,
+      threadId,
+      change: {
+        type: "attach",
+        source: { type: "path", cwd: "/first" },
+        role: "working",
+        preparedWorktree: true,
+        additionalCheckouts: checkouts.slice(1),
+      },
+    });
+    yield* changes;
+    yield* service.execute(commandId).pipe(Effect.flip);
+    assert.isNull((yield* service.read(threadId)).desiredRevision);
+    harness.setReadableInstructions("/third");
+    harness.instructionPaths.length = 0;
+    yield* service.retry({ threadId, commandId });
+    yield* service.execute(commandId);
+    const current = yield* service.read(threadId);
+    assert.equal(current.desiredRevision, 1);
+    assert.deepEqual(
+      current.attachments.map(({ location }) => location.cwd),
+      checkouts,
+    );
+    assert.sameMembers(harness.instructionPaths, checkouts);
+    assert.equal(yield* service.attachedCwd(threadId, LocationId.make("/second")), "/second");
+    assert.isNull(yield* service.attachedCwd(threadId, LocationId.make("/elsewhere")));
+  }).pipe(Effect.scoped, Effect.provide(harness.layer));
+});
+
 // Catches: the first attachment moving a historical or Scratch conversation away
 // from its files, or adopting its neutral folder as a working location.
 it.effect("keeps recorded neutral directories when their first location is attached", () => {
@@ -1046,6 +1103,7 @@ it.effect("attaches and prepares locations through MCP while the original run st
         });
         return yield* change(clientRequestId, input).pipe(Effect.forkScoped);
       });
+      yield* TestClock.adjust(Duration.seconds(1));
       const attaching = yield* submit("reference", {
         type: "attach",
         role: "reference",
@@ -1054,6 +1112,8 @@ it.effect("attaches and prepares locations through MCP while the original run st
       yield* applyNextLocation;
       const attached = yield* Fiber.join(attaching);
       assert.include(attached, { status: "ready", revision: 1, sourceRunId: runId });
+      // This run had no locations when its initial checkpoint was captured.
+      assert.isNull(yield* store.deliveredForRun(threadId, runId, 0));
       assert.include(
         attached && "context" in attached ? attached.context : "",
         "First instruction",
@@ -1068,13 +1128,16 @@ it.effect("attaches and prepares locations through MCP while the original run st
       yield* applyNextLocation;
       yield* applyNextLocation;
       const prepared = yield* Effect.forEach(preparing, Fiber.join);
+      // A replay is the same operation; its context is the one current when it replies.
+      const replay = yield* change("one", {
+        type: "prepare",
+        source: { type: "path", cwd: repo },
+        branch: "one",
+      });
+      assert.include(replay, { contextRevision: 3 });
       assert.deepEqual(
-        yield* change("one", {
-          type: "prepare",
-          source: { type: "path", cwd: repo },
-          branch: "one",
-        }),
-        prepared[0],
+        { ...replay, context: "", contextRevision: 0 },
+        { ...prepared[0], context: "", contextRevision: 0 },
       );
       const snapshot = (yield* store.forRun(threadId, runId))!;
       assert.equal(snapshot.revision, 3);
@@ -1136,9 +1199,125 @@ it.effect("attaches and prepares locations through MCP while the original run st
           "added after preparation",
         );
       }
+
+      // A panel change during the run is selected for later turns; its agent has not received it.
+      const detached = snapshot.locations.find((entry) => entry.role === "reference")!;
+      const detach = CommandId.make("panel-detach-during-run");
+      yield* locations.request({
+        commandId: detach,
+        threadId,
+        change: { type: "detach", attachmentId: detached.attachmentId },
+      });
+      yield* applyNextLocation;
+      assert.include(yield* store.operation(detach), {
+        status: "ready",
+        revision: 4,
+        sourceRunId: runId,
+      });
+      assert.include(yield* locations.read(threadId), { desiredRevision: 4, appliedRevision: 3 });
+      assert.equal((yield* store.forRun(threadId, runId))?.revision, 3);
+      const stillGiven = yield* toolkit
+        .handle("t3_location_instructions", { locationId: detached.location.id, path: "." })
+        .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(caller));
+      assert.include(stillGiven.at(-1)?.result, { revision: 3 });
+      // A child requested by the same agent inherits its delivered context, too.
+      const { runs } = yield* threads.getThreadRecords(threadId, ["runs"], { runIds: [runId] });
+      yield* threads.dispatch({
+        type: "delegated_task.enqueue",
+        commandId: CommandId.make("enqueue-during-panel-change"),
+        createdBy: "agent",
+        creationSource: "mcp",
+        parentThreadId: threadId,
+        parentRunId: runId,
+        parentNodeId: runs[0]!.rootNodeId!,
+        task: "Read the reference",
+        locationIds: [detached.location.id],
+        requirements: { complexity: "standard", excludeFamilies: [], differentFromTaskIds: [] },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+      });
+      assert.equal(
+        (yield* threads.getThreadRecords(threadId, ["subagents"])).subagents.at(-1)
+          ?.contextRevision,
+        3,
+      );
     }).pipe(Effect.provide(harness.layer));
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
+
+// Catches: a change whose revision is published but whose workspace switch was rejected
+// replaying that rejection on every retry, so it stays failed and keeps file restore blocked;
+// or its replay in a later run handing over the replaced context without that run's baselines.
+it.effect("retries the workspace switch of a published change after it was rejected", () => {
+  const harness = makeHarness();
+  return Effect.gen(function* () {
+    const folder = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+    const threads = yield* ThreadManagementService;
+    const sink = yield* EventSinkV2;
+    const service = yield* ConversationLocationService;
+    const store = yield* ConversationLocationStore;
+    yield* threads.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create-rejected-switch"),
+      threadId,
+      createdBy: "user",
+      creationSource: "web",
+      projectId: ProjectId.make("project:rejected-switch"),
+      workspaceRoot: folder,
+      title: "Rejected switch",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+    });
+    const commandId = CommandId.make("attach-before-rejected-switch");
+    const input = {
+      commandId,
+      threadId,
+      change: { type: "attach", role: "reference", source: { type: "path", cwd: "/reference" } },
+    } as const;
+    const requested = yield* service.request(input);
+    // A rejected command keeps its receipt, which every dispatch under the same ID replays.
+    yield* sink.commitRejectedCommand({
+      commandId: CommandId.make(`${commandId}:neutral:${requested.requestedAt}`),
+      threadId,
+      commandType: "thread.metadata.update",
+      rejectedAt: yield* DateTime.now,
+      error: "Workspace switch refused",
+    });
+    yield* Effect.flip(service.execute(commandId));
+    const failed = (yield* service.read(threadId)).operations[0];
+    assert.include(failed, { status: "failed", revision: 1 });
+    assert.equal((yield* threads.getThreadProjection(threadId)).thread.workspaceRoot, folder);
+
+    yield* TestClock.adjust(Duration.seconds(1));
+    yield* service.retry({ threadId, commandId });
+    yield* service.execute(commandId);
+    assert.include(yield* store.operation(commandId), { status: "ready", revision: 1 });
+    const current = (yield* store.current(threadId))!;
+    assert.equal(current.revision, 1);
+    assert.equal(
+      (yield* threads.getThreadProjection(threadId)).thread.workspaceRoot,
+      current.executionCwd,
+    );
+
+    const later = CommandId.make("attach-after-rejected-switch");
+    yield* service.request({
+      commandId: later,
+      threadId,
+      change: { type: "attach", role: "reference", source: { type: "path", cwd: "/later" } },
+    });
+    yield* service.execute(later);
+    const laterRunId = RunId.make("run:later-turn");
+    const replayed = yield* service.change(input, laterRunId);
+    assert.include(replayed, { revision: 1, contextRevision: 2 });
+    assert.include(replayed.context, "/later");
+    assert.equal((yield* store.deliveredForRun(threadId, laterRunId))?.revision, 2);
+    // The folder the conversation already worked in: once on conversion, once for the later run.
+    assert.deepEqual(harness.baselinePaths, [folder, folder]);
+  }).pipe(Effect.provide(harness.layer));
+});
 
 // Catches: a folder that became a Git repository blocking later turns and location changes,
 // or leaving its folder attachment active beside the repository.

@@ -54,7 +54,10 @@ export function gitRecordingRefPrefix(locationId: string): string {
   return `refs/seszat/source-recording/${encodeURIComponent(locationId)}/`;
 }
 
+type RunGit = (cwd: string, args: string[]) => Promise<string>;
+
 export interface GitRecordingHookLocation {
+  runGit: RunGit;
   cwd: string;
   gitDirectory: string;
   gitCommonDirectory: string;
@@ -135,11 +138,7 @@ export async function gitRecordingCallbackOwnerExited(pid: number, evidence: str
   return checkedAt - (elapsed + 1) * 1000 > writtenAt + 1000;
 }
 
-async function git(cwd: string, args: string[]) {
-  return (await execFileAsync("git", ["-C", cwd, ...args], { timeout: 10_000 })).stdout;
-}
-
-async function configValues(cwd: string, local: boolean, expandPath = false) {
+async function configValues(git: RunGit, cwd: string, local: boolean, expandPath = false) {
   try {
     const output = await git(cwd, [
       "config",
@@ -380,19 +379,20 @@ function sameValues(left: string[], right: string[]) {
   return left.length === right.length && left.every((value, index) => value === right[index]);
 }
 
-async function setLocalConfig(cwd: string, values: string[]) {
+async function setLocalConfig(git: RunGit, cwd: string, values: string[]) {
   if (values.length === 1) {
     await git(cwd, ["config", "--local", "--replace-all", "core.hooksPath", values[0]!]);
     return;
   }
-  if ((await configValues(cwd, true)).length)
+  if ((await configValues(git, cwd, true)).length)
     await git(cwd, ["config", "--local", "--unset-all", "core.hooksPath"]);
   for (const value of values)
     await git(cwd, ["config", "--local", "--add", "core.hooksPath", value]);
 }
 
-async function restoreConfig(cwd: string, hooks: string, previous: string[]) {
-  if (sameValues(await configValues(cwd, true), [hooks])) await setLocalConfig(cwd, previous);
+async function restoreConfig(git: RunGit, cwd: string, hooks: string, previous: string[]) {
+  if (sameValues(await configValues(git, cwd, true), [hooks]))
+    await setLocalConfig(git, cwd, previous);
 }
 
 function errorCode(error: unknown) {
@@ -505,7 +505,12 @@ async function finishOperation(common: string) {
 }
 
 /** Undo only this owner's interrupted metadata mutation; source evidence is never removed. */
-async function recoverOperation(common: string, gitCommonDirectory: string, environmentId: string) {
+async function recoverOperation(
+  git: RunGit,
+  common: string,
+  gitCommonDirectory: string,
+  environmentId: string,
+) {
   const text = await readOptional(NodePath.join(common, "operation.json"));
   if (text === null) return;
   const operation = JSON.parse(text) as HookOperation;
@@ -530,7 +535,7 @@ async function recoverOperation(common: string, gitCommonDirectory: string, envi
     if (Object.keys(manifest.bindings).length && manifest.environmentId !== environmentId)
       throw new Error("Git recorder manifest belongs to another environment");
   }
-  const current = await configValues(gitCommonDirectory, true);
+  const current = await configValues(git, gitCommonDirectory, true);
   // Only multi-valued restoration uses unset/add and can leave a prefix.
   // Single-value writes are atomic: an external unset is not ours to restore.
   const owned = [operation.configBefore, operation.configAfter].some(
@@ -541,7 +546,7 @@ async function recoverOperation(common: string, gitCommonDirectory: string, envi
         current.every((value, index) => value === values[index])),
   );
   if (owned && !sameValues(current, operation.configBefore))
-    await setLocalConfig(gitCommonDirectory, operation.configBefore);
+    await setLocalConfig(git, gitCommonDirectory, operation.configBefore);
   if (operation.manifest === null) await NodeFSP.rm(paths.manifest, { force: true });
   else await atomicWrite(paths.manifest, operation.manifest);
   if (operation.binding === null) await NodeFSP.rm(paths.binding, { force: true });
@@ -557,17 +562,75 @@ async function recoverOperation(common: string, gitCommonDirectory: string, envi
   await finishOperation(common);
 }
 
+/**
+ * The runtime and wrappers whose installed content differs from what this process
+ * would write, plus our own wrapper for a hook Git must no longer find. Wrappers
+ * forward to the user's hooks, so the set follows the original hooks directory.
+ */
+async function outdatedHookFiles(
+  paths: ReturnType<typeof gitRecordingHookPaths>,
+  manifest: Manifest,
+  cwd: string,
+) {
+  const originalDirectory = NodePath.resolve(cwd, manifest.originalHooksPath);
+  const extraHooks = await NodeFSP.readdir(originalDirectory).catch(() => [] as string[]);
+  // Git's default updateInstead checkout is replaced only by an executable hook.
+  const forwardsPushCheckout = await NodeFSP.access(
+    NodePath.join(originalDirectory, "push-to-checkout"),
+    NodeFSP.constants.X_OK,
+  ).then(
+    () => true,
+    (error: unknown) => {
+      if (["ENOENT", "EACCES", "ENOTDIR"].includes(String(errorCode(error)))) return false;
+      throw error;
+    },
+  );
+  const wrapperFor = (hook: string) =>
+    wrapper(paths.common, NodePath.join(manifest.originalHooksPath, hook), hook);
+  const expected = [
+    { file: NodePath.join(paths.common, "runtime.cjs"), content: runtime, mode: 0o600 },
+    ...[
+      ...new Set([
+        ...hookNames,
+        ...extraHooks.filter(
+          (name) =>
+            !name.endsWith(".sample") && (name !== "push-to-checkout" || forwardsPushCheckout),
+        ),
+      ]),
+    ].map((hook) => ({
+      file: NodePath.join(paths.hooks, hook),
+      content: wrapperFor(hook),
+      mode: 0o700,
+    })),
+  ];
+  const writes: typeof expected = [];
+  for (const item of expected) {
+    const current =
+      (await readOptional(item.file)) === item.content &&
+      (item.mode !== 0o700 || ((await NodeFSP.stat(item.file)).mode & 0o100) !== 0);
+    if (!current) writes.push(item);
+  }
+  const pushHook = NodePath.join(paths.hooks, "push-to-checkout");
+  const removals =
+    !forwardsPushCheckout && (await readOptional(pushHook)) === wrapperFor("push-to-checkout")
+      ? [pushHook]
+      : [];
+  return { writes, removals };
+}
+
 async function verifyLocation(input: GitRecordingHookLocation) {
-  const gitDirectory = (await git(input.cwd, ["rev-parse", "--absolute-git-dir"])).trim();
-  const gitCommonDirectory = (
-    await git(input.cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
-  ).trim();
-  if (gitDirectory !== input.gitDirectory || gitCommonDirectory !== input.gitCommonDirectory) {
+  const directories = await input.runGit(input.cwd, [
+    "rev-parse",
+    "--path-format=absolute",
+    "--absolute-git-dir",
+    "--git-common-dir",
+  ]);
+  if (directories !== `${input.gitDirectory}\n${input.gitCommonDirectory}\n`) {
     throw new Error("Git recorder location no longer matches its Git directories");
   }
   let backend = "";
   try {
-    backend = (await git(input.cwd, ["config", "--get", "extensions.refStorage"])).trim();
+    backend = (await input.runGit(input.cwd, ["config", "--get", "extensions.refStorage"])).trim();
   } catch (error) {
     if (!(typeof error === "object" && error !== null && "code" in error && error.code === 1))
       throw error;
@@ -582,22 +645,30 @@ export async function installGitRecordingHooks(
   if (HostProcess.Platform.defaultValue() === "win32")
     throw new Error("Git source recording hooks require a POSIX environment");
   await verifyLocation(input);
-  await git(input.cwd, ["check-ref-format", gitRecordingRefPrefix(input.locationId) + "probe"]);
+  await input.runGit(input.cwd, [
+    "check-ref-format",
+    gitRecordingRefPrefix(input.locationId) + "probe",
+  ]);
   if (!input.locationId.trim() || !input.environmentId.trim())
     throw new Error("Git recorder owner and location IDs must be nonempty");
   if (!NodePath.isAbsolute(input.spoolDirectory))
     throw new Error("Git recorder spool must be absolute");
   const paths = gitRecordingHookPaths(input);
   await withInstallLock(paths.common, async () => {
-    await recoverOperation(paths.common, input.gitCommonDirectory, input.environmentId);
+    await recoverOperation(
+      input.runGit,
+      paths.common,
+      input.gitCommonDirectory,
+      input.environmentId,
+    );
     const oldManifestText = await readOptional(paths.manifest);
     const oldManifest = oldManifestText === null ? null : parseManifest(oldManifestText);
     const active = oldManifest && Object.keys(oldManifest.bindings).length > 0;
     if (active && oldManifest.environmentId !== input.environmentId) {
       throw new Error(`Git recorder is owned by environment ${oldManifest.environmentId}`);
     }
-    const effective = (await configValues(input.cwd, false, true)).at(-1);
-    const previousLocal = await configValues(input.cwd, true);
+    const effective = (await configValues(input.runGit, input.cwd, false, true)).at(-1);
+    const previousLocal = await configValues(input.runGit, input.cwd, true);
     if (active && effective !== paths.hooks)
       throw new Error("Effective core.hooksPath bypasses the Git recorder");
     if (
@@ -608,13 +679,13 @@ export async function installGitRecordingHooks(
     )
       throw new Error("Refusing to nest an unowned Git recorder wrapper");
     // A worktree-specific value outranks repo-local installation. Do not take it over.
-    const scope = await git(input.cwd, ["config", "--show-scope", "--get", "core.hooksPath"]).catch(
-      (error: unknown) => {
+    const scope = await input
+      .runGit(input.cwd, ["config", "--show-scope", "--get", "core.hooksPath"])
+      .catch((error: unknown) => {
         if (typeof error === "object" && error !== null && "code" in error && error.code === 1)
           return "";
         throw error;
-      },
-    );
+      });
     if (!active && scope.startsWith("worktree\t"))
       throw new Error("Worktree core.hooksPath overrides recorder installation");
     const manifest: Manifest = active
@@ -634,8 +705,43 @@ export async function installGitRecordingHooks(
       throw new Error("Git directory is already bound to another source location");
     }
     const oldBinding = await readOptional(paths.binding);
-    await NodeFSP.mkdir(paths.common, { recursive: true, mode: 0o700 });
+    await NodeFSP.mkdir(paths.hooks, { recursive: true, mode: 0o700 });
+    await NodeFSP.mkdir(NodePath.join(paths.common, "empty-hooks"), {
+      recursive: true,
+      mode: 0o700,
+    });
+    await NodeFSP.mkdir(NodePath.dirname(paths.binding), { recursive: true, mode: 0o700 });
+    await NodeFSP.mkdir(input.spoolDirectory, { recursive: true, mode: 0o700 });
     const priorSpoolTarget = await readSpoolTarget(paths.spool);
+    if (
+      priorSpoolTarget !== null &&
+      priorSpoolTarget !== input.spoolDirectory &&
+      oldBinding !== null
+    )
+      throw new Error("Git recorder spool link belongs to another binding");
+    const bound = { locationId: input.locationId, spoolDirectory: input.spoolDirectory };
+    const binding = JSON.stringify({ environmentId: input.environmentId, ...bound });
+    const manifestText = JSON.stringify({
+      ...manifest,
+      bindings: { ...manifest.bindings, [input.gitDirectory]: bound },
+    });
+    const files = await outdatedHookFiles(paths, manifest, input.cwd);
+    const configured = sameValues(previousLocal, [paths.hooks]);
+    const verify = async () => {
+      const health = await checkHooks(input, true);
+      if (!health.ready) throw new Error(health.error ?? "Git recorder installation is incomplete");
+    };
+    // A sound installation is left untouched: every write below costs two fsyncs,
+    // and Git shares these files with every worktree of the repository.
+    if (
+      !files.writes.length &&
+      !files.removals.length &&
+      oldBinding === binding &&
+      oldManifestText === manifestText &&
+      priorSpoolTarget === input.spoolDirectory &&
+      configured
+    )
+      return verify();
     const operation: HookOperation = {
       environmentId: input.environmentId,
       gitDirectory: input.gitDirectory,
@@ -647,80 +753,32 @@ export async function installGitRecordingHooks(
     };
     await atomicWrite(NodePath.join(paths.common, "operation.json"), JSON.stringify(operation));
     try {
-      await NodeFSP.mkdir(paths.hooks, { recursive: true, mode: 0o700 });
-      await NodeFSP.mkdir(NodePath.join(paths.common, "empty-hooks"), {
-        recursive: true,
-        mode: 0o700,
-      });
-      await NodeFSP.mkdir(NodePath.dirname(paths.binding), { recursive: true, mode: 0o700 });
-      await NodeFSP.mkdir(input.spoolDirectory, { recursive: true, mode: 0o700 });
-      if (
-        priorSpoolTarget !== null &&
-        priorSpoolTarget !== input.spoolDirectory &&
-        oldBinding !== null
-      )
-        throw new Error("Git recorder spool link belongs to another binding");
       if (priorSpoolTarget !== input.spoolDirectory) {
         if (priorSpoolTarget !== null) await NodeFSP.unlink(paths.spool);
         await NodeFSP.symlink(input.spoolDirectory, paths.spool, "dir");
       }
-      await atomicWrite(NodePath.join(paths.common, "runtime.cjs"), runtime);
-      const originalDirectory = NodePath.resolve(input.cwd, manifest.originalHooksPath);
-      const extraHooks = await NodeFSP.readdir(originalDirectory).catch(() => [] as string[]);
-      // Git's default updateInstead checkout is replaced only by an executable hook.
-      const forwardsPushCheckout = await NodeFSP.access(
-        NodePath.join(originalDirectory, "push-to-checkout"),
-        NodeFSP.constants.X_OK,
-      ).then(
-        () => true,
-        (error: unknown) => {
-          if (["ENOENT", "EACCES", "ENOTDIR"].includes(String(errorCode(error)))) return false;
-          throw error;
-        },
-      );
-      const pushHook = NodePath.join(paths.hooks, "push-to-checkout");
-      if (
-        !forwardsPushCheckout &&
-        (await readOptional(pushHook)) ===
-          wrapper(
-            paths.common,
-            NodePath.join(manifest.originalHooksPath, "push-to-checkout"),
-            "push-to-checkout",
-          )
-      )
-        await NodeFSP.unlink(pushHook);
-      for (const hook of new Set([
-        ...hookNames,
-        ...extraHooks.filter(
-          (name) =>
-            !name.endsWith(".sample") && (name !== "push-to-checkout" || forwardsPushCheckout),
-        ),
-      ])) {
-        await atomicWrite(
-          NodePath.join(paths.hooks, hook),
-          wrapper(paths.common, NodePath.join(manifest.originalHooksPath, hook), hook),
-          0o700,
-        );
-      }
-      manifest.bindings[input.gitDirectory] = {
-        locationId: input.locationId,
-        spoolDirectory: input.spoolDirectory,
-      };
-      await atomicWrite(
-        paths.binding,
-        JSON.stringify({
-          environmentId: input.environmentId,
-          ...manifest.bindings[input.gitDirectory],
-        }),
-      );
-      await atomicWrite(paths.manifest, JSON.stringify(manifest));
-      await git(input.cwd, ["config", "--local", "--replace-all", "core.hooksPath", paths.hooks]);
-      const health = await checkHooks(input, true);
-      if (!health.ready) throw new Error(health.error ?? "Git recorder installation is incomplete");
+      for (const file of files.removals) await NodeFSP.unlink(file);
+      for (const item of files.writes) await atomicWrite(item.file, item.content, item.mode);
+      if (oldBinding !== binding) await atomicWrite(paths.binding, binding);
+      if (oldManifestText !== manifestText) await atomicWrite(paths.manifest, manifestText);
+      if (!configured)
+        await input.runGit(input.cwd, [
+          "config",
+          "--local",
+          "--replace-all",
+          "core.hooksPath",
+          paths.hooks,
+        ]);
+      await verify();
       await finishOperation(paths.common);
     } catch (error) {
       try {
-        await recoverOperation(paths.common, input.gitCommonDirectory, input.environmentId);
+        await recoverOperation(
+          input.runGit,
+          paths.common,
+          input.gitCommonDirectory,
+          input.environmentId,
+        );
       } catch (restoreError) {
         throw new Error(
           `Git recorder installation failed and restoration failed: ${String(error)}; ${String(restoreError)}`,
@@ -746,14 +804,15 @@ export async function readGitRecordingLocation(
   return parseManifest(text).bindings[input.gitDirectory]?.locationId ?? null;
 }
 
+/** Read-only: whether this location's recorder is installed, current and has nothing pending. */
 export async function checkGitRecordingHooks(
-  input: GitRecordingHookLocation,
+  input: InstallGitRecordingHooksOptions,
 ): Promise<{ ready: boolean; error: string | null }> {
   return checkHooks(input, false);
 }
 
 async function checkHooks(
-  input: GitRecordingHookLocation,
+  input: InstallGitRecordingHooksOptions,
   installing: boolean,
 ): Promise<{ ready: boolean; error: string | null }> {
   try {
@@ -775,19 +834,20 @@ async function checkHooks(
     ) {
       throw new Error("Git recorder location binding disagrees with its owner manifest");
     }
-    if ((await configValues(input.cwd, false, true)).at(-1) !== paths.hooks)
+    if (
+      manifest.environmentId !== input.environmentId ||
+      registered.locationId !== input.locationId ||
+      registered.spoolDirectory !== input.spoolDirectory
+    )
+      throw new Error("Git directory is bound to another source location");
+    if ((await configValues(input.runGit, input.cwd, false, true)).at(-1) !== paths.hooks)
       throw new Error("Effective core.hooksPath bypasses the Git recorder");
-    for (const hook of ["reference-transaction", "post-rewrite"]) {
-      const hookFile = NodePath.join(paths.hooks, hook);
-      await NodeFSP.access(hookFile, NodeFSP.constants.X_OK);
-      // The persisted executable may belong to a removed immutable release. Only
-      // bless the current wrapper, whose interpreter is checked below.
-      const expected = wrapper(paths.common, NodePath.join(manifest.originalHooksPath, hook), hook);
-      if ((await NodeFSP.readFile(hookFile, "utf8")) !== expected)
-        throw new Error(`Git recorder hook is stale or modified: ${hook}`);
-    }
-    if ((await NodeFSP.readFile(NodePath.join(paths.common, "runtime.cjs"), "utf8")) !== runtime)
-      throw new Error("Git recorder runtime is stale or modified");
+    // The persisted wrappers may name a removed immutable release. Only bless the
+    // current ones, whose interpreter is checked below.
+    const files = await outdatedHookFiles(paths, manifest, input.cwd);
+    const outdated = [...files.writes.map((item) => item.file), ...files.removals][0];
+    if (outdated !== undefined)
+      throw new Error(`Git recorder file is stale or modified: ${NodePath.basename(outdated)}`);
     await NodeFSP.access(process.execPath, NodeFSP.constants.X_OK);
     await NodeFSP.access(registered.spoolDirectory, NodeFSP.constants.W_OK);
     if ((await NodeFSP.readlink(paths.spool)) !== registered.spoolDirectory)
@@ -822,7 +882,12 @@ export async function unbindGitRecordingHooks(
 ): Promise<void> {
   const paths = gitRecordingHookPaths(input);
   await withInstallLock(paths.common, async () => {
-    await recoverOperation(paths.common, input.gitCommonDirectory, input.environmentId);
+    await recoverOperation(
+      input.runGit,
+      paths.common,
+      input.gitCommonDirectory,
+      input.environmentId,
+    );
     const text = await readOptional(paths.manifest);
     if (!text) return;
     const manifest = parseManifest(text);
@@ -831,7 +896,7 @@ export async function unbindGitRecordingHooks(
     const binding = manifest.bindings[input.gitDirectory];
     if (!binding) return;
     if (binding.locationId !== input.locationId) return;
-    const before = await configValues(input.gitCommonDirectory, true);
+    const before = await configValues(input.runGit, input.gitCommonDirectory, true);
     const operation: HookOperation = {
       environmentId: input.environmentId,
       gitDirectory: input.gitDirectory,
@@ -846,7 +911,12 @@ export async function unbindGitRecordingHooks(
     };
     await atomicWrite(NodePath.join(paths.common, "operation.json"), JSON.stringify(operation));
     if (Object.keys(manifest.bindings).length === 1)
-      await restoreConfig(input.gitCommonDirectory, paths.hooks, manifest.previousLocalHooksPaths);
+      await restoreConfig(
+        input.runGit,
+        input.gitCommonDirectory,
+        paths.hooks,
+        manifest.previousLocalHooksPaths,
+      );
     delete manifest.bindings[input.gitDirectory];
     await atomicWrite(paths.manifest, JSON.stringify(manifest));
     await NodeFSP.rm(paths.binding, { force: true });

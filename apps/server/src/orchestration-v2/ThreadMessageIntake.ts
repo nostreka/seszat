@@ -424,6 +424,10 @@ export const launchThreadWithWorkspace = Effect.fn("ThreadMessageIntake.launchTh
       projectId,
       workspaceStrategy: { type: "root" },
       attachLocation: Effect.fn("ThreadMessageIntake.attachLaunchWorkspace")(function* (threadId) {
+        const previous =
+          !prepare && workspaceStrategy.type !== "existing_worktree"
+            ? null
+            : yield* locations.operation(threadId, CommandId.make(`${input.commandId}:worktree:0`));
         const attachCheckouts = Effect.fn("ThreadMessageIntake.attachCheckouts")(function* (
           path: string,
         ) {
@@ -432,22 +436,28 @@ export const launchThreadWithWorkspace = Effect.fn("ThreadMessageIntake.launchTh
             .pipe(
               Effect.mapError((cause) => new ConversationLocationError({ message: cause.message })),
             );
-          const checkouts =
-            taskFolder === null
-              ? [path]
-              : [
-                  taskFolder.projectPath,
-                  ...taskFolder.repositories.map(({ worktreePath }) => worktreePath),
-                ];
-          for (const [index, checkout] of checkouts.entries()) {
-            yield* apply(threadId, `worktree:${index}`, {
+          const attach = (index: number, cwd: string, additionalCheckouts?: readonly string[]) =>
+            apply(threadId, `worktree:${index}`, {
               type: "attach",
-              source: { type: "path", cwd: checkout },
+              source: { type: "path", cwd },
               role: "working",
               projectId: repositoryId,
               preparedWorktree: true,
+              ...(additionalCheckouts === undefined ? {} : { additionalCheckouts }),
             });
+          if (!taskFolder) return yield* attach(0, path);
+          const checkouts = taskFolder.repositories.map(({ worktreePath }) => worktreePath);
+          // A launch interrupted before batching has one persisted request per checkout.
+          // Reuse those command IDs with their original payloads on recovery.
+          if (
+            previous?.change.type === "attach" &&
+            previous.change.additionalCheckouts === undefined
+          ) {
+            for (const [index, cwd] of [taskFolder.projectPath, ...checkouts].entries())
+              yield* attach(index, cwd);
+            return;
           }
+          yield* attach(0, taskFolder.projectPath, checkouts);
         });
         if (workspaceStrategy.type === "existing_worktree") {
           yield* attachCheckouts(cwd);
@@ -460,10 +470,6 @@ export const launchThreadWithWorkspace = Effect.fn("ThreadMessageIntake.launchTh
           projectId: repositoryId,
         });
         if (!prepare) return;
-        const current = yield* locations.read(threadId);
-        const previous = current.operations.find(
-          (operation) => operation.commandId === `${input.commandId}:worktree:0`,
-        );
         if (previous?.change.type === "attach" && previous.change.source.type === "path") {
           yield* attachCheckouts(previous.change.source.cwd);
           return;

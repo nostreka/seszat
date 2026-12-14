@@ -35,6 +35,10 @@ import {
   layer as conversationLocationStoreLayer,
 } from "../conversationLocations/ConversationLocationStore.ts";
 import { inheritConversationLocations } from "../conversationLocations/InheritConversationLocations.ts";
+import {
+  SourceLocationStore,
+  layer as sourceLocationStoreLayer,
+} from "../sourceRecording/SourceLocationStore.ts";
 
 import { replayAndBufferProjectedLiveEvents } from "./LiveStreamBudget.ts";
 import type { UnsequencedProjectEvent } from "../persistence/OrchestrationEventStore.ts";
@@ -305,6 +309,7 @@ const layerBase: Layer.Layer<
   EventSinkV2,
   never,
   | ConversationLocationStore
+  | SourceLocationStore
   | CommandReceiptStore.CommandReceiptStoreV2
   | EffectOutbox.EffectOutboxV2
   | EventStore.EventStoreV2
@@ -318,6 +323,7 @@ const layerBase: Layer.Layer<
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     const conversationLocations = yield* ConversationLocationStore;
+    const sourceLocations = yield* SourceLocationStore;
     const threadViewers = yield* ThreadViewers.ThreadViewers;
     const commandReceipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
     const effectOutbox = yield* EffectOutbox.EffectOutboxV2;
@@ -540,10 +546,12 @@ const layerBase: Layer.Layer<
           if (event.type === "thread.created" && event.initialContext !== undefined) {
             yield* inheritConversationLocations(
               conversationLocations,
+              sourceLocations,
               event.initialContext,
               event.threadId,
               DateTime.formatIso(event.occurredAt),
               event.payload.workspaceRoot,
+              event.payload.lineage.parentThreadId,
             );
           }
         }
@@ -1465,7 +1473,9 @@ const layerBase: Layer.Layer<
  * important because enqueue notifications are in-memory wakeups backed by the
  * durable SQL queue.
  */
-export const layerFromStores = layerBase.pipe(Layer.provide(conversationLocationStoreLayer));
+export const layerFromStores = layerBase.pipe(
+  Layer.provide(Layer.merge(conversationLocationStoreLayer, sourceLocationStoreLayer)),
+);
 
 export const layer: Layer.Layer<
   EventSinkV2,

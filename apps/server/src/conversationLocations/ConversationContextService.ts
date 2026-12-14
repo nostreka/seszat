@@ -78,32 +78,35 @@ export const layer = Layer.effect(
       const now = DateTime.formatIso(yield* DateTime.now);
       const attachments: Array<ConversationLocationAttachment> = [];
       const currentAttachments = yield* store.attachments(snapshot.threadId);
-      const locations = yield* Effect.forEach(snapshot.locations, (entry) =>
-        Effect.gen(function* () {
-          const attachment = currentAttachments.find((item) => item.id === entry.attachmentId);
-          if (!attachment)
-            return yield* new ConversationLocationError({
-              message: `Attachment '${entry.attachmentId}' is no longer active.`,
-            });
-          // Maintenance keeps source history but expires inactive worktrees. Remove
-          // their selection so the next turn can prepare a fresh workspace normally.
-          if (entry.role === "working" && (yield* registry.isRetainedMissing(entry.location))) {
-            attachments.push({ ...attachment, detachedAt: now });
-            return null;
-          }
-          const location = yield* registry.resolveCurrent(entry.location, entry.role);
-          if (location.id === entry.location.id)
-            return { ...entry, instructions: yield* instructions.read(location) };
-          const next = continueAsRepository(attachment, location, now);
-          attachments.push(next.detached, next.attachment);
-          return {
-            attachmentId: next.attachment.id,
-            location,
-            role: entry.role,
-            baselineId: null,
-            instructions: yield* instructions.read(location),
-          };
-        }),
+      const locations = yield* Effect.forEach(
+        snapshot.locations,
+        (entry) =>
+          Effect.gen(function* () {
+            const attachment = currentAttachments.find((item) => item.id === entry.attachmentId);
+            if (!attachment)
+              return yield* new ConversationLocationError({
+                message: `Attachment '${entry.attachmentId}' is no longer active.`,
+              });
+            // Maintenance keeps source history but expires inactive worktrees. Remove
+            // their selection so the next turn can prepare a fresh workspace normally.
+            if (entry.role === "working" && (yield* registry.isRetainedMissing(entry.location))) {
+              attachments.push({ ...attachment, detachedAt: now });
+              return null;
+            }
+            const location = yield* registry.resolveCurrent(entry.location, entry.role);
+            if (location.id === entry.location.id)
+              return { ...entry, instructions: yield* instructions.read(location) };
+            const next = continueAsRepository(attachment, location, now);
+            attachments.push(next.detached, next.attachment);
+            return {
+              attachmentId: next.attachment.id,
+              location,
+              role: entry.role,
+              baselineId: null,
+              instructions: yield* instructions.read(location),
+            };
+          }),
+        { concurrency: 4 },
       );
       return { locations: locations.filter((entry) => entry !== null), attachments };
     });
@@ -128,25 +131,31 @@ export const layer = Layer.effect(
                   createdAt: DateTime.formatIso(yield* DateTime.now),
                 };
                 yield* store.publish({ snapshot, attachments: refreshed.attachments });
+                yield* store.notify(input.threadId);
               }
             }
             // A resumed run keeps its exact instruction evidence, but never trusts a reused
             // path. Each conversation/run observes its own baseline even in a shared worktree.
-            for (const entry of snapshot.locations) {
-              yield* registry.validate(entry.location);
-              if (entry.role === "working") {
-                const baseline = yield* sources.prepare({
-                  threadId: input.threadId,
-                  runId: input.runId,
-                  cwd: entry.location.cwd,
-                  baselineKey: `context:${entry.attachmentId}:${input.runId}`,
-                });
-                if (baseline.locationId !== entry.location.id)
-                  return yield* new ConversationLocationError({
-                    message: `Working location '${entry.location.cwd}' was replaced. Attach its new instance explicitly.`,
+            yield* Effect.forEach(
+              snapshot.locations,
+              (entry) =>
+                Effect.gen(function* () {
+                  if (entry.role === "reference") return yield* registry.validate(entry.location);
+                  // The recorder revalidates the working instance under the repository lock.
+                  const baseline = yield* sources.prepare({
+                    threadId: input.threadId,
+                    runId: input.runId,
+                    cwd: entry.location.cwd,
+                    location: entry.location,
+                    baselineKey: `context:${entry.attachmentId}:${input.runId}`,
                   });
-              }
-            }
+                  if (baseline.locationId !== entry.location.id)
+                    return yield* new ConversationLocationError({
+                      message: `Working location '${entry.location.cwd}' was replaced. Attach its new instance explicitly.`,
+                    });
+                }),
+              { concurrency: 4, discard: true },
+            );
             yield* store.bindRun({ ...input, revision: snapshot.revision });
             return snapshot;
           }),

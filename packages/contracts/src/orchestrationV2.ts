@@ -5416,6 +5416,8 @@ export const OrchestrationV2WorktreeThreadIds = Schema.Struct({
 export type OrchestrationV2WorktreeThreadIds = typeof OrchestrationV2WorktreeThreadIds.Type;
 
 export const OrchestrationV2SubscribeThreadInput = Schema.Struct({
+  /** Send a refresh hint on subscription and workspace changes, outside the replay cursor. */
+  acceptLocationChanges: Schema.optionalKey(Schema.Boolean),
   threadId: ThreadId,
   afterSequence: Schema.optionalKey(NonNegativeInt),
   requestCompletionMarker: Schema.optionalKey(Schema.Boolean),
@@ -5578,6 +5580,7 @@ export type OrchestrationV2ThreadTextDelta = typeof OrchestrationV2ThreadTextDel
 
 export const OrchestrationV2ThreadStreamItem = withRecordIdTable(
   Schema.Union([
+    Schema.Struct({ kind: Schema.Literal("locations-changed"), threadId: ThreadId }),
     Schema.Struct({
       kind: Schema.Literal("synchronized"),
     }),

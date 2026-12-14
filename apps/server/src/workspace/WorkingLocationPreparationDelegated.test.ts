@@ -1,0 +1,366 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { assert, it } from "@effect/vitest";
+import {
+  CommandId,
+  EnvironmentId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ThreadId,
+} from "@seszat/contracts";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+
+import { layerTest as configLayer } from "../config.ts";
+import {
+  ConversationLocationService,
+  layer as conversationLocationServiceLayer,
+} from "../conversationLocations/ConversationLocationService.ts";
+import {
+  ConversationLocationStore,
+  layer as conversationLocationStoreLayer,
+} from "../conversationLocations/ConversationLocationStore.ts";
+import { inheritConversationLocations } from "../conversationLocations/InheritConversationLocations.ts";
+import { LocationInstructions } from "../conversationLocations/LocationInstructions.ts";
+import { ServerEnvironmentIdentity } from "../environment/ServerEnvironment.ts";
+import * as GitWorkflow from "../git/GitWorkflowService.ts";
+import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
+import { layer as outboxLayer } from "../orchestration-v2/EffectOutbox.ts";
+import { layerFromAdapters } from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import { ManagedProjectFolders } from "../project/ManagedProjectFolders.ts";
+import {
+  ProjectSetupScriptExecutionError,
+  ProjectSetupScriptRunner,
+  type ProjectSetupScriptRunnerResult,
+} from "../project/ProjectSetupScriptRunner.ts";
+import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
+import { SourceRecordingLive } from "../sourceRecording/runtimeLayer.ts";
+import { SourceLocationRegistry } from "../sourceRecording/SourceLocationRegistry.ts";
+import {
+  SourceLocationStore,
+  layer as sourceLocationStoreLayer,
+} from "../sourceRecording/SourceLocationStore.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import { layer as workingLocationPreparationLayer } from "./WorkingLocationPreparation.ts";
+import type * as ProviderAdapter from "@seszat/provider-core/server/ProviderAdapter";
+
+const makeTestLayer = (
+  runSetup: (input: {
+    readonly worktreePath: string;
+  }) => Effect.Effect<ProjectSetupScriptRunnerResult, ProjectSetupScriptExecutionError>,
+) => {
+  const git = GitVcsDriver.layer;
+  const workflow = Layer.mock(GitWorkflow.GitWorkflowService)({});
+  const env = Layer.succeed(ServerEnvironmentIdentity, {
+    getEnvironmentId: Effect.succeed(EnvironmentId.make("env:delegated-prep-test")),
+  });
+  const recording = SourceRecordingLive.pipe(Layer.provide(env));
+  const setupRunner = Layer.succeed(ProjectSetupScriptRunner, {
+    runForThread: (input) => runSetup({ worktreePath: input.worktreePath }),
+  });
+  const preparation = workingLocationPreparationLayer.pipe(
+    Layer.provide(Layer.mergeAll(git, workflow, recording, setupRunner)),
+  );
+  const adapter = {
+    instanceId: ProviderInstanceId.make("codex"),
+    driver: ProviderDriverKind.make("codex"),
+    getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+    planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+    openSession: () => Effect.die("unused"),
+  } as ProviderAdapter.ProviderAdapterV2["Service"];
+  const locationService = conversationLocationServiceLayer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        conversationLocationStoreLayer,
+        sourceLocationStoreLayer,
+        recording,
+        preparation,
+        Layer.mock(LocationInstructions)({ read: () => Effect.succeed([]) }),
+        Layer.mock(ThreadManagementService)({}),
+        layerFromAdapters([adapter]),
+        outboxLayer,
+        Layer.mock(ManagedProjectFolders)({ namedProjectsRoot: "/tmp/projects" }),
+        git,
+        RepositoryIdentityResolver.layer.pipe(Layer.provide(git)),
+      ),
+    ),
+  );
+  return Layer.mergeAll(
+    locationService,
+    conversationLocationStoreLayer,
+    sourceLocationStoreLayer,
+    recording,
+    git,
+    SqlitePersistence.layerMemory,
+  ).pipe(
+    Layer.provideMerge(SqlitePersistence.layerMemory),
+    Layer.provide(configLayer(process.cwd(), { prefix: "delegated-prep-test-" })),
+    Layer.provide(NodeCrypto.layer),
+    Layer.provideMerge(NodeServices.layer),
+  );
+};
+
+const setupSourceRepoAndAttachment = Effect.fn(
+  "WorkingLocationPreparationDelegated.test.setupRepo",
+)(function* (parentThreadId: ThreadId, label: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const git = yield* GitVcsDriver.GitVcsDriver;
+  const registry = yield* SourceLocationRegistry;
+  const conversationStore = yield* ConversationLocationStore;
+
+  const root = yield* fs.makeTempDirectoryScoped({ prefix: `delegated-repo-${label}-` });
+  const bare = path.join(root, "origin.git");
+  const repo = path.join(root, "repo");
+  yield* fs.makeDirectory(bare, { recursive: true });
+  yield* fs.makeDirectory(repo, { recursive: true });
+  const runGit = (cwd: string, args: ReadonlyArray<string>) =>
+    git.execute({ operation: "test.git", cwd, args });
+  yield* runGit(bare, ["init", "--bare", "-b", "main"]);
+  yield* runGit(repo, ["init", "-b", "main"]);
+  yield* runGit(repo, ["config", "user.name", "Test"]);
+  yield* runGit(repo, ["config", "user.email", "test@example.com"]);
+  yield* runGit(repo, ["config", "commit.gpgsign", "false"]);
+  yield* fs.writeFileString(path.join(repo, ".gitignore"), ".env\n");
+  yield* fs.writeFileString(path.join(repo, "README.md"), "hello\n");
+  yield* runGit(repo, ["add", ".gitignore", "README.md"]);
+  yield* runGit(repo, ["commit", "-m", "initial"]);
+  yield* runGit(repo, ["remote", "add", "origin", bare]);
+  yield* runGit(repo, ["push", "-u", "origin", "main"]);
+  yield* runGit(repo, ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]);
+
+  const repoReal = yield* fs.realPath(repo);
+  const sourceLocation = yield* registry.adopt({ cwd: repoReal, mode: "reference" });
+  const attachmentId = CommandId.make(`cmd:attach-${label}`);
+  yield* conversationStore.publish({
+    attachments: [
+      {
+        id: attachmentId,
+        threadId: parentThreadId,
+        locationId: sourceLocation.id,
+        role: "reference",
+        projectId: null,
+        baselineId: null,
+        worktreePath: null,
+        attachedAt: "2026-12-14T18:00:00.000Z",
+        detachedAt: null,
+      },
+    ],
+    snapshot: {
+      threadId: parentThreadId,
+      revision: 1,
+      createdAt: "2026-12-14T18:00:00.000Z",
+      executionCwd: "/tmp/parent-scratch",
+      locations: [
+        {
+          attachmentId,
+          location: sourceLocation,
+          role: "reference",
+          baselineId: null,
+          instructions: [],
+        },
+      ],
+    },
+  });
+  return { repo: repoReal, sourceLocation };
+});
+
+// Catches retries either repeating already-confirmed setup scripts or wrongly skipping setup
+// that failed or was never confirmed completed.
+it.effect(
+  "resumes delegated workspace preparation from the last completed step without repeating confirmed setup",
+  () => {
+    let setupCalls = 0;
+    const layer = makeTestLayer(({ worktreePath }) => {
+      setupCalls += 1;
+      if (setupCalls === 1) {
+        return Effect.fail(
+          new ProjectSetupScriptExecutionError({
+            threadId: "thread:parent",
+            worktreePath,
+            terminalId: "term-1",
+            scriptName: "setup",
+            detail: "failed with exit code 1",
+          }),
+        );
+      }
+      if (setupCalls === 2) {
+        return Effect.succeed({
+          status: "started" as const,
+          scriptId: "setup",
+          scriptName: "setup",
+          scriptCommand: "echo setup",
+          terminalId: "term-2",
+          cwd: worktreePath,
+          async: true,
+        });
+      }
+      return Effect.succeed({
+        status: "completed" as const,
+        scriptId: "setup",
+        scriptName: "setup",
+        scriptCommand: "echo setup",
+        terminalId: "term-3",
+        cwd: worktreePath,
+        async: false,
+      });
+    });
+
+    return Effect.scoped(
+      Effect.gen(function* () {
+        const service = yield* ConversationLocationService;
+        const parentThreadId = ThreadId.make("thread:resume-parent");
+        const operationId = CommandId.make("delegate-workspace:node:resume");
+        const { sourceLocation } = yield* setupSourceRepoAndAttachment(parentThreadId, "resume");
+
+        // Attempt 1: setup fails after worktree + baseline creation.
+        const first = yield* Effect.result(
+          service.prepareDelegatedWorkspace({
+            operationId,
+            parentThreadId,
+            sourceLocationId: sourceLocation.id,
+          }),
+        );
+        assert.strictEqual(first._tag, "Failure");
+        assert.strictEqual(setupCalls, 1);
+
+        // Attempt 2: reuses worktree + baseline, runs setup, returns unconfirmed "started".
+        const second = yield* service.prepareDelegatedWorkspace({
+          operationId,
+          parentThreadId,
+          sourceLocationId: sourceLocation.id,
+        });
+        assert.strictEqual(setupCalls, 2);
+
+        // Attempt 3: setup was NOT confirmed completed on attempt 2, so it MUST still run.
+        const third = yield* service.prepareDelegatedWorkspace({
+          operationId,
+          parentThreadId,
+          sourceLocationId: sourceLocation.id,
+        });
+        assert.strictEqual(setupCalls, 3);
+        assert.strictEqual(third.executionCwd, second.executionCwd);
+        assert.strictEqual(third.baselineId, second.baselineId);
+
+        // Attempt 4: setup WAS confirmed completed on attempt 3, so retry skips setup cleanly.
+        const fourth = yield* service.prepareDelegatedWorkspace({
+          operationId,
+          parentThreadId,
+          sourceLocationId: sourceLocation.id,
+        });
+        assert.strictEqual(setupCalls, 3);
+        assert.strictEqual(fourth.executionCwd, third.executionCwd);
+        assert.strictEqual(fourth.baselineId, third.baselineId);
+      }),
+    ).pipe(Effect.provide(layer));
+  },
+);
+
+// Catches cancel cleanup either leaking unmodified prepared worktrees/branches/recordings or
+// destroying worktrees that contain ignored/modified files or are already owned by a child.
+it.effect(
+  "cleans up unmodified prepared worktrees on cancel while protecting ignored, modified, and child-owned ones",
+  () => {
+    const layer = makeTestLayer(() => Effect.succeed({ status: "no-script" as const }));
+
+    return Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const git = yield* GitVcsDriver.GitVcsDriver;
+        const service = yield* ConversationLocationService;
+        const conversationStore = yield* ConversationLocationStore;
+        const sourceStore = yield* SourceLocationStore;
+
+        const parentThreadId = ThreadId.make("thread:cleanup-parent");
+        const { repo, sourceLocation } = yield* setupSourceRepoAndAttachment(
+          parentThreadId,
+          "cleanup",
+        );
+
+        const branchExists = (branch: string) =>
+          git
+            .execute({
+              operation: "test.branchExists",
+              cwd: repo,
+              args: ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`],
+              allowNonZeroExit: true,
+            })
+            .pipe(Effect.map((result) => result.exitCode === 0));
+
+        // 1. Unmodified worktree cancelled before child creation: worktree, generated branch, and recording are removed.
+        const cleanOp = CommandId.make("delegate-workspace:node:clean");
+        const clean = yield* service.prepareDelegatedWorkspace({
+          operationId: cleanOp,
+          parentThreadId,
+          sourceLocationId: sourceLocation.id,
+        });
+        assert.isTrue(yield* fs.exists(clean.executionCwd));
+        assert.isNotNull(clean.branch);
+        assert.isTrue(yield* branchExists(clean.branch!));
+        assert.isNotNull(yield* sourceStore.get(clean.location.id));
+
+        yield* service.cleanupDelegatedWorkspace({ operationId: cleanOp, parentThreadId });
+        assert.isFalse(yield* fs.exists(clean.executionCwd));
+        assert.isFalse(yield* branchExists(clean.branch!));
+        assert.isNull(yield* sourceStore.get(clean.location.id));
+        assert.isNull(yield* sourceStore.baseline(clean.baselineId!));
+
+        // 2. Ignored file (.env) present in worktree: MUST BE PROTECTED (not deleted).
+        const ignoredOp = CommandId.make("delegate-workspace:node:ignored");
+        const withIgnored = yield* service.prepareDelegatedWorkspace({
+          operationId: ignoredOp,
+          parentThreadId,
+          sourceLocationId: sourceLocation.id,
+        });
+        yield* fs.writeFileString(path.join(withIgnored.executionCwd, ".env"), "SECRET=1\n");
+        yield* service.cleanupDelegatedWorkspace({ operationId: ignoredOp, parentThreadId });
+        assert.isTrue(yield* fs.exists(withIgnored.executionCwd));
+        assert.isTrue(yield* branchExists(withIgnored.branch!));
+        assert.isNotNull(yield* sourceStore.get(withIgnored.location.id));
+
+        // 3. Modified tracked file present in worktree: MUST BE PROTECTED.
+        const dirtyOp = CommandId.make("delegate-workspace:node:dirty");
+        const dirty = yield* service.prepareDelegatedWorkspace({
+          operationId: dirtyOp,
+          parentThreadId,
+          sourceLocationId: sourceLocation.id,
+        });
+        yield* fs.writeFileString(path.join(dirty.executionCwd, "README.md"), "changed\n");
+        yield* service.cleanupDelegatedWorkspace({ operationId: dirtyOp, parentThreadId });
+        assert.isTrue(yield* fs.exists(dirty.executionCwd));
+        assert.isTrue(yield* branchExists(dirty.branch!));
+        assert.isNotNull(yield* sourceStore.get(dirty.location.id));
+
+        // 4. Child already created and owns the prepared workspace: MUST BE PROTECTED.
+        const ownedOp = CommandId.make("delegate-workspace:node:owned");
+        const owned = yield* service.prepareDelegatedWorkspace({
+          operationId: ownedOp,
+          parentThreadId,
+          sourceLocationId: sourceLocation.id,
+        });
+        const childThreadId = ThreadId.make("thread:cleanup-child");
+        yield* inheritConversationLocations(
+          conversationStore,
+          sourceStore,
+          { preparedWorkspace: owned },
+          childThreadId,
+          "2026-12-14T18:05:00.000Z",
+          "/tmp/child-scratch",
+          parentThreadId,
+        );
+        yield* service.cleanupDelegatedWorkspace({ operationId: ownedOp, parentThreadId });
+        assert.isTrue(yield* fs.exists(owned.executionCwd));
+        assert.isNotNull(yield* sourceStore.get(owned.location.id));
+        assert.strictEqual(
+          (yield* sourceStore.baseline(owned.baselineId!))?.threadId,
+          childThreadId,
+        );
+      }),
+    ).pipe(Effect.provide(layer));
+  },
+);

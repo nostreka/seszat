@@ -123,6 +123,7 @@ export const make = Effect.fn("SourceLocationRestoreService.make")(function* (op
       WHERE thread_id = ${input.threadId} AND deleted_at IS NULL AND archived_at IS NULL`;
     if (thread.length === 0)
       return yield* fail("Reopen this conversation before restoring its files.");
+    yield* store.reconcilePreparedBaselines({ locationId: input.locationId });
     const stored = yield* store.get(input.locationId);
     const targets = yield* store.restoreTargets(input.threadId, input.locationId);
     const unavailable = (

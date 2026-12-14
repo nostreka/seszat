@@ -2029,7 +2029,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
     ) {
       const parent = yield* mapDispatchError(command)(
-        projectionStore.getThreadProjection(command.parentThreadId),
+        projectionStore.getThreadRecords(command.parentThreadId, ["runs", "nodes", "subagents"], {
+          runIds: [command.parentRunId],
+          nodeIds: [command.parentNodeId],
+          subagentIds: command.requirements.differentFromTaskIds,
+        }),
       );
       const run = parent.runs.find((candidate) => candidate.id === command.parentRunId);
       const node = parent.nodes.find((candidate) => candidate.id === command.parentNodeId);
@@ -2056,7 +2060,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         });
       }
       const enqueueContext = yield* conversationLocations
-        .current(command.parentThreadId)
+        .deliveredForRun(command.parentThreadId, command.parentRunId)
         .pipe(mapDispatchError(command));
       if (command.locationIds !== undefined && command.locationIds.length > 0) {
         if (enqueueContext === null) {
@@ -8044,11 +8048,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: forkableSourceRunStatusError(sourceRun),
       });
     }
+    // The fork continues from what the source run's agent was given, not from a later selection.
     const sourceContext =
       sourceRun === null
         ? null
         : yield* conversationLocations
-            .forRun(command.sourceThreadId, sourceRun.id)
+            .deliveredForRun(command.sourceThreadId, sourceRun.id)
             .pipe(mapDispatchError(command));
     if (
       sourceContext === null &&

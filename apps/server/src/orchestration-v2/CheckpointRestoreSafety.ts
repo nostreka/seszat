@@ -103,7 +103,15 @@ export const recordedCheckpointRestoreThread = Effect.fn("recordedCheckpointRest
     // Baseline checkpoints have no runId, but their recorded scope has the run
     // which captured the baseline. Never substitute the current root scope here.
     const runId = checkpoint.runId ?? scope.runId;
-    const context = runId === null ? null : yield* locations.forRun(thread.id, runId);
+    // The context in force at capture, not one its run received or selected afterwards.
+    const context =
+      runId === null
+        ? null
+        : yield* locations.deliveredForRun(
+            thread.id,
+            runId,
+            DateTime.toEpochMillis(checkpoint.capturedAt),
+          );
     if (context === null) {
       const baselines = (yield* sources.forRun(thread.id, runId)).filter(
         (entry) =>

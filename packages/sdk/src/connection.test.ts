@@ -99,6 +99,7 @@ describe("DirectConnection transport, reconnect, and resync", () => {
             }
             if (req.tag === ORCHESTRATION_V2_WS_METHODS.subscribeThread) {
               const payload = req.payload as { readonly afterSequence?: number };
+              expect(req.payload).toMatchObject({ acceptLocationChanges: true });
               threadAfterSequences.push(payload.afterSequence);
               if (payload.afterSequence === undefined) {
                 socket.serverMessage(
@@ -114,6 +115,7 @@ describe("DirectConnection transport, reconnect, and resync", () => {
                         ],
                       }),
                     }),
+                    encodeThreadItem({ kind: "locations-changed", threadId }),
                     encodeThreadItem({ kind: "synchronized" }),
                   ]),
                 );
@@ -141,6 +143,7 @@ describe("DirectConnection transport, reconnect, and resync", () => {
                         }),
                       },
                     }),
+                    encodeThreadItem({ kind: "locations-changed", threadId }),
                     encodeThreadItem({ kind: "synchronized" }),
                   ]),
                 );
@@ -184,6 +187,7 @@ describe("DirectConnection transport, reconnect, and resync", () => {
 
           const shellUpdates = yield* Queue.unbounded<string>();
           const threadUpdates = yield* Queue.unbounded<number>();
+          const hints = yield* Queue.unbounded<string>();
 
           const shellFiber = yield* connection.subscribeShell({ httpSnapshotFallback: true }).pipe(
             Stream.runForEach((update) =>
@@ -194,14 +198,19 @@ describe("DirectConnection transport, reconnect, and resync", () => {
             Effect.forkScoped,
           );
 
-          const threadFiber = yield* connection.subscribeThread(threadId).pipe(
-            Stream.runForEach((update) =>
-              update.state.projection !== null
-                ? Queue.offer(threadUpdates, update.state.projection.messages.length)
-                : Effect.void,
-            ),
-            Effect.forkScoped,
-          );
+          // Location hints must survive reconnect without advancing the replay cursor.
+          const threadFiber = yield* connection
+            .subscribeThread(threadId, { acceptLocationChanges: true })
+            .pipe(
+              Stream.runForEach((update) =>
+                update.item.kind === "locations-changed"
+                  ? Queue.offer(hints, update.item.threadId)
+                  : update.state.projection !== null
+                    ? Queue.offer(threadUpdates, update.state.projection.messages.length)
+                    : Effect.void,
+              ),
+              Effect.forkScoped,
+            );
 
           yield* connection.connect;
           yield* connection.waitUntilConnected();
@@ -210,6 +219,7 @@ describe("DirectConnection transport, reconnect, and resync", () => {
           expect(new URL(host.sockets[0]!.url).searchParams.get("wsTicket")).toBe("ticket-1");
           expect(yield* Queue.take(shellUpdates)).toBe("Initial");
           expect(yield* Queue.take(threadUpdates)).toBe(1);
+          expect(yield* Queue.take(hints)).toBe(threadId);
 
           // Drop the first socket, wait for backoff state, then advance TestClock past reconnect delay.
           host.sockets[0]!.close(1006, "dropped");
@@ -228,6 +238,7 @@ describe("DirectConnection transport, reconnect, and resync", () => {
             messageCount = yield* Queue.take(threadUpdates);
           }
           expect(messageCount).toBe(2);
+          expect(yield* Queue.take(hints)).toBe(threadId);
           expect(ticketCount).toBe(2);
           expect(new URL(host.sockets[1]!.url).searchParams.get("wsTicket")).toBe("ticket-2");
           expect(threadAfterSequences).toEqual([undefined, 10]);

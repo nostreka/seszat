@@ -70,7 +70,8 @@ const sameLocation = (left: SourceLocation, right: SourceLocation) =>
   Object.keys(SourceLocation.fields).every((key) =>
     Equal.equals(left[key as keyof SourceLocation], right[key as keyof SourceLocation]),
   );
-const recordingRoot = (location: Pick<SourceLocation, "cwd" | "gitCommonDirectory">) =>
+/** Canonical Git storage shared by a repository's worktrees, or the plain directory itself. */
+export const recordingRoot = (location: Pick<SourceLocation, "cwd" | "gitCommonDirectory">) =>
   location.gitCommonDirectory ?? location.cwd;
 
 const BTRFS_SUPER_MAGIC = 0x9123683e;
@@ -155,20 +156,6 @@ export const layer = Layer.effect(
       effect.pipe(
         Effect.mapError((cause) => (isRegistryError(cause) ? cause : fail(operation, cwd, cause))),
       );
-    const readGit = Effect.fn("SourceLocationRegistry.readGit")(function* (
-      cwd: string,
-      argument: string,
-    ) {
-      const result = yield* git.execute({
-        cwd,
-        operation: "source.location.identity",
-        args: ["rev-parse", argument],
-        maxOutputBytes: 16_384,
-      });
-      if (result.stdoutTruncated) return yield* fail("inspect", cwd, "Truncated Git identity.");
-      return yield* fs.realPath(path.resolve(cwd, result.stdout.trim()));
-    });
-
     const directoryIdentity = Effect.fn("SourceLocationRegistry.directoryIdentity")(function* (
       cwd: string,
     ) {
@@ -188,19 +175,31 @@ export const layer = Layer.effect(
     const inspect = Effect.fn("SourceLocationRegistry.inspect")(function* (requestedCwd: string) {
       const requested = yield* fs.realPath(requestedCwd);
       // Another user's folder is a plain folder here, whatever its owner keeps in it.
-      const root = (yield* isForeignFolder(fs, requested))
+      // One Git process answers the whole identity: worktree root, git-dir and common-dir.
+      const identity = (yield* isForeignFolder(fs, requested))
         ? null
         : yield* git.execute({
             cwd: requested,
-            operation: "source.location.root",
-            args: ["rev-parse", "--show-toplevel"],
+            operation: "source.location.identity",
+            args: [
+              "rev-parse",
+              "--path-format=absolute",
+              "--show-toplevel",
+              "--absolute-git-dir",
+              "--git-common-dir",
+            ],
             allowNonZeroExit: true,
             maxOutputBytes: 16_384,
           });
-      const isGit = root?.exitCode === 0;
+      const isGit = identity?.exitCode === 0;
+      const directories =
+        identity !== null && isGit
+          ? /^([^\n]+)\n([^\n]+)\n([^\n]+)\n$/.exec(identity.stdout)
+          : null;
       if (
-        root !== null &&
-        (root.stdoutTruncated || (!isGit && !root.stderr.includes("not a git repository")))
+        identity !== null &&
+        (identity.stdoutTruncated ||
+          (isGit ? directories === null : !identity.stderr.includes("not a git repository")))
       ) {
         return yield* fail(
           "inspect",
@@ -208,10 +207,10 @@ export const layer = Layer.effect(
           "Git could not establish the repository identity.",
         );
       }
-      const cwd = root !== null && isGit ? yield* fs.realPath(root.stdout.trim()) : requested;
+      const cwd = directories === null ? requested : yield* fs.realPath(directories[1]!);
       const physicalIdentity = yield* directoryIdentity(cwd);
-      const gitDirectory = !isGit ? null : yield* readGit(cwd, "--absolute-git-dir");
-      const gitCommonDirectory = !isGit ? null : yield* readGit(cwd, "--git-common-dir");
+      const gitDirectory = directories === null ? null : yield* fs.realPath(directories[2]!);
+      const gitCommonDirectory = directories === null ? null : yield* fs.realPath(directories[3]!);
       const mirror = yield* forgePaths.isForgeMirror(cwd);
       return {
         environmentId: yield* environment.getEnvironmentId,
@@ -378,7 +377,8 @@ export const layer = Layer.effect(
               );
           }
           // Recheck after publication before registering anything against a reused path.
-          if (!matches(location, yield* inspect(location.cwd)))
+          // An existing marker or a reference needed no write since the inspection above.
+          if (!hasMarker && !reference && !matches(location, yield* inspect(location.cwd)))
             return yield* fail("adopt", location.cwd, "Directory changed during registration.");
           yield* store.register({
             location,

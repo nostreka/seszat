@@ -438,7 +438,20 @@ export const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: 
     const welcomeBase = yield* resolveWelcomeBase;
     const environment = yield* serverEnvironment.getDescriptor;
     const { recovery, bootstrap: bootstrapTargets } = yield* runOrderedV2StartupPhases({
-      reconcileSources: runStartupPhase("source-recording.reconcile", sources.reconcile()),
+      // Every use validates and repairs its own source location first, so walking the
+      // whole registry is background recovery: recovered runs must not wait for it.
+      reconcileSources: runStartupPhase(
+        "source-recording.reconcile",
+        forkParked(
+          sources
+            .reconcile()
+            .pipe(
+              Effect.catch((error) =>
+                Effect.logWarning("Source recording recovery failed", { error }),
+              ),
+            ),
+        ),
+      ),
       recoverOrchestration: runStartupPhase(
         "orchestration-v2.lifecycle.recover",
         orchestrator.recover,

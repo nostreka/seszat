@@ -18,14 +18,21 @@ import * as KeyedLock from "@seszat/shared/KeyedLock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import { CheckpointStore } from "../checkpointing/CheckpointStore.ts";
+import * as ProcessRunner from "../processRunner.ts";
+import { unsetInheritedRepositoryEnv } from "../vcs/VcsProcess.ts";
 import { ServerConfig } from "../config.ts";
 import { RepositoryIdentityResolver } from "../project/RepositoryIdentityResolver.ts";
 import { GitVcsDriver } from "../vcs/GitVcsDriver.ts";
-import { SourceLocationRegistry, SourceLocationRegistryError } from "./SourceLocationRegistry.ts";
+import {
+  SourceLocationRegistry,
+  SourceLocationRegistryError,
+  recordingRoot,
+} from "./SourceLocationRegistry.ts";
 import { SourceLocationStore, type StoredSourceLocation } from "./SourceLocationStore.ts";
 import {
   gitRecordingCallbackOwnerExited,
@@ -50,6 +57,12 @@ export interface PrepareSourceInput {
   readonly cwd: string;
   readonly baselineKey: string;
   readonly targetRef?: string | null;
+  /**
+   * The working location already registered at `cwd`. It is verified in place under the
+   * repository lock instead of being adopted again, and the baseline never names another
+   * location: a replaced directory fails.
+   */
+  readonly location?: SourceLocation;
 }
 
 export class SourceRecordingService extends Context.Service<
@@ -72,6 +85,19 @@ export class SourceRecordingService extends Context.Service<
       readonly path: string;
     }) => Effect.Effect<void, SourceRecordingError>;
     readonly releaseThread: (threadId: ThreadId) => Effect.Effect<void, SourceRecordingError>;
+    /**
+     * Release a single unfinished delegated preparation location when no attachment or other
+     * owner holds it. Returns false without modifying anything if another owner claimed it.
+     */
+    readonly releasePreparedLocation: (input: {
+      readonly locationId: LocationId;
+      readonly baselineId: string | null;
+      readonly threadId: ThreadId;
+    }) => Effect.Effect<boolean, SourceRecordingError>;
+    /**
+     * Background recovery of the whole registry, one repository at a time. Nothing waits
+     * for it: each use validates and repairs its own location first.
+     */
     readonly reconcile: () => Effect.Effect<void, SourceRecordingError>;
     readonly list: (
       threadId: ThreadId,
@@ -116,6 +142,8 @@ const decodeCallbackError = Schema.decodeUnknownSync(
 );
 const oidPattern = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 const RECORDING_PERMITS = Number.MAX_SAFE_INTEGER;
+/** Repositories worked on at once: turn starts, turn ends and recovery share this server-wide. */
+const REPOSITORY_CONCURRENCY = 4;
 const isOid = (value: string | null): value is string =>
   value !== null && oidPattern.test(value) && !/^0+$/.test(value);
 const within = (parent: string, child: string) => {
@@ -183,7 +211,11 @@ export const layer = Layer.effect(
     const checkpoints = yield* CheckpointStore;
     const identities = yield* RepositoryIdentityResolver;
     const config = yield* ServerConfig;
-    const preparationLocks = yield* KeyedLock.make<string>();
+    const repositoryLocks = yield* KeyedLock.make<string>();
+    const repositorySlots = yield* Semaphore.make(REPOSITORY_CONCURRENCY);
+    // Even several finishing turns leave one slot for an unrelated turn to start.
+    const captureSlots = yield* Semaphore.make(REPOSITORY_CONCURRENCY - 1);
+    const arrival = yield* Semaphore.make(1);
     const admission = yield* Semaphore.make(1);
     const activity = yield* Semaphore.make(RECORDING_PERMITS);
     const now = DateTime.now.pipe(Effect.map(DateTime.formatIso));
@@ -477,6 +509,8 @@ export const layer = Layer.effect(
       if (!cursor) return yield* initializeCursor(location);
       const text = (yield* reflogText(location)) ?? "";
       const lines = text.split("\n").filter(Boolean);
+      if (cursor.observedLength === lines.length && cursor.lastEntry === (lines.at(-1) ?? ""))
+        return;
       let start = cursor.observedLength;
       if (start > 0 && lines[start - 1] !== cursor.lastEntry) {
         const retained = lines.lastIndexOf(cursor.lastEntry);
@@ -518,35 +552,88 @@ export const layer = Layer.effect(
         observedLength: lines.length,
       });
     });
-    const installHooks = (location: SourceLocation) =>
-      io(() =>
-        installGitRecordingHooks({
-          environmentId: location.environmentId,
-          locationId: location.id,
-          cwd: location.cwd,
-          gitDirectory: location.gitDirectory!,
-          gitCommonDirectory: location.gitCommonDirectory!,
-          spoolDirectory: spool(location),
+    // Route Git through the server launcher. On Linux, direct execFile would fork the
+    // whole server for every check, blocking unrelated work while copying its page tables.
+    const runner = yield* ProcessRunner.make();
+    const run = Effect.runPromiseWith(yield* Effect.context<never>());
+    const runGit = async (cwd: string, args: string[]) => {
+      const result = await run(
+        runner.run({
+          command: "git",
+          args: ["-C", cwd, ...args],
+          env: unsetInheritedRepositoryEnv(process.env, process.platform),
+          timeout: 10_000,
+          maxOutputBytes: 1024 * 1024,
+          outputMode: "error",
         }),
       );
-    const reconcileLocation = (location: SourceLocation, refreshHooks = false) =>
+      if (result.code !== 0)
+        throw Object.assign(new Error(result.stderr || "Git recorder command failed."), {
+          code: result.code,
+        });
+      return result.stdout;
+    };
+    const hookOptions = (location: SourceLocation) => ({
+      runGit,
+      environmentId: location.environmentId,
+      locationId: location.id,
+      cwd: location.cwd,
+      gitDirectory: location.gitDirectory!,
+      gitCommonDirectory: location.gitCommonDirectory!,
+      spoolDirectory: spool(location),
+    });
+    const installHooks = (location: SourceLocation) =>
+      Effect.tryPromise({
+        try: () => installGitRecordingHooks(hookOptions(location)),
+        catch: (cause) =>
+          new SourceRecordingError({
+            message: cause instanceof Error ? cause.message : "Git recorder installation failed.",
+            cause,
+          }),
+      });
+    // A sound binding costs no write. Wrappers name this process's interpreter, which a
+    // restart or update removes (an AppImage mounts it per launch). The caller's importSpool
+    // has proved the spool clear; repair only this location's existing binding.
+    const ensureHooks = Effect.fn("SourceRecordingService.ensureHooks")(function* (
+      location: SourceLocation,
+    ) {
+      const status = yield* io(() => checkGitRecordingHooks(hookOptions(location)));
+      if (status.ready) return;
+      if ((yield* io(() => readGitRecordingLocation(hookOptions(location)))) !== location.id)
+        return yield* new SourceRecordingError({
+          message: status.error ?? "Git source recording is incomplete.",
+        });
+      yield* installHooks(location);
+    });
+    /** Import what Git recorded for a validated location, then confirm its recorder covers it. */
+    const settle = Effect.fn("SourceRecordingService.settle")(function* (location: SourceLocation) {
+      if (location.kind !== "git-worktree")
+        return yield* health(location, location.kind === "forge-mirror" ? "read-only" : "not-git");
+      yield* importSpool(location);
+      yield* importReflog(location);
+      yield* ensureHooks(location);
+      yield* health(location, "ready");
+    });
+    const reconcileLocation = (location: SourceLocation) =>
       failLocation(
         location,
         Effect.gen(function* () {
-          // Registry adoption marks reference-only resources read-only until working adoption.
-          if ((yield* store.get(location.id))?.health.state === "read-only") return;
+          const previous = yield* store.get(location.id);
+          // Released meanwhile, or adopted as a reference: those stay read-only until
+          // working adoption.
+          if (previous === null || previous.releasePending || previous.health.state === "read-only")
+            return;
           const available = yield* Effect.result(registry.validate(location));
           if (available._tag === "Failure") {
-            const previous = yield* store.get(location.id);
             if (
-              previous?.health.state !== "retained" &&
+              previous.health.state !== "retained" &&
               !(yield* io(() => pathMissing(location.cwd)))
             )
               return yield* available.failure;
             if (location.kind === "git-worktree") {
               yield* registry.validateRepository(location);
               yield* importSpool(location);
-              if (previous?.health.state !== "retained")
+              if (previous.health.state !== "retained")
                 yield* recordGap(
                   location,
                   "directory-removed",
@@ -555,36 +642,7 @@ export const layer = Layer.effect(
             }
             return yield* health(location, "retained");
           }
-          if (location.kind !== "git-worktree") {
-            return yield* health(
-              location,
-              location.kind === "forge-mirror" ? "read-only" : "not-git",
-            );
-          }
-          yield* importSpool(location);
-          yield* importReflog(location);
-          const hookLocation = {
-            cwd: location.cwd,
-            gitDirectory: location.gitDirectory!,
-            gitCommonDirectory: location.gitCommonDirectory!,
-          };
-          let status = yield* io(() => checkGitRecordingHooks(hookLocation));
-          // Wrappers name this process's interpreter, which a restart or update removes
-          // (an AppImage mounts it per launch). importSpool has proved the spool clear;
-          // re-point only this location's existing binding.
-          if (
-            !status.ready &&
-            refreshHooks &&
-            (yield* io(() => readGitRecordingLocation(hookLocation))) === location.id
-          ) {
-            yield* installHooks(location);
-            status = yield* io(() => checkGitRecordingHooks(hookLocation));
-          }
-          if (!status.ready)
-            return yield* new SourceRecordingError({
-              message: status.error ?? "Git source recording is incomplete.",
-            });
-          yield* health(location, "ready");
+          yield* settle(location);
         }),
       );
     const snapshot = Effect.fn("SourceRecordingService.snapshot")(function* (
@@ -610,64 +668,73 @@ export const layer = Layer.effect(
       input: PrepareSourceInput,
       expectedRecordingRoot: string,
     ) {
-      const location = yield* registry.adopt({
-        cwd: input.cwd,
-        mode: "working",
-        expectedRecordingRoot,
-      });
+      // A registered working location is verified in place. Anything else is adopted, which
+      // registers it and may publish its marker.
+      const known = input.location;
+      const registered = known === undefined ? null : yield* store.get(known.id);
+      let location: SourceLocation;
+      if (known !== undefined && registered === null)
+        return yield* new SourceRecordingError({
+          message: "The working location is no longer registered.",
+        });
+      if (known !== undefined && registered !== null && registered.health.state !== "read-only") {
+        yield* registry.validate(known);
+        location = known;
+      } else {
+        location = yield* registry.adopt({
+          cwd: input.cwd,
+          mode: "working",
+          expectedRecordingRoot,
+        });
+        if (known !== undefined && location.id !== known.id)
+          return yield* new SourceRecordingError({
+            message: `Working location '${input.cwd}' was replaced by another directory instance.`,
+          });
+      }
       return yield* failLocation(
         location,
         Effect.gen(function* () {
           const id = hash(`${input.threadId}\n${input.baselineKey}\n${location.id}`);
-          if ((yield* store.get(location.id))?.releasePending)
+          if ((registered ?? (yield* store.get(location.id)))?.releasePending)
             return yield* new SourceRecordingError({
               message:
                 "This source location is still being released. Retry after retention completes.",
             });
           if (location.kind === "git-worktree") {
-            yield* initializeCursor(location);
-            yield* importSpool(location);
-            const boundId = yield* io(() =>
-              readGitRecordingLocation({
-                gitDirectory: location.gitDirectory!,
-                gitCommonDirectory: location.gitCommonDirectory!,
-              }),
-            );
-            if (boundId !== null && boundId !== location.id) {
-              const old = yield* store.get(LocationId.make(boundId));
-              if (
-                !old ||
-                old.location.gitDirectory !== location.gitDirectory ||
-                (yield* Effect.result(registry.validate(old.location)))._tag === "Success"
-              ) {
-                return yield* new SourceRecordingError({
-                  message: "The Git recorder belongs to another active or unknown location.",
-                });
+            const boundId = yield* io(() => readGitRecordingLocation(hookOptions(location)));
+            // Binding a Git directory is the only installation; an existing binding is
+            // checked, and repaired if needed, by settle below.
+            if (boundId !== location.id) {
+              yield* initializeCursor(location);
+              yield* importSpool(location);
+              if (boundId !== null) {
+                const old = yield* store.get(LocationId.make(boundId));
+                if (
+                  !old ||
+                  old.location.gitDirectory !== location.gitDirectory ||
+                  (yield* Effect.result(registry.validate(old.location)))._tag === "Success"
+                ) {
+                  return yield* new SourceRecordingError({
+                    message: "The Git recorder belongs to another active or unknown location.",
+                  });
+                }
+                yield* registry.validateRepository(old.location);
+                yield* importSpool(old.location);
+                // Retire the old claim before changing the manifest, so a crash cannot
+                // leave it blocking cleanup of the replacement at the same path.
+                if (old.health.state !== "retained")
+                  yield* recordGap(
+                    old.location,
+                    "location-superseded",
+                    "The recorded location binding was superseded before its final source snapshot could be confirmed.",
+                  );
+                yield* health(old.location, "retained");
+                yield* io(() => unbindGitRecordingHooks(hookOptions(old.location)));
               }
-              yield* registry.validateRepository(old.location);
-              yield* importSpool(old.location);
-              // Retire the old claim before changing the manifest, so a crash cannot
-              // leave it blocking cleanup of the replacement at the same path.
-              if (old.health.state !== "retained")
-                yield* recordGap(
-                  old.location,
-                  "location-superseded",
-                  "The recorded location binding was superseded before its final source snapshot could be confirmed.",
-                );
-              yield* health(old.location, "retained");
-              yield* io(() =>
-                unbindGitRecordingHooks({
-                  environmentId: old.location.environmentId,
-                  locationId: old.location.id,
-                  cwd: old.location.cwd,
-                  gitDirectory: old.location.gitDirectory!,
-                  gitCommonDirectory: old.location.gitCommonDirectory!,
-                }),
-              );
+              yield* installHooks(location);
             }
-            yield* installHooks(location);
           }
-          yield* reconcileLocation(location);
+          yield* settle(location);
           const prior = yield* store.baseline(id);
           if (prior) return prior;
           if (location.kind === "forge-mirror")
@@ -717,13 +784,15 @@ export const layer = Layer.effect(
                 message: `Source target ${input.targetRef} could not be resolved.`,
               });
             const mergeBase =
-              headCommit && targetCommit
-                ? (yield* command(
-                    location,
-                    ["merge-base", targetCommit, headCommit],
-                    true,
-                  )).stdout.trim()
-                : "";
+              headCommit === targetCommit
+                ? (headCommit ?? "")
+                : headCommit && targetCommit
+                  ? (yield* command(
+                      location,
+                      ["merge-base", targetCommit, headCommit],
+                      true,
+                    )).stdout.trim()
+                  : "";
             const existingSnapshot =
               location.kind === "git-worktree"
                 ? yield* resolve(location, `${prefix(location)}baseline-${id}/snapshot`)
@@ -804,7 +873,11 @@ export const layer = Layer.effect(
           const result = yield* Effect.result(
             Effect.gen(function* () {
               yield* registry.validate(location);
-              yield* reconcileLocation(location);
+              // Git events from before the snapshot precede its checkpoint.
+              if (location.kind === "git-worktree") {
+                yield* importSpool(location);
+                yield* importReflog(location);
+              }
               const headCommit =
                 location.kind === "git-worktree" ? yield* resolve(location, "HEAD") : null;
               const snapshotCommit =
@@ -833,7 +906,8 @@ export const layer = Layer.effect(
               message: "A source checkpoint failed; retained coverage is incomplete.",
               cause: result.failure,
             });
-          yield* reconcileLocation(location);
+          // The snapshot's own ref updates, and whatever Git did meanwhile, follow it.
+          yield* settle(location);
           return event;
         }),
       );
@@ -849,74 +923,156 @@ export const layer = Layer.effect(
         });
       return item;
     });
-    // Close admission while draining active preparations so new work cannot overtake maintenance.
-    const guarded = <A, E>(action: Effect.Effect<A, E>) =>
-      admission.withPermit(
-        activity.withPermits(RECORDING_PERMITS)(wrap("Source recording failed.", action)),
-      );
+    const failed = <A, E>(action: Effect.Effect<A, E>) => wrap("Source recording failed.", action);
+    // Close admission while draining active work so new work cannot overtake maintenance.
+    // Removal and release cross repository boundaries, so they run alone.
+    const exclusive = <A, E>(action: Effect.Effect<A, E>) =>
+      failed(admission.withPermit(activity.withPermits(RECORDING_PERMITS)(action)));
+    const shared = <A, E>(action: Effect.Effect<A, E>) =>
+      admission.withPermit(Effect.void).pipe(Effect.andThen(activity.withPermit(action)));
+    // One FIFO queue per common Git directory orders every prepare and capture of its
+    // worktrees. Work holds a single repository, and waits for its turn there before it
+    // takes server capacity. Captures share a further limit to leave room for starts.
+    const inRepository = <A, E>(
+      root: string,
+      action: Effect.Effect<A, E>,
+      limit?: Semaphore.Semaphore,
+    ) => {
+      const work = repositorySlots.withPermit(shared(action));
+      return repositoryLocks.withLock(root, limit ? limit.withPermit(work) : work);
+    };
+    // Turn starts and turn ends join those queues in the order they were called. Run under
+    // `arrival`: the fork has reached its repository queue before the next caller is admitted.
+    const queue = <A, E>(root: string, action: Effect.Effect<A, E>, limit?: Semaphore.Semaphore) =>
+      inRepository(root, action, limit).pipe(Effect.forkChild({ startImmediately: true }));
+    const releaseRecording = Effect.fn("SourceRecordingService.releaseRecording")(function* (
+      location: SourceLocation,
+    ) {
+      // Expiry releases only this instance. No deletion occurs in a Git callback.
+      const listed = yield* repositoryCommand(location, [
+        "for-each-ref",
+        "--format=%(refname)",
+        prefix(location),
+      ]);
+      if (listed.stdoutTruncated)
+        return yield* new SourceRecordingError({
+          message: "Source reference list exceeded its output limit.",
+        });
+      const refs = listed.stdout.trim().split("\n").filter(Boolean);
+      const emptyHooks = NodePath.join(config.stateDir, "source-recording", "no-hooks");
+      yield* io(() => NodeFSP.mkdir(emptyHooks, { recursive: true }));
+      if (refs.length)
+        yield* git.execute({
+          operation: "SourceRecording.expire",
+          cwd: location.gitCommonDirectory!,
+          args: [
+            `--git-dir=${location.gitCommonDirectory}`,
+            "-c",
+            `core.hooksPath=${emptyHooks}`,
+            "update-ref",
+            "--stdin",
+          ],
+          stdin: refs.map((ref) => `delete ${ref}`).join("\n") + "\n",
+        });
+      yield* io(() => unbindGitRecordingHooks(hookOptions(location)));
+    });
     return SourceRecordingService.of({
       checkpoint: Effect.fn("SourceRecordingService.checkpoint")((input) =>
-        guarded(
+        failed(
           Effect.gen(function* () {
-            const { location, releasePending } = yield* authorizedLocation(
-              input.threadId,
-              input.locationId,
+            const { location } = yield* authorizedLocation(input.threadId, input.locationId);
+            return yield* inRepository(
+              recordingRoot(location),
+              Effect.gen(function* () {
+                // Read again under the lock: a release may have begun while this waited.
+                const { releasePending, health } = yield* authorizedLocation(
+                  input.threadId,
+                  input.locationId,
+                );
+                if (releasePending)
+                  return yield* new SourceRecordingError({
+                    message: "This source location is being released.",
+                  });
+                if (health.state === "read-only")
+                  return yield* new SourceRecordingError({
+                    message: "A reference location cannot be checkpointed.",
+                  });
+                const id = hash(`checkpoint\n${input.threadId}\n${input.locationId}\n${input.key}`);
+                const existing = yield* store.event(id);
+                if (
+                  existing?.payload.type === "checkpoint" &&
+                  existing.payload.error === null &&
+                  existing.payload.snapshotCommit !== null
+                )
+                  return existing;
+                // Restore resets staging to HEAD. Keep staging-only blobs as source-owned
+                // trees too, rather than losing versions absent from the visible files.
+                if (location.kind === "git-worktree") {
+                  yield* registry.validate(location);
+                  const index = (yield* command(location, ["write-tree"])).stdout.trim();
+                  yield* pin(location, `${id}/index`, [index]);
+                }
+                return yield* captureLocation(location, null, input.key, id);
+              }),
             );
-            if (releasePending)
-              return yield* new SourceRecordingError({
-                message: "This source location is being released.",
-              });
-            const id = hash(`checkpoint\n${input.threadId}\n${input.locationId}\n${input.key}`);
-            const existing = yield* store.event(id);
-            if (
-              existing?.payload.type === "checkpoint" &&
-              existing.payload.error === null &&
-              existing.payload.snapshotCommit !== null
-            )
-              return existing;
-            // Restore resets staging to HEAD. Keep staging-only blobs as source-owned
-            // trees too, rather than losing versions absent from the visible files.
-            if (location.kind === "git-worktree") {
-              yield* registry.validate(location);
-              const index = (yield* command(location, ["write-tree"])).stdout.trim();
-              yield* pin(location, `${id}/index`, [index]);
-            }
-            return yield* captureLocation(location, null, input.key, id);
           }),
         ),
       ),
-      prepare: Effect.fn("SourceRecordingService.prepare")(
-        function* (input) {
-          const root = yield* registry.recordingRoot(input.cwd);
-          return yield* preparationLocks.withLock(
-            root,
-            admission
-              .withPermit(Effect.void)
-              .pipe(Effect.andThen(activity.withPermit(prepareLocation(input, root)))),
-          );
-        },
-        (effect) => wrap("Source recording failed.", effect),
+      prepare: Effect.fn("SourceRecordingService.prepare")((input) =>
+        failed(
+          Effect.gen(function* () {
+            const known = input.location;
+            if (known !== undefined && known.cwd !== input.cwd)
+              return yield* new SourceRecordingError({
+                message: `Source location '${known.cwd}' is not registered at '${input.cwd}'.`,
+              });
+            const root =
+              known === undefined ? yield* registry.recordingRoot(input.cwd) : recordingRoot(known);
+            const work = yield* arrival.withPermit(queue(root, prepareLocation(input, root)));
+            return yield* Fiber.join(work).pipe(Effect.onInterrupt(() => Fiber.interrupt(work)));
+          }),
+        ),
       ),
       capture: Effect.fn("SourceRecordingService.capture")((input) =>
-        guarded(
+        failed(
           Effect.gen(function* () {
-            const baselines = yield* store.forRun(input.threadId, input.runId);
-            const failures: Array<unknown> = [];
-            for (const locationId of new Set(baselines.map((baseline) => baseline.locationId))) {
-              const item = yield* store.get(locationId);
-              if (item)
-                yield* captureLocation(
-                  item.location,
-                  input.runId,
-                  `run-${input.runId ?? NodeCrypto.randomUUID()}`,
-                ).pipe(
-                  Effect.catch((error) =>
-                    Effect.sync(() => {
-                      failures.push(error);
-                    }),
+            const key = `run-${input.runId ?? NodeCrypto.randomUUID()}`;
+            // Finding the run's locations is part of arriving: a prepare called after this
+            // capture follows it in every repository, even while the lookup is still running.
+            const repositories = yield* arrival.withPermit(
+              Effect.gen(function* () {
+                const locations = yield* store.locationsForRun(input.threadId, input.runId);
+                const byRoot = new Map<string, Array<SourceLocation>>();
+                for (const location of locations) {
+                  const root = recordingRoot(location);
+                  byRoot.set(root, [...(byRoot.get(root) ?? []), location]);
+                }
+                return yield* Effect.forEach(byRoot, ([root, locations]) =>
+                  queue(
+                    root,
+                    Effect.forEach(locations, (location) =>
+                      // A release can overtake a queued capture. Recheck this run's ownership
+                      // under the lock even when another thread still owns the same directory.
+                      store.canCapture(input.threadId, input.runId, location.id).pipe(
+                        Effect.flatMap((owned) =>
+                          owned
+                            ? captureLocation(location, input.runId, key).pipe(Effect.asVoid)
+                            : Effect.void,
+                        ),
+                        Effect.as(null),
+                        Effect.catch((error) => Effect.succeed(error)),
+                      ),
+                    ),
+                    captureSlots,
                   ),
                 );
-            }
+              }),
+            );
+            const failures = (yield* Effect.forEach(repositories, (fiber) =>
+              Fiber.join(fiber),
+            ).pipe(Effect.onInterrupt(() => Fiber.interruptAll(repositories))))
+              .flat()
+              .filter((failure) => failure !== null);
             if (failures.length)
               return yield* new SourceRecordingError({
                 message: "Source capture failed for one or more locations.",
@@ -926,12 +1082,16 @@ export const layer = Layer.effect(
         ),
       ),
       beforeRemove: Effect.fn("SourceRecordingService.beforeRemove")((input) =>
-        guarded(
+        exclusive(
           Effect.gen(function* () {
             const path = yield* io(() => canonicalRemovalPath(NodePath.resolve(input.path)));
-            for (const { location, health: previousHealth } of yield* store.list()) {
+            for (const {
+              location,
+              health: previousHealth,
+              releasePending,
+            } of yield* store.list()) {
               if (!within(path, location.cwd)) continue;
-              if (previousHealth.state === "read-only") continue;
+              if (releasePending || previousHealth.state === "read-only") continue;
               const validation = yield* Effect.result(registry.validate(location));
               if (validation._tag === "Failure") {
                 const missing = yield* io(() => pathMissing(location.cwd));
@@ -958,55 +1118,23 @@ export const layer = Layer.effect(
         ),
       ),
       releaseThread: Effect.fn("SourceRecordingService.releaseThread")((threadId) =>
-        guarded(
+        exclusive(
           Effect.gen(function* () {
             const disposable = yield* store.releasableForThread(threadId);
             for (const location of disposable) {
               const stored = yield* store.get(location.id);
+              if (!stored) continue;
               // Reference-only adoption never installs a recorder. Recorded sources
               // keep their recording state after their last baseline is purged.
               const recorded =
-                location.kind === "git-worktree" && stored?.health.state !== "read-only";
-              if (!stored?.releasePending) {
+                location.kind === "git-worktree" && stored.health.state !== "read-only";
+              if (!stored.releasePending) {
                 if (recorded) yield* reconcileLocation(location);
                 yield* store.beginRelease(location.id, threadId);
               }
               if (!recorded) continue;
               yield* importSpool(location);
-              yield* registry.validateRepository(location);
-              // Expiry releases only this instance. No deletion occurs in a Git callback.
-              const refs = (yield* repositoryCommand(location, [
-                "for-each-ref",
-                "--format=%(refname)",
-                prefix(location),
-              ])).stdout
-                .trim()
-                .split("\n")
-                .filter(Boolean);
-              const emptyHooks = NodePath.join(config.stateDir, "source-recording", "no-hooks");
-              yield* io(() => NodeFSP.mkdir(emptyHooks, { recursive: true }));
-              if (refs.length)
-                yield* git.execute({
-                  operation: "SourceRecording.expire",
-                  cwd: location.gitCommonDirectory!,
-                  args: [
-                    `--git-dir=${location.gitCommonDirectory}`,
-                    "-c",
-                    `core.hooksPath=${emptyHooks}`,
-                    "update-ref",
-                    "--stdin",
-                  ],
-                  stdin: refs.map((ref) => `delete ${ref}`).join("\n") + "\n",
-                });
-              yield* io(() =>
-                unbindGitRecordingHooks({
-                  environmentId: location.environmentId,
-                  locationId: location.id,
-                  cwd: location.cwd,
-                  gitDirectory: location.gitDirectory!,
-                  gitCommonDirectory: location.gitCommonDirectory!,
-                }),
-              );
+              yield* releaseRecording(location);
             }
             // Keep bindings until resource cleanup succeeds, so a failed purge is retryable.
             for (const location of disposable) {
@@ -1019,11 +1147,33 @@ export const layer = Layer.effect(
           }),
         ),
       ),
+      releasePreparedLocation: Effect.fn("SourceRecordingService.releasePreparedLocation")(
+        (input) =>
+          exclusive(
+            Effect.gen(function* () {
+              const stored = yield* store.get(input.locationId);
+              if (stored === null) return true;
+              if (!stored.releasePending) yield* registry.validate(stored.location);
+              const claimed = yield* store.beginPreparedBaselineRelease(input);
+              if (!claimed) return false;
+              const location = stored.location;
+              const recorded =
+                location.kind === "git-worktree" && stored.health.state !== "read-only";
+              if (recorded) {
+                yield* releaseRecording(location);
+                yield* io(() => NodeFSP.rm(spool(location), { recursive: true, force: true }));
+              }
+              yield* store.completePreparedBaselineRelease(input);
+              return true;
+            }),
+          ),
+      ),
       reconcile: Effect.fn("SourceRecordingService.reconcile")(() =>
-        guarded(
+        failed(
           Effect.gen(function* () {
+            // Sequential: recovery takes one unit of server capacity and leaves the rest to turns.
             for (const { location } of yield* store.list())
-              yield* reconcileLocation(location, true).pipe(
+              yield* inRepository(recordingRoot(location), reconcileLocation(location)).pipe(
                 Effect.catch((error) =>
                   Effect.logWarning(error.message, { locationId: location.id }),
                 ),
@@ -1032,13 +1182,15 @@ export const layer = Layer.effect(
         ),
       ),
       list: Effect.fn("SourceRecordingService.list")((threadId) =>
-        guarded(store.forThread(threadId)),
+        failed(store.forThread(threadId)),
       ),
       read: Effect.fn("SourceRecordingService.read")((input) =>
-        guarded(
+        failed(
           Effect.gen(function* () {
             const { location } = yield* authorizedLocation(input.threadId, input.locationId);
-            yield* reconcileLocation(location).pipe(Effect.ignore);
+            yield* inRepository(recordingRoot(location), reconcileLocation(location)).pipe(
+              Effect.ignore,
+            );
             const current = yield* store.get(location.id);
             if (!current)
               return yield* new SourceRecordingError({ message: "Source history expired." });
@@ -1053,44 +1205,46 @@ export const layer = Layer.effect(
         ),
       ),
       diff: Effect.fn("SourceRecordingService.diff")((input) =>
-        guarded(
-          Effect.gen(function* () {
-            const { location } = yield* authorizedLocation(input.threadId, input.locationId);
-            if (location.kind !== "git-worktree")
-              return yield* new SourceRecordingError({
-                message: "This location has no Git source coverage.",
-              });
-            if (!isOid(input.from) || !isOid(input.to))
-              return yield* new SourceRecordingError({
-                message: "Source diff revisions must be recorded full object IDs.",
-              });
-            const retained = new Set(
-              (yield* repositoryCommand(location, [
-                "for-each-ref",
-                "--format=%(objectname)",
-                prefix(location),
-              ])).stdout
-                .trim()
-                .split("\n"),
-            );
-            if (!retained.has(input.from) || !retained.has(input.to))
-              return yield* new SourceRecordingError({
-                message: "The requested revisions are not retained for this source location.",
-              });
-            const result = yield* repositoryCommand(location, [
-              "diff",
-              "--no-ext-diff",
-              "--no-textconv",
-              input.from,
-              input.to,
-              "--",
-            ]);
-            if (result.stdoutTruncated)
-              return yield* new SourceRecordingError({
-                message: "Source diff exceeded its output limit.",
-              });
-            return result.stdout;
-          }),
+        failed(
+          shared(
+            Effect.gen(function* () {
+              const { location } = yield* authorizedLocation(input.threadId, input.locationId);
+              if (location.kind !== "git-worktree")
+                return yield* new SourceRecordingError({
+                  message: "This location has no Git source coverage.",
+                });
+              if (!isOid(input.from) || !isOid(input.to))
+                return yield* new SourceRecordingError({
+                  message: "Source diff revisions must be recorded full object IDs.",
+                });
+              const retained = new Set(
+                (yield* repositoryCommand(location, [
+                  "for-each-ref",
+                  "--format=%(objectname)",
+                  prefix(location),
+                ])).stdout
+                  .trim()
+                  .split("\n"),
+              );
+              if (!retained.has(input.from) || !retained.has(input.to))
+                return yield* new SourceRecordingError({
+                  message: "The requested revisions are not retained for this source location.",
+                });
+              const result = yield* repositoryCommand(location, [
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                input.from,
+                input.to,
+                "--",
+              ]);
+              if (result.stdoutTruncated)
+                return yield* new SourceRecordingError({
+                  message: "Source diff exceeded its output limit.",
+                });
+              return result.stdout;
+            }),
+          ),
         ),
       ),
     });

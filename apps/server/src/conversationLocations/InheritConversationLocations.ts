@@ -8,6 +8,7 @@ import {
   type ThreadId,
 } from "@seszat/contracts";
 import * as Effect from "effect/Effect";
+import type { SourceLocationStore } from "../sourceRecording/SourceLocationStore.ts";
 import { ConversationLocationStore } from "./ConversationLocationStore.ts";
 
 export function selectInheritedLocations(
@@ -31,10 +32,12 @@ export function selectInheritedLocations(
 /** Runs inside EventSink's transaction, before any child execution can be released. */
 export const inheritConversationLocations = Effect.fn("inheritConversationLocations")(function* (
   store: ConversationLocationStore["Service"],
+  sourceStore: SourceLocationStore["Service"],
   source: OrchestrationV2InitialConversationContext,
   childThreadId: ThreadId,
   createdAt: string,
   executionCwd: string | null,
+  parentThreadId: ThreadId | null = null,
 ) {
   if (executionCwd === null)
     return yield* new ConversationLocationError({
@@ -46,6 +49,28 @@ export const inheritConversationLocations = Effect.fn("inheritConversationLocati
     // no link to the parent's copy of the repository. Instructions stay empty
     // until the child's first run reads them from its own checkout.
     const prepared = source.preparedWorkspace;
+    if (prepared.baselineId !== null) {
+      if (parentThreadId === null)
+        return yield* new ConversationLocationError({
+          message:
+            "Cannot assign prepared workspace baseline ownership without a parent conversation.",
+        });
+      yield* sourceStore
+        .claimPreparedBaseline({
+          baselineId: prepared.baselineId,
+          locationId: prepared.location.id,
+          fromThreadId: parentThreadId,
+          toThreadId: childThreadId,
+        })
+        .pipe(
+          Effect.mapError(
+            (error) =>
+              new ConversationLocationError({
+                message: `Unable to assign prepared workspace baseline ownership: ${String(error.cause)}`,
+              }),
+          ),
+        );
+    }
     const attachmentId = CommandId.make(`prepared:${childThreadId}:${prepared.location.id}`);
     yield* store.publish({
       attachments: [
@@ -109,6 +134,9 @@ export const inheritConversationLocations = Effect.fn("inheritConversationLocati
       locationId: entry.location.id,
       role: entry.role,
       projectId: original?.projectId ?? null,
+      ...(entry.role === "reference" && original?.referenceRepository !== undefined
+        ? { referenceRepository: original.referenceRepository }
+        : {}),
       baselineId: null,
       worktreePath: original?.worktreePath ?? null,
       attachedAt: createdAt,

@@ -140,6 +140,7 @@ export interface ResyncingShellUpdate {
 }
 
 export interface ResyncingThreadSubscriptionOptions {
+  readonly acceptLocationChanges?: boolean;
   readonly afterSequence?: number;
   readonly acceptBoundedSnapshot?: boolean;
   readonly acceptDeferredWork?: boolean;
@@ -901,6 +902,9 @@ export const makeDirectConnection = Effect.fn("SeszatSdk.makeDirectConnection")(
                 threadId,
                 requestCompletionMarker: true,
                 ...(afterSequence === undefined ? {} : { afterSequence }),
+                ...(threadOptions.acceptLocationChanges === true
+                  ? { acceptLocationChanges: true }
+                  : {}),
                 ...(threadOptions.acceptBoundedSnapshot === true
                   ? { acceptBoundedSnapshot: true }
                   : {}),

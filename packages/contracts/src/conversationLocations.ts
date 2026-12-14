@@ -40,6 +40,8 @@ export const ConversationLocationAttachment = Schema.Struct({
   projectId: Schema.NullOr(ProjectId),
   baselineId: Schema.NullOr(TrimmedNonEmptyString),
   worktreePath: Schema.NullOr(TrimmedNonEmptyString),
+  /** Reference locations have no baseline from which to read the repository. */
+  referenceRepository: Schema.optionalKey(Schema.NullOr(RepositoryIdentity)),
   attachedAt: IsoDateTime,
   detachedAt: Schema.NullOr(IsoDateTime),
 });
@@ -107,6 +109,8 @@ const locationRequestChange = Schema.Union([
   Schema.Struct({
     ...attachLocation.fields,
     preparedWorktree: Schema.optional(Schema.Boolean),
+    /** Other already prepared checkouts of the same task folder, published together. */
+    additionalCheckouts: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
   }),
   prepareLocation,
   ...otherLocationChanges,
@@ -153,6 +157,7 @@ export const ConversationLocationsResult = Schema.Struct({
     Schema.Struct({
       attachment: ConversationLocationAttachment,
       location: SourceLocation,
+      /** Last observed in this conversation. Subscribe to VCS status for live changes. */
       repository: Schema.NullOr(RepositoryIdentity),
       branch: Schema.NullOr(TrimmedNonEmptyString),
     }),

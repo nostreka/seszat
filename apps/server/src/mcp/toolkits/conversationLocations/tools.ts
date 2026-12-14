@@ -37,7 +37,11 @@ const ConversationLocationsChangeTool = Tool.make("t3_location_change", {
     clientRequestId: TrimmedNonEmptyString,
     change: ConversationLocationChange,
   }),
-  success: Schema.Struct({ ...ConversationLocationOperation.fields, context: Schema.String }),
+  success: Schema.Struct({
+    ...ConversationLocationOperation.fields,
+    context: Schema.String,
+    contextRevision: NonNegativeInt,
+  }),
   failure: OrchestratorMcpFailure,
   failureMode: "return",
   dependencies,

@@ -48,10 +48,16 @@ export interface WorkingLocationPreparationInput {
   readonly projectId?: ProjectId;
   /** Launch runs setup after publishing the resolved workspace to the thread. */
   readonly runSetup?: boolean;
+  /** Skip setup when resuming an already-registered worktree whose setup already completed. */
+  readonly skipSetupIfExisting?: boolean;
   /** Persist the selected path/ref before creation or setup writes. */
   readonly onResolved?: (
-    location: Pick<PreparedWorkingLocation, "cwd" | "worktreePath" | "branch" | "baseCommit">,
+    location: Pick<PreparedWorkingLocation, "cwd" | "worktreePath" | "branch" | "baseCommit"> & {
+      readonly createsBranch?: boolean;
+    },
   ) => Effect.Effect<void, Error>;
+  /** Persist the captured initial baseline before setup starts. */
+  readonly onBaselineCaptured?: (baseline: SourceBaseline) => Effect.Effect<void, Error>;
   readonly onProgress?: (
     phase: "fetch" | "checkout" | "setup",
     cwd?: string,
@@ -201,8 +207,16 @@ export const layer = Layer.effect(
             // path or an unrelated checkout from being mistaken for this operation.
             const listing = yield* stdout(root, ["worktree", "list", "--porcelain", "-z"]);
             const records = listing.split("\0\0").map((block) => block.split("\0"));
-            const existing = records.find((record) => record.includes(`worktree ${cwd}`));
+            const canonicalCwd = (yield* fs.exists(cwd)) ? yield* fs.realPath(cwd) : cwd;
+            const existing = records.find(
+              (record) =>
+                record.includes(`worktree ${cwd}`) || record.includes(`worktree ${canonicalCwd}`),
+            );
             if (existing) {
+              const existingPath = existing
+                .find((line) => line.startsWith("worktree "))
+                ?.slice("worktree ".length);
+              if (existingPath !== undefined && existingPath.length > 0) cwd = existingPath;
               const actualRoot = yield* stdout(cwd, [
                 "rev-parse",
                 "--path-format=absolute",
@@ -225,7 +239,16 @@ export const layer = Layer.effect(
                 source.pinnedCommit ?? (yield* stdout(cwd, ["rev-parse", "HEAD^{commit}"]));
               if ((yield* stdout(cwd, ["rev-parse", "HEAD^{commit}"])) !== baseCommit)
                 return yield* fail(`Prepared worktree ${cwd} is at an unexpected commit.`);
-              targetRef = source.baseRef;
+              if (source.remoteName !== undefined) {
+                const remoteNames = parseRemoteNames(yield* stdout(root, ["remote"]));
+                const remoteRef = parseRemoteRefWithRemoteNames(source.baseRef, remoteNames);
+                targetRef =
+                  remoteRef !== null
+                    ? `${remoteRef.remoteName}/${remoteRef.branchName}`
+                    : `${source.remoteName}/${source.baseRef}`;
+              } else {
+                targetRef = source.baseRef;
+              }
             } else {
               if (yield* fs.exists(cwd))
                 return yield* fail(`Prepared worktree ${cwd} is missing its Git registration.`);
@@ -368,7 +391,13 @@ export const layer = Layer.effect(
               )
                 return yield* fail(`Branch ${branch} already exists at a different commit.`);
               yield* (
-                input.onResolved?.({ cwd, worktreePath: cwd, branch, baseCommit }) ?? Effect.void
+                input.onResolved?.({
+                  cwd,
+                  worktreePath: cwd,
+                  branch,
+                  baseCommit,
+                  createsBranch: branchRef.exitCode !== 0,
+                }) ?? Effect.void
               );
               const worktree = yield* git.createWorktree(
                 {
@@ -414,18 +443,20 @@ export const layer = Layer.effect(
             baselineKey: input.operationId,
             ...(targetRef === null ? {} : { targetRef }),
           });
-          if (input.runSetup !== false) yield* input.onProgress?.("setup", cwd) ?? Effect.void;
-          const setupScript =
-            input.runSetup === false
-              ? null
-              : yield* setup.runForThread({
-                  threadId: input.threadId,
-                  worktreePath: cwd,
-                  projectCwd: input.project?.workspaceRoot ?? cwd,
-                  ...(input.project ? { project: input.project } : {}),
-                  ...(input.projectId ? { projectId: input.projectId } : {}),
-                  waitForCompletion: true,
-                });
+          yield* input.onBaselineCaptured?.(baseline) ?? Effect.void;
+          const runSetup =
+            input.runSetup !== false && !(input.skipSetupIfExisting === true && !created);
+          if (runSetup) yield* input.onProgress?.("setup", cwd) ?? Effect.void;
+          const setupScript = !runSetup
+            ? null
+            : yield* setup.runForThread({
+                threadId: input.threadId,
+                worktreePath: cwd,
+                projectCwd: input.project?.workspaceRoot ?? cwd,
+                ...(input.project ? { project: input.project } : {}),
+                ...(input.projectId ? { projectId: input.projectId } : {}),
+                waitForCompletion: true,
+              });
           return {
             cwd,
             worktreePath: source.type === "worktree" ? cwd : null,

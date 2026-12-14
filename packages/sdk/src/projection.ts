@@ -1471,6 +1471,7 @@ export function applyThreadStreamItem(
   state: ThreadStreamState,
   item: OrchestrationV2ThreadStreamItem,
 ): ThreadStreamState {
+  if (item.kind === "locations-changed") return state;
   if (item.kind === "snapshot") {
     return {
       projection: boundedSnapshotProjection(item),
