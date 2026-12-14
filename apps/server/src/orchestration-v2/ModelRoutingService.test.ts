@@ -7,7 +7,6 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
-  MODEL_ROUTING_PATHS,
   ModelRoutingPolicy,
   type ServerSettings,
   ModelRoutingAllocationRequest,
@@ -150,7 +149,7 @@ it.effect("terminates malformed family exclusions for new and persisted allocati
   ),
 );
 
-// Catches a user pick being replaced or rejected by the task palette, or escaping an exhausted account.
+// Catches a user pick being replaced or rejected by the task palette, when a subscription window is full.
 it.effect("uses the palette for delegation but keeps the user's exact thread model", () =>
   Effect.gen(function* () {
     const other = { ...provider, instanceId: ProviderInstanceId.make("another-account") };
@@ -183,7 +182,7 @@ it.effect("uses the palette for delegation but keeps the user's exact thread mod
           ...provider,
           usageLimits: {
             checkedAt: provider.checkedAt,
-            windows: [{ ...provider.usageLimits!.windows[0]!, exhausted: true }],
+            windows: [{ ...provider.usageLimits!.windows[0]!, usedPercent: 100, exhausted: true }],
           },
         },
       ];
@@ -222,7 +221,9 @@ it.effect("uses the palette for delegation but keeps the user's exact thread mod
       const manual = routing.checkThreadModel(threadChoice);
       expect(yield* manual).toEqual(parentSelection);
       snapshots = limited;
-      expect((yield* manual.pipe(Effect.flip)).exhausted).toBe(true);
+      expect(yield* manual).toEqual(parentSelection);
+      snapshots = [other];
+      expect((yield* manual.pipe(Effect.flip)).retryable).toBe(false);
     }).pipe(
       Effect.provide(
         layer.pipe(
@@ -317,8 +318,8 @@ it.effect("admits a one-shot run only to the host's ephemeral text model", () =>
   ),
 );
 
-// Catches a manual pick bypassing the shared budget or being blocked by another model's limit.
-it.effect("checks shared capacity for an exact thread model even without a task palette", () =>
+// Catches a coordinator outage preventing an exact user selection from reaching its provider.
+it.effect("consults the shared budget only for automatic allocation", () =>
   Effect.gen(function* () {
     const config = yield* ServerConfig;
     const tokenFile = NodePath.join(config.stateDir, "token");
@@ -329,17 +330,12 @@ it.effect("checks shared capacity for an exact thread model even without a task 
         json({ url: "http://127.0.0.1:1234", tokenFile }),
       ),
     );
-    const store = yield* Effect.acquireRelease(
-      Effect.promise(() => openModelRoutingStore({ dataDir: config.stateDir })),
-      (store) => Effect.sync(() => store.close()),
-    );
-    let online = false;
+    let requests = 0;
     const http = HttpClient.make((request) => {
-      const response =
-        online && request.url.includes(MODEL_ROUTING_PATHS.state)
-          ? Response.json(store.readState(null))
-          : Response.json({}, { status: 503 });
-      return Effect.succeed(HttpClientResponse.fromWeb(request, response));
+      requests++;
+      return Effect.succeed(
+        HttpClientResponse.fromWeb(request, Response.json({}, { status: 503 })),
+      );
     });
     yield* Effect.gen(function* () {
       const routing = yield* ModelRoutingService;
@@ -348,38 +344,9 @@ it.effect("checks shared capacity for an exact thread model even without a task 
         .pipe(Effect.flip);
       expect(isModelRoutingWaiting(failure)).toBe(true);
       expect(failure.message).toContain("503");
-      const manual = routing.checkThreadModel(threadChoice);
-      expect((yield* manual.pipe(Effect.flip)).message).toContain("503");
-      online = true;
-      store.ingestPoolBudgets({ pools: [] });
-      expect((yield* manual.pipe(Effect.flip)).message).toContain("No shared pool");
-      const exhaust = (models: string[]) =>
-        store.ingestPoolBudgets({
-          pools: [
-            {
-              name: "openai",
-              declared_members: 1,
-              models: ["test-model", "other"],
-              windows: [
-                {
-                  id: "weekly",
-                  kind: "weekly",
-                  state: "exhausted",
-                  capacity_share: 1,
-                  members: 1,
-                  scope: models.length ? "model" : "account",
-                  models,
-                },
-              ],
-            },
-          ],
-        });
-      exhaust(["other"]);
-      expect(yield* manual).toEqual(threadChoice.pin);
-      exhaust(["test-model"]);
-      expect((yield* manual.pipe(Effect.flip)).exhausted).toBe(true);
-      exhaust([]);
-      expect((yield* manual.pipe(Effect.flip)).exhausted).toBe(true);
+      const attempts = requests;
+      expect(yield* routing.checkThreadModel(threadChoice)).toEqual(threadChoice.pin);
+      expect(requests).toBe(attempts);
     }).pipe(Effect.provide(layer), Effect.provideService(HttpClient.HttpClient, http));
   }).pipe(
     Effect.provide(
