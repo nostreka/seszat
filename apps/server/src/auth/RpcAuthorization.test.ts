@@ -936,6 +936,15 @@ it.effect("keeps a person who is not the environment owner to their own conversa
     expect(yield* call(WS_METHODS.terminalOpen, {})).not.toBe("ran");
     expect(yield* call(WS_METHODS.serverUpdateSettings, { patch: {} })).not.toBe("ran");
 
+    // An application can only bind threads the caller owns, even when they can read a shared one.
+    const bind = (threadId: ThreadId) =>
+      call(ORCHESTRATION_V2_WS_METHODS.applicationAgentCommand, {
+        type: "bind",
+        agentId: "example",
+        threadId,
+      });
+    expect(yield* bind(mine)).toBe("ran");
+    expect(yield* bind(shared)).toBe(threadOwnerOnly);
     expect(yield* launch("root")).toBe("ran");
     expect(yield* launch("worktree")).toBe(ownerOnly);
     const message = { text: "hi", attachments: [] };

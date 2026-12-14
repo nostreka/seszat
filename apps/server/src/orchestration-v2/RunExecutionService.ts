@@ -694,6 +694,10 @@ export interface RunExecutionServiceV2StartRootRunInput {
   >;
   readonly message: ProviderAdapter.ProviderAdapterV2TurnMessage;
   readonly modelSelection: ModelSelection;
+  readonly application?: {
+    readonly call: NonNullable<ProviderAdapter.ProviderAdapterV2TurnInput["callApplicationTool"]>;
+    readonly cancel: Effect.Effect<void>;
+  };
   readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
 }
 
@@ -2256,6 +2260,7 @@ export const layer: Layer.Layer<
                 }),
             ),
             Effect.ensuring(endPreviewActivity),
+            Effect.ensuring(input.application?.cancel ?? Effect.void),
             Effect.ensuring(eventSubscription.close),
             Effect.forkDetach,
           );
@@ -2270,10 +2275,9 @@ export const layer: Layer.Layer<
           }),
         );
         yield* touchMcpCredential;
-        const appContext = yield* McpAppModelContext.forProvider(
-          mcpAppModelContext,
-          input.run.threadId,
-        );
+        const appContext = input.application
+          ? []
+          : yield* McpAppModelContext.forProvider(mcpAppModelContext, input.run.threadId);
         const turnInput = {
           appThread: input.appThread,
           threadId: input.run.threadId,
@@ -2294,6 +2298,7 @@ export const layer: Layer.Layer<
           message: input.message,
           modelSelection: input.modelSelection,
           runtimePolicy: input.runtimePolicy,
+          ...(input.application ? { callApplicationTool: input.application.call } : {}),
           ...(appContext.length === 0 ? {} : { appContext }),
           ...(input.readLatestProviderTurnOrdinal === undefined
             ? {}

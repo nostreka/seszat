@@ -159,6 +159,14 @@ export const layer: Layer.Layer<
             providerInstanceId: input.modelSelection.instanceId,
           });
         }
+        if (input.thread.applicationAgent) {
+          return ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            cwd,
+            ...(maxRuntimeMode === undefined ? {} : { maxRuntimeMode }),
+          });
+        }
         // The turn can still run in its own cwd, as a single-folder thread does.
         const workspace = yield* workspaceFolders
           .forThread({

@@ -345,6 +345,10 @@ import {
   OrchestrationV2RpcSchemas,
   OrchestrationV2ThreadHistoryPage,
   OrchestrationV2ThreadHandoff,
+  ApplicationAgent,
+  ApplicationAgentCommand,
+  ApplicationAgentEvent,
+  ApplicationAgentError,
   OrchestrationV2ThreadLaunchError,
 } from "./orchestrationV2.ts";
 import {
@@ -2522,6 +2526,20 @@ const WsOrchestrationV2GetTurnItemRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.get
   error: Schema.Union([OrchestrationV2GetThreadProjectionError, EnvironmentAuthorizationError]),
 });
 
+const RegisterApplicationAgentRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.registerApplicationAgent, {
+  payload: Schema.Struct({
+    ...ApplicationAgent.fields,
+    installationKey: Schema.optionalKey(Schema.RedactedFromValue(Schema.String)),
+  }),
+  success: ApplicationAgentEvent,
+  stream: true,
+  error: Schema.Union([ApplicationAgentError, EnvironmentAuthorizationError]),
+});
+const ApplicationAgentCommandRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.applicationAgentCommand, {
+  payload: ApplicationAgentCommand,
+  success: Schema.Void,
+  error: Schema.Union([ApplicationAgentError, EnvironmentAuthorizationError]),
+});
 const WsOrchestrationV2LaunchThreadRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.launchThread, {
   payload: OrchestrationV2RpcSchemas.launchThread.input,
   success: OrchestrationV2RpcSchemas.launchThread.output,
@@ -3081,6 +3099,8 @@ export const WsSessionRpcGroup = RpcGroup.make(
   WsOrchestrationV2GetWorktreeThreadIdsRpc,
   WsOrchestrationV2GetOlderSettledThreadsRpc,
   WsOrchestrationV2GetThreadProjectionRpc,
+  RegisterApplicationAgentRpc,
+  ApplicationAgentCommandRpc,
   WsOrchestrationV2LaunchThreadRpc,
   WsOrchestrationV2SubscribeShellRpc,
   WsOrchestrationV2SubscribeThreadRpc,

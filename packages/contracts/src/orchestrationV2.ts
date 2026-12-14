@@ -99,6 +99,69 @@ import {
 } from "./providerRuntime.ts";
 import { ThreadTokenUsageSnapshot } from "./providerRuntime.ts";
 
+const ApplicationName = TrimmedNonEmptyString.check(Schema.isPattern(/^[a-zA-Z0-9_-]{1,64}$/));
+export const ApplicationAgent = Schema.Struct({
+  agentId: ApplicationName,
+  instructions: TrimmedNonEmptyString,
+  skills: Schema.optional(
+    Schema.Array(Schema.Struct({ name: ApplicationName, instructions: TrimmedNonEmptyString })),
+  ),
+  tools: Schema.Array(
+    Schema.Struct({
+      name: ApplicationName,
+      description: TrimmedNonEmptyString,
+      inputSchema: Schema.Record(Schema.String, Schema.Json),
+    }),
+  ),
+});
+export type ApplicationAgent = typeof ApplicationAgent.Type;
+const ApplicationBinding = Schema.Struct({
+  agentId: ApplicationName,
+  sessionId: TrimmedNonEmptyString,
+});
+export type ApplicationBinding = typeof ApplicationBinding.Type;
+const ApplicationEvent = Schema.Struct({
+  agentId: ApplicationName,
+  eventId: TrimmedNonEmptyString,
+});
+export const ApplicationAgentEvent = Schema.Union([
+  Schema.Struct({ type: Schema.Literal("ready") }),
+  Schema.Struct({ type: Schema.Literal("cancel"), callId: TrimmedNonEmptyString }),
+  Schema.Struct({
+    type: Schema.Literal("call"),
+    threadId: ThreadId,
+    runId: RunId,
+    userMessageId: MessageId,
+    callId: TrimmedNonEmptyString,
+    name: ApplicationName,
+    arguments: Schema.Record(Schema.String, Schema.Json),
+  }),
+]);
+export type ApplicationAgentEvent = typeof ApplicationAgentEvent.Type;
+export const ApplicationAgentCommand = Schema.Union([
+  Schema.Struct({ type: Schema.Literal("bind"), agentId: ApplicationName, threadId: ThreadId }),
+  Schema.Struct({
+    type: Schema.Literal("notify"),
+    ...ApplicationEvent.fields,
+    threadId: ThreadId,
+    text: TrimmedNonEmptyString,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("result"),
+    agentId: ApplicationName,
+    callId: TrimmedNonEmptyString,
+    result: Schema.Union([
+      Schema.Struct({ ok: Schema.Literal(true), value: Schema.Json }),
+      Schema.Struct({ ok: Schema.Literal(false), error: Schema.String }),
+    ]),
+  }),
+]);
+export type ApplicationAgentCommand = typeof ApplicationAgentCommand.Type;
+export class ApplicationAgentError extends Schema.TaggedError<ApplicationAgentError>()(
+  "ApplicationAgentError",
+  { message: Schema.String },
+) {}
+
 export const OrchestrationV2Actor = Schema.Literals(["user", "agent", "system"]);
 export type OrchestrationV2Actor = typeof OrchestrationV2Actor.Type;
 
@@ -714,6 +777,7 @@ export const OrchestrationV2AppThread = Schema.Struct({
   /** Absent on threads written before tags existed; read as empty. */
   tags: Schema.optional(StoredThreadTags),
   group: Schema.optional(Schema.NullOr(ThreadGroup)),
+  applicationAgent: Schema.optional(ApplicationBinding),
   /** MCP servers and skills this thread switches on or off. Absent: tools follow settings. */
   toolOverrides: Schema.optional(ThreadToolOverrides),
   lastVisitedAt: Schema.NullOr(Schema.DateTimeUtc).pipe(
@@ -1863,6 +1927,7 @@ export const OrchestrationV2IdleCompaction = Schema.Literals(["beforeCacheExpire
 export type OrchestrationV2IdleCompaction = typeof OrchestrationV2IdleCompaction.Type;
 
 export const OrchestrationV2ConversationMessage = Schema.Struct({
+  applicationEvent: Schema.optional(ApplicationEvent),
   reactionItemIds: reactionItems,
   notification: Schema.optional(OrchestrationV2Notification),
   ...OrchestrationV2CreationFields,
@@ -2950,6 +3015,7 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   /** Absent on threads written before tags existed; read as empty. */
   tags: Schema.optional(StoredThreadTags),
   group: Schema.optional(Schema.NullOr(ThreadGroup)),
+  applicationAgent: Schema.optional(ApplicationBinding),
   /** MCP servers and skills this thread switches on or off. Absent: tools follow settings. */
   toolOverrides: Schema.optional(ThreadToolOverrides),
   lastVisitedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
@@ -3043,6 +3109,7 @@ export const OrchestrationV2ThreadShellPatch = Schema.Struct({
   activeOrderAt: OrchestrationV2ThreadShell.fields.activeOrderAt,
   tags: OrchestrationV2ThreadShell.fields.tags,
   group: OrchestrationV2ThreadShell.fields.group,
+  applicationAgent: OrchestrationV2ThreadShell.fields.applicationAgent,
   toolOverrides: OrchestrationV2ThreadShell.fields.toolOverrides,
   lastVisitedAt: OrchestrationV2ThreadShell.fields.lastVisitedAt,
   opens: OrchestrationV2ThreadShell.fields.opens,
@@ -4017,6 +4084,7 @@ export const OrchestrationV2Command = Schema.Union([
     interactionMode: ProviderInteractionMode,
     branch: Schema.NullOr(GitRefName),
     worktreePath: Schema.NullOr(TrimmedNonEmptyString),
+    applicationAgent: Schema.optional(ApplicationBinding),
     toolOverrides: Schema.optional(ThreadToolOverrides),
     /** The group the new thread starts in. Ignored while Thread groups is off. */
     group: Schema.optional(ThreadGroup),
@@ -4208,6 +4276,10 @@ export const OrchestrationV2Command = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("thread.metadata.update"),
+    applicationAgent: Schema.optional(ApplicationBinding),
+    applicationNotification: Schema.optional(
+      Schema.Struct({ ...ApplicationEvent.fields, text: TrimmedNonEmptyString }),
+    ),
     ...OrchestrationV2ActingPersonFields,
     commandId: CommandId,
     threadId: ThreadId,
@@ -4994,6 +5066,8 @@ export const ORCHESTRATION_V2_WS_METHODS = {
   stopWorkflow: "orchestration.stopWorkflow",
   forceStopThread: "orchestration.forceStopThread",
   getTurnItem: "orchestration.getTurnItem",
+  registerApplicationAgent: "orchestration.registerApplicationAgent",
+  applicationAgentCommand: "orchestration.applicationAgentCommand",
   launchThread: "orchestration.launchThread",
   subscribeShell: "orchestration.subscribeShell",
   subscribeThread: "orchestration.subscribeThread",
@@ -5070,6 +5144,7 @@ export const NewThreadModelSelection = Schema.Union([
 export type NewThreadModelSelection = typeof NewThreadModelSelection.Type;
 
 export const OrchestrationV2ThreadLaunchInput = Schema.Struct({
+  applicationAgentId: Schema.optional(ApplicationName),
   commandId: CommandId,
   creationSource: Schema.optional(OrchestrationV2CreationSource),
   threadId: Schema.optional(ThreadId),

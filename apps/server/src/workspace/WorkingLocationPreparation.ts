@@ -38,7 +38,7 @@ export interface WorkingLocationPreparationInput {
         readonly baseRef: string;
         readonly branch?: string | undefined;
         readonly remoteName?: string | undefined;
-        /** Defaults to true; forge sources always use their remote. */
+        /** Forge branches always use their remote. An explicit local commit can be pinned offline. */
         readonly startFromOrigin?: boolean | undefined;
         /** An already captured immutable base. */
         readonly pinnedCommit?: string | undefined;
@@ -229,10 +229,22 @@ export const layer = Layer.effect(
             } else {
               if (yield* fs.exists(cwd))
                 return yield* fail(`Prepared worktree ${cwd} is missing its Git registration.`);
+              const localCommit =
+                source.pinnedCommit === undefined &&
+                source.remoteName === undefined &&
+                source.startFromOrigin === false &&
+                /^[0-9a-f]{4,64}$/i.test(source.baseRef)
+                  ? yield* git
+                      .resolveCommit({ cwd: root, revision: source.baseRef })
+                      .pipe(Effect.orElseSucceed(() => null))
+                  : null;
               if (source.pinnedCommit !== undefined) {
                 if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(source.pinnedCommit))
                   return yield* fail("A prepared base must be a full commit SHA.");
                 baseCommit = yield* stdout(root, ["rev-parse", `${source.pinnedCommit}^{commit}`]);
+                targetRef = source.baseRef;
+              } else if (localCommit?.commitSha.startsWith(source.baseRef.toLowerCase())) {
+                baseCommit = localCommit.commitSha;
                 targetRef = source.baseRef;
               } else if (source.remoteName !== undefined || (yield* access.isForgeMirror(root))) {
                 yield* input.onProgress?.("fetch") ?? Effect.void;

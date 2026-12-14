@@ -10,6 +10,7 @@ import * as SettingsSync from "./settingsSync.ts";
 import { AgentToolsListError, OrchestrationDispatchCommandError } from "@seszat/contracts";
 // @effect-diagnostics-next-line nodeBuiltinImport:off - A synchronous digest inside the pure provider mapping.
 import * as NodeCrypto from "node:crypto";
+import * as ApplicationAgents from "./orchestration-v2/ApplicationAgents.ts";
 import * as FeatureFlags from "@seszat/shared/FeatureFlags";
 import * as HostProcess from "@seszat/shared/HostProcess";
 import {
@@ -2031,6 +2032,11 @@ export const layerWsRpc = (
       const threadPeople = yield* ThreadPeople.ThreadPeople;
       // Whom this connection's commands act for; null is the environment owner.
       const person = yield* threadPeople.personForSession(currentSession);
+      const applications = (yield* ApplicationAgents.ApplicationAgents).connection(
+        currentSessionId,
+        person,
+        threadManagement.dispatch,
+      );
       const seenByPerson = <T extends Parameters<typeof threadVisibleTo>[0]>(
         threads: ReadonlyArray<T>,
       ): ReadonlyArray<T> =>
@@ -2655,70 +2661,81 @@ export const layerWsRpc = (
         .digest("hex");
 
       const sessionHandlers = ServerWsRpcGroups.session.of({
+        [ORCHESTRATION_V2_WS_METHODS.registerApplicationAgent]: applications.register,
+        [ORCHESTRATION_V2_WS_METHODS.applicationAgentCommand]: applications.command,
         [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command) =>
-          Effect.annotateCurrentSpan({
-            "orchestration_v2.command_id": command.commandId,
-            "orchestration_v2.command_type": command.type,
-            "orchestration_v2.thread_id":
-              command.type === "thread.fork" || command.type === "thread.merge_back"
-                ? command.targetThreadId
-                : command.type === "delegated_task.routing.acknowledge" ||
-                    command.type === "delegated_task.wake-policy" ||
-                    command.type === "delegated_task.routing.update" ||
-                    command.type === "delegated_task.enqueue" ||
-                    command.type === "delegated_task.request" ||
-                    command.type === "delegated_task.close" ||
-                    command.type === "delegated_task.completion-delivery.acknowledge" ||
-                    command.type === "delegated_task.completion-delivery.dispose" ||
-                    command.type === "thread.created.record"
-                  ? command.parentThreadId
-                  : command.threadId,
-            ...(command.type === "thread.fork" || command.type === "thread.merge_back"
-              ? { "orchestration_v2.source_thread_id": command.sourceThreadId }
-              : {}),
-          }).pipe(
-            Effect.andThen(
-              startup
-                .enqueueCommand(
-                  (command.type === "prepared-run.retry"
-                    ? threadLaunch.retryPreparation(command)
-                    : threadPeople
-                        .attribute(
-                          ThreadManagementService.withCreationProvenance(command, {
-                            createdBy: "user",
-                            creationSource:
-                              "creationSource" in command
-                                ? (command.creationSource ?? "web")
-                                : "web",
-                          }),
-                          person,
-                        )
-                        .pipe(
-                          Effect.flatMap((attributed) =>
-                            ThreadMessageIntake.dispatchCommand(attributed, {
-                              managesProviders:
-                                currentSession.scopes.includes(AuthProvidersManageScope),
-                            }),
-                          ),
-                        )
-                  ).pipe(Effect.provide(intakeContext)),
-                )
-                .pipe(
-                  Effect.map((result) => ({ sequence: result.sequence })),
-                  Effect.mapError((cause) => {
-                    if (cause._tag === "EnvironmentAuthorizationError") return cause;
-                    const detail = userFacingDispatchErrorMessage(cause);
-                    return new OrchestrationV2DispatchCommandError({
-                      commandId: command.commandId,
-                      commandType: command.type,
-                      message: detail ?? "Failed to dispatch orchestration V2 command",
-                      ...(detail === undefined ? {} : { detail }),
-                      cause,
-                    });
-                  }),
+          ("applicationAgent" in command && command.applicationAgent !== undefined) ||
+          ("applicationNotification" in command && command.applicationNotification !== undefined)
+            ? Effect.fail(
+                new OrchestrationV2DispatchCommandError({
+                  commandId: command.commandId,
+                  commandType: command.type,
+                  message: "Application bindings require an authenticated registration.",
+                }),
+              )
+            : Effect.annotateCurrentSpan({
+                "orchestration_v2.command_id": command.commandId,
+                "orchestration_v2.command_type": command.type,
+                "orchestration_v2.thread_id":
+                  command.type === "thread.fork" || command.type === "thread.merge_back"
+                    ? command.targetThreadId
+                    : command.type === "delegated_task.routing.acknowledge" ||
+                        command.type === "delegated_task.wake-policy" ||
+                        command.type === "delegated_task.routing.update" ||
+                        command.type === "delegated_task.enqueue" ||
+                        command.type === "delegated_task.request" ||
+                        command.type === "delegated_task.close" ||
+                        command.type === "delegated_task.completion-delivery.acknowledge" ||
+                        command.type === "delegated_task.completion-delivery.dispose" ||
+                        command.type === "thread.created.record"
+                      ? command.parentThreadId
+                      : command.threadId,
+                ...(command.type === "thread.fork" || command.type === "thread.merge_back"
+                  ? { "orchestration_v2.source_thread_id": command.sourceThreadId }
+                  : {}),
+              }).pipe(
+                Effect.andThen(
+                  startup
+                    .enqueueCommand(
+                      (command.type === "prepared-run.retry"
+                        ? threadLaunch.retryPreparation(command)
+                        : threadPeople
+                            .attribute(
+                              ThreadManagementService.withCreationProvenance(command, {
+                                createdBy: "user",
+                                creationSource:
+                                  "creationSource" in command
+                                    ? (command.creationSource ?? "web")
+                                    : "web",
+                              }),
+                              person,
+                            )
+                            .pipe(
+                              Effect.flatMap((attributed) =>
+                                ThreadMessageIntake.dispatchCommand(attributed, {
+                                  managesProviders:
+                                    currentSession.scopes.includes(AuthProvidersManageScope),
+                                }),
+                              ),
+                            )
+                      ).pipe(Effect.provide(intakeContext)),
+                    )
+                    .pipe(
+                      Effect.map((result) => ({ sequence: result.sequence })),
+                      Effect.mapError((cause) => {
+                        if (cause._tag === "EnvironmentAuthorizationError") return cause;
+                        const detail = userFacingDispatchErrorMessage(cause);
+                        return new OrchestrationV2DispatchCommandError({
+                          commandId: command.commandId,
+                          commandType: command.type,
+                          message: detail ?? "Failed to dispatch orchestration V2 command",
+                          ...(detail === undefined ? {} : { detail }),
+                          cause,
+                        });
+                      }),
+                    ),
                 ),
-            ),
-          ),
+              ),
         [ORCHESTRATION_V2_WS_METHODS.stopWorkflow]: (input) => threadManagement.stopWorkflow(input),
         [ORCHESTRATION_V2_WS_METHODS.forceStopThread]: (input) =>
           threadManagement.forceStopThread(input),
@@ -2948,8 +2965,24 @@ export const layerWsRpc = (
             ),
           );
         },
-        [ORCHESTRATION_V2_WS_METHODS.launchThread]: (input) =>
-          Effect.annotateCurrentSpan({
+        [ORCHESTRATION_V2_WS_METHODS.launchThread]: (input) => {
+          const applicationAgent =
+            input.applicationAgentId === undefined
+              ? undefined
+              : applications.binding(input.applicationAgentId);
+          if (
+            input.applicationAgentId !== undefined &&
+            (!applicationAgent || input.reuseExistingThread)
+          )
+            return Effect.fail(
+              new OrchestrationV2ThreadLaunchError({
+                commandId: input.commandId,
+                projectId: input.projectId,
+                message:
+                  "Register the application agent on this connection before creating a new thread.",
+              }),
+            );
+          return Effect.annotateCurrentSpan({
             "orchestration_v2.command_id": input.commandId,
             "orchestration_v2.project_id": input.projectId,
           }).pipe(
@@ -2995,6 +3028,7 @@ export const layerWsRpc = (
                           ? {}
                           : { generateTitle: input.generateTitle }),
                         modelSelection: input.modelSelection,
+                        ...(applicationAgent === undefined ? {} : { applicationAgent }),
                         admission: "client",
                         runtimeMode: input.runtimeMode,
                         interactionMode: input.interactionMode,
@@ -3112,7 +3146,8 @@ export const layerWsRpc = (
                   }),
                 ),
             ),
-          ),
+          );
+        },
         [ORCHESTRATION_V2_WS_METHODS.subscribeShell]: (input) =>
           person === null
             ? Stream.unwrap(subscribeOrchestrationV2Shell(input))

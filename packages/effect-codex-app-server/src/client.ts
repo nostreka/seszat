@@ -94,6 +94,24 @@ export const V2TurnStartParams = CodexSchema.V2TurnStartParams.pipe(
       Schema.Record(Schema.String, CodexSchema.V2TurnStartParams__AdditionalContextEntry),
     ),
     cyberAccessProgram: Schema.optionalKey(CodexSchema.V2TurnStartParams__CyberAccessProgram),
+    environments: Schema.optionalKey(
+      Schema.Array(CodexSchema.V2TurnStartParams__TurnEnvironmentParams),
+    ),
+  }),
+);
+
+/** The generated `thread/start` schema omits these experimental fields; this is what the wire accepts. */
+export const V2ThreadStartParams = CodexSchema.V2ThreadStartParams.pipe(
+  Schema.fieldsAssign({
+    dynamicTools: Schema.optionalKey(
+      Schema.Array(CodexSchema.V2ThreadStartParams__DynamicToolSpec),
+    ),
+    environments: Schema.optionalKey(
+      Schema.Array(CodexSchema.V2ThreadStartParams__TurnEnvironmentParams),
+    ),
+    selectedCapabilityRoots: Schema.optionalKey(
+      Schema.Array(CodexSchema.V2ThreadStartParams__SelectedCapabilityRoot),
+    ),
   }),
 );
 
@@ -134,7 +152,9 @@ export const make = Effect.fn("@seszat/effect-codex-app-server/CodexAppServerCli
     | undefined =>
     method === "turn/start"
       ? (V2TurnStartParams as never)
-      : (CodexRpc.CLIENT_REQUEST_PARAMS[method] as never);
+      : method === "thread/start"
+        ? (V2ThreadStartParams as never)
+        : (CodexRpc.CLIENT_REQUEST_PARAMS[method] as never);
 
   const getClientRequestResponseSchema = <M extends CodexRpc.ClientRequestMethod>(
     method: M,

@@ -102,6 +102,7 @@ import {
   knownProviderFailureMessage,
   makeProviderFailure,
 } from "@seszat/provider-core/server/failure";
+import * as ApplicationAgents from "./ApplicationAgents.ts";
 import * as RunExecutionService from "./RunExecutionService.ts";
 import * as RuntimePolicy from "./RuntimePolicy.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
@@ -495,6 +496,7 @@ export const layer: Layer.Layer<
     const setupScripts = yield* ProjectSetupScriptRunner.ProjectSetupScriptRunner;
     const providerAuth = yield* ProviderAuthService.ProviderAuthService;
     const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+    const applications = yield* Effect.serviceOption(ApplicationAgents.ApplicationAgents);
     const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
     const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
     const runtimePolicy = yield* RuntimePolicy.RuntimePolicyV2;
@@ -1204,6 +1206,39 @@ export const layer: Layer.Layer<
           });
         },
       );
+      const binding = projection.thread.applicationAgent;
+      const application =
+        binding && Option.isSome(applications)
+          ? applications.value.forRun(
+              binding,
+              run,
+              projectionStore.getRun(threadId, runId).pipe(
+                Effect.map(
+                  (live) => live?.activeAttemptId === attempt.id && live.status === "running",
+                ),
+                Effect.orElseSucceed(() => false),
+              ),
+            )
+          : undefined;
+      if (binding) {
+        const problem = !application
+          ? "Reconnect the registered application agent to continue this conversation."
+          : providerThread.driver !== "codex"
+            ? "This provider cannot isolate an application agent. Select Codex to continue."
+            : isProviderCommand(providerMessage) || run.outputSchema !== undefined
+              ? "Provider commands and output submission are unavailable to application agents."
+              : undefined;
+        if (problem) {
+          yield* settleStartFailure({
+            signal: "application-agent-unavailable",
+            title: "Application agent unavailable",
+            error: new Error(problem),
+            message: problem,
+            failureClass: "validation_error",
+          });
+          return;
+        }
+      }
       if (
         expandAssistantCitationsForProvider(providerMessage.text).length >
         PROVIDER_SEND_TURN_MAX_INPUT_CHARS
@@ -1230,6 +1265,7 @@ export const layer: Layer.Layer<
         return;
       }
       if (
+        !application &&
         providerMessage.attachments.length === 0 &&
         providerMessage.text.trimStart().startsWith("/")
       ) {
@@ -1330,12 +1366,14 @@ export const layer: Layer.Layer<
           return;
         }
       }
-      const capturedContext = yield* Effect.result(
-        conversationContext.captureForRun({
-          threadId: input.threadId,
-          runId,
-        }),
-      );
+      const capturedContext = application
+        ? { _tag: "Success" as const, success: null }
+        : yield* Effect.result(
+            conversationContext.captureForRun({
+              threadId: input.threadId,
+              runId,
+            }),
+          );
       if (capturedContext._tag === "Failure") {
         if (input.willRetry === true) return yield* capturedContext.failure;
         yield* settleStartFailure({
@@ -1349,7 +1387,9 @@ export const layer: Layer.Layer<
       }
       const locationContext = capturedContext.success;
       const recreateResult = yield* Effect.result(
-        locationContext !== null ? Effect.void : restoreMissingWorktree(projection.thread),
+        application || locationContext !== null
+          ? Effect.void
+          : restoreMissingWorktree(projection.thread),
       );
       if (recreateResult._tag === "Failure") {
         if (input.willRetry === true) return yield* recreateResult.failure;
@@ -1371,8 +1411,9 @@ export const layer: Layer.Layer<
       }
       if (recreateResult.success !== undefined)
         yield* worktreeRestore.markSetupPending(recreateResult.success.worktreePath);
-      const recreated =
-        recreateResult.success ?? (yield* worktreeRestore.pendingSetup(projection.thread));
+      const recreated = application
+        ? undefined
+        : (recreateResult.success ?? (yield* worktreeRestore.pendingSetup(projection.thread)));
       if (recreated !== undefined) {
         const { project, worktreePath } = recreated;
         // Opening the setup terminal takes its own workspace lease.
@@ -1469,8 +1510,9 @@ export const layer: Layer.Layer<
         return;
       }
       const baseRuntimePolicy = resolvedPolicy.success;
-      const resolvedRuntimePolicy =
-        locationContext === null
+      const resolvedRuntimePolicy = application
+        ? { ...baseRuntimePolicy, applicationAgent: application.manifest }
+        : locationContext === null
           ? baseRuntimePolicy
           : { ...baseRuntimePolicy, cwd: locationContext.executionCwd, locationContext };
       if (!(yield* isCurrentAttemptInStatus("starting"))) return;
@@ -1570,7 +1612,7 @@ export const layer: Layer.Layer<
           ...(existingSessionProjection === undefined
             ? {}
             : { resumeFromSession: existingSessionProjection }),
-          ...(providerThread.nativeThreadRef?.nativeId == null || brokenNativeThread
+          ...(application || providerThread.nativeThreadRef?.nativeId == null || brokenNativeThread
             ? {}
             : { initialNativeThreadId: providerThread.nativeThreadRef.nativeId }),
           ...(providerThread.nativeMetadata?.itemIdentityVersion === undefined
@@ -1591,8 +1633,16 @@ export const layer: Layer.Layer<
         if (input.willRetry === true && !requiresSignIn && !workspaceMissing) return yield* failure;
         yield* settleStartFailure({
           signal: "provider-session-open-failure",
-          title: "Provider session failed to open",
+          title: application
+            ? "Isolated Codex session failed to open"
+            : "Provider session failed to open",
           error: failure,
+          ...(application && !requiresSignIn && !workspaceMissing
+            ? {
+                message:
+                  "Could not start isolated Codex. Check the configured CLI and its writable temporary directory. Global AGENTS files require working bubblewrap (bwrap) on Linux or a separate clean Codex home.",
+              }
+            : {}),
           ...(workspaceMissing
             ? { code: WORKSPACE_MISSING_ERROR_CODE, message: failure.message }
             : {}),
@@ -1736,6 +1786,7 @@ export const layer: Layer.Layer<
         return CUT_TURN_SETTLED;
       }
       const preparedCompaction =
+        application ||
         session.applyPreparedCompaction === undefined ||
         cutTurn !== undefined ||
         abandonedTurn !== undefined ||
@@ -1797,7 +1848,7 @@ export const layer: Layer.Layer<
         });
         return undefined;
       });
-      let effectiveHandoffs = handoffs;
+      let effectiveHandoffs = application ? [] : handoffs;
       let resumeFellBack = false;
       const messageText = withMessageSenderNote(
         providerMessage,
@@ -1813,8 +1864,16 @@ export const layer: Layer.Layer<
         session.providerSession.capabilities.turns.supportsNativeGoals === true;
       const goalCommand = goalDriver && parseGoalCommand(providerMessage) !== null;
       // Part of the user text, so every way a turn starts carries it, after the user's own words.
-      const userText =
-        run.outputSchema === undefined || goalCommand || isProviderCommand(providerMessage)
+      const userText = application
+        ? run.freshContext === true
+          ? messageText
+          : ApplicationAgents.withHistory(
+              messageText,
+              run,
+              projection.runs,
+              (yield* projectionStore.getThreadRecords(threadId, ["messages"])).messages,
+            )
+        : run.outputSchema === undefined || goalCommand || isProviderCommand(providerMessage)
           ? messageText
           : `${messageText}\n\n${outputInstructions(run.outputSchema)}`;
       // The provider turn marks cancellation work delivered; restart continuations use their own text or resume natively.
@@ -2275,6 +2334,19 @@ export const layer: Layer.Layer<
         session.hasPendingBackgroundWork ??
         Effect.succeed(false);
       const loadProviderThread = Effect.gen(function* () {
+        if (application) {
+          return yield* loadFromProvider(
+            session.ensureThread({
+              threadId,
+              title: projection.thread.title,
+              modelSelection: run.modelSelection,
+              runtimePolicy: resolvedRuntimePolicy,
+              providerSessionId,
+              existingProviderThread: providerThread,
+              forceNewNativeThread: true,
+            }),
+          );
+        }
         if (nativeForkTransfer !== undefined) {
           let sourceProjection = yield* projectionStore.getThreadRecords(
             nativeForkTransfer.sourceThreadId,
@@ -2841,6 +2913,7 @@ export const layer: Layer.Layer<
         noteContinuation;
       // Pending context turns the resume into a prompted turn, which needs no native resume.
       if (
+        !application &&
         manualResume &&
         unsentResumeMessage === undefined &&
         session.resumeTurn === undefined &&
@@ -3397,7 +3470,7 @@ export const layer: Layer.Layer<
         ),
       );
       const deliverySession =
-        carriesPendingContext || locationContext !== null
+        !application && (carriesPendingContext || locationContext !== null)
           ? makeDeliverySession(session, startWithHandoffs)
           : session;
       return runExecution.startRootRun({
@@ -3419,7 +3492,7 @@ export const layer: Layer.Layer<
           },
           baseline,
         ),
-        recoverLostNativeSession,
+        ...(application ? { application } : { recoverLostNativeSession }),
         loadInheritedBackgroundTurnItems: runControls.loadInheritedBackgroundTurnItems,
         relatedThreadIds: routableSubagents.flatMap((subagent) =>
           subagent.childThreadId === null ? [] : [subagent.childThreadId],
@@ -3428,7 +3501,7 @@ export const layer: Layer.Layer<
           subagent.providerThreadId === null ? [] : [subagent.providerThreadId],
         ),
         providerTurnOrdinal: nextProviderTurnOrdinal(projection, providerThread.id, attempt.id),
-        resume: manualResume && unsentResumeMessage === undefined,
+        resume: !application && manualResume && unsentResumeMessage === undefined,
         nativeThreadHasTurns:
           nativeInputRunIds.size > 0 ||
           (legacyInputRunIds.size > 0 &&

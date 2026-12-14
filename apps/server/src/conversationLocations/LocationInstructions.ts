@@ -10,8 +10,6 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import type { PlatformError } from "effect/PlatformError";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- FileSystem.readDirectory has no typed entries.
-import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import { parse as parseYaml } from "yaml";
 
@@ -56,10 +54,10 @@ export const layer = Layer.effect(
         // Each harness loads its own user-level instructions (Codex its $CODEX_HOME/AGENTS.md);
         // resending Claude's user memory and rules duplicated them.
         const userClaude = path.join(NodeOS.homedir(), ".claude");
-        // Candidate accounting runs per entry under the read span.
+        const ruleMarker = `${path.sep}.claude${path.sep}rules${path.sep}`;
+        // Candidate accounting runs under the read span.
         const add = Effect.fnUntraced(function* (file: string) {
           const name = path.basename(file);
-          const ruleMarker = `${path.sep}.claude${path.sep}rules${path.sep}`;
           const ruleIndex = file.indexOf(ruleMarker);
           if (candidates.has(file)) return;
           if (
@@ -82,30 +80,32 @@ export const layer = Layer.effect(
             return yield* fail("Instruction paths exceed 8 MiB.");
         });
         const walked = new Set<string>();
-        const walk: (
-          directory: string,
-        ) => Effect.Effect<void, PlatformError | ConversationLocationError> = Effect.fn(
-          "LocationInstructions.walk",
-        )(function* (
-          directory: string,
-        ): Effect.fn.Return<void, PlatformError | ConversationLocationError> {
-          if (walked.has(directory)) return;
-          walked.add(directory);
-          const entries = yield* Effect.tryPromise({
-            try: () => NodeFSP.readdir(directory, { withFileTypes: true }),
-            catch: (error) => fail(`Cannot read directory ${directory}: ${String(error)}`),
+        const walk = Effect.fn("LocationInstructions.walk")(function* (root: string) {
+          let pending = [root];
+          // Share the walk span and only build paths and effects for possible instructions.
+          const scan = Effect.fnUntraced(function* (directory: string) {
+            if (walked.has(directory)) return;
+            // Nested clones and worktrees own their instructions, whether .git is a folder or file.
+            if (directory !== root && (yield* fs.exists(path.join(directory, ".git")))) return;
+            walked.add(directory);
+            const inRules = (directory + path.sep).includes(ruleMarker);
+            for (const { name, type } of yield* fs.readDirectoryEntries(directory)) {
+              if (excludedDirectories.has(name)) continue;
+              if (type === "Directory") {
+                pending.push(path.join(directory, name));
+              } else if (
+                (type === "File" || type === "SymbolicLink") &&
+                (instructionNames.has(name) || (inRules && name.endsWith(".md")))
+              ) {
+                yield* add(path.join(directory, name));
+              }
+            }
           });
-          for (const entry of entries) {
-            const name = entry.name;
-            if (excludedDirectories.has(name)) continue;
-            const file = path.join(directory, name);
-            if (entry.isDirectory()) {
-              // Symlinked trees and nested Git repositories (clones or worktrees, whose .git
-              // is a directory or file) have their own identity/scope and are attached
-              // explicitly, matching `git ls-files`, which does not descend into them.
-              if (yield* fs.exists(path.join(file, ".git"))) continue;
-              yield* walk(file);
-            } else if (entry.isFile() || entry.isSymbolicLink()) yield* add(file);
+          // Bound concurrency across the whole level, even in a deeply branching tree.
+          while (pending.length > 0) {
+            const directories = pending;
+            pending = [];
+            yield* Effect.forEach(directories, scan, { concurrency: 8, discard: true });
           }
         });
 

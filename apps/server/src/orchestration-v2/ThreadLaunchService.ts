@@ -9,6 +9,7 @@ import * as ProjectCloneTracker from "../project/ProjectCloneTracker.ts";
 import { parseGitCloneProgressLine } from "../project/gitCloneProgress.ts";
 import { resolveProjectSettings } from "@seszat/shared/projectSettings";
 import {
+  type ApplicationBinding,
   CommandId,
   ConversationLocationError,
   type ChatAttachment,
@@ -65,6 +66,7 @@ import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
+import { applicationBindingsEqual } from "./ApplicationAgents.ts";
 import { ModelRoutingService } from "./ModelRoutingService.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EventSink from "./EventSink.ts";
@@ -126,6 +128,7 @@ export interface ThreadLaunchInput {
   readonly admission?: "client" | "scheduled";
   readonly runtimeMode: RuntimeMode;
   readonly interactionMode: ProviderInteractionMode;
+  readonly applicationAgent?: ApplicationBinding;
   readonly toolOverrides?: ThreadToolOverrides;
   readonly workspaceStrategy: ThreadLaunchWorkspaceStrategy;
   /**
@@ -511,6 +514,7 @@ const make = Effect.gen(function* () {
       projection.thread.projectId !== input.projectId ||
       projection.thread.archivedAt !== null ||
       projection.thread.deletedAt !== null ||
+      !applicationBindingsEqual(projection.thread.applicationAgent, input.applicationAgent) ||
       (yield* threads
         .getMessageCount(threadId)
         .pipe(Effect.mapError(mapError(input, "update-thread", threadId)))) > 0 ||
@@ -1665,6 +1669,18 @@ const make = Effect.gen(function* () {
           : yield* threads
               .getThreadShell(recordedId)
               .pipe(Effect.mapError(mapError(input, "read-receipt", recordedId)));
+      if (
+        Option.isSome(launchReceipt) &&
+        launchReceipt.value.status === "accepted" &&
+        recorded !== null &&
+        !applicationBindingsEqual(recorded.applicationAgent, input.applicationAgent)
+      ) {
+        return yield* mapError(
+          input,
+          input.reuseExistingThread === true ? "update-thread" : "create-thread",
+          recordedId,
+        )("Thread application binding does not match.");
+      }
       // A retry replays the accepted selection, even after a policy or budget change.
       const modelSelection =
         recorded?.modelSelection ??
@@ -1778,6 +1794,13 @@ const make = Effect.gen(function* () {
               candidateThreadId,
             )("Project identity changed.");
           }
+          if (!applicationBindingsEqual(shell.applicationAgent, input.applicationAgent)) {
+            return yield* mapError(
+              input,
+              "create-thread",
+              candidateThreadId,
+            )("Thread application binding does not match.");
+          }
         }
 
         if (input.reuseExistingThread === true && Option.isNone(launchReceipt)) {
@@ -1884,6 +1907,9 @@ const make = Effect.gen(function* () {
                 branch: initialBranch,
                 worktreePath: initialWorktreePath,
                 workspaceRoot,
+                ...(input.applicationAgent === undefined
+                  ? {}
+                  : { applicationAgent: input.applicationAgent }),
                 ...(input.toolOverrides === undefined
                   ? {}
                   : { toolOverrides: input.toolOverrides }),
@@ -1928,6 +1954,13 @@ const make = Effect.gen(function* () {
           .pipe(Effect.mapError(mapError(input, "resolve-project", threadId)));
         if (committedThread?.projectId !== input.projectId) {
           return yield* mapError(input, "resolve-project", threadId)("Project identity changed.");
+        }
+        if (!applicationBindingsEqual(committedThread.applicationAgent, input.applicationAgent)) {
+          return yield* mapError(
+            input,
+            input.reuseExistingThread === true ? "update-thread" : "create-thread",
+            threadId,
+          )("Thread application binding does not match.");
         }
         let runId: RunId | null = null;
         let messageSequence: number | undefined;

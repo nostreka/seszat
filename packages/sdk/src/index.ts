@@ -1,9 +1,12 @@
+export type { ApplicationAgent } from "@seszat/contracts";
 export {
   authFromPairedConnection,
   connectSeszat,
   createSeszatClient,
   makeSeszatEffectClient,
   pairDirectHost,
+  type ApplicationToolCall,
+  type ApplicationAgentRegistration,
   type CreateThreadInput,
   type CreateThreadResult,
   type ForkThreadInput,

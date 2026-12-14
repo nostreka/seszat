@@ -68,6 +68,8 @@ export const RPC_REQUIRED_SCOPES = {
   [ORCHESTRATION_V2_WS_METHODS.getOlderSettledThreads]: AuthOrchestrationReadScope,
   [ORCHESTRATION_V2_WS_METHODS.getThreadProjection]: AuthOrchestrationReadScope,
   [ORCHESTRATION_V2_WS_METHODS.getTurnItem]: AuthOrchestrationReadScope,
+  [ORCHESTRATION_V2_WS_METHODS.registerApplicationAgent]: AuthOrchestrationOperateScope,
+  [ORCHESTRATION_V2_WS_METHODS.applicationAgentCommand]: AuthOrchestrationOperateScope,
   [ORCHESTRATION_V2_WS_METHODS.launchThread]: AuthOrchestrationOperateScope,
   [ORCHESTRATION_V2_WS_METHODS.subscribeShell]: AuthOrchestrationReadScope,
   [ORCHESTRATION_V2_WS_METHODS.subscribeThread]: AuthOrchestrationReadScope,
@@ -346,6 +348,12 @@ const requiredScopesForRpcCall = (
   method: string,
   payload: unknown,
 ): ReadonlyArray<AuthEnvironmentScope> => {
+  if (
+    method === ORCHESTRATION_V2_WS_METHODS.registerApplicationAgent ||
+    method === ORCHESTRATION_V2_WS_METHODS.applicationAgentCommand
+  ) {
+    return [AuthOrchestrationReadScope, AuthOrchestrationOperateScope];
+  }
   if (method === WS_METHODS.serverRetryResourceTelemetry) {
     return [AuthEnvironmentMaintainScope, AuthDiagnosticsReadScope];
   }
@@ -431,6 +439,8 @@ const PERSON_READS: ReadonlySet<string> = new Set([
 
 /** These drive a thread, so the thread must be theirs: a shared one runs as its owner. */
 const PERSON_ACTS: ReadonlySet<string> = new Set([
+  ORCHESTRATION_V2_WS_METHODS.registerApplicationAgent,
+  ORCHESTRATION_V2_WS_METHODS.applicationAgentCommand,
   ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
   ORCHESTRATION_V2_WS_METHODS.launchThread,
   ORCHESTRATION_V2_WS_METHODS.forceStopThread,

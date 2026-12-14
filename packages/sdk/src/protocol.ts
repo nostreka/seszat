@@ -51,6 +51,7 @@ export type SdkRpcTag = keyof WsRpcProtocolClient & string;
 type RpcMethod<TTag extends SdkRpcTag> = WsRpcProtocolClient[TTag];
 
 export type SdkSubscriptionRpcTag =
+  | typeof ORCHESTRATION_V2_WS_METHODS.registerApplicationAgent
   | typeof WS_METHODS.providerAuthSubscribe
   | typeof WS_METHODS.providerInstallSubscribe
   | typeof ORCHESTRATION_V2_WS_METHODS.subscribeShell

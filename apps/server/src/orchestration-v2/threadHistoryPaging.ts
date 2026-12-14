@@ -1201,6 +1201,7 @@ function messagesForBoundedProjection(
   if (!pruneOffWindowMessages) {
     return projection.messages.filter(
       (message) =>
+        message.applicationEvent !== undefined ||
         retainedMessageIds.has(String(message.id)) ||
         (message.runId !== null && retainedRunIds.has(String(message.runId))) ||
         message.delegatedCompletion !== undefined ||
@@ -1301,6 +1302,7 @@ function messagesForBoundedProjection(
 
   return projection.messages.filter(
     (message) =>
+      message.applicationEvent !== undefined ||
       retainedMessageIds.has(String(message.id)) ||
       message.streaming ||
       (message.role === "user" &&

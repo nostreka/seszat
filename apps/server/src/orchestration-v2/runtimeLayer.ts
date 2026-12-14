@@ -1,3 +1,4 @@
+import * as ApplicationAgents from "./ApplicationAgents.ts";
 import * as AutomaticWorkAdmission from "../maintenance/AutomaticWorkAdmission.ts";
 import * as ThreadRetentionService from "./ThreadRetentionService.ts";
 import * as WorkspaceMaintenance from "../maintenance/WorkspaceMaintenanceService.ts";
@@ -186,6 +187,7 @@ const layerRunExecutionServiceProvided = RunExecutionService.layer.pipe(
 );
 
 const layerProviderTurnStartServiceProvided = ProviderTurnStartService.layer.pipe(
+  Layer.provide(ApplicationAgents.layer),
   Layer.provide(
     Layer.mergeAll(
       BackgroundCompactionService.layer,
@@ -478,6 +480,7 @@ const layerMcpSignInProvided = McpSignIn.layer.pipe(
 );
 
 export const layerCore = Layer.mergeAll(
+  ApplicationAgents.layer,
   BackgroundCompactionService.layer,
   layerThreadTitleRegenerationProvided,
   layerOrchestratorProvided,

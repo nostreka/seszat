@@ -17,6 +17,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as ServerConfig from "../config.ts";
 import { createPendingAttachmentId, resolveAttachmentPath } from "../attachmentStore.ts";
+import { buildBoundedThreadProjection } from "./threadHistoryPaging.ts";
 import * as ThreadMessageIntake from "./ThreadMessageIntake.ts";
 import { assert, it, vi } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -568,6 +569,46 @@ it.effect.each(
       assert.equal(turnItem?.text, task.prompt);
       assert.equal(turnItem?.scheduledTaskId, task.id);
     }).pipe(Effect.provide(Layer.mergeAll(harness.layer, layerScheduledTasks)));
+  },
+);
+
+// A reconnect used to reject bind after launch and drop runless events from bounded history.
+it.effect(
+  "keeps a launched application binding and a single notification across reconnects",
+  () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const applicationAgent = { agentId: "example", sessionId: "installation" };
+      const { threadId } = yield* launches.launch({
+        ...launchInput({ command: "create", thread: "app-thread" }),
+        applicationAgent,
+      });
+      const bind = { type: "thread.metadata.update", threadId, applicationAgent } as const;
+      yield* threads.dispatch({ ...bind, commandId: CommandId.make("bind") });
+      const applicationNotification = { agentId: "example", eventId: "ready", text: "Ready" };
+      for (const id of ["notify", "retry"]) {
+        yield* threads.dispatch({
+          ...bind,
+          commandId: CommandId.make(id),
+          applicationNotification,
+        });
+      }
+      const snapshot = yield* threads.getThreadSnapshotWindow(threadId, {
+        rowLimit: 10,
+        pruneOffWindowMessages: true,
+      });
+      const { projection } = buildBoundedThreadProjection({
+        ...snapshot,
+        pruneOffWindowMessages: true,
+      });
+      assert.deepEqual(projection.thread.applicationAgent, applicationAgent);
+      assert.lengthOf(projection.runs, 0);
+      assert.lengthOf(projection.messages, 1);
+      assert.equal(projection.messages[0]?.role, "system");
+      assert.equal(projection.messages[0]?.applicationEvent?.eventId, "ready");
+    }).pipe(Effect.provide(harness.layer));
   },
 );
 

@@ -1,5 +1,6 @@
 import type { OrchestrationV2HistoricalMessage } from "@seszat/contracts";
 import {
+  ApplicationAgent,
   ChatAttachment,
   CheckpointId,
   ConversationContextSnapshot,
@@ -63,6 +64,7 @@ export const ProviderAdapterV2RuntimeWorkspace = Schema.Struct({
 export type ProviderAdapterV2RuntimeWorkspace = typeof ProviderAdapterV2RuntimeWorkspace.Type;
 
 export const ProviderAdapterV2RuntimePolicy = Schema.Struct({
+  applicationAgent: Schema.optional(ApplicationAgent),
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
   cwd: Schema.NullOr(Schema.String),
@@ -601,6 +603,11 @@ export interface ProviderAdapterV2EnsureThreadInput {
 }
 
 export interface ProviderAdapterV2TurnInput {
+  readonly callApplicationTool?: (input: {
+    readonly callId: string;
+    readonly name: string;
+    readonly arguments: unknown;
+  }) => Effect.Effect<Schema.Json, string>;
   readonly appThread: OrchestrationV2AppThread;
   readonly threadId: ThreadId;
   readonly runId: RunId;

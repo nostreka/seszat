@@ -1584,6 +1584,7 @@ export function applyThreadHistoryPage(
 }
 
 export interface ConversationMessageView {
+  readonly applicationEvent?: OrchestrationV2ConversationMessage["applicationEvent"];
   readonly reaction?: ReactionEmoji | undefined;
   readonly messageId: MessageId;
   readonly turnItemId: TurnItemId | null;
@@ -1621,6 +1622,7 @@ export function extractConversationMessages(
     }
   }
   const fromMessages = projection.messages.map((message) => ({
+    ...(message.applicationEvent ? { applicationEvent: message.applicationEvent } : {}),
     messageId: message.id,
     turnItemId: itemByMessageId.get(message.id)?.id ?? null,
     reaction: itemByMessageId.get(message.id)?.reaction,

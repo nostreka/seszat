@@ -1,4 +1,7 @@
 import {
+  type ApplicationAgent,
+  type ApplicationAgentEvent,
+  type ApplicationAgentCommand,
   type AuthCreatePairingCredentialInput,
   type ChatAttachment,
   CommandId,
@@ -46,6 +49,7 @@ import * as ManagedRuntime from "effect/ManagedRuntime";
 import * as Option from "effect/Option";
 import * as Pull from "effect/Pull";
 import * as Result from "effect/Result";
+import * as Redacted from "effect/Redacted";
 import type * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
@@ -114,6 +118,8 @@ export interface SeszatEffectClientOptions extends DirectConnectionOptions {
 }
 
 export interface CreateThreadInput {
+  /** Await applicationAgents.register on this client before launching a bound conversation. */
+  readonly applicationAgentId?: string;
   readonly threadId?: ThreadId;
   readonly commandId?: CommandId;
   readonly title?: string;
@@ -464,6 +470,9 @@ export const makeSeszatEffectClient = Effect.fn("SeszatSdk.makeSeszatEffectClien
     const launched = yield* connection.request(ORCHESTRATION_V2_WS_METHODS.launchThread, {
       commandId,
       threadId,
+      ...(input.applicationAgentId === undefined
+        ? {}
+        : { applicationAgentId: input.applicationAgentId }),
       projectId: input.projectId ?? null,
       title: input.title?.trim() || "New thread",
       modelSelection,
@@ -1131,7 +1140,34 @@ function streamToAsyncIterable<A, E, R>(
   };
 }
 
+export type ApplicationToolCall = Omit<Extract<ApplicationAgentEvent, { type: "call" }>, "type"> & {
+  readonly signal: AbortSignal;
+};
+/** Closing the registration disconnects tools and leaves the thread bound. */
+export interface ApplicationAgentRegistration {
+  readonly bind: (threadId: ThreadId) => Promise<void>;
+  /** The event ID is unique within this thread. A retry must send the same text. */
+  readonly notify: (
+    threadId: ThreadId,
+    event: { readonly eventId: string; readonly text: string },
+  ) => Promise<void>;
+  readonly close: () => Promise<void>;
+}
+
 export interface SeszatClient {
+  readonly applicationAgents: {
+    /**
+     * Requires orchestration:read and orchestration:operate. Wait for the server acknowledgement
+     * before creating a thread. The subscription registers again on reconnect.
+     * To survive credential rotation, keep a private random 32-byte installationKey (hex)
+     * for this application, person and host. Without it only this session can reconnect.
+     * Authorize side effects in the handler using the supplied IDs and honor its abort signal.
+     */
+    readonly register: (
+      agent: ApplicationAgent & { readonly installationKey?: string },
+      handle: (call: ApplicationToolCall) => Promise<Schema.Json> | Schema.Json,
+    ) => Promise<ApplicationAgentRegistration>;
+  };
   readonly httpBaseUrl: string;
   readonly wsBaseUrl: string;
   readonly connect: () => Promise<void>;
@@ -1443,9 +1479,119 @@ export function createSeszatClient(options: SeszatClientOptions): SeszatClient {
       signal,
     );
 
+  const registrations = new Map<
+    string,
+    { registration: ApplicationAgentRegistration; ready: Promise<void> }
+  >();
+  const register: SeszatClient["applicationAgents"]["register"] = async (agent, handle) => {
+    const { installationKey, ...definition } = agent;
+    const { agentId } = definition;
+    if (registrations.has(agentId))
+      throw new Error("This application agent is already registered.");
+    if (installationKey !== undefined && !/^[a-f0-9]{64}$/i.test(installationKey))
+      throw new Error("Expected a 32-byte hexadecimal installation key.");
+    const controller = new AbortController();
+    const calls = new Map<string, AbortController>();
+    const cancelCalls = () => {
+      for (const call of calls.values()) call.abort();
+      calls.clear();
+    };
+    const command = (input: ApplicationAgentCommand) =>
+      runWithAbort(
+        (client) => client.rpc(ORCHESTRATION_V2_WS_METHODS.applicationAgentCommand, input),
+        controller.signal,
+      );
+    const ready = Promise.withResolvers<void>();
+    const respond = async (event: Extract<ApplicationAgentEvent, { type: "call" }>) => {
+      const { callId } = event;
+      const call = new AbortController();
+      calls.set(callId, call);
+      let result: Extract<ApplicationAgentCommand, { type: "result" }>["result"];
+      try {
+        result = { ok: true, value: await handle({ ...event, signal: call.signal }) };
+      } catch (error) {
+        result = {
+          ok: false,
+          error: error instanceof Error ? error.message : "Application tool failed.",
+        };
+      }
+      if (call.signal.aborted) return;
+      calls.delete(callId);
+      await command({ type: "result", agentId, callId, result });
+    };
+    const subscription = runWithAbort(
+      (client) =>
+        client
+          .subscribe(ORCHESTRATION_V2_WS_METHODS.registerApplicationAgent, {
+            ...definition,
+            ...(installationKey === undefined
+              ? {}
+              : { installationKey: Redacted.make(installationKey) }),
+          })
+          .pipe(
+            Stream.runForEach((event) =>
+              Effect.sync(() => {
+                if (event.type === "ready") {
+                  cancelCalls();
+                  ready.resolve();
+                } else if (event.type === "cancel") {
+                  calls.get(event.callId)?.abort();
+                  calls.delete(event.callId);
+                } else {
+                  // The run may have ended in the interval between a callback and its reply.
+                  void respond(event).catch(() => calls.delete(event.callId));
+                }
+              }),
+            ),
+            Effect.raceFirst(
+              SubscriptionRef.changes(client.state).pipe(
+                Stream.runForEach((state) =>
+                  Effect.sync(() => {
+                    if (state.phase !== "connected") cancelCalls();
+                  }),
+                ),
+              ),
+            ),
+          ),
+      controller.signal,
+    );
+    const registration: ApplicationAgentRegistration = {
+      bind: (threadId) => command({ type: "bind", agentId, threadId }),
+      notify: (threadId, { eventId, text }) =>
+        command({ type: "notify", agentId, threadId, eventId, text }),
+      close: async () => {
+        controller.abort();
+        await settled;
+      },
+    };
+    registrations.set(agentId, { registration, ready: ready.promise });
+    const settled = subscription
+      .catch((error) => ready.reject(error))
+      .finally(() => {
+        ready.reject(new Error("Application agent registration closed."));
+        registrations.delete(agentId);
+        controller.abort();
+        cancelCalls();
+      });
+    const timeout = AbortSignal.timeout(15000);
+    const onTimeout = () =>
+      ready.reject(new Error("The server did not acknowledge application agent registration."));
+    timeout.addEventListener("abort", onTimeout);
+    try {
+      await ready.promise;
+      return registration;
+    } catch (error) {
+      await registration.close();
+      throw error;
+    } finally {
+      timeout.removeEventListener("abort", onTimeout);
+    }
+  };
+
   const close = async (): Promise<void> => {
     if (disposed) return;
     disposed = true;
+    await Promise.all([...registrations.values()].map(({ registration }) => registration.close()));
     const scope = clientScope;
     clientScope = null;
     if (scope !== null) {
@@ -1472,6 +1618,7 @@ export function createSeszatClient(options: SeszatClientOptions): SeszatClient {
   wsUrl.hash = "";
 
   return {
+    applicationAgents: { register },
     httpBaseUrl: httpBaseUrl.toString(),
     wsBaseUrl: wsUrl.toString(),
     connect: () => run((client) => client.connect.pipe(Effect.asVoid)),
@@ -1519,7 +1666,17 @@ export function createSeszatClient(options: SeszatClientOptions): SeszatClient {
       getFamily: (threadId) => run((client) => client.threads.getFamily(threadId)),
       getTitles: (threadIds) => run((client) => client.threads.getTitles(threadIds)),
       getLinkMetadata: (threadIds) => run((client) => client.threads.getLinkMetadata(threadIds)),
-      create: (input) => run((client) => client.threads.create(input)),
+      create: async (input) => {
+        if (input?.applicationAgentId !== undefined) {
+          const entry = registrations.get(input.applicationAgentId);
+          if (!entry)
+            throw new Error(
+              "Register the application agent on this client before creating a thread.",
+            );
+          await entry.ready;
+        }
+        return run((client) => client.threads.create(input));
+      },
       send: (threadId, input) => run((client) => client.threads.send(threadId, input)),
       wait: (threadId, waitOptions) => {
         const { signal, ...restWait } = waitOptions ?? {};

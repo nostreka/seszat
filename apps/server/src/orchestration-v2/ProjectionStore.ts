@@ -1773,7 +1773,10 @@ function sortMessagesByTurnItemOrder(
     }
   }
 
-  return messages.toSorted((left, right) => {
+  const compareMessages = (
+    left: OrchestrationV2ConversationMessage,
+    right: OrchestrationV2ConversationMessage,
+  ): number => {
     const leftOrdinal = messageOrdinals.get(left.id) ?? Number.MAX_SAFE_INTEGER;
     const rightOrdinal = messageOrdinals.get(right.id) ?? Number.MAX_SAFE_INTEGER;
     if (leftOrdinal !== rightOrdinal) {
@@ -1787,7 +1790,45 @@ function sortMessagesByTurnItemOrder(
     }
 
     return left.id.localeCompare(right.id);
-  });
+  };
+
+  if (!messages.some((message) => message.applicationEvent !== undefined)) {
+    return messages.toSorted(compareMessages);
+  }
+
+  const regular = messages
+    .filter((message) => message.applicationEvent === undefined)
+    .toSorted(compareMessages);
+  const appEvents = messages
+    .filter((message) => message.applicationEvent !== undefined)
+    .toSorted(
+      (left, right) =>
+        DateTime.toEpochMillis(left.createdAt) - DateTime.toEpochMillis(right.createdAt) ||
+        left.id.localeCompare(right.id),
+    );
+  const merged: Array<OrchestrationV2ConversationMessage> = [];
+  let regularIndex = 0;
+  let eventIndex = 0;
+  let regularWatermark = Number.NEGATIVE_INFINITY;
+  while (regularIndex < regular.length && eventIndex < appEvents.length) {
+    const nextRegular = regular[regularIndex]!;
+    const nextEvent = appEvents[eventIndex]!;
+    const nextRegularTime = Math.max(
+      regularWatermark,
+      DateTime.toEpochMillis(nextRegular.createdAt),
+    );
+    if (nextRegularTime <= DateTime.toEpochMillis(nextEvent.createdAt)) {
+      merged.push(nextRegular);
+      regularWatermark = nextRegularTime;
+      regularIndex += 1;
+    } else {
+      merged.push(nextEvent);
+      eventIndex += 1;
+    }
+  }
+  while (regularIndex < regular.length) merged.push(regular[regularIndex++]!);
+  while (eventIndex < appEvents.length) merged.push(appEvents[eventIndex++]!);
+  return merged;
 }
 
 function activeLocalTurnItems(
@@ -2298,6 +2339,9 @@ export function threadShellFromProjection(
     pinOrderKey: projection.thread.pinOrderKey ?? null,
     ...(projection.thread.group ? { group: projection.thread.group } : {}),
     ...(projection.thread.tags?.length ? { tags: projection.thread.tags } : {}),
+    ...(projection.thread.applicationAgent === undefined
+      ? {}
+      : { applicationAgent: projection.thread.applicationAgent }),
     ...(projection.thread.toolOverrides === undefined
       ? {}
       : { toolOverrides: projection.thread.toolOverrides }),
@@ -2645,6 +2689,9 @@ function shellFromState(input: {
     pinOrderKey: input.state.thread.pinOrderKey ?? null,
     ...(input.state.thread.group ? { group: input.state.thread.group } : {}),
     ...(input.state.thread.tags?.length ? { tags: input.state.thread.tags } : {}),
+    ...(input.state.thread.applicationAgent === undefined
+      ? {}
+      : { applicationAgent: input.state.thread.applicationAgent }),
     ...(input.state.thread.toolOverrides === undefined
       ? {}
       : { toolOverrides: input.state.thread.toolOverrides }),
@@ -5532,6 +5579,17 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                   WHERE message.thread_id = ${threadId}
                     AND ${sql.literal(DELEGATED_TASK_MESSAGE_CONDITION)}
                     AND json_type(message.payload_json, '$.delegatedCompletion') = 'object'
+                  ${
+                    thread.applicationAgent === undefined
+                      ? sql``
+                      : sql`UNION
+                  SELECT message.payload_json, message.created_at, message.message_id
+                  FROM orchestration_v2_projection_messages AS message
+                  WHERE message.thread_id = ${threadId}
+                    AND message.role = 'system'
+                    AND message.run_id IS NULL
+                    AND json_type(message.payload_json, '$.applicationEvent') = 'object'`
+                  }
                 )
                 ORDER BY created_at ASC, message_id ASC
               `,
@@ -5824,6 +5882,16 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                       LIMIT 1
                     )
                   WHERE message.thread_id = ${threadId}
+                `);
+          }
+          if (thread.applicationAgent !== undefined) {
+            branches.push(sql`
+                  SELECT message.payload_json, message.created_at, message.message_id
+                  FROM orchestration_v2_projection_messages AS message
+                  WHERE message.thread_id = ${threadId}
+                    AND message.role = 'system'
+                    AND message.run_id IS NULL
+                    AND json_type(message.payload_json, '$.applicationEvent') = 'object'
                 `);
           }
           const unionBody = branches.reduce((acc, branch) => sql`${acc} UNION ${branch}`);

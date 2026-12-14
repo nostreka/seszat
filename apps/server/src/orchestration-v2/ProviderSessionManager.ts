@@ -1,5 +1,6 @@
 import { isForgeMirrorReadOnlyError, makeForgePathAccess } from "../workspace/ForgePathAccess.ts";
 import * as Path from "effect/Path";
+import * as ApplicationAgents from "./ApplicationAgents.ts";
 import { AgentScope } from "@seszat/shared/AgentScope";
 import { isMaintenanceThread } from "@seszat/shared/maintenanceThread";
 import * as KeyedLock from "@seszat/shared/KeyedLock";
@@ -819,6 +820,11 @@ export const layerWithOptions = (
         mcpPrepareLock.withLock(
           threadId,
           Effect.gen(function* () {
+            const thread = yield* projectionStore.getThread(threadId).pipe(Effect.option);
+            if (Option.isNone(thread) || thread.value.applicationAgent) {
+              yield* clearMcpSession(threadId);
+              return { mcpCredentialId: undefined, issued: false };
+            }
             // Live providers build MCP clients once; reuse credentials across workspace handoffs.
             const {
               browser: browserToolsAvailable,
@@ -841,10 +847,7 @@ export const layerWithOptions = (
             if (Option.getOrElse(backgroundWait, () => false)) {
               capabilities.add("background-wait");
             }
-            const subagent = yield* projectionStore.getThread(threadId).pipe(
-              Effect.map((thread) => thread.lineage.relationshipToParent === "subagent"),
-              Effect.orElseSucceed(() => false),
-            );
+            const subagent = thread.value.lineage.relationshipToParent === "subagent";
             const existing = yield* mcpSessions.read(threadId);
             if (existing !== undefined) {
               // Reserve before async validation so release cannot revoke between validation and reservation.
@@ -3632,6 +3635,34 @@ export const layerWithOptions = (
                 instanceId: input.modelSelection.instanceId,
                 expectedDriver: input.expectedDriver,
               };
+              const thread = yield* projectionStore.getThread(input.threadId).pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new ProviderSessionOpenError({
+                      instanceId: input.modelSelection.instanceId,
+                      providerSessionId: input.providerSessionId,
+                      cause,
+                    }),
+                ),
+              );
+              const binding = thread.applicationAgent;
+              if (
+                binding?.agentId !== input.runtimePolicy.applicationAgent?.agentId ||
+                (binding &&
+                  input.providerSessionId !==
+                    ApplicationAgents.providerSessionId(thread, target.instanceId))
+              ) {
+                return yield* new ProviderSessionOpenError({
+                  ...target,
+                  cause: "Application agent session does not match the thread binding.",
+                });
+              }
+              if (binding && (yield* lookupAdapter(target)).driver !== "codex") {
+                return yield* new ProviderSessionOpenError({
+                  ...target,
+                  cause: "This provider cannot isolate an application agent.",
+                });
+              }
               const locationContext = input.runtimePolicy.locationContext;
               if (locationContext !== undefined) {
                 const adapter = yield* lookupAdapter(target);
@@ -3698,8 +3729,7 @@ export const layerWithOptions = (
               const runAs =
                 Option.isNone(ownerUsers) || !ownerUsers.value.configured
                   ? undefined
-                  : yield* projectionStore.getThread(input.threadId).pipe(
-                      Effect.flatMap((thread) => ownerUsers.value.forOwner(thread.ownerSubject)),
+                  : yield* ownerUsers.value.forOwner(thread.ownerSubject).pipe(
                       Effect.map((owner) => owner?.user),
                       Effect.mapError(
                         (cause) =>
@@ -3772,16 +3802,6 @@ export const layerWithOptions = (
                   cause: `This thread's owner works as the Linux user "${runAs}", and only Claude and Codex can run as another user. Pick one of them.`,
                 });
               }
-              const thread = yield* projectionStore.getThread(input.threadId).pipe(
-                Effect.mapError(
-                  (cause) =>
-                    new ProviderSessionOpenError({
-                      instanceId: input.modelSelection.instanceId,
-                      providerSessionId: input.providerSessionId,
-                      cause,
-                    }),
-                ),
-              );
               if (thread.projectId === null) {
                 const capabilities = yield* adapter.getCapabilities().pipe(
                   Effect.mapError(
