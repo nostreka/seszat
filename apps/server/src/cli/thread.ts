@@ -32,10 +32,8 @@ import * as Stdio from "effect/Stdio";
 import * as Stream from "effect/Stream";
 import { Argument, Command, Flag, GlobalFlag } from "effect/cli";
 
-import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerConfig from "../config.ts";
 import { mcpToolSession, type McpToolSession } from "../mcp/AcpMcpStdioBridge.ts";
-import { isNativeMaintenanceCommand } from "../orchestration-v2/CommandPolicy.ts";
 import { expandHomePath } from "../os-jank.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { readLiveServerRuntimeState } from "../serverRuntimeState.ts";
@@ -267,6 +265,7 @@ export const withThreadTools = Effect.fn("cli.thread.withThreadTools")(function*
   const logLevel = yield* GlobalFlag.LogLevel;
   const config = yield* resolveCliAuthConfig(flags, logLevel, { quietLogs: flags.json });
   const minimumLogLevel = flags.json ? "Error" : config.logLevel;
+  const EnvironmentAuth = yield* Effect.promise(() => import("../auth/EnvironmentAuth.ts"));
   return yield* Effect.gen(function* () {
     const runtimeState = yield* readLiveServerRuntimeState(config.serverRuntimeStatePath);
     if (Option.isNone(runtimeState)) {
@@ -860,14 +859,21 @@ const titleFromMessage = (message: string) => {
 };
 
 /** A title read off a `/compact` message was not chosen, so the next real message names the thread. */
-const launchTitle = (title: Option.Option<string>, message: string) =>
-  Option.match(title, {
-    onSome: (title) => ({ title, generateTitle: false }),
-    onNone: () => ({
-      title: titleFromMessage(message),
-      generateTitle: isNativeMaintenanceCommand({ text: message, attachments: [] }),
-    }),
-  });
+const launchTitle = Effect.fn("cli.thread.launchTitle")(function* (
+  title: Option.Option<string>,
+  message: string,
+) {
+  if (Option.isSome(title)) {
+    return { title: title.value, generateTitle: false };
+  }
+  const { isNativeMaintenanceCommand } = yield* Effect.promise(
+    () => import("../orchestration-v2/CommandPolicy.ts"),
+  );
+  return {
+    title: titleFromMessage(message),
+    generateTitle: isNativeMaintenanceCommand({ text: message, attachments: [] }),
+  };
+});
 
 const launchWorkspaceStrategy = (input: {
   readonly worktree: Option.Option<string>;
@@ -1082,7 +1088,7 @@ const threadStartCommand = Command.make("start", {
         });
       }
       const modelSelection = yield* launchModelSelection(flags);
-      const launch = launchTitle(flags.title, message);
+      const launch = yield* launchTitle(flags.title, message);
       const title = yield* decodeTitle(launch.title).pipe(
         Effect.mapError((cause) => new ThreadUsageError({ detail: "The title is empty.", cause })),
       );

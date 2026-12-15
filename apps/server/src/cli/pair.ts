@@ -28,22 +28,14 @@ import * as Schema from "effect/Schema";
 import { Command, Flag, GlobalFlag } from "effect/cli";
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 
-import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerConfig from "../config.ts";
-import * as ManagedLimits from "../policy/managedLimits.ts";
-import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import { resolveBaseDir } from "../os-jank.ts";
 import {
   type PersistedServerRuntimeState,
   isProcessAlive,
   readPersistedServerRuntimeState,
 } from "../serverRuntimeState.ts";
-import {
-  buildPairingUrl,
-  isLoopbackHost,
-  renderTerminalQrCode,
-  resolveHeadlessConnectionString,
-} from "../startupAccess.ts";
+import type * as StartupAccess from "../startupAccess.ts";
 import { authScopesFlag } from "./authScopes.ts";
 import { baseDirFlag, DurationFromString } from "./config.ts";
 import { hostShellWord, resolveHostCliCommand } from "./invocation.ts";
@@ -170,6 +162,7 @@ export class ServePortOccupiedError extends Schema.TaggedError<ServePortOccupied
 const resolveDirectPairingBaseUrl = (
   state: PersistedServerRuntimeState,
   platform: NodeJS.Platform,
+  resolveHeadlessConnectionString: typeof StartupAccess.resolveHeadlessConnectionString,
 ): string =>
   state.devUrl ??
   resolveHeadlessConnectionString(state.host, state.port, {
@@ -191,6 +184,7 @@ const isDevServerNotProxiableError = Schema.is(DevServerNotProxiableError);
 /** Publish the single-origin web dev port, which proxies the backend. Serve requires HTTP targets. */
 const resolveTailscaleLocalTarget = (
   state: PersistedServerRuntimeState,
+  isLoopbackHost: typeof StartupAccess.isLoopbackHost,
 ): { readonly localPort: number; readonly localHost?: string } | DevServerNotProxiableError => {
   if (state.devUrl !== undefined) {
     const devUrl = new URL(state.devUrl);
@@ -215,11 +209,12 @@ const formatPairOutput = (input: {
   readonly token: string;
   readonly expiresAt: DateTime.Utc;
   readonly notes: ReadonlyArray<string>;
+  readonly renderTerminalQrCode: typeof StartupAccess.renderTerminalQrCode;
 }): string =>
   [
     `Pairing with ${input.serverLabel} (${input.origin}).`,
     "",
-    renderTerminalQrCode(input.pairingUrl),
+    input.renderTerminalQrCode(input.pairingUrl),
     "",
     `Pairing URL: ${input.pairingUrl}`,
     `App link: ${buildPairingAppLink(input.pairingUrl)}`,
@@ -381,7 +376,11 @@ const awaitEnvironmentDescriptor = Effect.fn(function* (baseUrl: string) {
 });
 
 const resolveTailscalePairingBase = Effect.fn("pair.resolveTailscalePairingBase")(
-  function* (input: { readonly target: DiscoveredPairTarget; readonly servePort: number }) {
+  function* (input: {
+    readonly target: DiscoveredPairTarget;
+    readonly servePort: number;
+    readonly isLoopbackHost: typeof StartupAccess.isLoopbackHost;
+  }) {
     const notes: Array<string> = [];
     const status = yield* readTailscaleStatus.pipe(
       Effect.mapError((cause) => new TailscaleUnavailableError({ cause })),
@@ -414,7 +413,7 @@ const resolveTailscalePairingBase = Effect.fn("pair.resolveTailscalePairingBase"
       return yield* new ServePortOccupiedError({ servePort: input.servePort });
     }
 
-    const localTarget = resolveTailscaleLocalTarget(input.target.state);
+    const localTarget = resolveTailscaleLocalTarget(input.target.state, input.isLoopbackHost);
     if (isDevServerNotProxiableError(localTarget)) {
       return yield* localTarget;
     }
@@ -470,6 +469,7 @@ const mintPairingLink = Effect.fn("pair.mintPairingLink")(function* (input: {
   readonly ttl: Option.Option<Duration.Duration>;
   readonly label: Option.Option<string>;
 }) {
+  const EnvironmentAuth = yield* Effect.promise(() => import("../auth/EnvironmentAuth.ts"));
   return yield* Effect.gen(function* () {
     const environmentAuth = yield* EnvironmentAuth.EnvironmentAuth;
     return yield* environmentAuth.createPairingLink({
@@ -549,9 +549,16 @@ export const pairCommand = Command.make("pair", {
         });
       }
 
+      const StartupAccess = yield* Effect.promise(() => import("../startupAccess.ts"));
       const notes: Array<string> = [];
       let pairingBaseUrl: string;
       if (flags.tailscale) {
+        const [ManagedPolicy, ManagedLimits] = yield* Effect.promise(() =>
+          Promise.all([
+            import("../policy/ManagedPolicy.ts"),
+            import("../policy/managedLimits.ts"),
+          ]),
+        );
         // Serve stays on after this command exits, so refuse before turning it on.
         const policy = yield* ManagedPolicy.ManagedPolicy.pipe(Effect.provide(ManagedPolicy.layer));
         if (!ManagedLimits.allowsRemoteClients(policy)) {
@@ -563,12 +570,17 @@ export const pairCommand = Command.make("pair", {
         const resolved = yield* resolveTailscalePairingBase({
           target,
           servePort: flags.tailscaleServePort,
+          isLoopbackHost: StartupAccess.isLoopbackHost,
         });
         pairingBaseUrl = resolved.baseUrl;
         notes.push(...resolved.notes);
       } else {
-        pairingBaseUrl = resolveDirectPairingBaseUrl(target.state, yield* HostProcess.Platform);
-        if (isLoopbackHost(new URL(pairingBaseUrl).hostname)) {
+        pairingBaseUrl = resolveDirectPairingBaseUrl(
+          target.state,
+          yield* HostProcess.Platform,
+          StartupAccess.resolveHeadlessConnectionString,
+        );
+        if (StartupAccess.isLoopbackHost(new URL(pairingBaseUrl).hostname)) {
           notes.push(
             "This URL is only reachable from this machine. To reach it from your other devices, use --tailscale or serve on your network with --lan.",
           );
@@ -591,7 +603,7 @@ export const pairCommand = Command.make("pair", {
         ttl: flags.ttl,
         label: flags.label,
       });
-      const pairingUrl = buildPairingUrl(pairingBaseUrl, issued.credential);
+      const pairingUrl = StartupAccess.buildPairingUrl(pairingBaseUrl, issued.credential);
 
       yield* Console.log(
         formatPairOutput({
@@ -601,6 +613,7 @@ export const pairCommand = Command.make("pair", {
           token: issued.credential,
           expiresAt: issued.expiresAt,
           notes,
+          renderTerminalQrCode: StartupAccess.renderTerminalQrCode,
         }),
       );
     }),

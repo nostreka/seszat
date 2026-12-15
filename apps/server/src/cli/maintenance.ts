@@ -1,36 +1,20 @@
-import { SourceRecordingLive } from "../sourceRecording/runtimeLayer.ts";
-import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as Console from "effect/Console";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import * as SqlClient from "effect/sql/SqlClient";
 import { Command, Flag } from "effect/cli";
-import * as NodeSqliteClient from "@seszat/shared/nodeSqliteClient";
 
 import * as ServerConfig from "../config.ts";
 import type {
   MaintenanceSectionReport,
   MaintenanceServerState,
 } from "../maintenance/MaintenanceContext.ts";
-import { ProviderHistoryMaintenanceLive } from "../maintenance/ProviderHistoryRuntime.ts";
-import {
-  reclaimSqliteSpace,
-  type SqliteMaintenanceReport,
-} from "../maintenance/SqliteMaintenance.ts";
-import {
-  type WorkspaceMaintenanceReport,
-  WorkspaceMaintenanceService,
-  layer as workspaceMaintenanceLayer,
-} from "../maintenance/WorkspaceMaintenanceService.ts";
-import {
-  ProviderHistoryMaintenance,
-  type NativeHistoryOutcome,
-} from "../provider/NativeHistory/ProviderHistoryMaintenance.ts";
+import type { SqliteMaintenanceReport } from "../maintenance/SqliteMaintenance.ts";
+import type { WorkspaceMaintenanceReport } from "../maintenance/WorkspaceMaintenanceService.ts";
+import type { NativeHistoryOutcome } from "../provider/NativeHistory/ProviderHistoryMaintenance.ts";
 import { isProcessAlive, readPersistedServerRuntimeState } from "../serverRuntimeState.ts";
-import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { baseDirFlag, resolveServerConfig } from "./config.ts";
 
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
@@ -102,6 +86,29 @@ export const maintenanceCommand = Command.make("maintenance", {
           lan: Option.none(),
         },
         Option.none(),
+      );
+      const [
+        SqlClient,
+        { SourceRecordingLive },
+        ServerEnvironment,
+        NodeSqliteClient,
+        { ProviderHistoryMaintenanceLive },
+        { reclaimSqliteSpace },
+        { WorkspaceMaintenanceService, layer: workspaceMaintenanceLayer },
+        { ProviderHistoryMaintenance },
+        GitVcsDriver,
+      ] = yield* Effect.promise(() =>
+        Promise.all([
+          import("effect/sql/SqlClient"),
+          import("../sourceRecording/runtimeLayer.ts"),
+          import("../environment/ServerEnvironment.ts"),
+          import("@seszat/shared/nodeSqliteClient"),
+          import("../maintenance/ProviderHistoryRuntime.ts"),
+          import("../maintenance/SqliteMaintenance.ts"),
+          import("../maintenance/WorkspaceMaintenanceService.ts"),
+          import("../provider/NativeHistory/ProviderHistoryMaintenance.ts"),
+          import("../vcs/GitVcsDriver.ts"),
+        ]),
       );
       const configLayer = ServerConfig.layer(config);
       const persistence = NodeSqliteClient.layer({

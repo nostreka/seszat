@@ -144,6 +144,7 @@ async function buildServer() {
     const result = await bundle.write({
       dir: output,
       format: "esm",
+      minify: true,
       entryFileNames: "[name].mjs",
       chunkFileNames: "[name]-[hash].mjs",
       banner: (chunk) => (chunk.name === "bin" ? "#!/usr/bin/env node" : ""),

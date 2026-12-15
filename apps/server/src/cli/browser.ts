@@ -9,7 +9,6 @@ import { Command } from "effect/cli";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
-import * as PreviewBrowserHost from "../preview/PreviewBrowserHost.ts";
 import { resolveBaseDir } from "../os-jank.ts";
 import { baseDirFlag } from "./config.ts";
 import { resolveRootCliCommand } from "./invocation.ts";
@@ -119,6 +118,9 @@ const browserSetupCommand = Command.make("setup", { baseDir: baseDirFlag }).pipe
       if ((yield* HostProcess.Platform) !== "linux") {
         return yield* Console.log("Nothing to set up: Seszat's browser runs as is on this system.");
       }
+      const PreviewBrowserHost = yield* Effect.promise(
+        () => import("../preview/PreviewBrowserHost.ts"),
+      );
       const fs = yield* FileSystem.FileSystem;
       const isRoot = (yield* HostProcess.UserId) === 0;
       const env = yield* HostProcess.Environment;

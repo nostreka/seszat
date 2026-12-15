@@ -22,14 +22,9 @@ import * as Command from "effect/cli/Command";
 import * as Flag from "effect/cli/Flag";
 import * as GlobalFlag from "effect/cli/GlobalFlag";
 
-import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
-import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { resolveServerEnvironmentLabel } from "../environment/ServerEnvironmentLabel.ts";
-import * as PeerLinks from "../peer/PeerLinks.ts";
-import * as ServerSettings from "../serverSettings.ts";
-import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
-import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import type * as PeerLinks from "../peer/PeerLinks.ts";
 import { expandHomePath } from "../os-jank.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import {
@@ -51,6 +46,23 @@ const runWithPeerLinks = Effect.fn("environment.runWithPeerLinks")(function* <A,
 ) {
   const logLevel = yield* GlobalFlag.LogLevel;
   const config = yield* resolveCliAuthConfig(flags, logLevel, options);
+  const [
+    ServerSecretStore,
+    ServerEnvironment,
+    PeerLinks,
+    ServerSettings,
+    ManagedPolicy,
+    SqlitePersistence,
+  ] = yield* Effect.promise(() =>
+    Promise.all([
+      import("../auth/ServerSecretStore.ts"),
+      import("../environment/ServerEnvironment.ts"),
+      import("../peer/PeerLinks.ts"),
+      import("../serverSettings.ts"),
+      import("../policy/ManagedPolicy.ts"),
+      import("../persistence/Sqlite.ts"),
+    ]),
+  );
   return yield* PeerLinks.PeerLinks.pipe(
     Effect.flatMap(run),
     // A refused or unreachable link is an expected outcome: print its message, not a stack.

@@ -728,4 +728,134 @@ describe("Seszat SDK high-level client", () => {
         expect(texts[texts.length - 1]).toBe("Hello world");
       }),
   );
+
+  it.effect(
+    "passes server-side shell filters in listThreads and bounded/delta flags in waitForThread",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const threadId = ThreadId.make("thread-wait-bounded");
+          const runId = RunId.make("run-wait-bounded");
+          const userMsgId = MessageId.make("msg-user-bounded");
+          const replyMsgId = MessageId.make("msg-reply-bounded");
+          const shellQueries: Array<string> = [];
+          const subscribePayloads: Array<unknown> = [];
+
+          const host = yield* createSyntheticWsHost((socket, req) => {
+            if (req.tag === WS_METHODS.subscribeServerConfig) {
+              socket.serverMessage(
+                rpcChunkFrame(req.id, [encodeServerConfigEvent(makeServerConfigSnapshotEvent())]),
+              );
+              return;
+            }
+            if (req.tag === ORCHESTRATION_V2_WS_METHODS.subscribeThread) {
+              subscribePayloads.push(req.payload);
+              const runningRun = makeRun({
+                id: runId,
+                threadId,
+                userMessageId: userMsgId,
+                status: "running",
+              });
+              const streamingReply = {
+                ...makeMessage({
+                  id: replyMsgId,
+                  threadId,
+                  runId,
+                  role: "assistant",
+                  text: "Par",
+                }),
+                streaming: true,
+              };
+              socket.serverMessage(
+                rpcChunkFrame(req.id, [
+                  encodeThreadItem({
+                    kind: "snapshot",
+                    snapshotSequence: 1,
+                    projection: makeThreadProjection({
+                      threadId,
+                      runs: [runningRun],
+                      messages: [streamingReply],
+                    }),
+                  }),
+                  encodeThreadItem({
+                    kind: "text-delta",
+                    sequence: 2,
+                    target: "message",
+                    id: replyMsgId,
+                    offset: 3,
+                    chunk: "tial -> final",
+                    occurredAt: TEST_TIMESTAMP,
+                    done: true,
+                  }),
+                  encodeThreadItem({
+                    kind: "event",
+                    sequence: 3,
+                    event: {
+                      id: EventId.make("evt-run-done-bounded"),
+                      type: "run.updated",
+                      threadId,
+                      occurredAt: TEST_TIMESTAMP,
+                      payload: { ...runningRun, status: "completed" },
+                    },
+                  }),
+                  encodeThreadItem({ kind: "synchronized" }),
+                ]),
+              );
+            }
+          });
+
+          const fakeFetch: typeof globalThis.fetch = async (input, init) => {
+            const request = input instanceof Request ? input : new Request(input, init);
+            const url = new URL(request.url);
+            if (url.pathname === "/api/orchestration/shell") {
+              shellQueries.push(url.search);
+              return jsonResponse(
+                encodeShellHttp(makeShellSnapshot({ snapshotSequence: 1, threads: [] })),
+              );
+            }
+            return new Response("not found", { status: 404 });
+          };
+
+          const client = yield* makeSeszatEffectClient({
+            httpBaseUrl: "http://127.0.0.1:3773",
+            auth: { type: "none" },
+            verifyDescriptor: false,
+          }).pipe(
+            Effect.provide(layerHttpClient(fakeFetch)),
+            Effect.provideService(Socket.WebSocketConstructor, host.constructor),
+            Effect.provideService(
+              SecureRandom.SecureRandom,
+              SecureRandom.make((size) => new Uint8Array(size).fill(3)),
+            ),
+          );
+
+          yield* client.connect;
+
+          yield* client.threads.list();
+          yield* client.threads.list({ includeSubagents: true, includeOlderSettled: true });
+
+          const defaultParams = new URLSearchParams(shellQueries[0]);
+          expect(defaultParams.get("omitIdleSubagents")).toBe("1");
+          expect(defaultParams.get("omitOlderSettled")).toBe("1");
+
+          const fullParams = new URLSearchParams(shellQueries[1]);
+          expect(fullParams.get("omitIdleSubagents")).toBeNull();
+          expect(fullParams.get("omitOlderSettled")).toBeNull();
+
+          const waited = yield* client.threads.wait(threadId, { runId, timeoutMs: 5_000 });
+          expect(waited.status).toBe("completed");
+          expect(waited.latestAssistantMessage?.text).toBe("Partial -> final");
+          expect(subscribePayloads).toHaveLength(1);
+          expect(subscribePayloads[0]).toMatchObject({
+            threadId,
+            acceptBoundedSnapshot: true,
+            acceptDeferredWork: true,
+            acceptCompactTurnItems: true,
+            acceptDedupedBodies: true,
+            acceptTextDeltas: true,
+            acceptPrunedOffWindowMessages: true,
+          });
+        }),
+      ),
+  );
 });
