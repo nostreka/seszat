@@ -41,6 +41,7 @@ import {
   ThreadManagementService,
   layer as threadLayer,
 } from "../orchestration-v2/ThreadManagementService.ts";
+import { ModelRoutingService } from "../orchestration-v2/ModelRoutingService.ts";
 import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -124,6 +125,7 @@ function makeHarness(
     { layerDatabase: SqlitePersistence.layerMemory, runEffectWorker: false },
   );
   const threadsLayer = threadLayer.pipe(
+    Layer.provide(Layer.mock(ModelRoutingService)({})),
     Layer.provide(
       Layer.mergeAll(
         ServerSettings.layerTest({

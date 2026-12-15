@@ -4,7 +4,7 @@
 
 Seszat is an **unofficial fork of [T3 Code](https://github.com/pingdotgg/t3code)**, based on [v0.1.16](https://github.com/pingdotgg/t3code/tree/v0.1.16). It is developed independently by Nostreka. T3 Tools, Inc. is not affiliated with Seszat and does not maintain or endorse it.
 
-> **Seszat 1.2.7** · [Install from GitHub Releases](#install-from-github-releases) or [build from source](#build-from-source).
+> **Seszat 1.2.8** · [Install from GitHub Releases](#install-from-github-releases) or [build from source](#build-from-source).
 
 ## Why we forked T3 Code
 
@@ -25,7 +25,22 @@ We built Seszat to give developers that foundation as a standalone service. We�
 
 A single host stores history in SQLite and can run on its own. Seszat sends no product telemetry. Model providers and tools you authorize may still send data to their own services.
 
-Application agents require a clean Codex profile. Set the instance's `homePath` to an independently configured `CODEX_HOME` and sign in there with Codex. Keep the official model catalog and instructions. If Codex reports instruction files, the host refuses the application turn. Ordinary coding threads keep their normal profile and tools.
+Application agents require a clean Codex profile. Keep the official model catalog and instructions. If Codex reports instruction files, the host refuses the application turn.
+
+To reserve a profile, add a separate instance under `providerInstances` in the host's local settings. Point it at an existing, independently signed-in Codex home. Keep the ordinary instance and its settings unchanged.
+
+```json
+{
+  "app-codex": {
+    "driver": "codex",
+    "applicationOnly": true,
+    "enabled": true,
+    "config": { "setupMode": "existing", "homePath": "/path/to/application-codex" }
+  }
+}
+```
+
+With no reserved instance, application agents use the usual eligible providers. Once any instance is marked, automatic selection for application agents stays within that pool, including the next new message in an existing conversation. If the pool is disabled or unavailable, the request fails. This setting does not move running turns or rewrite the queue. Ordinary threads, delegated work, personal guidance and text generation exclude reserved instances. Each instance has its own usage readings. Limits imposed by the same subscription can still be shared. Reserved instances stay local and require a separate home without a shadow directory.
 
 An application starts an ephemeral Codex thread in an empty working directory with no execution environment and a read-only sandbox. Its role and selected skills are developer instructions. The model still receives Codex's own policy and may see descriptions of native tools. For example, Codex 0.177.4 can advertise `apply_patch` even though it rejects the operation without an execution environment.
 
@@ -33,17 +48,17 @@ If you want a ready-to-use app for working with agents today, we recommend [T3 C
 
 ## Install from GitHub Releases
 
-Use Node.js 24.13.1 or later. Each [GitHub Release](https://github.com/nostreka/seszat/releases) includes `@seszat/server` (with the `seszat` CLI), `@seszat/sdk`, `@seszat/contracts`, the source archive `seszat-1.2.7-source.tar.gz`, and `SHA256SUMS`. Install the three `.tgz` packages together. The packages are not published on npm.
+Use Node.js 24.13.1 or later. Each [GitHub Release](https://github.com/nostreka/seszat/releases) includes `@seszat/server` (with the `seszat` CLI), `@seszat/sdk`, `@seszat/contracts`, the source archive `seszat-1.2.8-source.tar.gz`, and `SHA256SUMS`. Install the three `.tgz` packages together. The packages are not published on npm.
 
 With a current, authenticated GitHub CLI and `sha256sum`, download the release into a new directory. Verify GitHub's signed build provenance for the checksum file and check the archives before installing.
 
 ```sh
 mkdir seszat-client && cd seszat-client &&
-  gh release download v1.2.7 --repo nostreka/seszat --pattern '*.tgz' --pattern '*-source.tar.gz' --pattern SHA256SUMS &&
+  gh release download v1.2.8 --repo nostreka/seszat --pattern '*.tgz' --pattern '*-source.tar.gz' --pattern SHA256SUMS &&
   gh attestation verify SHA256SUMS --repo nostreka/seszat \
-    --signer-workflow nostreka/seszat/.github/workflows/ci.yml --source-ref refs/tags/v1.2.7 &&
+    --signer-workflow nostreka/seszat/.github/workflows/ci.yml --source-ref refs/tags/v1.2.8 &&
   sha256sum --check SHA256SUMS &&
-  npm install ./seszat-server-1.2.7.tgz ./seszat-sdk-1.2.7.tgz ./seszat-contracts-1.2.7.tgz
+  npm install ./seszat-server-1.2.8.tgz ./seszat-sdk-1.2.8.tgz ./seszat-contracts-1.2.8.tgz
 ```
 
 ## Build from source

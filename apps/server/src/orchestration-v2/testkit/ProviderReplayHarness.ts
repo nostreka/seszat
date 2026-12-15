@@ -9,7 +9,7 @@ import { layer as sourceLocationStoreLayer } from "../../sourceRecording/SourceL
 import { sourceRecordingTestLayer } from "../../testkit/SourceRecording.ts";
 import * as ManagedProjectFolders from "../../project/ManagedProjectFolders.ts";
 import type { ProviderRegistry } from "../../provider/ProviderRegistry.ts";
-import type { ModelRoutingService } from "../ModelRoutingService.ts";
+import { ModelRoutingService } from "../ModelRoutingService.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import type {
@@ -394,6 +394,7 @@ export function layerWithRegistry<Error>(
     ThreadCommandExecutor.layer,
     WorktreeSetupTracker.layer,
   ).pipe(
+    Layer.provide(options.modelRoutingEffects ?? Layer.mock(ModelRoutingService)({})),
     Layer.provideMerge(layerLeaves),
     Layer.provide(
       CheckpointStore.layer.pipe(

@@ -658,10 +658,6 @@ const makeLaptop = (
         },
       ),
     );
-    const layerThreads = ThreadManagement.layer.pipe(
-      Layer.provide(CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase))),
-      Layer.provideMerge(Layer.merge(layerOrchestrator, ServerSettings.layerTest())),
-    );
     const routing = ModelRouting.layer.pipe(
       Layer.provide(layerDatabase),
       Layer.provide(ServerConfig.layerTest("/test", { prefix: "seszat-remote-routing-" })),
@@ -677,6 +673,11 @@ const makeLaptop = (
         ),
       ),
       Layer.provide(NodeServices.layer),
+    );
+    const layerThreads = ThreadManagement.layer.pipe(
+      Layer.provide(routing),
+      Layer.provide(CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase))),
+      Layer.provideMerge(Layer.merge(layerOrchestrator, ServerSettings.layerTest())),
     );
     const layerHere = McpHttpServer.layerOrchestratorToolkit.pipe(
       Layer.provide(HandoffTestkit.layerUnused),

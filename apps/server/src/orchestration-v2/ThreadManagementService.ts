@@ -40,6 +40,7 @@ import {
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
   ProviderInstanceId,
   type ProviderSessionId,
+  hasApplicationProviders,
   resolveProjectProviderInstanceEnabled,
   RunId,
   type ScheduledTaskId,
@@ -80,6 +81,7 @@ import {
 } from "./RestartBackgroundNote.ts";
 import { contextBoundaryOrdinal } from "./contextBoundary.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { ModelRoutingService } from "./ModelRoutingService.ts";
 import { ThreadWorktreeRestore } from "../workspace/restoreMissingWorktree.ts";
 import { checkOutput, outputRequestProblem } from "./runOutput.ts";
 
@@ -520,6 +522,7 @@ export interface ThreadManagementServiceShape {
     readonly json: string;
   }) => Effect.Effect<{ readonly runId: RunId }, ThreadManagementFailure>;
   readonly assertProviderInstanceEnabled: (input: {
+    readonly applicationAgent?: boolean;
     readonly projectId: ProjectId | null;
     readonly commandId: CommandId;
     readonly instanceId: ProviderInstanceId;
@@ -646,6 +649,7 @@ const make = Effect.gen(function* () {
   const layerScope = yield* Effect.scope;
   const agentScope = yield* AgentScope;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
+  const routing = yield* ModelRoutingService;
   const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
   const worktreeRestore = yield* ThreadWorktreeRestore;
 
@@ -659,7 +663,12 @@ const make = Effect.gen(function* () {
             : serverSettings.getSettings.pipe(
                 Effect.orDie,
                 Effect.flatMap((current) =>
-                  resolveProjectProviderInstanceEnabled(current, input.projectId, input.instanceId)
+                  resolveProjectProviderInstanceEnabled(
+                    current,
+                    input.projectId,
+                    input.instanceId,
+                    input.applicationAgent,
+                  )
                     ? Effect.void
                     : new ThreadManagementProviderInstanceDisabledError({
                         projectId: input.projectId,
@@ -744,20 +753,11 @@ const make = Effect.gen(function* () {
                 assertProviderInstanceEnabled({
                   projectId: projection.thread.projectId,
                   commandId: command.commandId,
+                  applicationAgent: projection.thread.applicationAgent !== undefined,
                   instanceId: projection.thread.modelSelection.instanceId,
                 }),
               ),
             );
-      case "message.dispatch":
-        return orchestrator.getThreadRecords(command.threadId, []).pipe(
-          Effect.flatMap((projection) =>
-            assertProviderInstanceEnabled({
-              projectId: projection.thread.projectId,
-              commandId: command.commandId,
-              instanceId: (command.modelSelection ?? projection.thread.modelSelection).instanceId,
-            }),
-          ),
-        );
       case "delegated_task.request":
         return orchestrator.getThreadRecords(command.parentThreadId, []).pipe(
           Effect.flatMap((parent) =>
@@ -780,6 +780,7 @@ const make = Effect.gen(function* () {
                 : assertProviderInstanceEnabled({
                     projectId: projection.thread.projectId,
                     commandId: command.commandId,
+                    applicationAgent: projection.thread.applicationAgent !== undefined,
                     instanceId: run.providerInstanceId,
                   });
             }),
@@ -789,8 +790,58 @@ const make = Effect.gen(function* () {
     }
   };
 
-  const dispatch: ThreadManagementServiceShape["dispatch"] = (command) =>
-    assertDispatchTargetEnabled(command).pipe(Effect.andThen(orchestrator.dispatch(command)));
+  const dispatch: ThreadManagementServiceShape["dispatch"] = (command) => {
+    if (command.type !== "message.dispatch")
+      return assertDispatchTargetEnabled(command).pipe(
+        Effect.andThen(orchestrator.dispatch(command)),
+      );
+    return Effect.gen(function* () {
+      if (yield* hasReceipt(command.commandId)) return yield* orchestrator.dispatch(command);
+      const { thread } = yield* orchestrator.getThreadRecords(command.threadId, []);
+      const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
+      const applicationAgent = thread.applicationAgent !== undefined;
+      // Keep a working selection. Reserving a pool or losing the selected
+      // instance only affects new messages, never an earlier queue or running turn.
+      if (applicationAgent && !command.modelSelection && hasApplicationProviders(settings)) {
+        const job = {
+          settings,
+          applicationAgent,
+          projectId: thread.projectId,
+          runtimeMode: thread.runtimeMode,
+          context: { repositoryFree: thread.projectId === null, locationContext: false },
+        };
+        if (
+          yield* Effect.isSuccess(routing.checkThreadModel({ ...job, pin: thread.modelSelection }))
+        )
+          return yield* orchestrator.dispatch(command);
+        const { selection } = yield* routing.independent({ ...job, complexity: "standard" }).pipe(
+          Effect.mapError(
+            (error) =>
+              new Orchestrator.OrchestratorCommandRejectedError({
+                commandId: command.commandId,
+                commandType: command.type,
+                cause: error.message,
+              }),
+          ),
+        );
+        return yield* orchestrator.dispatch({ ...command, modelSelection: selection });
+      }
+      const instanceId = (command.modelSelection ?? thread.modelSelection).instanceId;
+      if (
+        resolveProjectProviderInstanceEnabled(
+          settings,
+          thread.projectId,
+          instanceId,
+          applicationAgent,
+        )
+      )
+        return yield* orchestrator.dispatch(command);
+      return yield* new ThreadManagementProviderInstanceDisabledError({
+        projectId: thread.projectId,
+        instanceId,
+      });
+    }).pipe(Effect.scoped);
+  };
 
   const getScopedThread: ThreadManagementServiceShape["getScopedThread"] = (input) =>
     getThreadProjection(input.threadId).pipe(
@@ -2046,6 +2097,7 @@ export const layer: Layer.Layer<
   | Orchestrator.OrchestratorV2
   | ProviderSessionManager.ProviderSessionManagerV2
   | ServerSettings.ServerSettingsService
+  | ModelRoutingService
   | CommandReceiptStore.CommandReceiptStoreV2
 > = Layer.effect(ThreadManagementService, make).pipe(
   Layer.provide(layerThreadWorktreeRestoreNoop),
@@ -2060,5 +2112,6 @@ export const layerWithWorktreeRestore: Layer.Layer<
   | Orchestrator.OrchestratorV2
   | ProviderSessionManager.ProviderSessionManagerV2
   | ServerSettings.ServerSettingsService
+  | ModelRoutingService
   | CommandReceiptStore.CommandReceiptStoreV2
 > = Layer.effect(ThreadManagementService, make).pipe(Layer.provide(ThreadCommandExecutor.layer));

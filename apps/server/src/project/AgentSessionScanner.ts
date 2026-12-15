@@ -1983,7 +1983,10 @@ export const make = Effect.gen(function* () {
         readonly config: ProviderInstanceConfig;
       }> = Object.entries(settings.providerInstances)
         .filter(
-          ([, instance]) => instance.driver === source && resolveProviderInstanceEnabled(instance),
+          ([, instance]) =>
+            instance.driver === source &&
+            !instance.applicationOnly &&
+            resolveProviderInstanceEnabled(instance),
         )
         .map(([instanceId, config]) => ({
           instanceId: ProviderInstanceId.make(instanceId),

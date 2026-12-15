@@ -1716,6 +1716,7 @@ const make = Effect.gen(function* () {
             }).pipe(Effect.interruptible)
           : choice);
       yield* threads.assertProviderInstanceEnabled({
+        applicationAgent: input.applicationAgent !== undefined,
         projectId: input.projectId,
         commandId: input.commandId,
         instanceId: modelSelection.instanceId,

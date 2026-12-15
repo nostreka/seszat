@@ -2017,14 +2017,34 @@ export const resolveProviderInstanceEnabled = (
   return instance.enabled ?? configEnabled ?? defaultEnabledForDriver(instance.driver);
 };
 
+// A disabled or temporarily unavailable application instance still reserves
+// the role. Never fall back to a person's coding profile in that case.
+export const hasApplicationProviders = (settings: Pick<ServerSettings, "providerInstances">) =>
+  Object.values(settings.providerInstances).some((instance) => instance.applicationOnly === true);
+
+export const providerMatchesRole = (
+  settings: Pick<ServerSettings, "providerInstances">,
+  instanceId: ProviderInstanceId,
+  applicationAgent: boolean,
+) =>
+  (settings.providerInstances[instanceId]?.applicationOnly === true) ===
+  (applicationAgent && hasApplicationProviders(settings));
+
 export const resolveProjectProviderInstanceEnabled = (
   settings: Pick<ServerSettings, "providerInstances" | "projectSettingsOverrides">,
   projectId: ProjectId | null,
   instanceId: ProviderInstanceId,
+  applicationAgent = false,
 ): boolean => {
   const instanceConfig = Object.hasOwn(settings.providerInstances, instanceId)
     ? settings.providerInstances[instanceId]
     : undefined;
+  if (!providerMatchesRole(settings, instanceId, applicationAgent)) return false;
+  if (
+    instanceConfig?.applicationOnly &&
+    (instanceConfig.driver !== "codex" || !resolveProviderInstanceEnabled(instanceConfig))
+  )
+    return false;
   if (instanceConfig?.driver === "grok") return false;
   const override =
     projectId === null

@@ -1,5 +1,6 @@
 import {
   defaultInstanceIdForDriver,
+  hasApplicationProviders,
   ProviderDriverKind,
   ProviderInstanceId,
   providerInstanceConfigEnabledFlag,
@@ -11,6 +12,7 @@ import {
 import * as NodeUtil from "node:util";
 
 import * as HostProcess from "@seszat/shared/HostProcess";
+import { expandHomePath } from "@seszat/provider-core/server/pathExpansion";
 import type * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -72,7 +74,12 @@ export const deriveProviderInstanceConfigMap = (
       if (projectOverride.enabled !== true) continue;
       const instanceId = rawInstanceId as ProviderInstanceId;
       const existing = merged[instanceId];
-      if (existing === undefined || resolveProviderInstanceEnabled(existing)) continue;
+      if (
+        existing === undefined ||
+        existing.applicationOnly ||
+        resolveProviderInstanceEnabled(existing)
+      )
+        continue;
       merged[instanceId] = {
         ...existing,
         enabled: true,
@@ -85,6 +92,41 @@ export const deriveProviderInstanceConfigMap = (
 
   return merged as ProviderInstanceConfigMap;
 };
+
+// A custom coding profile can also be named by a symlink or a shadow home.
+// Reject a conflicting application instance locally without editing the saved settings.
+const liveInstances = Effect.fnUntraced(function* (settings: ServerSettings) {
+  const instances = deriveProviderInstanceConfigMap(settings);
+  if (!hasApplicationProviders(settings)) return instances;
+  const fs = yield* FileSystem.FileSystem;
+  const home = yield* HostProcess.HomeDirectory;
+  const owners = new Map<string, Set<string>>();
+  const result = { ...instances };
+  for (const [id, entry] of Object.entries(instances)) {
+    if (entry.driver !== "codex") continue;
+    const config = entry.config as Record<string, unknown> | undefined;
+    const environmentHome = entry.environment?.find(
+      (variable) => variable.name === "CODEX_HOME",
+    )?.value;
+    for (const value of [config?.homePath || environmentHome, config?.shadowHomePath]) {
+      if (typeof value !== "string" || !value.trim()) continue;
+      const path = expandHomePath(value.trim(), home);
+      const real = yield* fs.realPath(path).pipe(Effect.orElseSucceed(() => path));
+      const ids = owners.get(real) ?? new Set<string>();
+      ids.add(id);
+      owners.set(real, ids);
+    }
+  }
+  for (const ids of owners.values()) {
+    if (ids.size < 2) continue;
+    for (const id of ids) {
+      const key = ProviderInstanceId.make(id);
+      const entry = instances[key];
+      if (entry?.applicationOnly) result[key] = { ...entry, enabled: false };
+    }
+  }
+  return result;
+});
 
 const DEV_REPLAY_INSTANCE_ID = ProviderInstanceId.make("devReplay");
 
@@ -151,7 +193,7 @@ export const layerSettingsWatcher = (
           serverSettings.getSettings.pipe(
             Effect.flatMap((current) =>
               Effect.gen(function* () {
-                yield* mutator.reconcile(deriveProviderInstanceConfigMap(current));
+                yield* mutator.reconcile(yield* liveInstances(current));
                 // Reconcile leaves instances parked on an unreadable secret alone,
                 // and a corrected secret provider is what can make them readable.
                 const next = vaultConfigs(current);
@@ -190,7 +232,7 @@ export const layer: Layer.Layer<
     const initialConfigMap =
       initialSettings === undefined
         ? ({} as ProviderInstanceConfigMap)
-        : deriveProviderInstanceConfigMap(initialSettings);
+        : yield* liveInstances(initialSettings);
 
     // Drivers launch from the host environment, minus launch overrides a policy ignores.
     const hostEnvironment = ManagedProviders.providerHostEnvironment(

@@ -110,7 +110,8 @@ export const makeNativeHistoryInventory = Effect.gen(function* () {
       const resolved: Array<NativeHistoryInstance> = [];
       for (const [id, entry] of Object.entries(deriveProviderInstanceConfigMap(settings))) {
         const instanceId = ProviderInstanceId.make(id);
-        if (instanceIds !== undefined && !instanceIds.has(instanceId)) continue;
+        if (entry.applicationOnly || (instanceIds !== undefined && !instanceIds.has(instanceId)))
+          continue;
         const environment: NodeJS.ProcessEnv = { ...process.env };
         for (const variable of entry.environment ?? []) {
           if (!variable.sensitive && !isSecretReference(variable.value)) {

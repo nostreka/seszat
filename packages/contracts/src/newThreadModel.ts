@@ -1,7 +1,11 @@
 import type { ProjectId } from "./baseSchemas.ts";
 import type { ModelSelection } from "./modelSelection.ts";
 import { isProviderAvailable, type ServerProvider } from "./server.ts";
-import { resolveProjectProviderInstanceEnabled, type ServerSettings } from "./settings.ts";
+import {
+  providerMatchesRole,
+  resolveProjectProviderInstanceEnabled,
+  type ServerSettings,
+} from "./settings.ts";
 
 export function exhaustedUsageWindow(
   provider: ServerProvider | undefined,
@@ -65,6 +69,7 @@ export function resolveNewThreadModelSelection(input: {
   readonly now: number;
   readonly settings?: ServerSettings;
   readonly projectId?: ProjectId | null;
+  readonly applicationAgent?: boolean;
 }) {
   const selection = input.explicitSelection ?? input.defaultSelection;
   const unchanged = { selection, fallback: null };
@@ -87,6 +92,7 @@ export function resolveNewThreadModelSelection(input: {
         input.settings,
         input.projectId ?? null,
         fallback.instanceId,
+        input.applicationAgent,
       ))
   )
     return unchanged;
@@ -101,14 +107,19 @@ function defaultThreadModel(
   providers: readonly ServerProvider[],
   projectId: ProjectId | null,
   now: number,
+  applicationAgent: boolean,
 ): ModelSelection | null {
-  if (settings.defaultModelSelection) {
+  if (
+    settings.defaultModelSelection &&
+    providerMatchesRole(settings, settings.defaultModelSelection.instanceId, applicationAgent)
+  ) {
     return resolveNewThreadModelSelection({
       defaultSelection: settings.defaultModelSelection,
       fallbackSelection: settings.fallbackModelSelection,
       settings,
       providers,
       projectId,
+      applicationAgent,
       now,
     }).selection;
   }
@@ -120,7 +131,12 @@ function defaultThreadModel(
       provider.auth.status === "unauthenticated" ||
       !isProviderAvailable(provider) ||
       (projectId === null && provider.supportsRepositoryFree === false) ||
-      !resolveProjectProviderInstanceEnabled(settings, projectId, provider.instanceId)
+      !resolveProjectProviderInstanceEnabled(
+        settings,
+        projectId,
+        provider.instanceId,
+        applicationAgent,
+      )
     )
       continue;
     const available = provider.models.filter(
@@ -140,12 +156,14 @@ export function resolveInitialThreadModel(
   providers: readonly ServerProvider[],
   projectId: ProjectId | null,
   now: number,
+  applicationAgent = false,
 ) {
-  const modelSelection = defaultThreadModel(settings, providers, projectId, now);
+  const modelSelection = defaultThreadModel(settings, providers, projectId, now, applicationAgent);
   const pending =
     modelSelection === null &&
     providers.some(
       (provider) =>
+        providerMatchesRole(settings, provider.instanceId, applicationAgent) &&
         provider.enabled &&
         !provider.installed &&
         provider.status === "warning" &&

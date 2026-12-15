@@ -260,6 +260,30 @@ it.effect("uses the palette for delegation but keeps the user's exact thread mod
       );
       snapshots = [claude, provider];
       expect((yield* application).selection.instanceId).toBe(provider.instanceId);
+
+      // A disabled application pool must never push a private request onto an ordinary account.
+      const reserved = { ...other, applicationOnly: true };
+      const applicationJob = (enabled: boolean) => ({
+        ...job,
+        applicationAgent: true,
+        settings: {
+          ...job.settings,
+          providerInstances: {
+            ...job.settings.providerInstances,
+            [reserved.instanceId]: { driver: reserved.driver, enabled, applicationOnly: true },
+          },
+        },
+      });
+      snapshots = [provider, reserved];
+      expect(
+        (yield* routing.independent(applicationJob(true)).pipe(Effect.scoped)).selection.instanceId,
+      ).toBe(reserved.instanceId);
+      const refused = yield* routing
+        .independent(applicationJob(false))
+        .pipe(Effect.scoped, Effect.flip);
+      expect(refused.message).toContain("No application Codex instance");
+      snapshots = [reserved];
+      yield* routing.prepare(request).pipe(Effect.flip);
     }).pipe(
       Effect.provide(
         layer.pipe(

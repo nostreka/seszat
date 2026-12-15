@@ -97,6 +97,33 @@ export const resolveCodexHomeLayout = Effect.fn("resolveCodexHomeLayout")(functi
   };
 });
 
+// An application must bring its own existing directory, even when the host exports CODEX_HOME.
+export const isApplicationCodexHome = Effect.fn("isApplicationCodexHome")(
+  function* (config: CodexSettings) {
+    if (config.setupMode === "managed" || !config.homePath.trim() || config.shadowHomePath.trim()) {
+      return false;
+    }
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const home = yield* HostProcess.HomeDirectory;
+    const host = yield* HostProcess.Environment;
+    const directory = resolveHomePath(path, home, config.homePath);
+    const real = yield* fs.realPath(directory);
+    if ((yield* fs.stat(real)).type !== "Directory") return false;
+    for (const ordinary of new Set([
+      path.join(home, ".codex"),
+      resolveHomePath(path, home, host.CODEX_HOME),
+    ])) {
+      const canonical = yield* fs
+        .realPath(ordinary)
+        .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed(ordinary)));
+      if (canonical === real) return false;
+    }
+    return true;
+  },
+  Effect.orElseSucceed(() => false),
+);
+
 // Codex accepts bundled plugins only from this path under CODEX_HOME. The shared
 // config names the original home, so shadow homes must override it through their .tmp link.
 const BUNDLED_MARKETPLACE = "openai-bundled";

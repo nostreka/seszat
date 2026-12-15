@@ -163,12 +163,19 @@ export const modelForNewThread = Effect.fn("ProviderRegistry.modelForNewThread")
   registry: ProviderRegistry["Service"],
   settings: ServerSettings,
   projectId: ProjectId | null,
+  applicationAgent = false,
 ) {
   const selected = yield* registry.snapshots.pipe(
     Stream.mapEffect((providers) =>
       DateTime.now.pipe(
         Effect.map((now) =>
-          resolveInitialThreadModel(settings, providers, projectId, DateTime.toEpochMillis(now)),
+          resolveInitialThreadModel(
+            settings,
+            providers,
+            projectId,
+            DateTime.toEpochMillis(now),
+            applicationAgent,
+          ),
         ),
       ),
     ),
@@ -436,7 +443,7 @@ export const mergeProviderSnapshot = (
   previousProvider: ServerProvider | undefined,
   nextProvider: ServerProvider,
 ): ServerProvider => {
-  if (!previousProvider) {
+  if (!previousProvider || previousProvider.applicationOnly !== nextProvider.applicationOnly) {
     return nextProvider;
   }
   const savedAccount = carrySavedAntigravityAccount(previousProvider, nextProvider);
