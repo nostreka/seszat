@@ -1604,6 +1604,7 @@ export const layer: Layer.Layer<
         !(yield* providerSessions.isLive(providerSessionId));
       const sessionResult = yield* Effect.result(
         providerSessions.open({
+          turnStart: { providerThreadId: providerThread.id, runOrdinal: run.ordinal },
           threadId: projection.thread.id,
           providerSessionId,
           modelSelection: run.modelSelection,
@@ -1650,12 +1651,6 @@ export const layer: Layer.Layer<
         return;
       }
       const session = sessionResult.success;
-      // Source preparation runs after the checkpoint baseline and can outlast the idle timer.
-      yield* providerSessions.holdForTurnStart({
-        providerSessionId,
-        providerThreadId: providerThread.id,
-        runOrdinal: run.ordinal,
-      });
       if (!(yield* isCurrentAttemptInStatus("starting"))) return;
       // A compaction carries no inline history, so with a full summary still pending the native
       // session holds none of the conversation: compacting it would summarize nothing.
