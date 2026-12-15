@@ -800,6 +800,32 @@ const make = Effect.gen(function* () {
       const { thread } = yield* orchestrator.getThreadRecords(command.threadId, []);
       const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
       const applicationAgent = thread.applicationAgent !== undefined;
+      // Keep a working selection. Reserving a pool or losing the selected
+      // instance only affects new messages, never an earlier queue or running turn.
+      if (applicationAgent && !command.modelSelection && hasApplicationProviders(settings)) {
+        const job = {
+          settings,
+          applicationAgent,
+          projectId: thread.projectId,
+          runtimeMode: thread.runtimeMode,
+          context: { repositoryFree: thread.projectId === null, locationContext: false },
+        };
+        if (
+          yield* Effect.isSuccess(routing.checkThreadModel({ ...job, pin: thread.modelSelection }))
+        )
+          return yield* orchestrator.dispatch(command);
+        const { selection } = yield* routing.independent({ ...job, complexity: "standard" }).pipe(
+          Effect.mapError(
+            (error) =>
+              new Orchestrator.OrchestratorCommandRejectedError({
+                commandId: command.commandId,
+                commandType: command.type,
+                cause: error.message,
+              }),
+          ),
+        );
+        return yield* orchestrator.dispatch({ ...command, modelSelection: selection });
+      }
       const instanceId = (command.modelSelection ?? thread.modelSelection).instanceId;
       if (
         resolveProjectProviderInstanceEnabled(
@@ -810,30 +836,6 @@ const make = Effect.gen(function* () {
         )
       )
         return yield* orchestrator.dispatch(command);
-      // The first new message after reserving a pool moves an existing application
-      // conversation. Leave explicit choices, earlier queued messages and running turns alone.
-      if (applicationAgent && !command.modelSelection && hasApplicationProviders(settings)) {
-        const { selection } = yield* routing
-          .independent({
-            settings,
-            applicationAgent,
-            projectId: thread.projectId,
-            runtimeMode: thread.runtimeMode,
-            complexity: "standard",
-            context: { repositoryFree: thread.projectId === null, locationContext: false },
-          })
-          .pipe(
-            Effect.mapError(
-              (error) =>
-                new Orchestrator.OrchestratorCommandRejectedError({
-                  commandId: command.commandId,
-                  commandType: command.type,
-                  cause: error.message,
-                }),
-            ),
-          );
-        return yield* orchestrator.dispatch({ ...command, modelSelection: selection });
-      }
       return yield* new ThreadManagementProviderInstanceDisabledError({
         projectId: thread.projectId,
         instanceId,

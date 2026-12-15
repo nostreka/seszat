@@ -9,6 +9,7 @@ import {
   CommandId,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   providerMatchesRole,
+  resolveProviderInstanceEnabled,
   findProviderHandoffAtRewindBoundary,
   latestProviderTurnForAttempt,
   ORCHESTRATION_V2_LOCATION_CONTEXT_UNAVAILABLE_FAILURE_CODE,
@@ -1214,7 +1215,11 @@ export const layer: Layer.Layer<
       const binding = projection.thread.applicationAgent;
       // A queued or recovered run may have been accepted before the pool changed.
       const currentSettings = yield* serverSettings.getSettings.pipe(Effect.orDie);
-      if (!providerMatchesRole(currentSettings, run.providerInstanceId, binding !== undefined)) {
+      const selectedProvider = currentSettings.providerInstances[run.providerInstanceId];
+      if (
+        !providerMatchesRole(currentSettings, run.providerInstanceId, binding !== undefined) ||
+        (selectedProvider?.applicationOnly && !resolveProviderInstanceEnabled(selectedProvider))
+      ) {
         const problem = binding
           ? "Select an application Codex instance for this conversation."
           : "This Codex instance is reserved for application agents.";
