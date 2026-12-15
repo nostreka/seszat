@@ -154,6 +154,9 @@ const make = Effect.gen(function* () {
   const readResource = Effect.fn("McpAppRequests.readResource")(function* (
     input: McpAppReadResourceInput,
   ) {
+    // A view must not use a provider's active MCP credential to read a private skill.
+    if (input.uri.startsWith("seszat://guidance/"))
+      return yield* fail(input.threadId, "request-failed");
     const resolved = yield* resolve(input);
     return yield* resolved.mcpApps
       .readResource({

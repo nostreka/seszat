@@ -7,6 +7,7 @@ export * from "./background.ts";
 export * from "./acpRegistry.ts";
 export * from "./auth.ts";
 export * from "./people.ts";
+export * from "./guidance.ts";
 export * from "./environment.ts";
 export * from "./peerConnections.ts";
 export * from "./environmentHttp.ts";

@@ -28,6 +28,7 @@ import * as Path from "effect/Path";
 import * as Pull from "effect/Pull";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 
 import { isBareGitConfig, parseOriginUrlFromGitConfig } from "@seszat/shared/git";
@@ -37,6 +38,7 @@ import { repositoryPathFromRemoteUrl } from "@seszat/source-control-core/server/
 
 import * as ServerConfig from "../config.ts";
 import * as ProcessRunner from "../processRunner.ts";
+import * as LocalGuidance from "../orchestration-v2/LocalGuidance.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import { CLAUDE_COMPACTION_TITLE } from "../orchestration-v2/Adapters/claudePreparedCompaction.ts";
 import * as ProviderSessionRuntime from "../persistence/ProviderSessionRuntime.ts";
@@ -1018,6 +1020,7 @@ export const make = Effect.gen(function* () {
   const serverConfig = yield* ServerConfig.ServerConfig;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const projectStore = yield* ProjectStore.ProjectStoreV2;
+  const sql = yield* SqlClient.SqlClient;
   const runtimes = yield* ProviderSessionRuntime.ProviderSessionRuntimeRepository;
   const configuredT3Dirs = {
     baseDir: path.resolve(serverConfig.baseDir),
@@ -2515,17 +2518,26 @@ export const make = Effect.gen(function* () {
           if (parsedThread === null) {
             return Option.some<AgentSessionRecentThread>({ _tag: "Skipped" });
           }
-          // Unusable transcripts still cost bytes, but charging a slot would block older
-          // sessions on every retry because those files are never recorded as imported.
-          transcriptsRemaining -= 1;
           let savedTitle: string | undefined;
           if (candidate.source === "codex") {
+            const revision = yield* LocalGuidance.nativeRevision(
+              sql,
+              parsedThread.providerSessionId,
+            ).pipe(
+              Effect.mapError(
+                (cause) => new AgentSessionScanError({ operation: "read-projects", cause }),
+              ),
+            );
+            if (revision !== undefined) return Option.none<AgentSessionRecentThread>();
             const names =
               codexThreadNamesByHome.get(candidate.homePath) ??
               (yield* readCodexThreadNames(candidate.homePath));
             codexThreadNamesByHome.set(candidate.homePath, names);
             savedTitle = names.get(parsedThread.providerSessionId);
           }
+          // Unusable transcripts still cost bytes, but charging a slot would block older
+          // sessions on every retry because those files are never recorded as imported.
+          transcriptsRemaining -= 1;
 
           const source: AgentSessionImportSource = {
             ...identity,

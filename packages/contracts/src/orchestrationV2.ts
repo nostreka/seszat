@@ -1927,6 +1927,8 @@ export const OrchestrationV2IdleCompaction = Schema.Literals(["beforeCacheExpire
 export type OrchestrationV2IdleCompaction = typeof OrchestrationV2IdleCompaction.Type;
 
 export const OrchestrationV2ConversationMessage = Schema.Struct({
+  /** The server accepted this message directly from the thread owner. */
+  ownerGuidance: Schema.optional(Schema.Literal(true)),
   applicationEvent: Schema.optional(ApplicationEvent),
   reactionItemIds: reactionItems,
   notification: Schema.optional(OrchestrationV2Notification),

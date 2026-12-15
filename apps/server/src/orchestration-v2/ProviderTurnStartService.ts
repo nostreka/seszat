@@ -41,6 +41,7 @@ import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as EffectAcpErrors from "@seszat/effect-acp/errors";
 
 import * as ServerConfig from "../config.ts";
@@ -105,6 +106,7 @@ import {
 import * as ApplicationAgents from "./ApplicationAgents.ts";
 import * as RunExecutionService from "./RunExecutionService.ts";
 import * as RuntimePolicy from "./RuntimePolicy.ts";
+import * as LocalGuidance from "./LocalGuidance.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 import {
   coveredRunOrdinalBounds,
@@ -477,6 +479,7 @@ export const layer: Layer.Layer<
   | ProviderSessionManager.ProviderSessionManagerV2
   | RunExecutionService.RunExecutionServiceV2
   | RuntimePolicy.RuntimePolicyV2
+  | SqlClient.SqlClient
   | ConversationContextService
   | ConversationLocationStore
   | TurnItemPositionStore.TurnItemPositionStoreV2
@@ -500,6 +503,7 @@ export const layer: Layer.Layer<
     const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
     const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
     const runtimePolicy = yield* RuntimePolicy.RuntimePolicyV2;
+    const sql = yield* SqlClient.SqlClient;
     const restoreMissingWorktree = yield* makeRestoreMissingWorktree;
     const worktreeRestore = yield* ThreadWorktreeRestore;
     const turnItemPositions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
@@ -1496,6 +1500,7 @@ export const layer: Layer.Layer<
               ? projection.thread
               : { ...projection.thread, workspaceRoot: locationContext.executionCwd },
           modelSelection: run.modelSelection,
+          ownerGuidance: message.ownerGuidance,
         })
         .pipe(Effect.result);
       if (resolvedPolicy._tag === "Failure") {
@@ -1510,6 +1515,16 @@ export const layer: Layer.Layer<
         return;
       }
       const baseRuntimePolicy = resolvedPolicy.success;
+      // Codex retains additionalContext and resource results in native history. Never resume
+      // or fork a private history across a change of content, owner, instance or access.
+      const guidanceRevision = baseRuntimePolicy.localGuidance?.revision;
+      const acceptsHistory = (source: OrchestrationV2ProviderThread) =>
+        source.driver !== "codex" || source.nativeThreadRef?.nativeId == null
+          ? Effect.succeed(true)
+          : LocalGuidance.nativeRevision(sql, source.nativeThreadRef.nativeId).pipe(
+              Effect.map((revision) => revision === guidanceRevision),
+            );
+      const guidanceChanged = !(yield* acceptsHistory(providerThread));
       const resolvedRuntimePolicy = application
         ? { ...baseRuntimePolicy, applicationAgent: application.manifest }
         : locationContext === null
@@ -1596,7 +1611,7 @@ export const layer: Layer.Layer<
         checkpointScope,
         sourceOrdinalWithinScope,
       });
-      const brokenNativeThread = providerThread.status === "error";
+      const brokenNativeThread = providerThread.status === "error" || guidanceChanged;
       // Opened without the broken native id, a session that was not live starts fresh.
       const opensFreshSession =
         brokenNativeThread &&
@@ -1788,6 +1803,7 @@ export const layer: Layer.Layer<
       }
       const preparedCompaction =
         application ||
+        guidanceChanged ||
         session.applyPreparedCompaction === undefined ||
         cutTurn !== undefined ||
         abandonedTurn !== undefined ||
@@ -2379,6 +2395,7 @@ export const layer: Layer.Layer<
           );
           let nativeForkFailure: string | undefined;
           if (
+            (yield* acceptsHistory(sourceProviderThread)) &&
             (sourceRun.status === "completed" || sourceRun.status === "waiting") &&
             (!sourceBusy ||
               canForkBusySourceNatively(
@@ -2578,6 +2595,7 @@ export const layer: Layer.Layer<
               handoff.delivery?.status === "pending",
           );
         const rejectedHistory = yield* Effect.gen(function* () {
+          if (guidanceChanged) return true;
           if (session.driver !== "codex") return false;
           const acceptedAttemptIds = new Set(
             projection.providerTurns
@@ -2769,7 +2787,7 @@ export const layer: Layer.Layer<
         ) {
           return yield* loadFromProvider(Effect.fail(resumed.failure));
         }
-        if (resumed._tag === "Failure" && locationContext !== null) {
+        if (resumed._tag === "Failure" && locationContext !== null && !guidanceChanged) {
           // Location re-entry preserves native history; a failed resume stays retryable.
           return yield* resumed.failure;
         }
@@ -2890,6 +2908,19 @@ export const layer: Layer.Layer<
       });
       const loadedProviderThread = yield* loadProviderThread;
       if (loadedProviderThread === undefined) return;
+      if (
+        session.driver === "codex" &&
+        !application &&
+        (loadedProviderThread.nativeThreadRef?.nativeId !==
+          providerThread.nativeThreadRef?.nativeId ||
+          (guidanceRevision !== undefined && !loadedProviderThread.nativeThreadRef?.nativeId))
+      ) {
+        yield* LocalGuidance.bindNative(
+          sql,
+          loadedProviderThread.nativeThreadRef?.nativeId,
+          guidanceRevision,
+        );
+      }
       if (!(yield* isCurrentAttemptInStatus("starting"))) {
         return;
       }
@@ -3396,6 +3427,13 @@ export const layer: Layer.Layer<
           )
             return undefined;
           const freshContext = handoffContextForThread(replacement);
+          if (session.driver === "codex") {
+            yield* LocalGuidance.bindNative(
+              sql,
+              replacement.nativeThreadRef.nativeId,
+              guidanceRevision,
+            );
+          }
           const { nativeMetadata: _lostMetadata, ...running } = runningProviderThread;
           const recoveredThread: OrchestrationV2ProviderThread = {
             ...running,

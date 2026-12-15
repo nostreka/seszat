@@ -80,6 +80,16 @@ export const ProviderAdapterV2RuntimePolicy = Schema.Struct({
   workspace: Schema.optional(ProviderAdapterV2RuntimeWorkspace),
   /** The thread owner's personal instructions, which every session of the thread starts with. */
   ownerInstructions: Schema.optional(Schema.String),
+  /** Only the preview goes in turn/start. The host resolves a skill against that same turn. */
+  localGuidance: Schema.optional(
+    Schema.Struct({
+      revision: Schema.String,
+      preview: Schema.String,
+      readSkill: Schema.declare(
+        (value): value is (id: string) => string | undefined => typeof value === "function",
+      ),
+    }),
+  ),
 });
 export type ProviderAdapterV2RuntimePolicy = typeof ProviderAdapterV2RuntimePolicy.Type;
 

@@ -49,6 +49,7 @@ import * as PullRequestWatchService from "../pullRequest/PullRequestWatchService
 import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
 import * as McpClientInput from "./McpClientInput.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
+import * as GuidanceResource from "./GuidanceResource.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
 import * as McpToolExposure from "./McpToolExposure.ts";
 import * as ToolFailures from "./ToolFailures.ts";
@@ -1740,7 +1741,11 @@ export const layerMilestoneEvents = Layer.effectDiscard(
 
 export const layer = <E, R>(extra: Layer.Layer<never, E, R>) =>
   layerMcpTransport(
-    Layer.mergeAll(layerTools, layerToolSearch, layerMilestoneEvents, extra).pipe(
-      Layer.provide(ToolFailures.layer),
-    ),
+    Layer.mergeAll(
+      layerTools,
+      layerToolSearch,
+      layerMilestoneEvents,
+      GuidanceResource.layer,
+      extra,
+    ).pipe(Layer.provide(ToolFailures.layer)),
   );

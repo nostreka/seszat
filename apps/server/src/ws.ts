@@ -138,6 +138,8 @@ import {
   PersistChatAttachmentsError,
   RpcClientId,
   EnvironmentAuthorizationError,
+  GuidanceError,
+  type ProviderInstanceId,
   ThreadId,
   type TerminalMetadataStreamEvent,
   type PullRequestRef,
@@ -172,6 +174,7 @@ import * as ProviderSessionManager from "./orchestration-v2/ProviderSessionManag
 import * as ThreadLaunchService from "./orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadMessageIntake from "./orchestration-v2/ThreadMessageIntake.ts";
 import * as ThreadPeople from "./orchestration-v2/ThreadPeople.ts";
+import * as LocalGuidance from "./orchestration-v2/LocalGuidance.ts";
 import * as DocumentText from "./provider/DocumentText.ts";
 import * as ScheduledTasks from "./scheduledTasks/ScheduledTaskService.ts";
 import * as Workflows from "./workflows/Workflows.ts";
@@ -2023,6 +2026,12 @@ export const layerWsRpc = (
       const threadPeople = yield* ThreadPeople.ThreadPeople;
       // Whom this connection's commands act for; null is the environment owner.
       const person = yield* threadPeople.personForSession(currentSession);
+      const guidanceOwner = LocalGuidance.sessionOwner(
+        currentSession,
+        person,
+        person !== null &&
+          (yield* threadPeople.describe(person)).people.some((entry) => entry.subject === person),
+      );
       const applications = (yield* ApplicationAgents.ApplicationAgents).connection(
         currentSessionId,
         person,
@@ -2106,6 +2115,20 @@ export const layerWsRpc = (
       const portDiscovery = yield* PortScanner.PortDiscovery;
       const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
       const providerInstances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
+      const requireGuidanceOwner = Effect.fnUntraced(function* (instanceId: ProviderInstanceId) {
+        if (guidanceOwner === undefined) {
+          return yield* new EnvironmentAuthorizationError({
+            message: "Personal guidance requires a user session.",
+            requiredScope: AuthOrchestrationOperateScope,
+          });
+        }
+        if (!(yield* LocalGuidance.available(providerInstances, instanceId))) {
+          return yield* new GuidanceError({
+            message: "Choose an enabled, installed Codex instance.",
+          });
+        }
+        return guidanceOwner;
+      });
       const acpRegistryCatalog = yield* AcpRegistrySupport.AcpRegistryCatalog;
       const acpRegistryRuntimeCoordinator =
         yield* AcpRegistryRuntimeCoordinator.AcpRegistryRuntimeCoordinator;
@@ -2686,6 +2709,25 @@ export const layerWsRpc = (
                   : {}),
               }).pipe(
                 Effect.andThen(
+                  command.type === "thread.create" &&
+                    command.importedNativeThread?.ref.driver === "codex"
+                    ? LocalGuidance.bindNative(
+                        sql,
+                        command.importedNativeThread.ref.nativeId,
+                        undefined,
+                      ).pipe(
+                        Effect.mapError(
+                          (error) =>
+                            new OrchestrationV2DispatchCommandError({
+                              commandId: command.commandId,
+                              commandType: command.type,
+                              message: error.message,
+                            }),
+                        ),
+                      )
+                    : Effect.void,
+                ),
+                Effect.andThen(
                   startup
                     .enqueueCommand(
                       (command.type === "prepared-run.retry"
@@ -2709,7 +2751,10 @@ export const layerWsRpc = (
                                 }),
                               ),
                             )
-                      ).pipe(Effect.provide(intakeContext)),
+                      ).pipe(
+                        Effect.provide(intakeContext),
+                        Effect.provideService(LocalGuidance.GuidanceOwner, guidanceOwner),
+                      ),
                     )
                     .pipe(
                       Effect.map((result) => ({ sequence: result.sequence })),
@@ -3048,6 +3093,7 @@ export const layerWsRpc = (
                       }),
                     ),
                     Effect.provide(intakeContext),
+                    Effect.provideService(LocalGuidance.GuidanceOwner, guidanceOwner),
                   ),
                 )
                 .pipe(
@@ -4761,6 +4807,14 @@ export const layerWsRpc = (
       });
       const seszatHandlers = ServerWsRpcGroups.seszat.of({
         [WS_METHODS.peopleGet]: () => threadPeople.describe(person),
+        [WS_METHODS.guidanceGet]: ({ instanceId }) =>
+          requireGuidanceOwner(instanceId).pipe(
+            Effect.flatMap((owner) => LocalGuidance.read(sql, owner, instanceId)),
+          ),
+        [WS_METHODS.guidanceEdit]: (input) =>
+          requireGuidanceOwner(input.instanceId).pipe(
+            Effect.flatMap((owner) => LocalGuidance.edit(sql, owner, input)),
+          ),
         // Inline handlers share the RPC instrumentation span.
         [WS_METHODS.providerGetThreadLastAccount]: Effect.fnUntraced(function* (input) {
           const context = yield* projections
