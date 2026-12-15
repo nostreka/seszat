@@ -623,7 +623,10 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
     }
 
     const repositories = new Map<string, ReadonlyArray<GitWorktreeRegistration>>();
+    const seenWorktreePaths = new Set<string>();
     for (const start of checkoutStarts) {
+      const resolvedStart = path.resolve(start);
+      if (seenWorktreePaths.has(resolvedStart)) continue;
       const listed = yield* executeGit(
         start,
         ["worktree", "list", "--porcelain", "-z"],
@@ -631,6 +634,10 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
       ).pipe(Effect.option);
       if (Option.isNone(listed) || listed.value.stdoutTruncated) continue;
       const registrations = parseWorktreeRegistrations(listed.value.stdout);
+      seenWorktreePaths.add(resolvedStart);
+      for (const registration of registrations) {
+        seenWorktreePaths.add(path.resolve(registration.path));
+      }
       const primary = registrations[0];
       if (primary === undefined || primary.bare) continue;
       repositories.set(path.resolve(primary.path), registrations);
@@ -709,7 +716,12 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
     const owners = new Map<string, Array<WorkspaceOwnerRecord>>();
     const append = (workspacePath: string, owner: WorkspaceOwnerRecord) => {
       const normalized = path.resolve(workspacePath);
-      owners.set(normalized, [...(owners.get(normalized) ?? []), owner]);
+      let existing = owners.get(normalized);
+      if (existing === undefined) {
+        existing = [];
+        owners.set(normalized, existing);
+      }
+      existing.push(owner);
     };
     for (const row of threadRows) {
       if (row.workspace_root === null) continue;
@@ -746,20 +758,119 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
     return owners;
   });
 
+  const findRetainedOwnerForWorkspace = Effect.fn(
+    "WorkspaceMaintenance.findRetainedOwnerForWorkspace",
+  )(function* (workspacePath: string, ownerThreadId: ThreadId) {
+    const target = path.resolve(workspacePath);
+    const prefix = target.endsWith(path.sep) ? target : `${target}${path.sep}`;
+    const likePrefix = `${prefix.replaceAll("\\", "\\\\").replaceAll("%", "\\%").replaceAll("_", "\\_")}%`;
+    const isWindows = path.sep === "\\";
+    const [threadRows, externalRows] = yield* Effect.all([
+      sql<{ readonly id: string; readonly workspace_path: string }>`
+        SELECT
+          thread.thread_id AS id,
+          json_extract(thread.payload_json, '$.workspaceRoot') AS workspace_path
+        FROM orchestration_v2_projection_threads AS thread
+        WHERE thread.thread_id <> ${ownerThreadId}
+          AND thread.deleted_at IS NULL
+          AND json_extract(thread.payload_json, '$.workspaceRoot') IS NOT NULL
+          AND (
+            json_extract(thread.payload_json, '$.workspaceRoot') = ${target}
+            OR json_extract(thread.payload_json, '$.workspaceRoot') LIKE ${likePrefix} ESCAPE '\\'
+            OR instr(json_extract(thread.payload_json, '$.workspaceRoot'), '..') > 0
+            OR instr(json_extract(thread.payload_json, '$.workspaceRoot'), '/./') > 0
+            OR instr(json_extract(thread.payload_json, '$.workspaceRoot'), '//') > 0
+            OR (${isWindows ? 1 : 0} = 1 AND instr(json_extract(thread.payload_json, '$.workspaceRoot'), '/') > 0)
+            OR (
+              substr(json_extract(thread.payload_json, '$.workspaceRoot'), 1, 1) <> '/'
+              AND substr(json_extract(thread.payload_json, '$.workspaceRoot'), 2, 1) <> ':'
+            )
+          )
+        UNION ALL
+        SELECT
+          attachment.thread_id AS id,
+          location.cwd AS workspace_path
+        FROM conversation_location_attachments AS attachment
+        JOIN source_locations AS location ON location.location_id = attachment.location_id
+        LEFT JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = attachment.thread_id
+        WHERE attachment.detached_at IS NULL
+          AND attachment.thread_id <> ${ownerThreadId}
+          AND (
+            json_extract(attachment.payload_json, '$.role') = 'reference'
+            OR thread.deleted_at IS NULL
+          )
+          AND (
+            location.cwd = ${target}
+            OR location.cwd LIKE ${likePrefix} ESCAPE '\\'
+            OR instr(location.cwd, '..') > 0
+            OR instr(location.cwd, '/./') > 0
+            OR instr(location.cwd, '//') > 0
+            OR (${isWindows ? 1 : 0} = 1 AND instr(location.cwd, '/') > 0)
+            OR (
+              substr(location.cwd, 1, 1) <> '/'
+              AND substr(location.cwd, 2, 1) <> ':'
+            )
+          )
+      `,
+      sql<{ readonly id: string; readonly workspace_path: string }>`
+        SELECT owner_id AS id, workspace_path
+        FROM external_workspace_owners
+        WHERE (thread_id IS NULL OR thread_id <> ${ownerThreadId})
+          AND (
+            workspace_path = ${target}
+            OR workspace_path LIKE ${likePrefix} ESCAPE '\\'
+            OR instr(workspace_path, '..') > 0
+            OR instr(workspace_path, '/./') > 0
+            OR instr(workspace_path, '//') > 0
+            OR (${isWindows ? 1 : 0} = 1 AND instr(workspace_path, '/') > 0)
+            OR (
+              substr(workspace_path, 1, 1) <> '/'
+              AND substr(workspace_path, 2, 1) <> ':'
+            )
+          )
+      `,
+    ]);
+    for (const row of threadRows) {
+      if (isWithinPath(path, path.resolve(row.workspace_path), target)) {
+        return { kind: "thread" as const, id: row.id };
+      }
+    }
+    for (const row of externalRows) {
+      if (isWithinPath(path, path.resolve(row.workspace_path), target)) {
+        return { kind: "external" as const, id: row.id };
+      }
+    }
+    return undefined;
+  });
+
+  type RepositoryDefaultBranch = {
+    readonly primaryRemote: Option.Option<string>;
+    readonly defaultName: string | null;
+  };
+
   const isConfirmedMerged = Effect.fn("WorkspaceMaintenance.isConfirmedMerged")(function* (
     workspace: RegisteredWorkspace,
+    defaultBranchCache?: Map<string, RepositoryDefaultBranch>,
   ) {
     if (workspace.head === null || workspace.branch === null) return false;
 
-    const primaryRemote = yield* git
-      .resolvePrimaryRemoteName(workspace.repositoryRoot)
-      .pipe(Effect.option);
-    const defaultBranch = Option.isSome(primaryRemote)
-      ? yield* git
-          .resolveDefaultBranchName(workspace.repositoryRoot, primaryRemote.value)
-          .pipe(Effect.option)
-      : Option.none<string>();
-    const defaultName = Option.isSome(defaultBranch) ? defaultBranch.value : null;
+    let cached = defaultBranchCache?.get(workspace.repositoryRoot);
+    if (cached === undefined) {
+      const primaryRemote = yield* git
+        .resolvePrimaryRemoteName(workspace.repositoryRoot)
+        .pipe(Effect.option);
+      const defaultBranch = Option.isSome(primaryRemote)
+        ? yield* git
+            .resolveDefaultBranchName(workspace.repositoryRoot, primaryRemote.value)
+            .pipe(Effect.option)
+        : Option.none<string>();
+      cached = {
+        primaryRemote,
+        defaultName: Option.isSome(defaultBranch) ? defaultBranch.value : null,
+      };
+      defaultBranchCache?.set(workspace.repositoryRoot, cached);
+    }
+    const { primaryRemote, defaultName } = cached;
     if (defaultName === workspace.branch) return false;
 
     const candidates =
@@ -1190,25 +1301,22 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
 
   const cleanupOwnedWorkspace: WorkspaceMaintenanceServiceShape["cleanupOwnedWorkspace"] =
     Effect.fn("WorkspaceMaintenanceService.cleanupOwnedWorkspace")(function* (input) {
-      const owners = yield* readOwners().pipe(Effect.option);
-      if (Option.isNone(owners)) {
+      const retainedOwner = yield* findRetainedOwnerForWorkspace(
+        input.workspacePath,
+        input.ownerThreadId,
+      ).pipe(Effect.option);
+      if (Option.isNone(retainedOwner)) {
         return {
           status: "protected",
           workspacePath: input.workspacePath,
           reason: "Workspace ownership could not be verified.",
         };
       }
-      const pathOwners = [...owners.value].flatMap(([cwd, entries]) =>
-        isWithinPath(path, cwd, path.resolve(input.workspacePath)) ? entries : [],
-      );
-      const retainedOwner = pathOwners.find(
-        (owner) => owner.threadId !== input.ownerThreadId && owner.state !== "deleted",
-      );
-      if (retainedOwner !== undefined) {
+      if (retainedOwner.value !== undefined) {
         return {
           status: "retained",
           workspacePath: input.workspacePath,
-          reason: `The workspace is still owned by retained ${retainedOwner.kind} ${retainedOwner.id ?? "state"}.`,
+          reason: `The workspace is still owned by retained ${retainedOwner.value.kind} ${retainedOwner.value.id ?? "state"}.`,
         };
       }
       const ownerActive = yield* sql<{ readonly active: number }>`
@@ -1257,6 +1365,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
         ),
       );
       const processes = yield* processCwds;
+      const defaultBranchCache = new Map<string, RepositoryDefaultBranch>();
       const nextObservations: Record<string, WorkspaceObservation> = {};
       const entries: Array<WorkspaceMaintenanceEntry> = [];
 
@@ -1266,6 +1375,43 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
         const owners = [...ownersByPath].flatMap(([cwd, entries]) =>
           isWithinPath(path, cwd, workspace.path) ? entries : [],
         );
+        const activeOwner = owners.find((owner) => owner.active);
+        const representativeOwner: WorkspaceMaintenanceOwner = activeOwner ??
+          owners[0] ?? {
+            kind: nativeRoots.some((root) => isWithinPath(path, workspace.path, root))
+              ? "native"
+              : "manual",
+            id: null,
+            state: "unknown",
+            updatedAt: null,
+          };
+        const ownerActivity = latestTimestamp(owners.map((owner) => owner.updatedAt));
+        const previous = observations.workspaces[workspace.path];
+        const inUseByProcess =
+          processes.available && processUsesWorkspace(path, processes.cwds, workspace.path);
+
+        if (activeOwner !== undefined || inUseByProcess) {
+          const observation: WorkspaceObservation =
+            previous === undefined
+              ? { firstSeenAt: currentIso, lastActivityAt: currentIso, fingerprint: "" }
+              : { ...previous, lastActivityAt: currentIso };
+          nextObservations[workspace.path] = observation;
+          const inactiveSince =
+            latestTimestamp([ownerActivity, observation.lastActivityAt]) ??
+            observation.lastActivityAt;
+          entries.push({
+            ...workspace,
+            owner: representativeOwner,
+            status: "protected",
+            reason:
+              activeOwner !== undefined
+                ? "An owning Seszat thread is active."
+                : "A running process references a path inside this workspace.",
+            inactiveSince,
+          });
+          continue;
+        }
+
         const fingerprintResult = yield* workspaceFingerprint(workspace).pipe(
           Effect.match({
             onFailure: (error) => ({ ok: false as const, error }),
@@ -1288,12 +1434,10 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
           continue;
         }
         const { fingerprint, latestFileActivityMs } = fingerprintResult.value;
-        const previous = observations.workspaces[workspace.path];
         const latestFileActivityAt =
           latestFileActivityMs === null
             ? null
             : DateTime.formatIso(DateTime.makeUnsafe(Math.min(currentMs, latestFileActivityMs)));
-        const ownerActivity = latestTimestamp(owners.map((owner) => owner.updatedAt));
         const initialActivityAt =
           owners.length === 0
             ? currentIso
@@ -1311,16 +1455,6 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
               : { ...previous, lastActivityAt: currentIso, fingerprint };
         nextObservations[workspace.path] = observation;
 
-        const activeOwner = owners.find((owner) => owner.active);
-        const representativeOwner: WorkspaceMaintenanceOwner = activeOwner ??
-          owners[0] ?? {
-            kind: nativeRoots.some((root) => isWithinPath(path, workspace.path, root))
-              ? "native"
-              : "manual",
-            id: null,
-            state: "unknown",
-            updatedAt: null,
-          };
         const inactiveSince =
           latestTimestamp([ownerActivity, observation.lastActivityAt]) ??
           observation.lastActivityAt;
@@ -1330,34 +1464,19 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
           owners.length > 0 &&
           owners.every((owner) => owner.state === "finished" || owner.state === "deleted");
         const confirmedMerged =
-          owners.length === 0 || allDeleted ? false : yield* isConfirmedMerged(workspace);
+          owners.length === 0 ||
+          allDeleted ||
+          allFinished ||
+          inactiveMs < FINISHED_INACTIVITY_MS ||
+          inactiveMs >= DEFAULT_INACTIVITY_MS
+            ? false
+            : yield* isConfirmedMerged(workspace, defaultBranchCache);
         const expiryMs = allDeleted
           ? 0
           : allFinished || confirmedMerged
             ? FINISHED_INACTIVITY_MS
             : DEFAULT_INACTIVITY_MS;
         const eligible = inactiveMs >= expiryMs;
-
-        if (activeOwner !== undefined) {
-          entries.push({
-            ...workspace,
-            owner: representativeOwner,
-            status: "protected",
-            reason: "An owning Seszat thread is active.",
-            inactiveSince,
-          });
-          continue;
-        }
-        if (processes.available && processUsesWorkspace(path, processes.cwds, workspace.path)) {
-          entries.push({
-            ...workspace,
-            owner: representativeOwner,
-            status: "protected",
-            reason: "A running process references a path inside this workspace.",
-            inactiveSince,
-          });
-          continue;
-        }
         const protection = yield* sourceProtection(workspace);
         if (protection !== null) {
           // Generated data keeps the seven-day threshold even for finished or merged work.

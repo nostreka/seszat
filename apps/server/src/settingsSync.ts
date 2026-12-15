@@ -13,6 +13,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
@@ -81,7 +82,9 @@ const make = Effect.gen(function* () {
   const config = yield* ServerConfig;
   const settings = yield* ServerSettingsService;
   const keybindings = yield* Keybindings;
+  const scope = yield* Effect.scope;
   const lock = yield* Semaphore.make(1);
+  const syncLock = yield* Semaphore.make(1);
   const connectionPath = path.join(config.stateDir, "settings-sync.json");
   const statePath = path.join(config.stateDir, "settings-sync-state.json");
   const connection = (yield* fs.exists(connectionPath))
@@ -150,9 +153,29 @@ const make = Effect.gen(function* () {
       }
     }
   });
+  let cachedToken: {
+    readonly mtimeMs: number;
+    readonly size: FileSystem.File.Info["size"];
+    readonly value: string;
+  } | null = null;
+  const readToken = Effect.fn(function* (tokenFile: string) {
+    const info = yield* fs.stat(tokenFile);
+    const mtimeMs = Option.isSome(info.mtime) ? info.mtime.value.getTime() : NaN;
+    if (
+      cachedToken !== null &&
+      Number.isFinite(mtimeMs) &&
+      cachedToken.mtimeMs === mtimeMs &&
+      cachedToken.size === info.size
+    ) {
+      return cachedToken.value;
+    }
+    const value = (yield* fs.readFileString(tokenFile)).trim();
+    cachedToken = Number.isFinite(mtimeMs) ? { mtimeMs, size: info.size, value } : null;
+    return value;
+  }, Effect.tapError(() => Effect.sync(() => { cachedToken = null; })));
   const request = Effect.fn(function* (write?: SharedPreferenceWrite) {
     if (connection === null) return yield* syncError("Shared settings are not configured.");
-    const token = (yield* fs.readFileString(connection.tokenFile)).trim();
+    const token = yield* readToken(connection.tokenFile);
     if (!token) return yield* syncError("Shared settings credentials are unavailable.");
     const endpoint = `${connection.url.replace(/\/$/, "")}/v1/preferences`;
     const base = (write ? HttpClientRequest.post(endpoint) : HttpClientRequest.get(endpoint)).pipe(
@@ -169,32 +192,90 @@ const make = Effect.gen(function* () {
     }
     return document;
   });
-  const synchronize = Effect.gen(function* () {
-    if (connection === null) return;
-    // Freeze each request until acknowledged: a lost response never turns a retry into a new edit.
-    while (state.queue.length > 0) {
-      const document = yield* request(state.queue[0]);
-      yield* persist({
-        ...state,
-        revision: document.revision,
-        values: document.values,
-        queue: state.queue.slice(1),
-      });
-    }
-    const document = yield* request();
-    if (document.revision !== state.revision || !samePreference(document.values, state.values)) {
-      yield* persist({ ...state, revision: document.revision, values: document.values });
-    }
-    yield* applyLocal;
-    error = null;
-  }).pipe(
-    Effect.timeout("5 seconds"),
-    Effect.catch(() =>
-      Effect.sync(() => {
-        error = "Settings sync is unavailable; saved changes will retry automatically.";
-      }),
-    ),
+  const guarded = <A, E>(action: Effect.Effect<A, E>) => lock.withPermits(1)(action);
+  let syncInFlight = false;
+  let refreshScheduled = false;
+  const synchronize = syncLock.withPermits(1)(
+    Effect.suspend(() => {
+      syncInFlight = true;
+      return Effect.gen(function* () {
+        if (connection === null) return;
+        // Freeze each request until acknowledged: a lost response never turns a retry into a new edit.
+        let drained = false;
+        let changed = false;
+        while (true) {
+          const nextWrite = yield* guarded(Effect.sync(() => state.queue[0]));
+          if (nextWrite === undefined) break;
+          const document = yield* request(nextWrite);
+          drained = true;
+          changed = true;
+          yield* guarded(
+            Effect.gen(function* () {
+              const nextQueue =
+                state.queue[0] === nextWrite ? state.queue.slice(1) : state.queue;
+              yield* persist({
+                ...state,
+                revision: document.revision,
+                values: document.values,
+                queue: nextQueue,
+              });
+            }),
+          );
+        }
+        if (!drained) {
+          const document = yield* request();
+          const updated = yield* guarded(
+            Effect.gen(function* () {
+              if (
+                document.revision !== state.revision ||
+                !samePreference(document.values, state.values)
+              ) {
+                yield* persist({ ...state, revision: document.revision, values: document.values });
+                return true;
+              }
+              return false;
+            }),
+          );
+          if (updated) changed = true;
+        }
+        if (changed) {
+          yield* guarded(applyLocal);
+        }
+        yield* guarded(
+          Effect.sync(() => {
+            error = null;
+          }),
+        );
+      }).pipe(
+        Effect.timeout("5 seconds"),
+        Effect.catch(() =>
+          guarded(
+            Effect.sync(() => {
+              error = "Settings sync is unavailable; saved changes will retry automatically.";
+            }),
+          ),
+        ),
+        Effect.ensuring(
+          Effect.sync(() => {
+            syncInFlight = false;
+          }),
+        ),
+      );
+    }),
   );
+  const triggerBackgroundRefresh = Effect.suspend(() => {
+    if (connection === null || refreshScheduled || syncInFlight) return Effect.void;
+    refreshScheduled = true;
+    return synchronize.pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          refreshScheduled = false;
+        }),
+      ),
+      Effect.forkIn(scope),
+      Effect.asVoid,
+    );
+  });
   const queueWrite = Effect.fn(function* (write: SharedPreferenceWrite) {
     const existing = state.queue.find(
       (item) => item.writerId === write.writerId && item.sequence === write.sequence,
@@ -217,18 +298,17 @@ const make = Effect.gen(function* () {
       queue: [...state.queue, { writerId: state.writerId, sequence, changes }],
     });
   });
-  const guarded = <A, E>(action: Effect.Effect<A, E>) => lock.withPermits(1)(action);
 
   if (connection !== null) {
     yield* Effect.gen(function* () {
       yield* settings.ready;
       yield* keybindings.ready;
       yield* guarded(applyLocal).pipe(Effect.ignore);
-      yield* guarded(synchronize).pipe(Effect.repeat(Schedule.spaced("15 seconds")));
+      yield* synchronize.pipe(Effect.repeat(Schedule.spaced("15 seconds")));
     }).pipe(Effect.forkScoped);
   }
   return {
-    get: guarded(synchronize.pipe(Effect.map(snapshot))),
+    get: guarded(Effect.sync(snapshot)).pipe(Effect.tap(() => triggerBackgroundRefresh)),
     update: (write: SharedPreferenceWrite) =>
       guarded(
         Effect.gen(function* () {

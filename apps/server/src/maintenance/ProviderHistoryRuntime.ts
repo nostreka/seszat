@@ -3,6 +3,7 @@ import * as NodeOS from "node:os";
 import {
   ClaudeSettings,
   CodexSettings,
+  isSecretReference,
   ProviderInstanceId,
   ServerSettings,
 } from "@seszat/contracts";
@@ -55,6 +56,25 @@ const NativeOwnerRows = Schema.Array(
 
 const decodeNativeOwnerRows = Schema.decodeUnknownEffect(NativeOwnerRows);
 
+/** Non-credential path/home environment variables used by native history adapters. */
+const HISTORY_ENVIRONMENT_NAMES = new Set([
+  "HOME",
+  "USERPROFILE",
+  "PATH",
+  "TMPDIR",
+  "TMP",
+  "TEMP",
+  "CODEX_HOME",
+  "CODEX_SQLITE_HOME",
+  "CLAUDE_CONFIG_DIR",
+  "XDG_DATA_HOME",
+  "XDG_CONFIG_HOME",
+  "XDG_STATE_HOME",
+  "XDG_CACHE_HOME",
+  "OPENCODE_CONFIG",
+  "OPENCODE_CONFIG_DIR",
+]);
+
 /** Read ownership without migrations, settings repair, or a writable connection. */
 export const makeNativeHistoryInventory = Effect.gen(function* () {
   const config = yield* ServerConfig;
@@ -71,20 +91,35 @@ export const makeNativeHistoryInventory = Effect.gen(function* () {
     new NativeHistoryInventoryError({ reason, cause });
 
   const instances = Effect.fn("NativeHistoryInventory.instances")(
-    function* (baseDir: string) {
+    function* (baseDir: string, instanceIds?: ReadonlySet<ProviderInstanceId>) {
       const paths = yield* pathsFor(baseDir);
       // Missing or malformed configuration is not permission to use defaults.
       const settings = yield* fs
         .readFileString(paths.settingsPath)
         .pipe(Effect.flatMap(decodeSettings));
-      const secrets = yield* SecretResolver.make({
-        drivers: BUILT_IN_SECRET_PROVIDER_DRIVER_LIST,
-        secretProviders: Effect.succeed(settings.secretProviders),
-      }).pipe(Effect.provideContext(secretContext));
+      let cachedSecrets: SecretResolver.SecretResolver["Service"] | undefined;
+      const getSecrets = Effect.gen(function* () {
+        if (cachedSecrets === undefined) {
+          cachedSecrets = yield* SecretResolver.make({
+            drivers: BUILT_IN_SECRET_PROVIDER_DRIVER_LIST,
+            secretProviders: Effect.succeed(settings.secretProviders),
+          }).pipe(Effect.provideContext(secretContext));
+        }
+        return cachedSecrets;
+      });
       const resolved: Array<NativeHistoryInstance> = [];
       for (const [id, entry] of Object.entries(deriveProviderInstanceConfigMap(settings))) {
+        const instanceId = ProviderInstanceId.make(id);
+        if (instanceIds !== undefined && !instanceIds.has(instanceId)) continue;
         const environment: NodeJS.ProcessEnv = { ...process.env };
         for (const variable of entry.environment ?? []) {
+          if (!variable.sensitive && !isSecretReference(variable.value)) {
+            environment[variable.name] = variable.value;
+            continue;
+          }
+          if (!HISTORY_ENVIRONMENT_NAMES.has(variable.name)) {
+            continue;
+          }
           environment[variable.name] =
             variable.sensitive && variable.valueRedacted
               ? yield* fs.readFileString(
@@ -93,14 +128,14 @@ export const makeNativeHistoryInventory = Effect.gen(function* () {
                     `${providerEnvironmentSecretName({ instanceId: id, name: variable.name })}.bin`,
                   ),
                 )
-              : yield* requireSettingsSecret(secrets, variable.value);
+              : yield* requireSettingsSecret(yield* getSecrets, variable.value);
         }
         const absolute = (value: string) =>
           path.resolve(config.cwd, expandHomePath(value, NodeOS.homedir()));
         const userHome = environment.HOME || NodeOS.homedir();
         const common = {
           provider: entry.driver,
-          instanceId: ProviderInstanceId.make(id),
+          instanceId,
           environment,
         };
         if (entry.driver === "codex") {
@@ -204,8 +239,22 @@ export const makeNativeHistoryInventory = Effect.gen(function* () {
     Effect.mapError(failure("Unable to read native session ownership; history is protected.")),
   );
 
+  const sessionOwnership = (baseDir: string) =>
+    owners(baseDir).pipe(
+      Effect.map((rows) => {
+        const retainedSessions = new Map<string, string>();
+        const activeSessions = new Set<string>();
+        for (const row of rows) {
+          retainedSessions.set(row.native_id, row.thread_id);
+          if (row.active === 1) activeSessions.add(row.native_id);
+        }
+        return { retainedSessions, activeSessions };
+      }),
+    );
+
   return {
     instances,
+    sessionOwnership,
     retainedSessions: (baseDir) =>
       owners(baseDir).pipe(
         Effect.map((rows) => new Map(rows.map((row) => [row.native_id, row.thread_id]))),
