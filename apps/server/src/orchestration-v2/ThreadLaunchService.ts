@@ -1692,6 +1692,7 @@ const make = Effect.gen(function* () {
               const job = {
                 settings: resolveProjectSettings(settings, input.projectId, project).settings,
                 projectId: input.projectId,
+                applicationAgent: input.applicationAgent !== undefined,
                 runtimeMode: input.runtimeMode,
                 context: {
                   repositoryFree: input.projectId === null,

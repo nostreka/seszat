@@ -10,6 +10,7 @@ import {
   ModelRoutingPolicy,
   type ServerSettings,
   ModelRoutingAllocationRequest,
+  ProviderDriverKind,
   ProviderInstanceId,
   RunId,
   ThreadId,
@@ -210,7 +211,7 @@ it.effect("uses the palette for delegation but keeps the user's exact thread mod
         .pipe(Effect.flip);
       expect(constrained.retryable).toBe(false);
       snapshots = [other];
-      yield* routing.publishPolicy({ expectedRevision: null, policy });
+      const initial = yield* routing.publishPolicy({ expectedRevision: null, policy });
       const configured = yield* routing.allocate({ ...request, executionId: "configured" });
       expect(configured.selection).toEqual({
         instanceId: other.instanceId,
@@ -224,6 +225,41 @@ it.effect("uses the palette for delegation but keeps the user's exact thread mod
       expect(yield* manual).toEqual(parentSelection);
       snapshots = [other];
       expect((yield* manual.pipe(Effect.flip)).retryable).toBe(false);
+
+      // An application thread must reject a policy's only choice if it cannot isolate that agent.
+      const claude = { ...other, driver: ProviderDriverKind.make("claudeAgent") };
+      const job = {
+        projectId: null,
+        settings: {
+          ...threadChoice.settings,
+          providerInstances: {
+            ...threadChoice.settings.providerInstances,
+            [claude.instanceId]: { driver: claude.driver, enabled: true },
+          },
+        },
+        complexity: "standard",
+      } as const;
+      const targets = [
+        { harness: claude.driver, model: "test-model" },
+        ...policy.classes.standard.targets,
+      ];
+      yield* routing.publishPolicy({
+        expectedRevision: initial.document!.revision,
+        policy: decodePolicy({
+          ...policy,
+          classes: { ...policy.classes, standard: { enabled: true, targets } },
+        }),
+      });
+      snapshots = [claude];
+      const application = routing
+        .independent({ ...job, applicationAgent: true })
+        .pipe(Effect.scoped);
+      yield* application.pipe(Effect.flip);
+      expect((yield* routing.independent(job).pipe(Effect.scoped)).selection.instanceId).toBe(
+        claude.instanceId,
+      );
+      snapshots = [claude, provider];
+      expect((yield* application).selection.instanceId).toBe(provider.instanceId);
     }).pipe(
       Effect.provide(
         layer.pipe(

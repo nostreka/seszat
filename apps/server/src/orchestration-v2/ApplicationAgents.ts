@@ -1,6 +1,7 @@
 import * as Digest from "effect/crypto/Digest";
 import {
   ProviderSessionId,
+  type ProviderDriverKind,
   type ProviderInstanceId,
   type OrchestrationV2AppThread,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
@@ -29,6 +30,9 @@ import * as Stream from "effect/Stream";
 import { contextBoundaryOrdinal } from "./contextBoundary.ts";
 import { checkOutput, outputSchemaProblem } from "./runOutput.ts";
 import type * as ThreadManagementService from "./ThreadManagementService.ts";
+
+// Admission and session startup must agree on which adapters isolate the application's tools.
+export const supportsIsolation = (driver: ProviderDriverKind) => driver === "codex";
 
 export function applicationBindingsEqual(
   left: ApplicationBinding | undefined,

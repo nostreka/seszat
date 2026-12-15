@@ -72,6 +72,7 @@ import { ServerConfig } from "../config.ts";
 import { ServerEnvironmentIdentity } from "../environment/ServerEnvironment.ts";
 import { SettingsSyncConnection, isSafeSettingsSyncUrl } from "../settingsSync.ts";
 import { modelForNewThread, ProviderRegistry } from "../provider/ProviderRegistry.ts";
+import * as ApplicationAgents from "./ApplicationAgents.ts";
 
 export class ModelRoutingError extends Schema.TaggedError<ModelRoutingError>()(
   "ModelRoutingError",
@@ -118,6 +119,7 @@ export function isModelRoutingWaiting(error: unknown): boolean {
 interface IndependentJob {
   readonly settings: ServerSettings;
   readonly projectId: ProjectId | null;
+  readonly applicationAgent?: boolean;
   readonly runtimeMode?: RuntimeMode;
   readonly pin?: ModelSelection;
   readonly ephemeral?: ReadonlySet<ProviderInstanceId>;
@@ -211,6 +213,7 @@ function jobProviders(job: IndependentJob, snapshots: readonly ServerProvider[],
   const allowed: ServerProvider[] = [];
   for (const snapshot of snapshots) {
     const id = snapshot.instanceId;
+    if (job.applicationAgent && !ApplicationAgents.supportsIsolation(snapshot.driver)) continue;
     if (pin && pin.instanceId !== id) continue;
     if (!resolveProjectProviderInstanceEnabled(settings, projectId, id)) continue;
     if (
