@@ -3656,7 +3656,10 @@ export const layerWithOptions = (
                   cause: "Application agent session does not match the thread binding.",
                 });
               }
-              if (binding && (yield* lookupAdapter(target)).driver !== "codex") {
+              if (
+                binding &&
+                !ApplicationAgents.supportsIsolation((yield* lookupAdapter(target)).driver)
+              ) {
                 return yield* new ProviderSessionOpenError({
                   ...target,
                   cause: "This provider cannot isolate an application agent.",

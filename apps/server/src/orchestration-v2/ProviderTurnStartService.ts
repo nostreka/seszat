@@ -1223,8 +1223,8 @@ export const layer: Layer.Layer<
       if (binding) {
         const problem = !application
           ? "Reconnect the registered application agent to continue this conversation."
-          : providerThread.driver !== "codex"
-            ? "This provider cannot isolate an application agent. Select Codex to continue."
+          : !ApplicationAgents.supportsIsolation(providerThread.driver)
+            ? "This provider cannot isolate an application agent."
             : isProviderCommand(providerMessage) || run.outputSchema !== undefined
               ? "Provider commands and output submission are unavailable to application agents."
               : undefined;
