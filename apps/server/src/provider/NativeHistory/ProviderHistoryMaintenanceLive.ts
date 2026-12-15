@@ -39,6 +39,7 @@ export interface NativeHistoryInventory {
   /** Configured provider instances, resolved to the homes their history lives in. */
   readonly instances: (
     baseDir: string,
+    instanceIds?: ReadonlySet<ProviderInstanceId>,
   ) => Effect.Effect<ReadonlyArray<NativeHistoryInstance>, NativeHistoryInventoryError>;
   /** sessionId to threadId for every thread row that still exists, purge-pending included. */
   readonly retainedSessions: (
@@ -48,6 +49,16 @@ export interface NativeHistoryInventory {
   readonly activeSessions: (
     baseDir: string,
   ) => Effect.Effect<ReadonlySet<string>, NativeHistoryInventoryError>;
+  /** Combined ownership read so sweeps open and scan SQLite once. */
+  readonly sessionOwnership?: (
+    baseDir: string,
+  ) => Effect.Effect<
+    {
+      readonly retainedSessions: ReadonlyMap<string, string>;
+      readonly activeSessions: ReadonlySet<string>;
+    },
+    NativeHistoryInventoryError
+  >;
 }
 
 type AnyAdapter = NativeHistoryAdapter | UnsupportedNativeHistoryAdapter;
@@ -266,7 +277,10 @@ export const makeProviderHistoryMaintenance = (
         // Homes live in configuration, not in the ref the caller passes. An
         // inventory this run cannot read is a reason to keep the thread, not
         // a reason to sweep against a default home.
-        const configured = yield* inventory.instances("").pipe(Effect.result);
+        const targetInstanceIds = new Set(
+          Array.from(byInstance.values(), (group) => group.instanceId),
+        );
+        const configured = yield* inventory.instances("", targetInstanceIds).pipe(Effect.result);
         if (configured._tag === "Failure") {
           return yield* new NativeHistoryPurgeError({
             outcome: { ...emptyOutcome, reportErrors: [configured.failure.reason] },
@@ -345,19 +359,30 @@ export const makeProviderHistoryMaintenance = (
       }),
 
       sweepInactive: Effect.fn("ProviderHistoryMaintenance.sweepInactive")(function* (input) {
-        // All three reads happen before anything is deleted. A failure in any
-        // of them means the run has no trustworthy picture of what is still
-        // referenced, and an unreadable database must never read as "nothing
-        // is retained" -- that is exactly the input that deletes everything.
-        const looked = yield* Effect.all([
-          inventory.instances(input.baseDir),
-          inventory.retainedSessions(input.baseDir),
-          inventory.activeSessions(input.baseDir),
-        ]).pipe(Effect.result);
+        // All ownership and config reads happen before anything is deleted. A
+        // failure in any of them means the run has no trustworthy picture of
+        // what is still referenced, and an unreadable database must never read
+        // as "nothing is retained" -- that is exactly the input that deletes
+        // everything.
+        const readOwnership =
+          inventory.sessionOwnership !== undefined
+            ? inventory.sessionOwnership(input.baseDir)
+            : Effect.all([
+                inventory.retainedSessions(input.baseDir),
+                inventory.activeSessions(input.baseDir),
+              ]).pipe(
+                Effect.map(([retainedSessions, activeSessions]) => ({
+                  retainedSessions,
+                  activeSessions,
+                })),
+              );
+        const looked = yield* Effect.all([inventory.instances(input.baseDir), readOwnership]).pipe(
+          Effect.result,
+        );
         if (looked._tag === "Failure") {
           return { ...emptyOutcome, reportErrors: [looked.failure.reason] };
         }
-        const [instances, retainedSessions, activeSessions] = looked.success;
+        const [instances, { retainedSessions, activeSessions }] = looked.success;
 
         const outcomes: Array<NativeHistoryOutcome> = [];
         for (const instance of instances) {

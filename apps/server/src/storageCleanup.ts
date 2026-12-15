@@ -2219,7 +2219,7 @@ const make = Effect.gen(function* () {
             const repository = yield* worktreeRepository(worktreePath);
             // Forced removal already discards local files; do not widen its final-check window.
             if (settings.worktreeKeepWhen === "tracked-changes" && !submodules.force)
-              yield* cleanupGit(worktreePath, ["clean", "-ffdx"], "git clean");
+              yield* cleanupGit(worktreePath, ["clean", "-ffdx", "-q"], "git clean");
             yield* sourceRecording.beforeRemove({ path: worktreePath });
             const adminDir = yield* worktreeAdminDir(worktreePath);
             yield* removeLinkedWorktree({
