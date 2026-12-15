@@ -1,6 +1,7 @@
 import { T3_MCP_SERVER_NAME } from "@seszat/contracts/t3McpNaming";
 import { formatConversationContext } from "@seszat/shared/conversationContext";
 import { pipe } from "effect/Function";
+import { makeApplicationAttachmentReader } from "../../provider/userInputAttachments.ts";
 import * as DocumentText from "../../provider/DocumentText.ts";
 import { brokenRuntimeError } from "../../provider/providerCompatibility.ts";
 import {
@@ -4929,24 +4930,29 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         );
 
         const toCodexInput = Effect.fn("CodexAdapterV2.toCodexInput")(function* (
+          threadId: ThreadId,
           message: ProviderAdapter.ProviderAdapterV2TurnMessage,
           model: string,
         ) {
           const inputItems: Array<CodexSchema.V2TurnStartParams__UserInput> = [];
-          const text = yield* providerMessageTextWithAttachmentPaths({
-            text: codexSkillMentionText(message.text),
-            attachments: message.attachments,
-            resolveExtractedTextPath: (path) =>
-              DocumentText.resolveExtractedTextPath(path).pipe(
-                Effect.provideService(FileSystem.FileSystem, fileSystem),
-              ),
-            resolveAttachmentPath: (attachment) =>
-              resolveAttachmentPath({ attachmentsDir: serverConfig.attachmentsDir, attachment }),
-          });
-          if (text.length > 0) {
-            inputItems.push({
-              type: "text",
+          const isolated = input.runtimePolicy.applicationAgent !== undefined;
+          const read = isolated
+            ? makeApplicationAttachmentReader(fileSystem, serverConfig.attachmentsDir, threadId)
+            : undefined;
+          let text = codexSkillMentionText(message.text);
+          if (!isolated) {
+            text = yield* providerMessageTextWithAttachmentPaths({
               text,
+              attachments: message.attachments,
+              resolveExtractedTextPath: (path) =>
+                DocumentText.resolveExtractedTextPath(path).pipe(
+                  Effect.provideService(FileSystem.FileSystem, fileSystem),
+                ),
+              resolveAttachmentPath: (attachment) =>
+                resolveAttachmentPath({
+                  attachmentsDir: serverConfig.attachmentsDir,
+                  attachment,
+                }),
             });
           }
           let sendAudio: boolean | undefined;
@@ -4956,28 +4962,39 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               inputItems.push(yield* resolveCodexAttachment(attachment));
               continue;
             }
-            if (attachment.type !== "file" || attachmentFileExtension(attachment.name) !== ".wav")
+            if (attachment.type !== "file" || attachmentFileExtension(attachment.name) !== ".wav") {
+              if (read) {
+                const data = yield* read(attachment).pipe(
+                  Effect.catch((error) => Effect.succeed(error.issue)),
+                );
+                text = text ? `${text}\n\n${data}` : data;
+              }
               continue;
+            }
             sendAudio ??=
               adapterOptions.models !== undefined &&
               (yield* adapterOptions.models).some(
                 (candidate) => candidate.slug === model && candidate.supportsAudioInput,
               );
-            if (!sendAudio) continue;
+            if (!sendAudio && !isolated) continue;
             const path = resolveAttachmentPath({
               attachmentsDir: serverConfig.attachmentsDir,
               attachment,
             });
-            if (path === null) continue;
-            const size = yield* wavBytes(path);
-            if (size === 0) continue;
+            const size = path && sendAudio ? yield* wavBytes(path) : 0;
+            if (!path || size === 0) {
+              if (isolated) text += "\n\nAn attached WAV could not be sent to this model.";
+              continue;
+            }
             audioBytes += size;
             inputItems.push({ type: "localAudio", path });
           }
           // Codex limits each local audio file to 50 MiB. Bound each request to that budget.
-          if (audioBytes > 50 * 1024 * 1024) {
-            return inputItems.filter((item) => item.type !== "localAudio");
-          }
+          const overAudioBudget = audioBytes > 50 * 1024 * 1024;
+          if (isolated && overAudioBudget)
+            text += "\n\nAttached audio exceeded 50 MiB and was not sent.";
+          if (text.length > 0) inputItems.unshift({ type: "text", text });
+          if (overAudioBudget) return inputItems.filter((item) => item.type !== "localAudio");
           if (inputItems.length === 0) {
             return yield* toProtocolError("Turn requires non-empty text or attachments.");
           }
@@ -9397,7 +9414,11 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             const configuredInput =
               configuredMessage === turnInput.message
                 ? codexInput
-                : yield* toCodexInput(configuredMessage, turnInput.modelSelection.model);
+                : yield* toCodexInput(
+                    turnInput.threadId,
+                    configuredMessage,
+                    turnInput.modelSelection.model,
+                  );
             const mcpSession = yield* mcpSessions.read(turnInput.threadId);
             const models = adapterOptions.models === undefined ? [] : yield* adapterOptions.models;
             const config = yield* client
@@ -9506,6 +9527,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 activeGoal === undefined
                   ? turnStartParams.input
                   : yield* toCodexInput(
+                      turnInput.threadId,
                       withRestartGoalContext(configuredMessage, activeGoal),
                       turnInput.modelSelection.model,
                     );
@@ -9798,6 +9820,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               threadId,
               command.type === "set"
                 ? toCodexInput(
+                    turnInput.threadId,
                     {
                       ...turnInput.message,
                       text: `This thread's goal is already set. Do not call create_goal. Start working on it now: ${command.objective}`,
@@ -10327,7 +10350,11 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   return yield* activateGoal(
                     turnInput,
                     nativeThreadId,
-                    toCodexInput(turnInput.message, turnInput.modelSelection.model),
+                    toCodexInput(
+                      turnInput.threadId,
+                      turnInput.message,
+                      turnInput.modelSelection.model,
+                    ),
                   );
                 }
                 // Not in startNativeTurn: a retry would replay its captured, possibly stale title.
@@ -10340,7 +10367,11 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   !continuation ||
                     (turnInput.resume !== true &&
                       turnInput.runtimePolicy.locationContext !== undefined)
-                    ? yield* toCodexInput(turnInput.message, turnInput.modelSelection.model)
+                    ? yield* toCodexInput(
+                        turnInput.threadId,
+                        turnInput.message,
+                        turnInput.modelSelection.model,
+                      )
                     : [],
                   continuesRestartGoal,
                 );
@@ -10392,6 +10423,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
 
               yield* applyServiceTier(threadId, turnInput.modelSelection);
               const codexInput = yield* toCodexInput(
+                turnInput.threadId,
                 turnInput.message,
                 reroutedTurnModels.get(activeTurn.nativeTurnId) ??
                   activeTurn.input.modelSelection.model,

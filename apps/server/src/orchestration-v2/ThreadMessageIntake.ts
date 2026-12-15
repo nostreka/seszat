@@ -1,5 +1,5 @@
 import { remapComposerContextAttachments } from "@seszat/shared/composerContextReferences";
-import { appendUserInputAttachmentPaths } from "../provider/userInputAttachments.ts";
+import { makeApplicationAttachmentReader } from "../provider/userInputAttachments.ts";
 import {
   AuthProvidersManageScope,
   CommandId,
@@ -20,6 +20,7 @@ import { GitWorkflowService } from "../git/GitWorkflowService.ts";
 import * as Schema from "effect/Schema";
 import { resolveAttachmentPath } from "../attachmentStore.ts";
 import { rpcAuthorizationError } from "../auth/RpcAuthorization.ts";
+import * as DocumentText from "../provider/DocumentText.ts";
 import * as ServerConfig from "../config.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 
@@ -173,8 +174,8 @@ export const dispatchCommand = Effect.fn("ThreadMessageIntake.dispatchCommand")(
           enumerable: true,
         });
       }
-      // An answer by message carries its files as message attachments, not paths in its text.
-      const { runtimeRequests } = yield* threads
+      // Message answers use normal turn inputs, including native images and audio.
+      const { thread, runtimeRequests } = yield* threads
         .getThreadRecords(command.threadId, ["runtimeRequests"], {
           runtimeRequestStatuses: ["pending"],
         })
@@ -187,27 +188,38 @@ export const dispatchCommand = Effect.fn("ThreadMessageIntake.dispatchCommand")(
               }),
           ),
         );
-      const answersByMessage =
-        runtimeRequests.find((request) => request.id === command.requestId)?.responseCapability
-          .type === "message";
-      const answers = answersByMessage
-        ? (command.answers ?? {})
-        : yield* appendUserInputAttachmentPaths({
-            answers: command.answers ?? {},
-            attachmentsByQuestionId,
-            attachmentsDir: config.attachmentsDir,
-          }).pipe(
-            Effect.mapError(
-              (cause) => new AttachmentClaims.AttachmentClaimError({ message: cause.issue }),
-            ),
-          );
-      return { answers, attachmentsByQuestionId };
+      const request = runtimeRequests.find((request) => request.id === command.requestId);
+      if (request?.responseCapability.type === "live") {
+        const fs = yield* FileSystem.FileSystem;
+        const documents = yield* DocumentText.DocumentText;
+        const read = makeApplicationAttachmentReader(fs, config.attachmentsDir, command.threadId);
+        for (const attachment of Object.values(attachmentsByQuestionId).flat()) {
+          if (thread.applicationAgent) {
+            // Reject before resolving the question. Delivery reads the claimed copy again
+            // so neither the command nor its durable effects need to store file contents.
+            yield* read(attachment).pipe(
+              Effect.mapError(
+                (error) => new AttachmentClaims.AttachmentClaimError({ message: error.issue }),
+              ),
+            );
+            continue;
+          }
+          const path = resolveAttachmentPath({ attachmentsDir: config.attachmentsDir, attachment });
+          if (!path || !(yield* fs.exists(path).pipe(Effect.orElseSucceed(() => false)))) {
+            return yield* new AttachmentClaims.AttachmentClaimError({
+              message: `Attachment '${attachment.name}' is no longer available. Attach it again.`,
+            });
+          }
+          yield* documents.ensure(path);
+        }
+      }
+      return attachmentsByQuestionId;
     }).pipe(Effect.onError(() => AttachmentClaims.releaseClaimedAttachments(claimedPaths)));
     return yield* threads
       .dispatch({
         ...command,
-        answers: prepared.answers,
-        attachmentsByQuestionId: prepared.attachmentsByQuestionId,
+        answers: command.answers ?? {},
+        attachmentsByQuestionId: prepared,
       })
       .pipe(
         Effect.tap((result) => {

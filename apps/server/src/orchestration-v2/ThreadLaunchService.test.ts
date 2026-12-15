@@ -17,6 +17,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as ServerConfig from "../config.ts";
 import { createPendingAttachmentId, resolveAttachmentPath } from "../attachmentStore.ts";
+import { projectStoredEventForWire, projectThreadProjectionForWire } from "./WireProjection.ts";
 import { buildBoundedThreadProjection } from "./threadHistoryPaging.ts";
 import * as ThreadMessageIntake from "./ThreadMessageIntake.ts";
 import { assert, it, vi } from "@effect/vitest";
@@ -28,6 +29,11 @@ import {
   CommandId,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
+  EventId,
+  NodeId,
+  ProviderSessionId,
+  RuntimeRequestId,
+  TurnItemId,
   GitCommandError,
   MessageId,
   ProjectId,
@@ -74,6 +80,8 @@ import { ClaudeProviderCapabilitiesV2 } from "./Adapters/ClaudeAdapterV2.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import { ProviderSessionManagerV2 } from "./ProviderSessionManager.ts";
+import * as RuntimeRequest from "./RuntimeRequestService.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as IdAllocator from "@seszat/provider-core/server/IdAllocator";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
@@ -2658,6 +2666,178 @@ it.effect("creates a strong provider-thread mapping for an imported native sessi
     );
   }).pipe(Effect.provide(harness.layer));
 });
+
+// A live file used to put the provider's local path in the public answer and every later read.
+it.effect.each([true, false])(
+  "keeps live question attachments provider-only (isolated %s)",
+  (isolated) => {
+    const harness = makeHarness();
+    const respondToRuntimeRequest: ProviderAdapter.ProviderAdapterV2SessionRuntime["respondToRuntimeRequest"] =
+      vi.fn(() => Effect.void);
+    const runtime = Layer.fresh(RuntimeRequest.layer).pipe(
+      Layer.provide(
+        Layer.mock(ProviderSessionManagerV2)({
+          get: () =>
+            Effect.succeed(
+              Option.some({
+                respondToRuntimeRequest,
+              } as ProviderAdapter.ProviderAdapterV2SessionRuntime),
+            ),
+        }),
+      ),
+      Layer.provideMerge(harness.layer),
+    );
+    return Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const { threadId } = yield* launches.launch({
+        ...launchInput({ command: "create", thread: "question-thread" }),
+        ...(isolated
+          ? { applicationAgent: { agentId: "example", sessionId: "installation" } }
+          : {}),
+      });
+      const now = yield* DateTime.now;
+      const requestId = RuntimeRequestId.make("request");
+      const nodeId = NodeId.make("node");
+      const providerSessionId = ProviderSessionId.make("session");
+      const base = { threadId, occurredAt: now };
+      yield* store.apply({
+        ...base,
+        id: EventId.make("session"),
+        type: "provider-session.attached",
+        payload: {
+          id: providerSessionId,
+          driver: adapter.driver,
+          providerInstanceId: modelSelection.instanceId,
+          model: modelSelection.model,
+          capabilities: CodexProviderCapabilitiesV2,
+          cwd: "/repo",
+          status: "ready",
+          createdAt: now,
+          updatedAt: now,
+          lastError: null,
+        },
+      });
+      yield* store.apply({
+        ...base,
+        id: EventId.make("request"),
+        type: "runtime-request.updated",
+        payload: {
+          id: requestId,
+          nodeId,
+          kind: "user_input",
+          status: "pending",
+          nativeRequestRef: null,
+          providerTurnId: null,
+          responseCapability: { type: "live", providerSessionId },
+          createdAt: now,
+          resolvedAt: null,
+        },
+      });
+      yield* store.apply({
+        ...base,
+        id: EventId.make("question"),
+        type: "turn-item.updated",
+        payload: {
+          id: TurnItemId.make("question"),
+          type: "user_input_request",
+          requestId,
+          threadId,
+          nodeId,
+          questions: [{ id: "card", header: "Card", question: "Which card?", options: [] }],
+          runId: null,
+          providerTurnId: null,
+          providerThreadId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 1,
+          status: "waiting",
+          title: null,
+          startedAt: now,
+          completedAt: null,
+          updatedAt: now,
+        },
+      });
+      const { attachmentsDir } = yield* ServerConfig.ServerConfig;
+      const fs = yield* FileSystem.FileSystem;
+      const text = 'Żółty "abc"\nsecond line';
+      const bytes = new TextEncoder().encode(text);
+      const attachment = {
+        id: ChatAttachmentId.make(createPendingAttachmentId("txt")),
+        type: "file" as const,
+        name: "karta.txt",
+        mimeType: "text/plain",
+        sizeBytes: bytes.length,
+      };
+      const pending = resolveAttachmentPath({ attachmentsDir, attachment })!;
+      yield* fs.makeDirectory(attachmentsDir, { recursive: true });
+      const command = {
+        type: "runtime-request.respond",
+        threadId,
+        requestId,
+        commandId: CommandId.make("reply"),
+        answers: { card: "This one" },
+        createdBy: "user",
+        attachmentsByQuestionId: { card: [attachment] },
+      } as const;
+      if (isolated) {
+        // Invalid UTF-8 must leave the question open for a corrected answer.
+        yield* fs.writeFile(pending, new Uint8Array(bytes.length).fill(255));
+        const error = yield* dispatchIntakeCommand(command).pipe(Effect.flip);
+        assert.match(error.message, /UTF-8/);
+        assert.equal((yield* store.getRuntimeRequest(threadId, requestId))?.status, "pending");
+      }
+      yield* fs.writeFile(pending, bytes);
+      const { storedEvents } = yield* dispatchIntakeCommand(command);
+      const projection = projectThreadProjectionForWire(
+        yield* threads.getThreadProjection(threadId),
+      );
+      const question = projection.turnItems.find((item) => item.type === "user_input_request");
+      const saved = question?.questionAnswer?.attachmentsByQuestionId.card?.[0];
+      assert.isDefined(saved);
+      assert.notEqual(saved.id, attachment.id);
+      assert.equal(saved.name, attachment.name);
+      assert.deepEqual(question?.questionAnswer?.answers, command.answers);
+      assert.deepEqual(projection.runtimeRequests[0]?.answers, command.answers);
+      assert.equal(projection.messages[0]?.text, "Which card?\nThis one");
+      const [effect] = yield* (yield* EffectOutbox.EffectOutboxV2).listByCommandId(
+        command.commandId,
+      );
+      assert(effect?.request.type === "runtime-request.respond");
+      const wire = storedEvents
+        .map(projectStoredEventForWire)
+        .find(
+          ({ event }) =>
+            event.type === "turn-item.updated" && event.payload.type === "user_input_request",
+        );
+      assert.deepEqual(wire?.event.payload, question);
+      const publicData = JSON.stringify([storedEvents, projection, effect.request]);
+      assert.notInclude(publicData, attachmentsDir);
+      assert.notInclude(publicData, "second line");
+      assert.isDefined(effect.request.answers);
+      yield* (yield* RuntimeRequest.RuntimeRequestServiceV2).respond({
+        threadId,
+        providerSessionId,
+        requestId,
+        answers: effect.request.answers,
+      });
+      const answer = vi.mocked(respondToRuntimeRequest).mock.calls[0]?.[0].answers?.card;
+      assert.isString(answer);
+      const path = resolveAttachmentPath({ attachmentsDir, attachment: saved })!;
+      if (isolated) {
+        assert.include(answer, JSON.stringify({ name: attachment.name, text }));
+        assert.notInclude(answer, attachmentsDir);
+      } else {
+        assert.include(answer, path);
+        assert.equal(yield* fs.readFileString(path), text);
+      }
+    }).pipe(
+      Effect.provide(runtime),
+      Effect.provide(DocumentText.layer.pipe(Layer.provideMerge(NodeServices.layer))),
+    );
+  },
+);
 
 it.effect("shared intake preserves durable attachment bytes after a lost launch result", () => {
   const harness = makeHarness();

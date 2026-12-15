@@ -208,6 +208,11 @@ export interface RespondToRequestInput {
   readonly decision?: ProviderApprovalDecision;
   readonly feedback?: string;
   readonly answers?: ProviderUserInputAnswers;
+  /**
+   * Key uploads by question id. The question's persisted answer keeps the files separate
+   * from the answer text. Live questions in application threads accept UTF-8 text files
+   * (text/* or .txt, 32 KiB total). A rejected upload leaves the question open.
+   */
   readonly attachmentsByQuestionId?: UserInputAttachments;
   readonly commandId?: CommandId;
 }

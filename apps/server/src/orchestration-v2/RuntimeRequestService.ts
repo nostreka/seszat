@@ -7,10 +7,13 @@ import {
 } from "@seszat/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
+import { ServerConfig } from "../config.ts";
+import { providerUserInputAnswers } from "../provider/userInputAttachments.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 
@@ -67,17 +70,25 @@ export class RuntimeRequestServiceV2 extends Context.Service<
 export const layer: Layer.Layer<
   RuntimeRequestServiceV2,
   never,
-  ProjectionStore.ProjectionStoreV2 | ProviderSessionManager.ProviderSessionManagerV2
+  | ProjectionStore.ProjectionStoreV2
+  | ProviderSessionManager.ProviderSessionManagerV2
+  | FileSystem.FileSystem
+  | ServerConfig
 > = Layer.effect(
   RuntimeRequestServiceV2,
   Effect.gen(function* () {
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+    const fs = yield* FileSystem.FileSystem;
+    const { attachmentsDir } = yield* ServerConfig;
 
     return RuntimeRequestServiceV2.of({
       respond: Effect.fn("RuntimeRequestService.respond")(
         function* (input) {
-          const request = yield* projections.getRuntimeRequest(input.threadId, input.requestId);
+          const { request, item } = yield* projections.getRuntimeResponseContext(
+            input.threadId,
+            input.requestId,
+          );
           if (request === undefined) {
             return yield* new RuntimeRequestResponseExecutionError({
               reason: "request-missing",
@@ -115,11 +126,27 @@ export const layer: Layer.Layer<
               requestId: input.requestId,
             });
           }
+          // Expand the committed question's files only at the provider boundary.
+          let answers = input.answers;
+          if (
+            item?.type === "user_input_request" &&
+            item.questionAnswer &&
+            Object.keys(item.questionAnswer.attachmentsByQuestionId).length > 0
+          ) {
+            const thread = yield* projections.getThread(input.threadId);
+            answers = yield* providerUserInputAnswers({
+              answers: item.questionAnswer.answers,
+              attachmentsByQuestionId: item.questionAnswer.attachmentsByQuestionId,
+              thread,
+              attachmentsDir,
+              fs,
+            });
+          }
           yield* session.value.respondToRuntimeRequest({
             requestId: input.requestId,
             ...(input.decision === undefined ? {} : { decision: input.decision }),
             ...(input.feedback === undefined ? {} : { feedback: input.feedback }),
-            ...(input.answers === undefined ? {} : { answers: input.answers }),
+            ...(answers === undefined ? {} : { answers }),
           });
         },
         (effect, input) =>
