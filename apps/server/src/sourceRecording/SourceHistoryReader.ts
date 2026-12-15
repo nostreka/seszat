@@ -56,7 +56,12 @@ export class SourceHistoryReader extends Context.Service<
       readonly threadId: ThreadId;
       readonly locationId: LocationId;
       readonly targetRef: string | null;
-      readonly ranges: ReadonlyArray<{ readonly from: string; readonly to: string }>;
+      readonly ranges: ReadonlyArray<{
+        readonly from: string;
+        readonly to: string | null;
+        /** When true, substitute the live worktree HEAD resolved by this inspect call if available. */
+        readonly preferLiveHead?: boolean;
+      }>;
       readonly ancestry: ReadonlyArray<{ readonly ancestor: string; readonly descendant: string }>;
     }) => Effect.Effect<SourceRangeInspection, SourceHistoryReadError>;
     readonly rangeDiff: (
@@ -94,28 +99,32 @@ export const layer = Layer.effect(
       threadId: ThreadId,
       locationId: LocationId,
     ) {
-      const item = (yield* store.forThread(threadId)).find(
-        (candidate) => candidate.location.id === locationId,
-      );
+      const item = yield* store.getForThread(threadId, locationId);
       if (!item)
         return yield* new SourceHistoryReadError({
           message: "This source location is not attached to the requested conversation history.",
         });
       return item.location;
     });
-    const repositoryCommand = Effect.fn("SourceHistoryReader.repositoryCommand")(function* (
+    const runRepositoryGit = (
       location: SourceLocation,
       args: ReadonlyArray<string>,
       options: { readonly allowNonZeroExit?: boolean; readonly maxOutputBytes?: number } = {},
-    ) {
-      yield* registry.validateRepository(location);
-      return yield* git.execute({
+    ) =>
+      git.execute({
         operation: "SourceHistoryReader",
         cwd: location.gitCommonDirectory!,
         args: [`--git-dir=${location.gitCommonDirectory}`, ...args],
         maxOutputBytes: options.maxOutputBytes ?? 8 * 1024 * 1024,
         ...(options.allowNonZeroExit ? { allowNonZeroExit: true } : {}),
       });
+    const repositoryCommand = Effect.fn("SourceHistoryReader.repositoryCommand")(function* (
+      location: SourceLocation,
+      args: ReadonlyArray<string>,
+      options: { readonly allowNonZeroExit?: boolean; readonly maxOutputBytes?: number } = {},
+    ) {
+      yield* registry.validateRepository(location);
+      return yield* runRepositoryGit(location, args, options);
     });
     // Null when the retained repository itself is gone: missing coverage, not an empty diff.
     const retainedObjects = (location: SourceLocation, repositoryWide: boolean) =>
@@ -179,7 +188,7 @@ export const layer = Layer.effect(
         const known = (oid: string) =>
           isOid(oid) && (retained.has(oid) || oid === targetCommit || oid === headCommit);
         const count = (args: ReadonlyArray<string>) =>
-          repositoryCommand(location, ["rev-list", "--count", ...args]).pipe(
+          runRepositoryGit(location, ["rev-list", "--count", ...args]).pipe(
             Effect.map((result) => Number(result.stdout.trim())),
             Effect.map((value) => (Number.isFinite(value) ? value : null)),
             Effect.orElseSucceed(() => null),
@@ -187,7 +196,7 @@ export const layer = Layer.effect(
         const isAncestor = (ancestor: string, descendant: string) =>
           !known(ancestor) || !known(descendant)
             ? Effect.succeed(null)
-            : repositoryCommand(location, ["merge-base", "--is-ancestor", ancestor, descendant], {
+            : runRepositoryGit(location, ["merge-base", "--is-ancestor", ancestor, descendant], {
                 allowNonZeroExit: true,
               }).pipe(
                 Effect.map((result) =>
@@ -195,18 +204,29 @@ export const layer = Layer.effect(
                 ),
                 Effect.orElseSucceed(() => null),
               );
-        const ranges = yield* Effect.forEach(input.ranges, (range) =>
-          !known(range.from) || !known(range.to)
-            ? Effect.succeed({ commitCount: null, mergeCount: null, integrated: null })
-            : Effect.all({
-                commitCount: count([`${range.from}..${range.to}`]),
-                mergeCount: count(["--merges", `${range.from}..${range.to}`]),
+        const ranges = yield* Effect.forEach(
+          input.ranges,
+          (range) => {
+            const to = range.preferLiveHead && headCommit !== null ? headCommit : range.to;
+            if (to === null || to === range.from || !known(range.from) || !known(to)) {
+              return Effect.succeed({ commitCount: null, mergeCount: null, integrated: null });
+            }
+            return Effect.all(
+              {
+                commitCount: count([`${range.from}..${to}`]),
+                mergeCount: count(["--merges", `${range.from}..${to}`]),
                 integrated:
-                  targetCommit === null ? Effect.succeed(null) : isAncestor(range.to, targetCommit),
-              }),
+                  targetCommit === null ? Effect.succeed(null) : isAncestor(to, targetCommit),
+              },
+              { concurrency: 3 },
+            );
+          },
+          { concurrency: 4 },
         );
-        const ancestry = yield* Effect.forEach(input.ancestry, (pair) =>
-          isAncestor(pair.ancestor, pair.descendant),
+        const ancestry = yield* Effect.forEach(
+          input.ancestry,
+          (pair) => isAncestor(pair.ancestor, pair.descendant),
+          { concurrency: 4 },
         );
         return { headCommit, targetCommit, ranges, ancestry };
       }, wrap),
@@ -244,7 +264,7 @@ export const layer = Layer.effect(
           ...PATCH_RENDER_PREFIX_ARGS,
           ...(input.ignoreWhitespace ? ["--ignore-all-space"] : []),
         ];
-        const stat = yield* repositoryCommand(location, [
+        const stat = yield* runRepositoryGit(location, [
           ...diffArgs,
           "--numstat",
           "-z",

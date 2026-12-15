@@ -24,18 +24,21 @@ const registry = SourceLocationRegistry.layer.pipe(
   Layer.provide(Layer.mergeAll(SourceLocationStore.layer, git)),
 );
 
-/** One durable registry/recorder shared by preparation, execution and retention. */
-export const SourceRecordingLive = SourceRecordingService.layer.pipe(
+/** One durable registry/recorder using the host's configured RepositoryIdentityResolver. */
+export const SourceRecordingWithResolverLive = SourceRecordingService.layer.pipe(
   Layer.provideMerge(registry),
-  Layer.provide(
-    Layer.mergeAll(SourceLocationStore.layer, git, checkpoints, RepositoryIdentityResolver.layer),
-  ),
+  Layer.provide(Layer.mergeAll(SourceLocationStore.layer, git, checkpoints)),
+);
+
+/** Standalone registry/recorder for CLI and tests without a host RepositoryIdentityResolver. */
+export const SourceRecordingLive = SourceRecordingWithResolverLive.pipe(
+  Layer.provide(RepositoryIdentityResolver.layer),
 );
 
 export const SourceLocationRestoreLive = SourceLocationRestoreService.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
-      SourceRecordingLive,
+      SourceRecordingWithResolverLive,
       registry,
       SourceLocationStore.layer,
       ConversationLocationStore.layer,
@@ -50,7 +53,8 @@ export const SourceLocationRestoreLive = SourceLocationRestoreService.layer.pipe
 export const ConversationChangesLive = ConversationChangesService.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
-      SourceRecordingLive,
+      SourceRecordingWithResolverLive,
+      SourceLocationStore.layer,
       SourceHistoryReader.layer.pipe(
         Layer.provide(Layer.mergeAll(SourceLocationStore.layer, registry, git)),
       ),

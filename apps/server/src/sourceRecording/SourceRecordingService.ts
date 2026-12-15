@@ -188,19 +188,23 @@ const pathMissing = async (path: string) => {
 const durableWrite = async (path: string, text: string) => {
   await NodeFSP.mkdir(NodePath.dirname(path), { recursive: true });
   const temp = `${path}.${NodeCrypto.randomUUID()}.tmp`;
-  const file = await NodeFSP.open(temp, "wx", 0o600);
   try {
-    await file.writeFile(text);
-    await file.sync();
+    const file = await NodeFSP.open(temp, "wx", 0o600);
+    try {
+      await file.writeFile(text);
+      await file.sync();
+    } finally {
+      await file.close();
+    }
+    await NodeFSP.rename(temp, path);
+    const directory = await NodeFSP.open(NodePath.dirname(path), "r");
+    try {
+      await directory.sync();
+    } finally {
+      await directory.close();
+    }
   } finally {
-    await file.close();
-  }
-  await NodeFSP.rename(temp, path);
-  const directory = await NodeFSP.open(NodePath.dirname(path), "r");
-  try {
-    await directory.sync();
-  } finally {
-    await directory.close();
+    await NodeFSP.rm(temp, { force: true });
   }
 };
 
@@ -491,28 +495,202 @@ export const layer = Layer.effect(
           }),
         ),
       );
-    const reflogText = (location: SourceLocation) =>
-      io(() => readOptional(NodePath.join(location.gitDirectory!, "logs", "HEAD")));
+    const reflogPath = (location: SourceLocation) =>
+      NodePath.join(location.gitDirectory!, "logs", "HEAD");
+    const reflogFastState = new Map<
+      string,
+      {
+        readonly size: bigint;
+        readonly mtimeNs: bigint;
+        readonly ctimeNs: bigint;
+        readonly ino: bigint;
+        readonly lastEntry: string;
+        readonly observedLength: number;
+      }
+    >();
+    const statReflog = (file: string) =>
+      io(async () => {
+        try {
+          return await NodeFSP.stat(file, { bigint: true });
+        } catch (cause) {
+          if (cause instanceof Error && "code" in cause && cause.code === "ENOENT") return null;
+          throw cause;
+        }
+      });
+    const readReflogAppendedLines = (
+      file: string,
+      previousSize: number,
+      currentSize: number,
+      lastEntry: string,
+    ) =>
+      io(async () => {
+        const entryBytes = Buffer.byteLength(lastEntry, "utf8");
+        // Verify `<previousEntry>\n` immediately precedes `previousSize` before trusting a tail read.
+        const boundaryStart = previousSize - entryBytes - 1;
+        if (boundaryStart < 0) return null;
+        const readStart = boundaryStart > 0 ? boundaryStart - 1 : 0;
+        const handle = await NodeFSP.open(file, "r");
+        try {
+          const length = currentSize - readStart;
+          const buffer = Buffer.allocUnsafe(length);
+          let offset = 0;
+          while (offset < length) {
+            const { bytesRead } = await handle.read(
+              buffer,
+              offset,
+              length - offset,
+              readStart + offset,
+            );
+            if (bytesRead === 0) return null;
+            offset += bytesRead;
+          }
+          const entryOffset = boundaryStart - readStart;
+          if (boundaryStart > 0 && buffer[entryOffset - 1] !== 0x0a) return null;
+          if (buffer[entryOffset + entryBytes] !== 0x0a) return null;
+          if (buffer.toString("utf8", entryOffset, entryOffset + entryBytes) !== lastEntry)
+            return null;
+          return buffer
+            .toString("utf8", previousSize - readStart)
+            .split("\n")
+            .filter(Boolean);
+        } finally {
+          await handle.close();
+        }
+      });
+    const reflogText = (location: SourceLocation) => io(() => readOptional(reflogPath(location)));
     const initializeCursor = Effect.fn("SourceRecordingService.initializeCursor")(function* (
       location: SourceLocation,
     ) {
       if (yield* store.cursor(location.id)) return;
-      const text = (yield* reflogText(location)) ?? "";
+      const file = reflogPath(location);
+      const beforeStat = yield* statReflog(file);
+      const text = beforeStat === null ? "" : ((yield* reflogText(location)) ?? "");
       const lines = text.split("\n").filter(Boolean);
+      const lastEntry = lines.at(-1) ?? "";
       yield* store.setCursor(location.id, {
-        lastEntry: lines.at(-1) ?? "",
+        lastEntry,
         observedLength: lines.length,
       });
+      if (beforeStat !== null) {
+        reflogFastState.set(location.id, {
+          size: beforeStat.size,
+          mtimeNs: beforeStat.mtimeNs,
+          ctimeNs: beforeStat.ctimeNs,
+          ino: beforeStat.ino,
+          lastEntry,
+          observedLength: lines.length,
+        });
+      }
     });
     const importReflog = Effect.fn("SourceRecordingService.importReflog")(function* (
       location: SourceLocation,
     ) {
       const cursor = yield* store.cursor(location.id);
       if (!cursor) return yield* initializeCursor(location);
-      const text = (yield* reflogText(location)) ?? "";
+      const file = reflogPath(location);
+      const stat = yield* statReflog(file);
+      if (stat === null) {
+        reflogFastState.delete(location.id);
+        if (cursor.observedLength === 0 && cursor.lastEntry === "") return;
+      } else {
+        if (stat.size === 0n && cursor.observedLength === 0 && cursor.lastEntry === "") return;
+        const cached = reflogFastState.get(location.id);
+        if (
+          cached !== undefined &&
+          cached.size === stat.size &&
+          cached.mtimeNs === stat.mtimeNs &&
+          cached.ctimeNs === stat.ctimeNs &&
+          cached.ino === stat.ino &&
+          cached.lastEntry === cursor.lastEntry &&
+          cached.observedLength === cursor.observedLength
+        )
+          return;
+        if (
+          cached !== undefined &&
+          cached.ino === stat.ino &&
+          stat.size > cached.size &&
+          cached.lastEntry === cursor.lastEntry &&
+          cached.observedLength === cursor.observedLength &&
+          cached.lastEntry.length > 0 &&
+          stat.size <= BigInt(Number.MAX_SAFE_INTEGER)
+        ) {
+          const appended = yield* readReflogAppendedLines(
+            file,
+            Number(cached.size),
+            Number(stat.size),
+            cursor.lastEntry,
+          );
+          if (appended !== null) {
+            if (appended.length === 0) {
+              reflogFastState.set(location.id, {
+                size: stat.size,
+                mtimeNs: stat.mtimeNs,
+                ctimeNs: stat.ctimeNs,
+                ino: stat.ino,
+                lastEntry: cursor.lastEntry,
+                observedLength: cursor.observedLength,
+              });
+              return;
+            }
+            const events: Array<SourceRecordingEvent> = [];
+            const retainedOids: Array<string> = [];
+            const observedAt = yield* now;
+            for (let offset = 0; offset < appended.length; offset++) {
+              const line = appended[offset]!;
+              const lineIndex = cursor.observedLength + offset;
+              // Git omits the tab when an entry has no message (e.g. worktree creation).
+              const match = /^([a-f0-9]+) ([a-f0-9]+) [^\t]*(?:\t(.*))?$/.exec(line);
+              if (!match)
+                return yield* new SourceRecordingError({
+                  message: "The worktree HEAD reflog contains an unreadable entry.",
+                });
+              const id = hash(`${location.id}\n${lineIndex}\n${line}`);
+              const oldOid = match[1]!,
+                newOid = match[2]!;
+              retainedOids.push(oldOid, newOid);
+              events.push({
+                id,
+                locationId: location.id,
+                observedAt,
+                payload: { type: "reflog", oldOid, newOid, message: match[3] ?? "" },
+              });
+            }
+            const nextLength = cursor.observedLength + appended.length;
+            const nextLastEntry = appended.at(-1)!;
+            yield* pin(location, "reflog", retainedOids);
+            yield* store.append(events);
+            yield* store.setCursor(location.id, {
+              lastEntry: nextLastEntry,
+              observedLength: nextLength,
+            });
+            reflogFastState.set(location.id, {
+              size: stat.size,
+              mtimeNs: stat.mtimeNs,
+              ctimeNs: stat.ctimeNs,
+              ino: stat.ino,
+              lastEntry: nextLastEntry,
+              observedLength: nextLength,
+            });
+            return;
+          }
+        }
+      }
+      const text = stat === null ? "" : ((yield* reflogText(location)) ?? "");
       const lines = text.split("\n").filter(Boolean);
-      if (cursor.observedLength === lines.length && cursor.lastEntry === (lines.at(-1) ?? ""))
+      const nextLastEntry = lines.at(-1) ?? "";
+      if (cursor.observedLength === lines.length && cursor.lastEntry === nextLastEntry) {
+        if (stat !== null) {
+          reflogFastState.set(location.id, {
+            size: stat.size,
+            mtimeNs: stat.mtimeNs,
+            ctimeNs: stat.ctimeNs,
+            ino: stat.ino,
+            lastEntry: nextLastEntry,
+            observedLength: lines.length,
+          });
+        }
         return;
+      }
       let start = cursor.observedLength;
       if (start > 0 && lines[start - 1] !== cursor.lastEntry) {
         const retained = lines.lastIndexOf(cursor.lastEntry);
@@ -550,9 +728,19 @@ export const layer = Layer.effect(
       yield* pin(location, "reflog", retainedOids);
       yield* store.append(events);
       yield* store.setCursor(location.id, {
-        lastEntry: lines.at(-1) ?? "",
+        lastEntry: nextLastEntry,
         observedLength: lines.length,
       });
+      if (stat !== null) {
+        reflogFastState.set(location.id, {
+          size: stat.size,
+          mtimeNs: stat.mtimeNs,
+          ctimeNs: stat.ctimeNs,
+          ino: stat.ino,
+          lastEntry: nextLastEntry,
+          observedLength: lines.length,
+        });
+      }
     });
     // Route Git through the server launcher. On Linux, direct execFile would fork the
     // whole server for every check, blocking unrelated work while copying its page tables.
@@ -832,9 +1020,7 @@ export const layer = Layer.effect(
               cwd: input.cwd,
               capturedAt: yield* now,
               repository:
-                location.kind === "git-worktree"
-                  ? yield* identities.resolve(location.cwd, { refresh: true })
-                  : null,
+                location.kind === "git-worktree" ? yield* identities.resolve(location.cwd) : null,
               branch,
               targetRef,
               targetCommit,
@@ -855,6 +1041,7 @@ export const layer = Layer.effect(
             yield* io(() => durableWrite(journalPath, encodeBaseline(baseline)));
           }
           yield* store.addBaseline(baseline);
+          yield* io(() => NodeFSP.rm(journalPath, { force: true }));
           return baseline;
         }),
       );
@@ -882,8 +1069,17 @@ export const layer = Layer.effect(
               }
               const headCommit =
                 location.kind === "git-worktree" ? yield* resolve(location, "HEAD") : null;
+              const cleanHead =
+                location.kind === "git-worktree"
+                  ? yield* checkpoints
+                      .resolveCleanHead(location.cwd)
+                      .pipe(Effect.orElseSucceed(() => null))
+                  : null;
+              const snapshotHead = cleanHead === headCommit ? cleanHead : null;
               const snapshotCommit =
-                location.kind === "git-worktree" ? yield* snapshot(location, id) : null;
+                location.kind === "git-worktree"
+                  ? yield* snapshot(location, id, snapshotHead)
+                  : null;
               return { headCommit, snapshotCommit };
             }),
           );
@@ -917,8 +1113,7 @@ export const layer = Layer.effect(
       threadId: ThreadId,
       locationId: LocationId,
     ) {
-      const locations = yield* store.forThread(threadId);
-      const item = locations.find((item) => item.location.id === locationId);
+      const item = yield* store.getForThread(threadId, locationId);
       if (!item)
         return yield* new SourceRecordingError({
           message: "This source location is not attached to the requested conversation history.",
@@ -977,6 +1172,7 @@ export const layer = Layer.effect(
           stdin: refs.map((ref) => `delete ${ref}`).join("\n") + "\n",
         });
       yield* io(() => unbindGitRecordingHooks(hookOptions(location)));
+      reflogFastState.delete(location.id);
     });
     return SourceRecordingService.of({
       checkpoint: Effect.fn("SourceRecordingService.checkpoint")((input) =>
