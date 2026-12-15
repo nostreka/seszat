@@ -99,10 +99,18 @@ export function withHistory(
       if (since && DateTime.isLessThan(message.createdAt, since)) continue;
     } else if (message.runId === null || !prior.has(message.runId) || message.role === "system")
       continue;
+    // Older live answers stored provider file paths inline. Keep the filename
+    // when replaying them into an application, without rewriting stored history.
+    const body = message.id.startsWith("async-answer:")
+      ? message.text.replace(
+          /(Attached (?:file|image) "(?:[^"\\]|\\.)*"): ".*[/\\]attachments[/\\].*$/gm,
+          "$1",
+        )
+      : message.text;
     const line = JSON.stringify(
       message.applicationEvent
         ? { applicationEvent: message.applicationEvent, text: message.text }
-        : { role: message.role, text: message.text },
+        : { role: message.role, text: body },
     );
     budget -= line.length + 1;
     if (budget < 0) break;

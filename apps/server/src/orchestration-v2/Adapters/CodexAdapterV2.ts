@@ -1854,6 +1854,7 @@ export interface CodexAppServerClientFactoryShape {
     readonly providerSessionId: OrchestrationV2ProviderSession["id"];
     readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
     readonly settings: CodexSettings;
+    readonly applicationDirectory?: string | undefined;
     readonly environment: NodeJS.ProcessEnv;
   }) => Effect.Effect<
     CodexClient.CodexAppServerClient["Service"],
@@ -1884,73 +1885,35 @@ const CODEX_BACKGROUND_COMPACTION_CONFIG = {
   suppress_unstable_features_warning: true,
 } as const;
 
-// An application agent's model sees only its manifest: its instructions, skills and tools.
-// Thread config outranks config.toml and launch-argument overrides. Several keys are
-// experimental, so the set is trusted only on the Codex releases a loopback Responses
-// probe verified (`codexIsolatesApplicationAgents`).
+// Limit the app with Codex controls. The provider keeps its own model catalog,
+// instructions and policy. A tool description alone does not grant execution.
 const CODEX_APPLICATION_THREAD_CONFIG = {
+  "agents.enabled": false,
   "features.apps": false,
   "features.plugins": false,
   "features.hooks": false,
-  "features.codex_hooks": false,
   "features.memories": false,
-  "features.multi_agent": false,
   "features.multi_agent_v2": false,
   "features.shell_tool": false,
   "features.unified_exec": false,
   "features.view_image": false,
   "features.image_generation": false,
-  "features.code_mode": false,
-  "features.code_mode_only": false,
   "features.goals": false,
   "features.browser_use": false,
   "features.computer_use": false,
   "features.in_app_browser": false,
   "features.tool_suggest": false,
   "features.sleep_tool": false,
-  "features.standalone_web_search": false,
-  "features.request_permissions_tool": false,
-  "features.context_management": false,
-  "features.current_time_reminder": false,
-  "features.deferred_executor": false,
-  "features.token_budget": false,
   "features.workspace_dependencies": false,
   "features.skill_mcp_dependency_install": false,
-  "features.skip_host_skill_discovery": true,
   "cloud.skills.enabled": false,
   "skills.include_instructions": false,
   "tools.experimental_request_user_input.enabled": false,
   "tools.update_plan.enabled": false,
   web_search: "disabled",
-  include_permissions_instructions: false,
-  include_apps_instructions: false,
-  include_collaboration_mode_instructions: false,
-  include_environment_context: false,
-  project_doc_max_bytes: 0,
   notify: [],
   "history.persistence": "none",
 } as const;
-
-// A known model's catalog entry adds tools (apply_patch, code mode, spawn_agent) and
-// instructions no config key removes. A catalog holding only this placeholder makes Codex
-// fall back to neutral model info for the selected model; its fields are the ones Codex requires.
-const CODEX_APPLICATION_MODEL_CATALOG = {
-  models: [
-    {
-      slug: "seszat-application-agent-placeholder",
-      display_name: "Seszat application agent placeholder",
-      supported_reasoning_levels: [],
-      shell_type: "shell_command",
-      visibility: "hide",
-      supported_in_api: false,
-      priority: 0,
-      support_verbosity: false,
-      truncation_policy: { mode: "tokens", limit: 10_000 },
-      experimental_supported_tools: [],
-      base_instructions: "",
-    },
-  ],
-};
 
 function codexIsolatesApplicationAgents(version: ReturnType<typeof parseSemver>) {
   return (
@@ -1969,7 +1932,6 @@ function codexApplicationThreadParams(input: {
   readonly cwd: string | null;
   readonly mcpServers: ReadonlyArray<string>;
   readonly pluginIds: ReadonlyArray<string>;
-  readonly modelCatalogPath: string;
 }): typeof CodexClient.V2ThreadStartParams.Type {
   return {
     model: input.model,
@@ -1980,11 +1942,12 @@ function codexApplicationThreadParams(input: {
     sandbox: "read-only",
     environments: [],
     selectedCapabilityRoots: [],
-    baseInstructions: input.agent.instructions,
-    // Always a string: an absent value falls back to config.toml's developer_instructions.
-    developerInstructions: (input.agent.skills ?? [])
-      .map((skill) => `## Skill: ${skill.name}\n\n${skill.instructions}`)
-      .join("\n\n"),
+    developerInstructions: [
+      input.agent.instructions,
+      ...(input.agent.skills ?? []).map(
+        (skill) => `## Skill: ${skill.name}\n\n${skill.instructions}`,
+      ),
+    ].join("\n\n"),
     dynamicTools: input.agent.tools.map((tool) => ({
       type: "function" as const,
       name: tool.name,
@@ -1993,7 +1956,6 @@ function codexApplicationThreadParams(input: {
     })),
     config: {
       ...CODEX_APPLICATION_THREAD_CONFIG,
-      model_catalog_json: input.modelCatalogPath,
       ...(input.reasoningEffort === undefined
         ? {}
         : { model_reasoning_effort: input.reasoningEffort }),
@@ -2434,7 +2396,6 @@ export const layerAppServerClientFactory: Layer.Layer<
   CodexAppServerClientFactory,
   never,
   | AutomaticWorkAdmission
-  | FileSystem.FileSystem
   | ChildProcessSpawner.ChildProcessSpawner
   | PortScanner.PortDiscovery
   | ProviderEventLoggers.ProviderEventLoggers
@@ -2442,7 +2403,6 @@ export const layerAppServerClientFactory: Layer.Layer<
   CodexAppServerClientFactory,
   Effect.gen(function* () {
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-    const fileSystem = yield* FileSystem.FileSystem;
     const { native: nativeEventLogger } = yield* ProviderEventLoggers.ProviderEventLoggers;
     const agentScope = yield* AgentScope;
     const admission = yield* AutomaticWorkAdmission;
@@ -2462,31 +2422,10 @@ export const layerAppServerClientFactory: Layer.Layer<
           cwd: yield* HostProcess.WorkingDirectory,
           environment,
         }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
-        // Codex reads its global AGENTS files even with project_doc_max_bytes=0.
-        // Mask existing targets in this process only. The thread/start check still rejects
-        // any instruction source the CLI finds (including on hosts without mount namespaces).
-        const masks = new Set<string>();
-        if (input.runtimePolicy.applicationAgent && (yield* HostProcess.Platform) === "linux") {
-          const home = environment.CODEX_HOME ?? (yield* HostProcess.HomeDirectory) + "/.codex";
-          for (const name of ["AGENTS.override.md", "AGENTS.md"]) {
-            const target = yield* fileSystem.realPath(home + "/" + name).pipe(Effect.option);
-            if (Option.isSome(target)) masks.add(target.value);
-          }
-        }
         const { command, unit } = yield* makeCodexAppServerSpawnCommand({
-          command: masks.size ? "bwrap" : binaryPath,
-          args: masks.size
-            ? [
-                "--die-with-parent",
-                "--bind",
-                "/",
-                "/",
-                ...[...masks].flatMap((target) => ["--ro-bind", "/dev/null", target]),
-                "--",
-                binaryPath,
-                ...args,
-              ]
-            : args,
+          command: binaryPath,
+          args,
+          cwd: input.applicationDirectory,
           env: environment,
           threadId: input.threadId,
         }).pipe(Effect.provideService(AgentScope, agentScope));
@@ -2523,7 +2462,8 @@ export const layerAppServerClientFactory: Layer.Layer<
           Effect.sync(release),
         );
         const protocolLogger = makeCodexAppServerProtocolLogger({
-          nativeEventLogger,
+          // Application tool replies and file contents belong only to this turn.
+          nativeEventLogger: input.runtimePolicy.applicationAgent ? undefined : nativeEventLogger,
           providerSessionId: input.providerSessionId,
         });
         const clientOptions: CodexClient.CodexAppServerClientOptions =
@@ -2692,12 +2632,6 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           input.runtimePolicy.applicationAgent === undefined
             ? undefined
             : yield* fileSystem.makeTempDirectoryScoped({ prefix: "seszat-application-" }).pipe(
-                Effect.tap((directory) =>
-                  fileSystem.writeFileString(
-                    directory + "/models.json",
-                    JSON.stringify(CODEX_APPLICATION_MODEL_CATALOG),
-                  ),
-                ),
                 Effect.mapError(
                   (cause) =>
                     new ProviderAdapter.ProviderAdapterOpenSessionError({
@@ -2708,6 +2642,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 ),
               );
         const client = yield* clientFactory.open({
+          applicationDirectory,
           instanceId: adapterOptions.instanceId,
           threadId: input.threadId,
           providerSessionId: input.providerSessionId,
@@ -9286,12 +9221,20 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             if (applicationDirectory === undefined)
               return yield* toProtocolError("Application agents need a dedicated Codex session.");
             const cwd = applicationDirectory;
-            const mcpServers = yield* client
-              .request("config/read", { ...(cwd === null ? {} : { cwd }), includeLayers: false })
-              .pipe(
-                withAppServerDeadline("config/read"),
-                Effect.map((response) => codexMcpServerNames(response.config.mcp_servers).all),
+            const { config } = yield* client
+              .request("config/read", { cwd, includeLayers: false })
+              .pipe(withAppServerDeadline("config/read"));
+            if (
+              config.model_catalog_json ||
+              config.model_instructions_file ||
+              config.instructions ||
+              config.developer_instructions
+            ) {
+              return yield* toProtocolError(
+                "Use a clean Codex profile with the official model catalog and instructions for application agents.",
               );
+            }
+            const mcpServers = codexMcpServerNames(config.mcp_servers).all;
             const pluginIds = yield* client.request("plugin/installed", {}).pipe(
               withAppServerDeadline("plugin/installed"),
               Effect.map(({ marketplaces }) =>
@@ -9319,7 +9262,6 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   cwd,
                   mcpServers,
                   pluginIds,
-                  modelCatalogPath: cwd + "/models.json",
                 }),
               )
               .pipe(withAppServerDeadline("thread/start"));
@@ -9330,7 +9272,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               return yield* toProtocolError(
                 instructionSources === undefined
                   ? "Codex did not report its instruction files, so the application agent cannot start isolated."
-                  : `Codex would give the application agent instructions from ${instructionSources.join(", ")}.`,
+                  : "Use a separate Codex home without AGENTS files for application agents.",
               );
             }
             applicationThreads.set(response.thread.id, agent);

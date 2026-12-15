@@ -4,7 +4,7 @@
 
 Seszat is an **unofficial fork of [T3 Code](https://github.com/pingdotgg/t3code)**, based on [v0.1.16](https://github.com/pingdotgg/t3code/tree/v0.1.16). It is developed independently by Nostreka. T3 Tools, Inc. is not affiliated with Seszat and does not maintain or endorse it.
 
-> **Seszat 1.2.6** · [Install from GitHub Releases](#install-from-github-releases) or [build from source](#build-from-source).
+> **Seszat 1.2.7** · [Install from GitHub Releases](#install-from-github-releases) or [build from source](#build-from-source).
 
 ## Why we forked T3 Code
 
@@ -25,21 +25,25 @@ We built Seszat to give developers that foundation as a standalone service. We�
 
 A single host stores history in SQLite and can run on its own. Seszat sends no product telemetry. Model providers and tools you authorize may still send data to their own services.
 
+Application agents require a clean Codex profile. Set the instance's `homePath` to an independently configured `CODEX_HOME` and sign in there with Codex. Keep the official model catalog and instructions. If Codex reports instruction files, the host refuses the application turn. Ordinary coding threads keep their normal profile and tools.
+
+An application starts an ephemeral Codex thread in an empty working directory with no execution environment and a read-only sandbox. Its role and selected skills are developer instructions. The model still receives Codex's own policy and may see descriptions of native tools. For example, Codex 0.177.4 can advertise `apply_patch` even though it rejects the operation without an execution environment.
+
 If you want a ready-to-use app for working with agents today, we recommend [T3 Code](https://t3.codes).
 
 ## Install from GitHub Releases
 
-Use Node.js 24.13.1 or later. Each [GitHub Release](https://github.com/nostreka/seszat/releases) includes `@seszat/server` (with the `seszat` CLI), `@seszat/sdk`, `@seszat/contracts`, the source archive `seszat-1.2.6-source.tar.gz`, and `SHA256SUMS`. Install the three `.tgz` packages together. The packages are not published on npm.
+Use Node.js 24.13.1 or later. Each [GitHub Release](https://github.com/nostreka/seszat/releases) includes `@seszat/server` (with the `seszat` CLI), `@seszat/sdk`, `@seszat/contracts`, the source archive `seszat-1.2.7-source.tar.gz`, and `SHA256SUMS`. Install the three `.tgz` packages together. The packages are not published on npm.
 
 With a current, authenticated GitHub CLI and `sha256sum`, download the release into a new directory. Verify GitHub's signed build provenance for the checksum file and check the archives before installing.
 
 ```sh
 mkdir seszat-client && cd seszat-client &&
-  gh release download v1.2.6 --repo nostreka/seszat --pattern '*.tgz' --pattern '*-source.tar.gz' --pattern SHA256SUMS &&
+  gh release download v1.2.7 --repo nostreka/seszat --pattern '*.tgz' --pattern '*-source.tar.gz' --pattern SHA256SUMS &&
   gh attestation verify SHA256SUMS --repo nostreka/seszat \
-    --signer-workflow nostreka/seszat/.github/workflows/ci.yml --source-ref refs/tags/v1.2.6 &&
+    --signer-workflow nostreka/seszat/.github/workflows/ci.yml --source-ref refs/tags/v1.2.7 &&
   sha256sum --check SHA256SUMS &&
-  npm install ./seszat-server-1.2.6.tgz ./seszat-sdk-1.2.6.tgz ./seszat-contracts-1.2.6.tgz
+  npm install ./seszat-server-1.2.7.tgz ./seszat-sdk-1.2.7.tgz ./seszat-contracts-1.2.7.tgz
 ```
 
 ## Build from source
