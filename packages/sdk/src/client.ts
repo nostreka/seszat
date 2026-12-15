@@ -496,12 +496,28 @@ export const makeSeszatEffectClient = Effect.fn("SeszatSdk.makeSeszatEffectClien
   const listThreads = Effect.fn("SeszatSdk.listThreads")(function* (
     listOptions: ListThreadsOptions = {},
   ) {
-    const httpShell = yield* withHttp(
+    const shellQuery: ShellSnapshotQuery = {
+      ...(listOptions.includeSubagents !== true ? { omitIdleSubagents: true } : {}),
+      ...(listOptions.includeOlderSettled !== true ? { omitOlderSettled: true } : {}),
+    };
+    const fetchShell = withHttp(
       fetchShellSnapshot({
         httpBaseUrl: connection.httpBaseUrl,
         authState: connection.authState,
+        query: shellQuery,
       }),
     );
+    const [httpShell, archived] =
+      listOptions.includeArchived === true
+        ? yield* Effect.all(
+            [
+              fetchShell,
+              connection.request(ORCHESTRATION_V2_WS_METHODS.getArchivedShellSnapshot, {}),
+            ],
+            { concurrency: 2 },
+          )
+        : [yield* fetchShell, null] as const;
+
     const byId = new Map<ThreadId, OrchestrationV2ThreadShell>();
     if (!("resumable" in httpShell)) {
       for (const thread of httpShell.threads) byId.set(thread.id, thread);
@@ -531,11 +547,7 @@ export const makeSeszatEffectClient = Effect.fn("SeszatSdk.makeSeszatEffectClien
       }
     }
 
-    if (listOptions.includeArchived === true) {
-      const archived = yield* connection.request(
-        ORCHESTRATION_V2_WS_METHODS.getArchivedShellSnapshot,
-        {},
-      );
+    if (archived !== null) {
       for (const thread of archived.threads) {
         if (!byId.has(thread.id)) byId.set(thread.id, thread);
       }
@@ -593,12 +605,27 @@ export const makeSeszatEffectClient = Effect.fn("SeszatSdk.makeSeszatEffectClien
     | SeszatConnectionError
     | Stream.Error<ReturnType<DirectConnection["subscribeThread"]>>
   > {
-    const waitStream = connection.subscribeThread(threadId).pipe(
-      Stream.map((update) =>
-        update.state.projection === null
-          ? null
-          : evaluateWaitCondition(update.state.projection, waitOptions),
-      ),
+    const waitStream = connection
+      .subscribeThread(threadId, {
+        acceptBoundedSnapshot: true,
+        acceptDeferredWork: true,
+        acceptCompactTurnItems: true,
+        acceptDedupedBodies: true,
+        acceptTextDeltas: true,
+        acceptPrunedOffWindowMessages: true,
+      })
+      .pipe(
+        Stream.map((update) => {
+          if (
+            update.state.projection === null ||
+            update.item.kind === "text-delta" ||
+            update.item.kind === "locations-changed" ||
+            update.item.kind === "unknown-event"
+          ) {
+            return null;
+          }
+          return evaluateWaitCondition(update.state.projection, waitOptions);
+        }),
       Stream.filter((result): result is WaitForThreadResult => result !== null),
       Stream.runHead,
       Effect.flatMap(

@@ -1,4 +1,10 @@
-import { WorkflowHook, WorkflowRunStatus } from "@seszat/contracts";
+import {
+  WorkflowHook,
+  WorkflowQuestion,
+  WorkflowRun,
+  WorkflowRunStatus,
+  WorkflowStep,
+} from "@seszat/contracts";
 import * as HostProcess from "@seszat/shared/HostProcess";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
@@ -6,8 +12,6 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { Argument, Command, Flag } from "effect/cli";
 
-import * as Workflows from "../workflows/Workflows.ts";
-import { WorkflowRun, WorkflowStep } from "../workflows/WorkflowStore.ts";
 import { projectLocationFlags } from "./config.ts";
 import {
   jsonFlag,
@@ -23,7 +27,7 @@ const RunsResult = Schema.Struct({
   runs: Schema.Array(WorkflowRun),
   more: Schema.optional(Schema.Boolean),
 });
-const QuestionsResult = Schema.Struct({ questions: Schema.Array(Workflows.WorkflowQuestion) });
+const QuestionsResult = Schema.Struct({ questions: Schema.Array(WorkflowQuestion) });
 const HooksResult = Schema.Struct({ hooks: Schema.Array(WorkflowHook) });
 const WithdrawResult = Schema.Struct({
   ...RunResult.fields,

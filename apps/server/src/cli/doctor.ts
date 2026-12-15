@@ -7,7 +7,7 @@ import * as Option from "effect/Option";
 import { Command, Flag, GlobalFlag, Prompt } from "effect/cli";
 
 import * as BootService from "../service/bootService.ts";
-import * as DatabaseMaintenance from "../persistence/DatabaseMaintenance.ts";
+import type * as DatabaseMaintenance from "../persistence/DatabaseMaintenance.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
 import { isProcessAlive, readPersistedServerRuntimeState } from "../serverRuntimeState.ts";
 import { projectLocationFlags, resolveCliAuthConfig } from "./config.ts";
@@ -38,10 +38,13 @@ const COMPACT_STEP_LABELS: Record<DatabaseMaintenance.DatabaseCompactStep, strin
 
 // Holding the server lock refuses a server launched mid-repair, such as one started over SSH.
 // Lock only: acquireServerOwnership would also refuse the older service doctor just stopped.
-const lockServerHome = Effect.fn("runDoctor.lockServerHome")(function* (paths: {
-  readonly dbPath: string;
-  readonly serverRuntimeStatePath: string;
-}) {
+const lockServerHome = Effect.fn("runDoctor.lockServerHome")(function* (
+  paths: {
+    readonly dbPath: string;
+    readonly serverRuntimeStatePath: string;
+  },
+  DatabaseInUseError: typeof DatabaseMaintenance.DatabaseInUseError,
+) {
   yield* ServerOwnership.holdServerOwnershipLock(paths.serverRuntimeStatePath).pipe(
     Effect.catchTags({
       ServerAlreadyRunningError: Effect.fn("runDoctor.nameServerHolder")(function* (cause) {
@@ -49,7 +52,7 @@ const lockServerHome = Effect.fn("runDoctor.lockServerHome")(function* (paths: {
           Effect.map(Option.filter((state) => isProcessAlive(state.pid))),
           Effect.orElseSucceed(() => Option.none()),
         );
-        return yield* new DatabaseMaintenance.DatabaseInUseError({
+        return yield* new DatabaseInUseError({
           path: paths.dbPath,
           cause,
           ...(Option.isSome(owner) && {
@@ -67,6 +70,9 @@ export const runDoctor = Effect.fn("runDoctor")(function* (
   options: { readonly fix: boolean; readonly dryRun: boolean; readonly interactive?: boolean },
 ) {
   const databasePath = paths.dbPath;
+  const DatabaseMaintenance = yield* Effect.promise(
+    () => import("../persistence/DatabaseMaintenance.ts"),
+  );
   const maintenance = yield* DatabaseMaintenance.DatabaseMaintenance;
   const status = yield* maintenance.inspect(databasePath);
   yield* Console.log(
@@ -141,7 +147,7 @@ export const runDoctor = Effect.fn("runDoctor")(function* (
       );
     // Report the repair before restarting, which can fail independently.
     yield* service.withStopped(
-      lockServerHome(paths).pipe(
+      lockServerHome(paths, DatabaseMaintenance.DatabaseInUseError).pipe(
         Effect.andThen(maintenance.compact(databasePath, reportStep)),
         Effect.tap((result) =>
           Clock.monotonicTimeNanos.pipe(
@@ -178,6 +184,9 @@ export const doctorCommand = Command.make("doctor", {
       const config = yield* resolveCliAuthConfig(flags, logLevel, {
         prepareDirectories: !flags.dryRun,
       });
+      const DatabaseMaintenance = yield* Effect.promise(
+        () => import("../persistence/DatabaseMaintenance.ts"),
+      );
       yield* runDoctor(config, { fix: flags.fix, dryRun: flags.dryRun }).pipe(
         Effect.provide(Layer.merge(DatabaseMaintenance.layer, CliService.layer(config))),
       );

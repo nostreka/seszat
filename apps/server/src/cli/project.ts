@@ -23,25 +23,9 @@ import * as Schema from "effect/Schema";
 import { Argument, Command, Flag, GlobalFlag } from "effect/cli";
 import { HttpClient, HttpClientError } from "effect/http";
 
-import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
-import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
-
 import * as ServerConfig from "../config.ts";
-import * as SqlitePersistence from "../persistence/Sqlite.ts";
-import type * as RuntimeLayer from "../orchestration-v2/runtimeLayer.ts";
-import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
-import * as ProjectFaviconResolver from "../project/ProjectFaviconResolver.ts";
-import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
-import * as ProjectService from "../project/ProjectService.ts";
-import { cutGraphemes } from "../project/WorktreeSetupTracker.ts";
-import { projectMutationOperation } from "../project/ProjectMutation.ts";
-import * as T3ProjectFileLoader from "../project/T3ProjectFileLoader.ts";
-import * as ServerSettings from "../serverSettings.ts";
-import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
-import { discoverFolders, mergeProjectFolders } from "../workspace/WorkspaceFolders.ts";
-import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
+import type * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import { type CliAuthLocationFlags, projectLocationFlags, resolveCliAuthConfig } from "./config.ts";
-import * as RunningServer from "./runningServer.ts";
 
 type ProjectMutationTarget = {
   readonly id: ProjectId;
@@ -53,7 +37,6 @@ type ProjectCliDispatchCommand = ProjectMutation;
 
 const isEnvironmentHttpCommonError = Schema.is(EnvironmentHttpCommonError);
 const isEnvironmentRequestInvalidError = Schema.is(EnvironmentRequestInvalidError);
-const isProjectServiceNotEmptyError = Schema.is(ProjectService.ProjectNotEmptyError);
 
 export class ProjectCommandIdGenerationError extends Schema.TaggedError<ProjectCommandIdGenerationError>()(
   "ProjectCommandIdGenerationError",
@@ -251,29 +234,27 @@ const projectCommandUuid = SecureRandom.SecureRandom.pipe(
   ),
 );
 
-const makeProjectCliRuntimeLayer = (layerProjectService: typeof RuntimeLayer.layerProjectService) =>
-  layerProjectService.pipe(
-    Layer.provideMerge(ProjectEnrichmentService.layer),
-    Layer.provideMerge(RepositoryIdentityResolver.layer),
-    Layer.provideMerge(
-      ProjectFaviconResolver.layer.pipe(
-        Layer.provide(WorkspacePaths.layer),
-        Layer.provide(T3ProjectFileLoader.layer),
-      ),
-    ),
-    Layer.provideMerge(WorkspacePaths.layer),
-    Layer.provideMerge(
-      ServerSettings.layer.pipe(
-        Layer.provide(Layer.merge(ServerSecretStore.layer, ManagedPolicy.layer)),
-      ),
-    ),
-    // Built after acquireServerOwnership; layerCliConfig would contend with this process's own lock.
-    Layer.provideMerge(SqlitePersistence.layerConfig),
-  );
+const loadLocalProjectRuntime = Effect.promise(() =>
+  Promise.all([
+    import("../orchestration-v2/runtimeLayer.ts"),
+    import("../project/ProjectService.ts"),
+    import("../project/ProjectMutation.ts"),
+    import("../project/ProjectEnrichmentService.ts"),
+    import("../project/ProjectFaviconResolver.ts"),
+    import("../project/RepositoryIdentityResolver.ts"),
+    import("../project/T3ProjectFileLoader.ts"),
+    import("../workspace/WorkspacePaths.ts"),
+    import("../serverSettings.ts"),
+    import("../auth/ServerSecretStore.ts"),
+    import("../policy/ManagedPolicy.ts"),
+    import("../persistence/Sqlite.ts"),
+  ]),
+);
 
 const normalizeWorkspaceRootForProjectCommand = Effect.fn(
   "normalizeWorkspaceRootForProjectCommand",
 )(function* (workspaceRoot: string) {
+  const WorkspacePaths = yield* Effect.promise(() => import("../workspace/WorkspacePaths.ts"));
   const workspacePaths = yield* WorkspacePaths.WorkspacePaths;
   if (workspaceRoot !== workspaceRoot.trimStart()) {
     const path = yield* Path.Path;
@@ -413,6 +394,14 @@ const runProjectMutation = Effect.fn("runProjectMutation")(function* (
   const config = yield* resolveCliAuthConfig(flags, logLevel);
   const minimumLogLevel = config.logLevel;
 
+  const [EnvironmentAuth, RunningServer, WorkspacePaths] = yield* Effect.promise(() =>
+    Promise.all([
+      import("../auth/EnvironmentAuth.ts"),
+      import("./runningServer.ts"),
+      import("../workspace/WorkspacePaths.ts"),
+    ]),
+  );
+
   return yield* Effect.gen(function* () {
     const output = yield* RunningServer.changeState({
       scopes: AuthStandardClientScopes,
@@ -425,23 +414,53 @@ const runProjectMutation = Effect.fn("runProjectMutation")(function* (
             >[0]),
         });
       }, Effect.mapError(projectCommandErrorFromServerAnswer)),
-      locally: Effect.promise(() => import("../orchestration-v2/runtimeLayer.ts")).pipe(
-        Effect.flatMap(({ layerProjectService }) =>
-          Effect.gen(function* () {
-            const projects = yield* ProjectService.ProjectService;
-            return yield* run({
-              snapshot: yield* projects.snapshot,
-              dispatch: (command) =>
-                projectMutationOperation(projects, command).pipe(Effect.asVoid),
-            });
-          }).pipe(
-            Effect.provide(
-              makeProjectCliRuntimeLayer(layerProjectService).pipe(
-                Layer.provide(ServerConfig.layer(config)),
-                Layer.provide(Layer.succeed(References.MinimumLogLevel, minimumLogLevel)),
+      locally: loadLocalProjectRuntime.pipe(
+        Effect.flatMap(
+          ([
+            { layerProjectService },
+            ProjectService,
+            { projectMutationOperation },
+            ProjectEnrichmentService,
+            ProjectFaviconResolver,
+            RepositoryIdentityResolver,
+            T3ProjectFileLoader,
+            LocalWorkspacePaths,
+            ServerSettings,
+            ServerSecretStore,
+            ManagedPolicy,
+            SqlitePersistence,
+          ]) =>
+            Effect.gen(function* () {
+              const projects = yield* ProjectService.ProjectService;
+              return yield* run({
+                snapshot: yield* projects.snapshot,
+                dispatch: (command) =>
+                  projectMutationOperation(projects, command).pipe(Effect.asVoid),
+              });
+            }).pipe(
+              Effect.provide(
+                layerProjectService.pipe(
+                  Layer.provideMerge(ProjectEnrichmentService.layer),
+                  Layer.provideMerge(RepositoryIdentityResolver.layer),
+                  Layer.provideMerge(
+                    ProjectFaviconResolver.layer.pipe(
+                      Layer.provide(LocalWorkspacePaths.layer),
+                      Layer.provide(T3ProjectFileLoader.layer),
+                    ),
+                  ),
+                  Layer.provideMerge(LocalWorkspacePaths.layer),
+                  Layer.provideMerge(
+                    ServerSettings.layer.pipe(
+                      Layer.provide(Layer.merge(ServerSecretStore.layer, ManagedPolicy.layer)),
+                    ),
+                  ),
+                  // Built after acquireServerOwnership; layerCliConfig would contend with this process's own lock.
+                  Layer.provideMerge(SqlitePersistence.layerConfig),
+                  Layer.provide(ServerConfig.layer(config)),
+                  Layer.provide(Layer.succeed(References.MinimumLogLevel, minimumLogLevel)),
+                ),
               ),
             ),
-          ),
         ),
       ),
     });
@@ -494,6 +513,13 @@ const projectAddCommand = Command.make("add", {
         const existingProject = findByWorkspaceRoot(
           snapshot.projects.filter((project) => project.deletedAt === null),
           workspaceRoot,
+        );
+        const [{ cutGraphemes }, { discoverFolders, mergeProjectFolders }] = yield* Effect.promise(
+          () =>
+            Promise.all([
+              import("../project/WorktreeSetupTracker.ts"),
+              import("../workspace/WorkspaceFolders.ts"),
+            ]),
         );
         const path = yield* Path.Path;
         const home = yield* HostProcess.HomeDirectory;
@@ -608,6 +634,11 @@ const projectRemoveCommand = Command.make("remove", {
           snapshot,
           identifier: flags.project,
         });
+        const isProjectServiceNotEmptyError = (cause: unknown) =>
+          typeof cause === "object" &&
+          cause !== null &&
+          "_tag" in cause &&
+          (cause as { readonly _tag: unknown })._tag === "ProjectNotEmptyError";
         yield* dispatch({
           type: "project.delete",
           commandId: CommandId.make(yield* projectCommandUuid),

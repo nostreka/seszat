@@ -10,9 +10,7 @@ import { Argument, Command, Flag, GlobalFlag } from "effect/cli";
 import * as CliError from "effect/cli/CliError";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 
-import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
-import { listManageableSettings } from "../policy/managedSettings.ts";
-import { macosProfile, windowsAdml, windowsAdmx } from "../policy/policyTemplates.ts";
+import type * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import { expandHomePath } from "../os-jank.ts";
 import { isProcessAlive, readPersistedServerRuntimeState } from "../serverRuntimeState.ts";
 import { projectLocationFlags, resolveCliAuthConfig } from "./config.ts";
@@ -74,6 +72,7 @@ const showCommand = Command.make("show", projectLocationFlags).pipe(
   ),
   Command.withHandler(
     Effect.fn("cli.policy.show")(function* (flags) {
+      const ManagedPolicy = yield* Effect.promise(() => import("../policy/ManagedPolicy.ts"));
       // The command prints the policy itself; the server's startup log line would repeat it.
       const policy = yield* ManagedPolicy.ManagedPolicy.pipe(
         Effect.provide(
@@ -104,6 +103,7 @@ const checkCommand = Command.make("check", {
           userMessage: `No policy file at ${file}.`,
         });
       }
+      const ManagedPolicy = yield* Effect.promise(() => import("../policy/ManagedPolicy.ts"));
       const policy = yield* ManagedPolicy.load(policyFile);
       yield* Console.log(describePolicy(policy, yield* ManagedPolicy.loadedPolicy(policy)));
     }),
@@ -137,6 +137,13 @@ const templatesCommand = Command.make("templates", {
           userMessage: "The output directory cannot be empty.",
         });
       }
+      const [ManagedPolicy, { macosProfile, windowsAdml, windowsAdmx }] = yield* Effect.promise(
+        () =>
+          Promise.all([
+            import("../policy/ManagedPolicy.ts"),
+            import("../policy/policyTemplates.ts"),
+          ]),
+      );
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       let document = SAMPLE_POLICY;
@@ -174,17 +181,22 @@ const templatesCommand = Command.make("templates", {
   ),
 );
 
-const describeManageableSettings = () =>
-  listManageableSettings()
-    .map(
-      ([path, value]) =>
-        `${path} = ${value === undefined ? "(no default)" : JSON.stringify(value)}`,
-    )
-    .join("\n");
-
 const settingsCommand = Command.make("settings").pipe(
   Command.withDescription("List the settings a policy can manage, with their defaults."),
-  Command.withHandler(() => Console.log(describeManageableSettings())),
+  Command.withHandler(() =>
+    Effect.promise(() => import("../policy/managedSettings.ts")).pipe(
+      Effect.flatMap(({ listManageableSettings }) =>
+        Console.log(
+          listManageableSettings()
+            .map(
+              ([path, value]) =>
+                `${path} = ${value === undefined ? "(no default)" : JSON.stringify(value)}`,
+            )
+            .join("\n"),
+        ),
+      ),
+    ),
+  ),
 );
 
 export const policyCommand = Command.make("policy").pipe(

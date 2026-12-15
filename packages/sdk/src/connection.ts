@@ -147,6 +147,8 @@ export interface ResyncingThreadSubscriptionOptions {
   readonly acceptCompactTurnItems?: boolean;
   readonly acceptDedupedBodies?: boolean;
   readonly acceptCompactIds?: boolean;
+  readonly acceptTextDeltas?: boolean;
+  readonly acceptPrunedOffWindowMessages?: boolean;
 }
 
 export interface ResyncingThreadUpdate {
@@ -916,6 +918,10 @@ export const makeDirectConnection = Effect.fn("SeszatSdk.makeDirectConnection")(
                   ? { acceptDedupedBodies: true }
                   : {}),
                 ...(threadOptions.acceptCompactIds === true ? { acceptCompactIds: true } : {}),
+                ...(threadOptions.acceptTextDeltas === true ? { acceptTextDeltas: true } : {}),
+                ...(threadOptions.acceptPrunedOffWindowMessages === true
+                  ? { acceptPrunedOffWindowMessages: true }
+                  : {}),
               };
             }),
           );

@@ -14,8 +14,7 @@ import * as References from "effect/References";
 import * as Schema from "effect/Schema";
 import { Argument, Command, Flag, GlobalFlag } from "effect/cli";
 
-import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
-import * as OidcAuth from "../auth/OidcAuth.ts";
+import type * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 
 import {
   formatIssuedMcpClientSession,
@@ -32,11 +31,14 @@ import {
   DurationFromString,
   resolveCliAuthConfig,
 } from "./config.ts";
-import * as RunningServer from "./runningServer.ts";
+import type * as RunningServer from "./runningServer.ts";
 
 const runWithEnvironmentAuth = Effect.fn("auth.runWithEnvironmentAuth")(function* <A, E, R>(
   flags: CliAuthLocationFlags,
-  run: (environmentAuth: EnvironmentAuth.EnvironmentAuth["Service"]) => Effect.Effect<A, E, R>,
+  run: (
+    environmentAuth: EnvironmentAuth.EnvironmentAuth["Service"],
+    envAuthModule: typeof EnvironmentAuth,
+  ) => Effect.Effect<A, E, R>,
   options?: {
     readonly quietLogs?: boolean;
   },
@@ -44,9 +46,10 @@ const runWithEnvironmentAuth = Effect.fn("auth.runWithEnvironmentAuth")(function
   const logLevel = yield* GlobalFlag.LogLevel;
   const config = yield* resolveCliAuthConfig(flags, logLevel, options);
   const minimumLogLevel = options?.quietLogs ? "Error" : config.logLevel;
+  const EnvironmentAuth = yield* Effect.promise(() => import("../auth/EnvironmentAuth.ts"));
   return yield* Effect.gen(function* () {
     const environmentAuth = yield* EnvironmentAuth.EnvironmentAuth;
-    return yield* run(environmentAuth);
+    return yield* run(environmentAuth, EnvironmentAuth);
   }).pipe(
     Effect.provide(
       EnvironmentAuth.layerRuntime.pipe(
@@ -61,7 +64,12 @@ const runWithEnvironmentAuth = Effect.fn("auth.runWithEnvironmentAuth")(function
 const changeAccess = <A, E, R, E2, R2>(change: {
   readonly viaServer: (client: RunningServer.ServerClient) => Effect.Effect<A, E, R>;
   readonly locally: Effect.Effect<A, E2, R2>;
-}) => RunningServer.changeState({ scopes: [AuthAccessWriteScope], ...change });
+}) =>
+  Effect.promise(() => import("./runningServer.ts")).pipe(
+    Effect.flatMap((RunningServer) =>
+      RunningServer.changeState({ scopes: [AuthAccessWriteScope], ...change }),
+    ),
+  );
 
 const ttlFlag = Flag.String("ttl").pipe(
   Flag.withSchema(DurationFromString),
@@ -144,7 +152,7 @@ const pairingListCommand = Command.make("list", {
   Command.withHandler((flags) =>
     runWithEnvironmentAuth(
       flags,
-      (environmentAuth) =>
+      (environmentAuth, EnvironmentAuth) =>
         Effect.gen(function* () {
           const pairingLinks = yield* environmentAuth.listPairingLinks({
             excludeSubjects: [EnvironmentAuth.INTERNAL_ADMINISTRATIVE_BOOTSTRAP_SUBJECT],
@@ -308,10 +316,11 @@ const mcpClientIssueCommand = Command.make("issue", {
   Command.withHandler((flags) =>
     runWithEnvironmentAuth(
       flags,
-      (environmentAuth) =>
+      (environmentAuth, EnvironmentAuth) =>
         Effect.gen(function* () {
           const ownerSubject = Option.getOrUndefined(flags.ownerSubject);
           if (ownerSubject !== undefined) {
+            const OidcAuth = yield* Effect.promise(() => import("../auth/OidcAuth.ts"));
             const people = yield* OidcAuth.loadPeople();
             if (!people?.people.some(({ subject }) => subject === ownerSubject)) {
               return yield* new EnvironmentAuth.ServerAuthInvalidCredentialError({

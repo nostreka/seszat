@@ -20,17 +20,27 @@ import { writeFileStringAtomically } from "@seszat/shared/atomicWrite";
 import { deriveServerPaths } from "../config.ts";
 import { resolveBaseDir } from "../os-jank.ts";
 import { projectServerPreferences } from "../sharedPreferences.ts";
-import { isSafeSettingsSyncUrl, SettingsSyncConnection } from "../settingsSync.ts";
 import { baseDirFlag } from "./config.ts";
 
-const ConnectionJson = Schema.fromJsonString(SettingsSyncConnection);
-const decodeConnection = Schema.decodeUnknownEffect(ConnectionJson);
-const encodeConnection = Schema.encodeEffect(ConnectionJson);
+const loadSettingsSync = Effect.promise(() => import("../settingsSync.ts"));
 const decodeSettings = Schema.decodeUnknownEffect(Schema.fromJsonString(ServerSettings));
 const decodeKeybindings = Schema.decodeUnknownEffect(Schema.fromJsonString(KeybindingsConfig));
 const decodeValues = Schema.decodeUnknownEffect(SharedPreferenceValues);
 const Snapshot = Schema.Struct({ revision: Schema.Int, values: SharedPreferenceValues });
 const envHome = Config.String("SESZAT_HOME").pipe(Config.option);
+
+const decodeConnection = (raw: string) =>
+  loadSettingsSync.pipe(
+    Effect.flatMap(({ SettingsSyncConnection }) =>
+      Schema.decodeUnknownEffect(Schema.fromJsonString(SettingsSyncConnection))(raw),
+    ),
+  );
+const encodeConnection = (value: { readonly url: string; readonly tokenFile: string }) =>
+  loadSettingsSync.pipe(
+    Effect.flatMap(({ SettingsSyncConnection }) =>
+      Schema.encodeEffect(Schema.fromJsonString(SettingsSyncConnection))(value),
+    ),
+  );
 
 const pathsFor = Effect.fn(function* (explicit: Option.Option<string>) {
   const fromEnv = yield* envHome;
@@ -42,6 +52,7 @@ const pathsFor = Effect.fn(function* (explicit: Option.Option<string>) {
 
 const request = Effect.fn(
   function* (url: string, token: string, body?: unknown) {
+    const { isSafeSettingsSyncUrl } = yield* loadSettingsSync;
     if (!isSafeSettingsSyncUrl(url) || !token.trim()) {
       return yield* new SettingsSyncError({
         message: "Provide a private HTTPS URL and a nonempty token file.",
