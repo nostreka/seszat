@@ -2,7 +2,7 @@ import {
   AuthPersonClientScopes,
   AuthStandardClientScopes,
   type GuidanceEdit,
-  type GuidanceEntry,
+  GuidanceEntry,
   GuidanceError,
   isDelegatedAppThread,
   type OrchestrationV2AppThread,
@@ -13,6 +13,7 @@ import { T3_MCP_SERVER_NAME } from "@seszat/contracts/t3McpNaming";
 import { isMaintenanceThread } from "@seszat/shared/maintenanceThread";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import type * as SqlClient from "effect/sql/SqlClient";
 import type { AuthenticatedSession } from "../auth/EnvironmentAuth.ts";
 import type { ProviderInstanceRegistry } from "../provider/ProviderInstanceRegistry.ts";
@@ -85,6 +86,9 @@ function render(entries: readonly GuidanceEntry[], skillIds?: readonly string[])
 }
 
 const storageError = () => new GuidanceError({ message: "Could not access local guidance." });
+const decodeEntries = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(Schema.Array(GuidanceEntry)),
+);
 
 const readEntries = Effect.fn("LocalGuidance.readEntries")(function* (
   sql: SqlClient.SqlClient,
@@ -92,10 +96,13 @@ const readEntries = Effect.fn("LocalGuidance.readEntries")(function* (
   instanceId: ProviderInstanceId,
 ) {
   // An admitted account always has a non-empty subject. Empty identifies the local owner.
-  return yield* sql<GuidanceEntry>`
-    SELECT kind, name, purpose, instructions FROM local_guidance
-    WHERE owner = ${person ?? ""} AND instance_id = ${instanceId} ORDER BY kind, name
+  const [row] = yield* sql<{ revision: string; entries_json: string }>`
+    SELECT revision, entries_json FROM local_guidance
+    WHERE owner = ${person ?? ""} AND instance_id = ${instanceId}
   `.pipe(Effect.mapError(storageError));
+  if (!row) return undefined;
+  const entries = yield* decodeEntries(row.entries_json).pipe(Effect.mapError(storageError));
+  return { entries, revision: row.revision };
 });
 
 export const read = Effect.fn("LocalGuidance.read")(function* (
@@ -103,7 +110,7 @@ export const read = Effect.fn("LocalGuidance.read")(function* (
   person: string | null,
   instanceId: ProviderInstanceId,
 ) {
-  const entries = yield* readEntries(sql, person, instanceId);
+  const entries = (yield* readEntries(sql, person, instanceId))?.entries ?? [];
   return { entries, preview: render(entries) };
 });
 
@@ -112,14 +119,16 @@ export const forTurn = Effect.fn("LocalGuidance.forTurn")(function* (
   owner: string | null,
   instanceId: ProviderInstanceId,
 ) {
-  const entries = yield* readEntries(sql, owner, instanceId);
-  if (!entries.length) return undefined;
-  // A URI retained in provider history must never name a skill in a later turn.
+  const saved = yield* readEntries(sql, owner, instanceId);
+  if (!saved) return undefined;
+  const { entries, revision } = saved;
+  // Stable URIs let Codex deduplicate unchanged context. A URI grants no access on its own.
   const skills = new Map<string, string>();
   for (const entry of entries) {
-    if (entry.kind === "skill") skills.set(crypto.randomUUID(), entry.instructions);
+    if (entry.kind === "skill") skills.set(`${revision}-${skills.size + 1}`, entry.instructions);
   }
   return {
+    revision,
     preview: render(entries, [...skills.keys()]),
     readSkill: (id: string) => skills.get(id),
   };
@@ -130,20 +139,49 @@ export const edit = Effect.fn("LocalGuidance.edit")(function* (
   person: string | null,
   { action, instanceId, kind, name, purpose = "", instructions }: GuidanceEdit,
 ) {
-  if (action === "save" && (!instructions || (kind === "skill" && !purpose))) {
-    return yield* new GuidanceError({
-      message: "Enter instructions and a purpose for each skill.",
-    });
-  }
-  const write =
-    action === "remove"
-      ? sql`DELETE FROM local_guidance WHERE owner = ${person ?? ""} AND instance_id = ${instanceId}
-          AND kind = ${kind} AND name = ${name}`
-      : sql`INSERT INTO local_guidance (owner, instance_id, kind, name, purpose, instructions)
-          VALUES (${person ?? ""}, ${instanceId}, ${kind}, ${name}, ${purpose}, ${instructions})
-          ON CONFLICT(owner, instance_id, kind, name) DO UPDATE SET
-            purpose = excluded.purpose, instructions = excluded.instructions`;
+  const update = Effect.gen(function* () {
+    const current = yield* read(sql, person, instanceId);
+    const entries = current.entries.filter((entry) => entry.kind !== kind || entry.name !== name);
+    if (action === "save") {
+      if (!instructions || (kind === "skill" && !purpose)) {
+        return yield* new GuidanceError({
+          message: "Enter instructions and a purpose for each skill.",
+        });
+      }
+      entries.push({ kind, name, purpose, instructions });
+      if (
+        current.entries.some(
+          (entry) =>
+            entry.kind === kind &&
+            entry.name === name &&
+            entry.purpose === purpose &&
+            entry.instructions === instructions,
+        )
+      )
+        return current;
+      const group = entries.filter((entry) => entry.kind === kind);
+      const size = group.reduce(
+        (sum, entry) => sum + entry.name.length + entry.purpose.length + entry.instructions.length,
+        0,
+      );
+      if (group.length > 40 || size > 12_000) {
+        return yield* new GuidanceError({
+          message:
+            "Each kind of guidance allows up to 40 entries and 12,000 characters per instance.",
+        });
+      }
+      entries.sort((a, b) => a.kind.localeCompare(b.kind) || a.name.localeCompare(b.name));
+    } else if (current.entries.length === entries.length) return current;
+    if (entries.length === 0) {
+      yield* sql`DELETE FROM local_guidance WHERE owner = ${person ?? ""} AND instance_id = ${instanceId}`;
+    } else {
+      yield* sql`INSERT INTO local_guidance (owner, instance_id, revision, entries_json)
+        VALUES (${person ?? ""}, ${instanceId}, ${crypto.randomUUID()}, ${JSON.stringify(entries)})
+        ON CONFLICT(owner, instance_id) DO UPDATE SET revision = excluded.revision, entries_json = excluded.entries_json`;
+    }
+    return { entries, preview: render(entries) };
+  });
   return yield* sql
-    .withTransaction(write.pipe(Effect.andThen(read(sql, person, instanceId))))
-    .pipe(Effect.mapError(storageError));
+    .withTransaction(update)
+    .pipe(Effect.catchTag("SqlError", () => Effect.fail(storageError())));
 });

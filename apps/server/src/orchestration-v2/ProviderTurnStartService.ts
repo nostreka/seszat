@@ -1511,6 +1511,13 @@ export const layer: Layer.Layer<
         return;
       }
       const baseRuntimePolicy = resolvedPolicy.success;
+      // Codex retains additionalContext and resource results in native history. Never resume
+      // or fork a private history across a change of content, owner, instance or access.
+      const guidanceRevision = baseRuntimePolicy.localGuidance?.revision;
+      const acceptsHistory = (source: OrchestrationV2ProviderThread) =>
+        source.nativeMetadata?.codexGuidanceRevision === undefined ||
+        source.nativeMetadata.codexGuidanceRevision === guidanceRevision;
+      const guidanceChanged = !acceptsHistory(providerThread);
       const resolvedRuntimePolicy = application
         ? { ...baseRuntimePolicy, applicationAgent: application.manifest }
         : locationContext === null
@@ -1597,7 +1604,7 @@ export const layer: Layer.Layer<
         checkpointScope,
         sourceOrdinalWithinScope,
       });
-      const brokenNativeThread = providerThread.status === "error";
+      const brokenNativeThread = providerThread.status === "error" || guidanceChanged;
       // Opened without the broken native id, a session that was not live starts fresh.
       const opensFreshSession =
         brokenNativeThread &&
@@ -1789,6 +1796,7 @@ export const layer: Layer.Layer<
       }
       const preparedCompaction =
         application ||
+        guidanceChanged ||
         session.applyPreparedCompaction === undefined ||
         cutTurn !== undefined ||
         abandonedTurn !== undefined ||
@@ -2380,6 +2388,7 @@ export const layer: Layer.Layer<
           );
           let nativeForkFailure: string | undefined;
           if (
+            acceptsHistory(sourceProviderThread) &&
             (sourceRun.status === "completed" || sourceRun.status === "waiting") &&
             (!sourceBusy ||
               canForkBusySourceNatively(
@@ -2579,6 +2588,7 @@ export const layer: Layer.Layer<
               handoff.delivery?.status === "pending",
           );
         const rejectedHistory = yield* Effect.gen(function* () {
+          if (guidanceChanged) return true;
           if (session.driver !== "codex") return false;
           const acceptedAttemptIds = new Set(
             projection.providerTurns
@@ -2770,7 +2780,7 @@ export const layer: Layer.Layer<
         ) {
           return yield* loadFromProvider(Effect.fail(resumed.failure));
         }
-        if (resumed._tag === "Failure" && locationContext !== null) {
+        if (resumed._tag === "Failure" && locationContext !== null && !guidanceChanged) {
           // Location re-entry preserves native history; a failed resume stays retryable.
           return yield* resumed.failure;
         }
@@ -2933,6 +2943,14 @@ export const layer: Layer.Layer<
       }
       const runningProviderThread: OrchestrationV2ProviderThread = {
         ...loadedProviderThread,
+        ...(guidanceRevision === undefined
+          ? {}
+          : {
+              nativeMetadata: {
+                ...loadedProviderThread.nativeMetadata,
+                codexGuidanceRevision: guidanceRevision,
+              },
+            }),
         contextUsage: handoffUsage,
         id: providerThread.id,
         driver: session.driver,
@@ -3403,6 +3421,14 @@ export const layer: Layer.Layer<
             ...(replacement.nativeMetadata === undefined
               ? {}
               : { nativeMetadata: replacement.nativeMetadata }),
+            ...(guidanceRevision === undefined
+              ? {}
+              : {
+                  nativeMetadata: {
+                    ...replacement.nativeMetadata,
+                    codexGuidanceRevision: guidanceRevision,
+                  },
+                }),
             nativeThreadRef: replacement.nativeThreadRef,
             nativeConversationHeadRef: replacement.nativeConversationHeadRef,
             contextUsage: freshContext.handoffUsage,

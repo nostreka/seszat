@@ -123,9 +123,13 @@ For a location panel, pass `acceptLocationChanges: true` to `connection.subscrib
 
 `client.rpc("guidance.get", { instanceId })` reads the signed-in person’s local instructions and skills. Choose a provider from `(await client.getConfig()).providers` with `driver === "codex"`, `enabled`, `installed` and `availability !== "unavailable"`.
 
-Use `client.rpc("guidance.edit", { instanceId, action: "save", kind: "skill", name, purpose, instructions })` to create or replace an entry. Use `kind: "instruction"` for an always-on instruction. A name can have up to 160 characters, a purpose up to 320 and Markdown instructions up to 4,000. Only skills require a purpose. To remove an entry, send `action: "remove"` with its instance, kind and name. Both calls return `{ entries, preview }`.
+Use `client.rpc("guidance.edit", { instanceId, action: "save", kind: "skill", name, purpose, instructions })` to create or replace an entry. Use `kind: "instruction"` for an always-on instruction. A name can have up to 160 characters, a purpose up to 320 and Markdown instructions up to 4,000. Only skills require a purpose. Each person can save up to 40 entries and 12,000 characters in total per kind on each instance, counting names, purposes and instructions. To remove an entry, send `action: "remove"` with its instance, kind and name. Both calls return `{ entries, preview }`.
 
 The host keeps entries in its local database outside settings sync. Private turns started by the owner receive instructions and skill descriptions. Codex can request a procedure from Seszat over MCP during that turn. Edits take effect on the next turn. Application, shared and delegated threads receive no personal guidance.
+
+Codex retains context and tool results in its own local history. Seszat keeps the same native thread while guidance and access stay unchanged. Before a turn would reuse private history with different guidance, a different instance or different access, Seszat starts a fresh native thread and transfers visible conversation text within the provider’s context budget. Previous files remain in the Seszat conversation. Attach them again if the new session needs their contents. The current message and its attachments are sent once.
+
+Deleting an entry does not erase old Codex history or text the model already quoted in a reply. Seszat excludes private resource reads from conversation items and skips prompt suggestions on turns with private guidance.
 
 These calls require a full owner session or an admitted account. A trusted local client without an account can use a bearer session issued with `--subject local-owner --scope orchestration:read --scope orchestration:operate`. Reserve this subject for the owner’s client. Ordinary conversation grants do not authorize guidance.
 

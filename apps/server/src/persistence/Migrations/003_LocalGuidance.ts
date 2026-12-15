@@ -6,10 +6,8 @@ export default Effect.gen(function* () {
   yield* sql`CREATE TABLE local_guidance (
     owner TEXT NOT NULL,
     instance_id TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    name TEXT NOT NULL,
-    purpose TEXT NOT NULL,
-    instructions TEXT NOT NULL,
-    PRIMARY KEY (owner, instance_id, kind, name)
+    revision TEXT NOT NULL,
+    entries_json TEXT NOT NULL,
+    PRIMARY KEY (owner, instance_id)
   )`;
 });

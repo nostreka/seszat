@@ -83,6 +83,7 @@ export const ProviderAdapterV2RuntimePolicy = Schema.Struct({
   /** Only the preview goes in turn/start. The host resolves a skill against that same turn. */
   localGuidance: Schema.optional(
     Schema.Struct({
+      revision: Schema.String,
       preview: Schema.String,
       readSkill: Schema.declare(
         (value): value is (id: string) => string | undefined => typeof value === "function",

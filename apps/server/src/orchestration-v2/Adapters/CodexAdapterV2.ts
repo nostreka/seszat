@@ -651,6 +651,26 @@ export interface CodexDynamicToolProjection extends McpToolPresentation {
   readonly status: OrchestrationV2TurnItem["status"];
 }
 
+// A resource read is private turn context. Never project its arguments or Markdown as tool output.
+function isGuidanceRead(item: unknown) {
+  if (
+    typeof item !== "object" ||
+    item === null ||
+    !("tool" in item) ||
+    item.tool !== "read_mcp_resource" ||
+    !("arguments" in item)
+  )
+    return false;
+  const args = item.arguments;
+  return (
+    typeof args === "object" &&
+    args !== null &&
+    "uri" in args &&
+    typeof args.uri === "string" &&
+    args.uri.startsWith("seszat://guidance/")
+  );
+}
+
 function codexMcpToolOutput(
   item: Extract<CodexDynamicToolItem, { readonly type: "mcpToolCall" }>,
 ): unknown | undefined {
@@ -1583,6 +1603,7 @@ type CodexSteerUpdate = Extract<
 >;
 
 interface ActiveCodexTurnContext {
+  privateResourceItems?: Set<string>;
   promptPending?: boolean;
   /**
    * Steers Codex acknowledged but has not recorded, by the client id sent with each.
@@ -2343,6 +2364,7 @@ export function makeCodexAppServerProtocolLogger(input: {
 }
 
 function redactCodexProtocolValue(value: unknown): unknown {
+  if (isGuidanceRead(value)) return "[REDACTED]";
   if (Array.isArray(value)) {
     return value.map(redactCodexProtocolValue);
   }
@@ -3324,6 +3346,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             if (
               isDelegatedAppThread(context.input.appThread) ||
               context.input.runtimePolicy.applicationAgent !== undefined ||
+              context.input.runtimePolicy.localGuidance !== undefined ||
               !(yield* promptSuggestionsEnabled)
             ) {
               return;
@@ -6136,6 +6159,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         yield* client.handleServerNotification("item/agentMessage/delta", (payload) =>
           Effect.gen(function* () {
             const context = (yield* Ref.get(activeTurns)).get(payload.turnId);
+            if (context?.privateResourceItems?.has(payload.itemId)) return;
             if (context !== undefined) {
               yield* completeProviderRetry(context, yield* DateTime.now);
             }
@@ -6153,7 +6177,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             const context =
               (yield* Ref.get(activeTurns)).get(payload.turnId) ??
               (yield* Ref.get(settledTurns)).get(payload.turnId);
-            if (context === undefined) return;
+            if (context === undefined || context.privateResourceItems?.has(payload.itemId)) return;
             yield* emitProviderEvent({
               type: "command_output.delta",
               driver: CODEX_PROVIDER,
@@ -6762,6 +6786,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             if (context === undefined) {
               return;
             }
+            if (isGuidanceRead(payload.item)) {
+              (context.privateResourceItems ??= new Set()).add(payload.item.id);
+              return;
+            }
 
             if (payload.item.type === "contextCompaction") {
               yield* emitCompactionItem(
@@ -6949,6 +6977,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               return;
             }
             const { context, settled } = resolved;
+            if (isGuidanceRead(payload.item) || context.privateResourceItems?.has(payload.item.id))
+              return;
 
             if (payload.item.type === "reasoning") {
               yield* completeReasoning(payload.turnId, payload.item);

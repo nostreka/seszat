@@ -7,7 +7,7 @@ import {
   t3CodeOrchestrationSections,
 } from "@seszat/provider-core/server/orchestrationInstructions";
 
-/** Codex silently truncates additionalContext values over 1,000 tokens, counted as UTF-8 bytes / 4. */
+/** Keep the earlier 1,000-token cap per value. Codex 0.177.4 allows 10,000 (UTF-8 bytes / 4). */
 export const CODEX_ADDITIONAL_CONTEXT_VALUE_MAX_BYTES = 4_000;
 
 /** Keep user guidance at user authority. Split on code point boundaries, never UTF-16 offsets. */
@@ -17,7 +17,10 @@ export function codexGuidanceContext(preview: string) {
   let value = "";
   let bytes = 0;
   const flush = () => {
-    context[`personal_guidance_${String(part++).padStart(4, "0")}`] = { kind: "untrusted", value };
+    context[`personal_guidance_${String(part++).padStart(4, "0")}`] = {
+      kind: "untrusted",
+      value,
+    };
     value = "";
     bytes = 0;
   };

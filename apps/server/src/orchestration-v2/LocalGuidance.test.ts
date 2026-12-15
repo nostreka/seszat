@@ -40,6 +40,7 @@ it.effect("keeps a skill private to its owner, instance and requesting turn", ()
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     const instanceId = ProviderInstanceId.make("codex");
+    assert.isUndefined(yield* Guidance.forTurn(sql, null, instanceId));
     const skill = {
       instanceId,
       kind: "skill",
@@ -62,6 +63,8 @@ it.effect("keeps a skill private to its owner, instance and requesting turn", ()
       return id;
     };
     const first = yield* Guidance.forTurn(sql, null, instanceId);
+    yield* Guidance.edit(sql, null, skill);
+    assert.equal((yield* Guidance.forTurn(sql, null, instanceId))?.preview, first?.preview);
     yield* Guidance.edit(sql, null, { ...skill, instructions: "Second version" });
     const second = yield* Guidance.forTurn(sql, null, instanceId);
     if (!first || !second) throw new Error("Missing guidance");
