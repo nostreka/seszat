@@ -220,16 +220,13 @@ export const layer = Layer.effect(
                 .find((line) => line.startsWith("worktree "))
                 ?.slice("worktree ".length);
               if (existingPath !== undefined && existingPath.length > 0) cwd = existingPath;
-              const actualRoot = yield* stdout(cwd, [
-                "rev-parse",
-                "--path-format=absolute",
-                "--git-common-dir",
-              ]);
-              const expectedRoot = yield* stdout(root, [
-                "rev-parse",
-                "--path-format=absolute",
-                "--git-common-dir",
-              ]);
+              const [actualRoot, expectedRoot] = yield* Effect.all(
+                [
+                  stdout(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]),
+                  stdout(root, ["rev-parse", "--path-format=absolute", "--git-common-dir"]),
+                ],
+                { concurrency: 2 },
+              );
               if ((yield* fs.realPath(actualRoot)) !== (yield* fs.realPath(expectedRoot)))
                 return yield* fail(`Prepared worktree ${cwd} belongs to a different repository.`);
               const actualBranch = existing
@@ -238,10 +235,10 @@ export const layer = Layer.effect(
               if (source.branch !== undefined && actualBranch !== branch)
                 return yield* fail(`Prepared worktree ${cwd} has an unexpected branch.`);
               branch = actualBranch ?? null;
-              baseCommit =
-                source.pinnedCommit ?? (yield* stdout(cwd, ["rev-parse", "HEAD^{commit}"]));
-              if ((yield* stdout(cwd, ["rev-parse", "HEAD^{commit}"])) !== baseCommit)
+              const headCommit = yield* stdout(cwd, ["rev-parse", "HEAD^{commit}"]);
+              if (source.pinnedCommit !== undefined && headCommit !== source.pinnedCommit)
                 return yield* fail(`Prepared worktree ${cwd} is at an unexpected commit.`);
+              baseCommit = source.pinnedCommit ?? headCommit;
               if (source.pinnedCommit !== undefined) {
                 targetRef = source.pinnedTargetRef ?? source.pinnedCommit;
               } else if (source.remoteName !== undefined) {
@@ -282,24 +279,34 @@ export const layer = Layer.effect(
                 // A local base branch may track a differently named remote branch
                 // (`stable` tracking `upstream/release`). Its configured tracking
                 // names what to fetch even when the remote-tracking ref is absent.
-                const branchConfig = (key: string) =>
-                  git
-                    .execute({
-                      operation: "WorkingLocationPreparation.trackedBranch",
-                      cwd: root,
-                      args: ["config", "--get", `branch.${source.baseRef}.${key}`],
-                      allowNonZeroExit: true,
-                    })
-                    .pipe(
-                      Effect.map((result) =>
-                        result.exitCode === 0 && result.stdout.trim() !== ""
-                          ? result.stdout.trim()
-                          : undefined,
-                      ),
-                    );
-                const trackedRemote =
-                  remoteRef !== null ? undefined : yield* branchConfig("remote");
-                const trackedMerge = remoteRef !== null ? undefined : yield* branchConfig("merge");
+                let trackedRemote: string | undefined;
+                let trackedMerge: string | undefined;
+                if (remoteRef === null) {
+                  const escapedBaseRef = source.baseRef.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+                  const branchConfig = yield* git.execute({
+                    operation: "WorkingLocationPreparation.trackedBranch",
+                    cwd: root,
+                    args: [
+                      "config",
+                      "--get-regexp",
+                      `^branch\\.${escapedBaseRef}\\.(remote|merge)$`,
+                    ],
+                    allowNonZeroExit: true,
+                  });
+                  if (branchConfig.exitCode === 0) {
+                    const remotePrefix = `branch.${source.baseRef}.remote `;
+                    const mergePrefix = `branch.${source.baseRef}.merge `;
+                    for (const line of branchConfig.stdout.split("\n")) {
+                      if (line.startsWith(remotePrefix)) {
+                        const value = line.slice(remotePrefix.length).trim();
+                        if (value !== "") trackedRemote = value;
+                      } else if (line.startsWith(mergePrefix)) {
+                        const value = line.slice(mergePrefix.length).trim();
+                        if (value !== "") trackedMerge = value;
+                      }
+                    }
+                  }
+                }
                 const trackedRef =
                   trackedRemote !== undefined &&
                   trackedRemote !== "." &&
@@ -388,14 +395,17 @@ export const layer = Layer.effect(
               const branchRef = yield* git.execute({
                 operation: "WorkingLocationPreparation.branch",
                 cwd: root,
-                args: ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`],
+                args: ["show-ref", "--verify", `refs/heads/${branch}`],
                 allowNonZeroExit: true,
               });
-              if (
-                branchRef.exitCode === 0 &&
-                (yield* stdout(root, ["rev-parse", `${branch}^{commit}`])) !== baseCommit
-              )
-                return yield* fail(`Branch ${branch} already exists at a different commit.`);
+              const branchExists = branchRef.exitCode === 0;
+              if (branchExists) {
+                const branchCommit =
+                  branchRef.stdout.trim().split(/\s+/)[0] ||
+                  (yield* stdout(root, ["rev-parse", `${branch}^{commit}`]));
+                if (branchCommit !== baseCommit)
+                  return yield* fail(`Branch ${branch} already exists at a different commit.`);
+              }
               yield* (
                 input.onResolved?.({
                   cwd,
@@ -403,14 +413,14 @@ export const layer = Layer.effect(
                   branch,
                   baseCommit,
                   targetRef,
-                  createsBranch: branchRef.exitCode !== 0,
+                  createsBranch: !branchExists,
                 }) ?? Effect.void
               );
               const worktree = yield* git.createWorktree(
                 {
                   cwd: root,
-                  refName: branchRef.exitCode === 0 ? branch : baseCommit,
-                  ...(branchRef.exitCode === 0 ? {} : { newRefName: branch }),
+                  refName: branchExists ? branch : baseCommit,
+                  ...(branchExists ? {} : { newRefName: branch }),
                   baseRefName,
                   path: cwd,
                 },

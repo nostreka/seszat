@@ -140,7 +140,10 @@ export const layer = Layer.effect(
               snapshot.locations,
               (entry) =>
                 Effect.gen(function* () {
-                  if (entry.role === "reference") return yield* registry.validate(entry.location);
+                  if (entry.role === "reference") {
+                    if (recorded === null) return;
+                    return yield* registry.validate(entry.location);
+                  }
                   // The recorder revalidates the working instance under the repository lock.
                   const baseline = yield* sources.prepare({
                     threadId: input.threadId,
