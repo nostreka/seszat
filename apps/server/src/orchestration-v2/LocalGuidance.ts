@@ -1,0 +1,223 @@
+import {
+  AuthPersonClientScopes,
+  AuthStandardClientScopes,
+  type GuidanceEdit,
+  GuidanceEntry,
+  GuidanceError,
+  isDelegatedAppThread,
+  type OrchestrationV2AppThread,
+  type ProviderInstanceId,
+  type ServerProvider,
+} from "@seszat/contracts";
+import { T3_MCP_SERVER_NAME } from "@seszat/contracts/t3McpNaming";
+import { isMaintenanceThread } from "@seszat/shared/maintenanceThread";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import type * as SqlClient from "effect/sql/SqlClient";
+import type { AuthenticatedSession } from "../auth/EnvironmentAuth.ts";
+import type { ProviderInstanceRegistry } from "../provider/ProviderInstanceRegistry.ts";
+
+/** Undefined for grants, null for the local owner, otherwise an admitted account. */
+export const GuidanceOwner = Context.Reference<string | null | undefined>(
+  "@seszat/server/GuidanceOwner",
+  { defaultValue: () => undefined },
+);
+
+export function sessionOwner(
+  session: Pick<AuthenticatedSession, "method" | "subject" | "scopes">,
+  person: string | null,
+  admitted: boolean,
+) {
+  if (!AuthPersonClientScopes.every((scope) => session.scopes.includes(scope))) return undefined;
+  if (person !== null) return admitted ? person : undefined;
+  // A local app can hold just the two conversation scopes. Generic scoped tokens,
+  // including MCP service grants, also have those scopes but do not represent the user.
+  if (session.method === "bearer-access-token" && session.subject === "local-owner") return null;
+  return AuthStandardClientScopes.every((scope) => session.scopes.includes(scope))
+    ? null
+    : undefined;
+}
+
+export const privateThread = (thread: OrchestrationV2AppThread) =>
+  !isMaintenanceThread(thread) &&
+  !thread.applicationAgent &&
+  !thread.guestShare &&
+  !thread.sharedWith?.length &&
+  !thread.linkOrigin &&
+  !thread.workflowRun &&
+  !isDelegatedAppThread(thread) &&
+  thread.deletedAt === null &&
+  thread.archivedAt === null;
+
+export const supported = (provider: ServerProvider | undefined) =>
+  provider?.driver === "codex" &&
+  provider.enabled &&
+  provider.installed &&
+  provider.availability !== "unavailable";
+
+export const available = Effect.fnUntraced(function* (
+  providers: ProviderInstanceRegistry["Service"],
+  instanceId: ProviderInstanceId,
+) {
+  const instance = yield* providers.getInstance(instanceId);
+  return instance !== undefined && supported(yield* instance.snapshot.getSnapshot);
+});
+
+function render(entries: readonly GuidanceEntry[], skillIds?: readonly string[]) {
+  if (entries.length === 0) return "";
+  const lines = ["Personal guidance for this turn replaces earlier personal guidance."];
+  for (const entry of entries) {
+    if (entry.kind === "instruction") lines.push(`## ${entry.name}\n${entry.instructions}`);
+  }
+  const skills = entries.filter((entry) => entry.kind === "skill");
+  if (skills.length) {
+    lines.push(
+      `For a matching skill, call read_mcp_resource with server "${T3_MCP_SERVER_NAME}" and the listed URI to read its Markdown steps.`,
+      skills
+        .map(
+          ({ name, purpose }, index) =>
+            `- ${name} — ${purpose} (seszat://guidance/${skillIds?.[index] ?? index + 1})`,
+        )
+        .join("\n"),
+    );
+  }
+  return lines.join("\n\n");
+}
+
+const storageError = () => new GuidanceError({ message: "Could not access local guidance." });
+
+// Codex accepts multiple spellings of the same UUID on resume.
+function sessionKey(id: string) {
+  const compact = id.replace(/^urn:uuid:/i, "").replace(/[{}-]/g, "");
+  return /^[\da-f]{32}$/i.test(compact)
+    ? `${compact.slice(0, 8)}-${compact.slice(8, 12)}-${compact.slice(12, 16)}-${compact.slice(16, 20)}-${compact.slice(20)}`.toLowerCase()
+    : id;
+}
+
+export const nativeRevision = Effect.fn("LocalGuidance.nativeRevision")(function* (
+  sql: SqlClient.SqlClient,
+  nativeId: string,
+) {
+  const [row] = yield* sql<{ revision: string }>`
+    SELECT revision FROM codex_guidance_sessions WHERE native_id = ${sessionKey(nativeId)}
+  `.pipe(Effect.mapError(storageError));
+  return row?.revision;
+});
+
+// Before delivering anything, verify the ID Codex actually returned. A previously marked
+// session cannot be reassigned to another revision or used without authorization.
+export const bindNative = Effect.fn("LocalGuidance.bindNative")(function* (
+  sql: SqlClient.SqlClient,
+  nativeId: string | null | undefined,
+  revision: string | undefined,
+) {
+  if (!nativeId) return yield* storageError();
+  if (revision !== undefined) {
+    yield* sql`INSERT INTO codex_guidance_sessions (native_id, revision) VALUES (${sessionKey(nativeId)}, ${revision})
+      ON CONFLICT(native_id) DO NOTHING`.pipe(Effect.mapError(storageError));
+  }
+  if ((yield* nativeRevision(sql, nativeId)) !== revision) {
+    return yield* new GuidanceError({ message: "Cannot reuse a private Codex history." });
+  }
+});
+
+const decodeEntries = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(Schema.Array(GuidanceEntry)),
+);
+
+const readEntries = Effect.fn("LocalGuidance.readEntries")(function* (
+  sql: SqlClient.SqlClient,
+  person: string | null,
+  instanceId: ProviderInstanceId,
+) {
+  // An admitted account always has a non-empty subject. Empty identifies the local owner.
+  const [row] = yield* sql<{ revision: string; entries_json: string }>`
+    SELECT revision, entries_json FROM local_guidance
+    WHERE owner = ${person ?? ""} AND instance_id = ${instanceId}
+  `.pipe(Effect.mapError(storageError));
+  if (!row) return undefined;
+  const entries = yield* decodeEntries(row.entries_json).pipe(Effect.mapError(storageError));
+  return { entries, revision: row.revision };
+});
+
+export const read = Effect.fn("LocalGuidance.read")(function* (
+  sql: SqlClient.SqlClient,
+  person: string | null,
+  instanceId: ProviderInstanceId,
+) {
+  const entries = (yield* readEntries(sql, person, instanceId))?.entries ?? [];
+  return { entries, preview: render(entries) };
+});
+
+export const forTurn = Effect.fn("LocalGuidance.forTurn")(function* (
+  sql: SqlClient.SqlClient,
+  owner: string | null,
+  instanceId: ProviderInstanceId,
+) {
+  const saved = yield* readEntries(sql, owner, instanceId);
+  if (!saved) return undefined;
+  const { entries, revision } = saved;
+  // Stable URIs let Codex deduplicate unchanged context. A URI grants no access on its own.
+  const skills = new Map<string, string>();
+  for (const entry of entries) {
+    if (entry.kind === "skill") skills.set(`${revision}-${skills.size + 1}`, entry.instructions);
+  }
+  return {
+    revision,
+    preview: render(entries, [...skills.keys()]),
+    readSkill: (id: string) => skills.get(id),
+  };
+});
+
+export const edit = Effect.fn("LocalGuidance.edit")(function* (
+  sql: SqlClient.SqlClient,
+  person: string | null,
+  { action, instanceId, kind, name, purpose = "", instructions }: GuidanceEdit,
+) {
+  const update = Effect.gen(function* () {
+    const current = yield* read(sql, person, instanceId);
+    const entries = current.entries.filter((entry) => entry.kind !== kind || entry.name !== name);
+    if (action === "save") {
+      if (!instructions || (kind === "skill" && !purpose)) {
+        return yield* new GuidanceError({
+          message: "Enter instructions and a purpose for each skill.",
+        });
+      }
+      entries.push({ kind, name, purpose, instructions });
+      if (
+        current.entries.some(
+          (entry) =>
+            entry.kind === kind &&
+            entry.name === name &&
+            entry.purpose === purpose &&
+            entry.instructions === instructions,
+        )
+      )
+        return current;
+      const group = entries.filter((entry) => entry.kind === kind);
+      const size = group.reduce(
+        (sum, entry) => sum + entry.name.length + entry.purpose.length + entry.instructions.length,
+        0,
+      );
+      if (group.length > 40 || size > 12_000) {
+        return yield* new GuidanceError({
+          message:
+            "Each kind of guidance allows up to 40 entries and 12,000 characters per instance.",
+        });
+      }
+      entries.sort((a, b) => a.kind.localeCompare(b.kind) || a.name.localeCompare(b.name));
+    } else if (current.entries.length === entries.length) return current;
+    if (entries.length === 0) {
+      yield* sql`DELETE FROM local_guidance WHERE owner = ${person ?? ""} AND instance_id = ${instanceId}`;
+    } else {
+      yield* sql`INSERT INTO local_guidance (owner, instance_id, revision, entries_json)
+        VALUES (${person ?? ""}, ${instanceId}, ${crypto.randomUUID()}, ${JSON.stringify(entries)})
+        ON CONFLICT(owner, instance_id) DO UPDATE SET revision = excluded.revision, entries_json = excluded.entries_json`;
+    }
+    return { entries, preview: render(entries) };
+  });
+  return yield* sql
+    .withTransaction(update)
+    .pipe(Effect.catchTag("SqlError", () => Effect.fail(storageError())));
+});

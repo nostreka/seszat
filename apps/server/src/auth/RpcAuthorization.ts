@@ -439,6 +439,8 @@ const PERSON_READS: ReadonlySet<string> = new Set([
 
 /** These drive a thread, so the thread must be theirs: a shared one runs as its owner. */
 const PERSON_ACTS: ReadonlySet<string> = new Set([
+  WS_METHODS.guidanceGet,
+  WS_METHODS.guidanceEdit,
   ORCHESTRATION_V2_WS_METHODS.registerApplicationAgent,
   ORCHESTRATION_V2_WS_METHODS.applicationAgentCommand,
   ORCHESTRATION_V2_WS_METHODS.dispatchCommand,

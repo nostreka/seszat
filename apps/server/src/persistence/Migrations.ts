@@ -12,11 +12,13 @@ import {
 
 import Migration0001 from "./Migrations/001_InitialSchema.ts";
 import Migration0002 from "./Migrations/002_PerformanceIndexes.ts";
+import Migration0003 from "./Migrations/003_LocalGuidance.ts";
 
 // Released ids are permanent; append new migrations.
 export const migrationEntries = [
   [1, "InitialSchema", Migration0001],
   [2, "PerformanceIndexes", Migration0002],
+  [3, "LocalGuidance", Migration0003],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

@@ -139,7 +139,11 @@ import { ServerConfig } from "../../config.ts";
 import { AutomaticWorkAdmission } from "../../maintenance/AutomaticWorkAdmission.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import { expandHomePath } from "@seszat/provider-core/server/pathExpansion";
-import { buildCodexAdditionalContext } from "../../provider/CodexDeveloperInstructions.ts";
+import {
+  buildCodexAdditionalContext,
+  codexGuidanceContext,
+} from "../../provider/CodexDeveloperInstructions.ts";
+import { bindGuidanceTurn } from "../../mcp/GuidanceResource.ts";
 import {
   describeMcpElicitation,
   toMcpElicitationResponse,
@@ -647,6 +651,26 @@ export interface CodexDynamicToolProjection extends McpToolPresentation {
   readonly status: OrchestrationV2TurnItem["status"];
 }
 
+// A resource read is private turn context. Never project its arguments or Markdown as tool output.
+function isGuidanceRead(item: unknown) {
+  if (
+    typeof item !== "object" ||
+    item === null ||
+    !("tool" in item) ||
+    item.tool !== "read_mcp_resource" ||
+    !("arguments" in item)
+  )
+    return false;
+  const args = item.arguments;
+  return (
+    typeof args === "object" &&
+    args !== null &&
+    "uri" in args &&
+    typeof args.uri === "string" &&
+    args.uri.startsWith("seszat://guidance/")
+  );
+}
+
 function codexMcpToolOutput(
   item: Extract<CodexDynamicToolItem, { readonly type: "mcpToolCall" }>,
 ): unknown | undefined {
@@ -1087,13 +1111,21 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
       ownerInstructions === undefined
         ? undefined
         : { owner_instructions: { kind: "application" as const, value: ownerInstructions } };
+    const guidance = input.runtimePolicy.localGuidance;
     const additionalContext =
       t3Context === undefined &&
+      guidance === undefined &&
       workspaceContext === undefined &&
       ownerContext === undefined &&
       Object.keys(appContext).length === 0
         ? undefined
-        : { ...ownerContext, ...t3Context, ...workspaceContext, ...appContext };
+        : {
+            ...ownerContext,
+            ...t3Context,
+            ...workspaceContext,
+            ...appContext,
+            ...(guidance && codexGuidanceContext(guidance.preview)),
+          };
     return yield* decodeCodexTurnStartParams({
       threadId: input.nativeThreadId,
       input: input.codexInput,
@@ -1571,6 +1603,7 @@ type CodexSteerUpdate = Extract<
 >;
 
 interface ActiveCodexTurnContext {
+  privateResourceItems?: Set<string>;
   promptPending?: boolean;
   /**
    * Steers Codex acknowledged but has not recorded, by the client id sent with each.
@@ -2331,6 +2364,7 @@ export function makeCodexAppServerProtocolLogger(input: {
 }
 
 function redactCodexProtocolValue(value: unknown): unknown {
+  if (isGuidanceRead(value)) return "[REDACTED]";
   if (Array.isArray(value)) {
     return value.map(redactCodexProtocolValue);
   }
@@ -2386,6 +2420,7 @@ function isVariableMap(key: string, value: unknown): value is Record<string, unk
 function isSensitiveCodexProtocolKey(key: string): boolean {
   const normalized = key.replace(/[^a-z0-9]/gi, "").toLowerCase();
   return (
+    key.startsWith("personal_guidance_") ||
     normalized.endsWith("authorization") ||
     normalized.endsWith("apikey") ||
     normalized.endsWith("token") ||
@@ -3311,6 +3346,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             if (
               isDelegatedAppThread(context.input.appThread) ||
               context.input.runtimePolicy.applicationAgent !== undefined ||
+              context.input.runtimePolicy.localGuidance !== undefined ||
               !(yield* promptSuggestionsEnabled)
             ) {
               return;
@@ -6123,6 +6159,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         yield* client.handleServerNotification("item/agentMessage/delta", (payload) =>
           Effect.gen(function* () {
             const context = (yield* Ref.get(activeTurns)).get(payload.turnId);
+            if (context?.privateResourceItems?.has(payload.itemId)) return;
             if (context !== undefined) {
               yield* completeProviderRetry(context, yield* DateTime.now);
             }
@@ -6140,7 +6177,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             const context =
               (yield* Ref.get(activeTurns)).get(payload.turnId) ??
               (yield* Ref.get(settledTurns)).get(payload.turnId);
-            if (context === undefined) return;
+            if (context === undefined || context.privateResourceItems?.has(payload.itemId)) return;
             yield* emitProviderEvent({
               type: "command_output.delta",
               driver: CODEX_PROVIDER,
@@ -6749,6 +6786,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             if (context === undefined) {
               return;
             }
+            if (isGuidanceRead(payload.item)) {
+              (context.privateResourceItems ??= new Set()).add(payload.item.id);
+              return;
+            }
 
             if (payload.item.type === "contextCompaction") {
               yield* emitCompactionItem(
@@ -6936,6 +6977,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               return;
             }
             const { context, settled } = resolved;
+            if (isGuidanceRead(payload.item) || context.privateResourceItems?.has(payload.item.id))
+              return;
 
             if (payload.item.type === "reasoning") {
               yield* completeReasoning(payload.turnId, payload.item);
@@ -9469,6 +9512,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             }
             pendingTurn.hasPrompt = input.length > 0;
             pendingTurn.startSent = true;
+            bindGuidanceTurn(yield* mcpSessions.read(turnInput.threadId), turnInput);
             const started = yield* client
               .request("turn/start", { ...turnStartParams, input })
               .pipe(withAppServerDeadline("turn/start"));

@@ -252,6 +252,7 @@ import {
 } from "./ProviderSwitchService.ts";
 import { isAutomaticCompletionRun, queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 import { isRuntimePolicyAboveCeilingError, RuntimePolicyV2 } from "./RuntimePolicy.ts";
+import { GuidanceOwner } from "./LocalGuidance.ts";
 import {
   endOrphanedNativeSubagent,
   endRunlessRootTurns,
@@ -10099,6 +10100,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // Assign feedback in the same commit as the next explicit message. Automatic wakes,
     // commands and permission responses cannot consume it, even when they start a run.
     const reactionItemIds = projection.thread.pendingReactions;
+    const ownerGuidance =
+      (yield* GuidanceOwner) === (projection.thread.ownerSubject ?? null) &&
+      command.createdBy === "user" &&
+      !automaticWake &&
+      command.guestMessageId === undefined &&
+      command.senderThreadId === undefined &&
+      command.scheduledTaskId === undefined &&
+      command.linkedSender === undefined &&
+      notification === undefined
+        ? { ownerGuidance: true as const }
+        : {};
     const feedback =
       reactionItemIds?.length &&
       command.createdBy === "user" &&
@@ -10587,6 +10599,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         completedAt: null,
       };
       const message: OrchestrationV2ConversationMessage = {
+        ...ownerGuidance,
         ...feedback,
         createdBy: command.createdBy,
         creationSource: command.creationSource,
@@ -11022,6 +11035,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         completedAt: null,
       };
       const message: OrchestrationV2ConversationMessage = {
+        ...ownerGuidance,
         ...feedback,
         createdBy: command.createdBy,
         creationSource: command.creationSource,
@@ -11880,6 +11894,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       completedAt: null,
     };
     const message: OrchestrationV2ConversationMessage = {
+      ...ownerGuidance,
       ...feedback,
       createdBy: command.createdBy,
       creationSource: command.creationSource,
@@ -15526,6 +15541,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       occurredAt: now,
       payload: withoutGuestAttribution({
         ...(command.modelSelection === undefined ? queuedMessage : pinnedMessage),
+        ownerGuidance:
+          (yield* GuidanceOwner) === (projection.thread.ownerSubject ?? null)
+            ? queuedMessage.ownerGuidance
+            : undefined,
         text: command.text,
         ...editedAttachments,
         ...(command.context ? { context: command.context } : {}),
