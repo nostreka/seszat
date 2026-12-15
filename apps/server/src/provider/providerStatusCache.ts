@@ -69,6 +69,7 @@ export const hydrateCachedProvider = (input: {
   }
 
   if (
+    input.fallbackProvider.applicationOnly !== input.cachedProvider.applicationOnly ||
     !input.fallbackProvider.enabled ||
     input.cachedProvider.enabled !== input.fallbackProvider.enabled
   ) {

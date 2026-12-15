@@ -287,7 +287,10 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
     deferSecrets,
     carriedSecrets,
   } = input;
-  const blocked = input.blockedReason(entry.driver);
+  const blocked =
+    entry.applicationOnly && entry.driver !== "codex"
+      ? "Only existing Codex instances can be reserved for applications."
+      : input.blockedReason(entry.driver);
   if (blocked !== undefined) {
     return {
       kind: "unavailable" as const,
@@ -321,7 +324,9 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
   const decodeResult = yield* decoder(entry.config ?? driver.defaultConfig()).pipe(Effect.result);
   if (decodeResult._tag === "Failure") {
     const issue = decodeResult.failure;
-    const detail = issue.message ?? String(issue);
+    const detail = entry.applicationOnly
+      ? "Invalid application Codex settings."
+      : (issue.message ?? String(issue));
     yield* Effect.logError("Failed to decode provider instance config", {
       instanceId: rawInstanceId,
       driver: entry.driver,
@@ -383,6 +388,7 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
   const createResult = yield* driver
     .create({
       instanceId,
+      applicationOnly: entry.applicationOnly,
       displayName: entry.displayName,
       accentColor: entry.accentColor,
       environment: secrets.environment,
@@ -562,7 +568,12 @@ const makeReconcile = <R>(input: {
         if (result.kind === "live") {
           builtEntries.set(instanceId, result.live);
         } else {
-          builtUnavailable.set(instanceId, result.snapshot);
+          builtUnavailable.set(
+            instanceId,
+            entry.applicationOnly === undefined
+              ? result.snapshot
+              : { ...result.snapshot, applicationOnly: entry.applicationOnly },
+          );
           if (result.secretsUnreadable) builtSecretsUnreadable.set(instanceId, entry);
         }
       }

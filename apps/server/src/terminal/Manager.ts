@@ -2101,7 +2101,7 @@ export const resolveProviderInstanceTerminalEnvironment = Effect.fn(
     Effect.mapError((cause) => new TerminalProviderEnvironmentError({ providerInstanceId, cause })),
   );
   const instance = input.deriveProviderInstanceConfigMap(settings)[providerInstanceId];
-  if (instance === undefined) {
+  if (instance === undefined || instance.applicationOnly) {
     return yield* new TerminalProviderInstanceNotFoundError({ providerInstanceId });
   }
 

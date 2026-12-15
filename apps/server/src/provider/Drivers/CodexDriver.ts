@@ -47,7 +47,11 @@ import {
 import { makeManagedServerProvider } from "@seszat/provider-core/server/managedProvider";
 import * as ModelCatalog from "@seszat/provider-core/server/ModelCatalog";
 import { applyCodexModelCatalog } from "../codexModelCatalog.ts";
-import type { ProviderDriver, ProviderInstance } from "@seszat/provider-core/server/driver";
+import {
+  defaultProviderContinuationIdentity,
+  type ProviderDriver,
+  type ProviderInstance,
+} from "@seszat/provider-core/server/driver";
 import { withInstanceIdentity } from "@seszat/provider-core/server/instanceIdentity";
 import { mergeProviderInstanceEnvironment } from "@seszat/provider-core/server/instanceEnvironment";
 import {
@@ -66,6 +70,7 @@ import {
   codexContinuationIdentity,
   codexHomeEnvironment,
   codexHomeLaunchArgs,
+  isApplicationCodexHome,
   materializeCodexShadowHome,
   resolveCodexHomeLayout,
 } from "./CodexHomeLayout.ts";
@@ -177,10 +182,19 @@ export const CodexDriver: ProviderDriver<
     instanceId,
     displayName,
     accentColor,
+    applicationOnly,
     environment: configuredEnvironment,
     enabled,
     config,
   }) {
+    if (applicationOnly && !(yield* isApplicationCodexHome(config))) {
+      return yield* new ProviderDriverError({
+        driver: DRIVER_KIND,
+        instanceId,
+        detail:
+          "Application instances require an existing Codex installation with a separate home directory and no shadow home.",
+      });
+    }
     const hostEnvironment = yield* HostProcess.Environment;
     const environmentHome = (yield* mergeProviderInstanceEnvironment(
       configuredEnvironment,
@@ -191,7 +205,13 @@ export const CodexDriver: ProviderDriver<
         ? { ...config, homePath: environmentHome }
         : config;
     const homeLayout = yield* resolveCodexHomeLayout(homeConfig);
-    const environment = codexHomeEnvironment(homeLayout, configuredEnvironment);
+    const environment = applicationOnly
+      ? [
+          ...configuredEnvironment,
+          { name: "CODEX_HOME", value: homeLayout.sharedHomePath, sensitive: false },
+          { name: "CODEX_SQLITE_HOME", value: homeLayout.sharedHomePath, sensitive: false },
+        ]
+      : codexHomeEnvironment(homeLayout, configuredEnvironment);
     if (config.setupMode === "managed")
       return yield* makeManagedCodexProvider({
         instanceId,
@@ -213,7 +233,9 @@ export const CodexDriver: ProviderDriver<
     const modelCatalog = yield* ModelCatalog.ModelCatalog;
     const currentCatalog = modelCatalog.current(DRIVER_KIND);
     const processEnv = yield* mergeProviderInstanceEnvironment(environment, hostEnvironment);
-    const continuationIdentity = codexContinuationIdentity(homeLayout);
+    const continuationIdentity = applicationOnly
+      ? defaultProviderContinuationIdentity({ instanceId, driverKind: DRIVER_KIND })
+      : codexContinuationIdentity(homeLayout);
     const stampInstance = withInstanceIdentity({
       instanceId,
       driverKind: DRIVER_KIND,
@@ -221,14 +243,32 @@ export const CodexDriver: ProviderDriver<
       accentColor,
       continuationGroupKey: continuationIdentity.continuationKey,
     });
-    const stampIdentity: typeof stampInstance = (draft) => ({
-      ...stampInstance(draft),
-      // The vendor installer puts `codex` on PATH, so it cannot fill a custom binary path.
-      setup: {
-        canAuthenticate: true,
-        canInstall: ["", "codex"].includes(config.binaryPath.trim()),
-      },
-    });
+    const stampIdentity: typeof stampInstance = (draft) => {
+      const provider = stampInstance(draft);
+      if (applicationOnly) {
+        // Skills and sign-in instructions include paths inside the private Codex home.
+        const { usageLimits, ...base } = provider;
+        return {
+          ...base,
+          applicationOnly,
+          skills: [],
+          message:
+            provider.auth.status === "unauthenticated"
+              ? "The application Codex instance is not signed in."
+              : provider.message?.replaceAll(homeLayout.sharedHomePath, "CODEX_HOME"),
+          ...(usageLimits && !usageLimits.unavailable ? { usageLimits } : {}),
+        };
+      }
+      return {
+        ...provider,
+        ...(applicationOnly === undefined ? {} : { applicationOnly }),
+        // The vendor installer puts `codex` on PATH, so it cannot fill a custom binary path.
+        setup: {
+          canAuthenticate: true,
+          canInstall: ["", "codex"].includes(config.binaryPath.trim()),
+        },
+      };
+    };
     yield* materializeCodexShadowHome(homeLayout).pipe(
       Effect.mapError(
         (cause) =>
@@ -262,9 +302,11 @@ export const CodexDriver: ProviderDriver<
       ),
     );
     const resolveMaintenance: typeof resolveInstallation = (options) =>
-      resolveInstallation(options).pipe(
-        Effect.map((capabilities) => withCodexNativeLatestVersion(capabilities, httpClient)),
-      );
+      applicationOnly
+        ? Effect.succeed({ provider: DRIVER_KIND, packageName: null, update: null })
+        : resolveInstallation(options).pipe(
+            Effect.map((capabilities) => withCodexNativeLatestVersion(capabilities, httpClient)),
+          );
 
     const orchestrationAdapter = yield* createCodexAdapterV2(
       {
@@ -507,9 +549,7 @@ export const CodexDriver: ProviderDriver<
       accentColor,
       enabled,
       snapshot,
-      snapshotForCwd,
-      consumeResetCredit,
-      auth,
+      ...(applicationOnly ? {} : { snapshotForCwd, consumeResetCredit, auth }),
       orchestrationAdapter,
       textGeneration,
       investigatesCheckout: true,
