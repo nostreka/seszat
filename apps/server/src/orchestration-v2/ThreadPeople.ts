@@ -11,8 +11,8 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 
 import * as OidcAuth from "../auth/OidcAuth.ts";
-import type * as Orchestrator from "./Orchestrator.ts";
-import * as ThreadManagement from "./ThreadManagementService.ts";
+import { OrchestratorProjectionError } from "./Orchestrator.ts";
+import { ProjectionStoreV2, type ProjectionStoreV2Error } from "./ProjectionStore.ts";
 
 export class ThreadShareRejectedError extends Schema.TaggedError<ThreadShareRejectedError>()(
   "ThreadShareRejectedError",
@@ -78,6 +78,20 @@ export class ThreadPeople extends Context.Service<
     }) => Effect.Effect<string | null>;
     /** The admitted people and which of them `person` is. */
     readonly describe: (person: string | null) => Effect.Effect<EnvironmentPeople>;
+    /** Check all references and just the direct targets against one snapshot of access metadata. */
+    readonly checkAccess: (
+      person: string | null,
+      threadIds: ReadonlyArray<ThreadId>,
+      targets?: ReadonlyArray<ThreadId>,
+      newThreadId?: ThreadId,
+    ) => Effect.Effect<
+      {
+        readonly sees: boolean;
+        readonly owns: boolean;
+        readonly visibleThreadIds: ReadonlyArray<ThreadId>;
+      },
+      ProjectionStoreV2Error
+    >;
     /**
      * Whether `person` sees every thread in `threadIds`. Missing or deleted shells
      * return false for a non-null person except for the newly allocated target of a create or fork.
@@ -86,12 +100,12 @@ export class ThreadPeople extends Context.Service<
       person: string | null,
       threadIds: ReadonlyArray<ThreadId>,
       newThreadId?: ThreadId,
-    ) => Effect.Effect<boolean, Orchestrator.OrchestratorV2Error>;
-    /** Whether every thread in `threadIds` is `person`'s own. One that does not exist is. */
+    ) => Effect.Effect<boolean, ProjectionStoreV2Error>;
+    /** Whether every thread in `threadIds` is `person`'s own. Missing and deleted threads are denied. */
     readonly owns: (
       person: string,
       threadIds: ReadonlyArray<ThreadId>,
-    ) => Effect.Effect<boolean, Orchestrator.OrchestratorV2Error>;
+    ) => Effect.Effect<boolean, ProjectionStoreV2Error>;
     /**
      * Records `person` on a command that acts for someone, replacing any value
      * the caller sent. Checks that a share names an admitted person other than
@@ -102,7 +116,7 @@ export class ThreadPeople extends Context.Service<
       person: string | null,
     ) => Effect.Effect<
       OrchestrationV2Command,
-      ThreadShareRejectedError | ThreadOwnerOnlyError | Orchestrator.OrchestratorV2Error
+      ThreadShareRejectedError | ThreadOwnerOnlyError | OrchestratorProjectionError
     >;
   }
 >()("@seszat/server/orchestration-v2/ThreadPeople") {}
@@ -146,7 +160,7 @@ function withPerson(
 export const make = Effect.fn("ThreadPeople.make")(function* (
   env: Readonly<Record<string, string | undefined>> = process.env,
 ) {
-  const threads = yield* ThreadManagement.ThreadManagementService;
+  const projections = yield* ProjectionStoreV2;
   // Read once, like account login itself: admission changes apply on the next launch.
   const people = yield* OidcAuth.loadPeople(env);
   const admitted = new Set(people?.people.map((entry) => entry.subject));
@@ -165,24 +179,36 @@ export const make = Effect.fn("ThreadPeople.make")(function* (
       people: people?.people ?? [],
     });
 
+  const checkAccess: ThreadPeople["Service"]["checkAccess"] = Effect.fn("ThreadPeople.checkAccess")(
+    function* (person, threadIds, targets = threadIds, newThreadId) {
+      if (person === null) return { sees: true, owns: true, visibleThreadIds: threadIds };
+      const meta = yield* projections.getThreadAccessMeta(threadIds);
+      const visibleThreadIds = threadIds.filter((id) => {
+        const thread = meta.get(id);
+        return thread === undefined
+          ? id === newThreadId
+          : thread.deletedAt === null && threadVisibleTo(thread, person);
+      });
+      const owns = targets.every((id) => {
+        const thread = meta.get(id);
+        return thread === undefined
+          ? id === newThreadId
+          : thread.deletedAt === null && threadDrivenBy(thread, person);
+      });
+      return { sees: visibleThreadIds.length === threadIds.length, owns, visibleThreadIds };
+    },
+  );
+
   const sees: ThreadPeople["Service"]["sees"] = (person, threadIds, newThreadId) =>
-    person === null
-      ? Effect.succeed(true)
-      : Effect.forEach(threadIds, (threadId) => threads.getThreadShell(threadId)).pipe(
-          Effect.map((shells) =>
-            shells.every((shell, index) =>
-              shell === null
-                ? threadIds[index] === newThreadId
-                : shell.deletedAt == null && threadVisibleTo(shell, person),
-            ),
-          ),
-        );
+    checkAccess(person, threadIds, [], newThreadId).pipe(Effect.map((access) => access.sees));
 
   const owns: ThreadPeople["Service"]["owns"] = (person, threadIds) =>
-    Effect.forEach(threadIds, (threadId) => threads.getThreadShell(threadId)).pipe(
-      Effect.map((shells) =>
-        shells.every((shell) => shell === null || threadDrivenBy(shell, person)),
-      ),
+    checkAccess(person, threadIds).pipe(Effect.map((access) => access.owns));
+
+  const readAccessMeta = (threadId: ThreadId) =>
+    projections.getThreadAccessMeta([threadId]).pipe(
+      Effect.map((meta) => meta.get(threadId)),
+      Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })),
     );
 
   const attribute: ThreadPeople["Service"]["attribute"] = Effect.fn("ThreadPeople.attribute")(
@@ -190,9 +216,9 @@ export const make = Effect.fn("ThreadPeople.make")(function* (
       const attributed = withPerson(command, person);
       if (attributed.type === "runtime-request.respond") {
         // A missing thread is the orchestrator's rejection to make.
-        const shell = yield* threads.getThreadShell(attributed.threadId);
+        const thread = yield* readAccessMeta(attributed.threadId);
         const owner = people?.environmentOwnerSubject;
-        if (shell !== null && (shell.ownerSubject ?? owner) !== (person ?? owner)) {
+        if (thread !== undefined && (thread.ownerSubject ?? owner) !== (person ?? owner)) {
           return yield* new ThreadOwnerOnlyError({ threadId: attributed.threadId });
         }
         return attributed;
@@ -205,10 +231,10 @@ export const make = Effect.fn("ThreadPeople.make")(function* (
         });
       }
       // A missing thread is the orchestrator's rejection to make.
-      const shell = yield* threads.getThreadShell(attributed.threadId);
+      const thread = yield* readAccessMeta(attributed.threadId);
       if (
-        shell !== null &&
-        attributed.subject === (shell.ownerSubject ?? people?.environmentOwnerSubject)
+        thread !== undefined &&
+        attributed.subject === (thread.ownerSubject ?? people?.environmentOwnerSubject)
       ) {
         return yield* new ThreadShareRejectedError({
           threadId: attributed.threadId,
@@ -219,7 +245,7 @@ export const make = Effect.fn("ThreadPeople.make")(function* (
     },
   );
 
-  return ThreadPeople.of({ personForSession, describe, sees, owns, attribute });
+  return ThreadPeople.of({ personForSession, describe, checkAccess, sees, owns, attribute });
 });
 
 export const layer = Layer.effect(ThreadPeople, make());

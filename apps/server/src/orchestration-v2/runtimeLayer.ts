@@ -454,9 +454,7 @@ const layerProductionProviderRuntimeRecoveryProvided = ProviderRuntimeRecoverySe
 );
 
 // WebSocket and MCP attribute thread commands to people through this one service.
-const layerThreadPeopleProvided = ThreadPeople.layer.pipe(
-  Layer.provide(layerThreadManagementProvided),
-);
+const layerThreadPeopleProvided = ThreadPeople.layer.pipe(Layer.provide(ProjectionStore.layer));
 
 const layerMcpAppRequestsProvided = McpAppRequests.layer.pipe(
   Layer.provide(

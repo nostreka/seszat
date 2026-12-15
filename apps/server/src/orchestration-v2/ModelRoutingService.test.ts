@@ -489,7 +489,11 @@ it.effect("waiting for model capacity does not spend the durable effect retry bu
             effectId: effect.id,
             effectType: effect.request.type,
             cause: waiting
-              ? new ModelRoutingError({ message: "Capacity unavailable", retryable: true })
+              ? new ModelRoutingError({
+                  message: "Capacity unavailable",
+                  retryable: true,
+                  retryAfterMs: 5_000,
+                })
               : new ProviderTurnStartRunStateMissingError({ runId: RunId.make("capacity-test") }),
           }),
         ),
@@ -510,7 +514,10 @@ it.effect("waiting for model capacity does not spend the durable effect retry bu
         const row = yield* outbox.get("capacity-test");
         expect(Option.getOrThrow(row).status).toBe("pending");
         expect(Option.getOrThrow(row).attemptCount).toBe(0);
-        yield* TestClock.adjust("30 seconds");
+        // A coordinator hint must survive the executor wrapper and bound the next claim.
+        yield* TestClock.adjust("4999 millis");
+        expect(yield* worker.runOnce()).toBe(false);
+        yield* TestClock.adjust("501 millis");
       }
       waiting = false;
       for (let index = 1; index <= 5; index++) {

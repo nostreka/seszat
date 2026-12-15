@@ -86,6 +86,7 @@ export class ThreadSearchError extends Schema.TaggedError<ThreadSearchError>()(
 
 // Token lists bind as JSON arrays, so any number of them is one parameter.
 const TokenList = Schema.fromJsonString(Schema.Array(Schema.String));
+const encodeThreadIds = Schema.encodeSync(TokenList);
 const SearchRequest = Schema.Struct({
   /** The FTS5 query, or null to scan messages instead. */
   match: Schema.NullOr(Schema.String),
@@ -103,7 +104,7 @@ const SearchRequest = Schema.Struct({
   shortSpellings: Schema.fromJsonString(Schema.Array(Schema.Array(Schema.String))),
   /** How many of the newest hits to read. */
   hitLimit: Schema.Number,
-  threadIds: Schema.optionalKey(TokenList),
+  threadIds: Schema.optionalKey(Schema.Array(ThreadId)),
   projectIds: Schema.NullOr(TokenList),
   person: Schema.NullOr(Schema.String),
 });
@@ -420,45 +421,49 @@ export const messageHitsQuery = (
     threadIds,
     person,
   }: typeof SearchRequest.Encoded,
-) => sql`
-    WITH eligible AS MATERIALIZED (
-      SELECT threads.thread_id, threads.project_id
-      FROM orchestration_v2_projection_threads AS threads
-      WHERE ${readableThread(sql, person)}
-        AND (${threadIds ?? null} IS NULL
-          OR threads.thread_id IN (SELECT value FROM json_each(${threadIds ?? null})))
-        AND (${projectIds} IS NULL
-          OR threads.project_id IN (SELECT value FROM json_each(${projectIds})))
-    )
-    ${
-      match === null
-        ? sql`
-          SELECT
-            messages.message_id AS "messageId",
-            messages.thread_id AS "threadId",
-            eligible.project_id AS "projectId",
-            messages.role AS source,
-            json_extract(messages.payload_json, '$.text') AS text,
-            messages.created_at AS "messageCreatedAt"
+) => {
+  // A small explicit scope is cheaper to probe by rowid than to find in a global FTS scan.
+  const scoped = threadIds !== undefined && threadIds.length <= 20;
+  const source = scoped
+    ? sql`
+        FROM eligible
+        CROSS JOIN orchestration_v2_projection_messages AS messages
+          INDEXED BY orchestration_v2_projection_messages_thread_created_idx
+          ON messages.thread_id = eligible.thread_id
+        ${match === null ? sql`` : sql`CROSS JOIN orchestration_v2_message_search ON orchestration_v2_message_search.rowid = messages.rowid`}
+      `
+    : match === null
+      ? sql`
           FROM orchestration_v2_projection_messages AS messages
           INNER JOIN eligible ON eligible.thread_id = messages.thread_id
-          WHERE ${indexedMessageCondition(sql)}
         `
-        : sql`
-          SELECT
-            messages.message_id AS "messageId",
-            messages.thread_id AS "threadId",
-            eligible.project_id AS "projectId",
-            messages.role AS source,
-            json_extract(messages.payload_json, '$.text') AS text,
-            messages.created_at AS "messageCreatedAt"
+      : sql`
           FROM orchestration_v2_message_search
           INNER JOIN orchestration_v2_projection_messages AS messages
             ON messages.rowid = orchestration_v2_message_search.rowid
           INNER JOIN eligible ON eligible.thread_id = messages.thread_id
-          WHERE orchestration_v2_message_search MATCH ${match}
-            AND ${nonPlaceholderMessageCondition(sql)}
-        `
+        `;
+  return sql`
+    WITH eligible AS MATERIALIZED (
+      SELECT threads.thread_id, threads.project_id
+      FROM orchestration_v2_projection_threads AS threads
+      WHERE ${readableThread(sql, person)}
+        ${threadIds === undefined ? sql`` : sql`AND threads.thread_id IN (SELECT value FROM json_each(${encodeThreadIds(threadIds)}))`}
+        ${projectIds === null ? sql`` : sql`AND threads.project_id IN (SELECT value FROM json_each(${projectIds}))`}
+    )
+    SELECT
+      messages.message_id AS "messageId",
+      messages.thread_id AS "threadId",
+      eligible.project_id AS "projectId",
+      messages.role AS source,
+      json_extract(messages.payload_json, '$.text') AS text,
+      messages.created_at AS "messageCreatedAt"
+    ${source}
+    WHERE ${
+      match === null
+        ? indexedMessageCondition(sql)
+        : sql`orchestration_v2_message_search MATCH ${match}
+      AND ${nonPlaceholderMessageCondition(sql)}`
     }
       AND ${visibleMessage(sql)}
       AND NOT EXISTS (
@@ -479,11 +484,11 @@ export const messageHitsQuery = (
           WHERE instr(message.text, spelling.value) > 0
         )
       )
-    -- The index's own rowid, so FTS5 returns hits newest first and stops at
-    -- the limit; ordering by the messages table's rowid sorts every hit.
+    -- Order by the FTS rowid so global searches stop at the limit without sorting all hits.
     ORDER BY ${match === null ? sql`messages.rowid` : sql`orchestration_v2_message_search.rowid`} DESC
     LIMIT ${hitLimit}
   `;
+};
 
 const contextCount = (value: number | undefined) => Math.min(10, Math.max(0, value ?? 3));
 const decodeContextRows = Schema.decodeUnknownEffect(
@@ -646,8 +651,7 @@ export const make = Effect.gen(function* () {
     execute: ({ projectId, person }) => sql`
       SELECT
         threads.payload_json AS thread,
-        COALESCE(projects.title, '') AS "projectTitle",
-        ${latestUserMessageAt(sql)} AS "latestUserMessageAt"
+        COALESCE(projects.title, '') AS "projectTitle"
       FROM orchestration_v2_projection_threads AS threads
       LEFT JOIN projection_projects AS projects
         ON projects.project_id = threads.project_id
@@ -661,9 +665,10 @@ export const make = Effect.gen(function* () {
       before: Schema.String,
       person: Schema.NullOr(Schema.String),
       projectIds: Schema.NullOr(TokenList),
+      threadIds: Schema.NullOr(TokenList),
     }),
     Result: OlderSettledTitleRow,
-    execute: ({ before, projectIds, person }) => sql`
+    execute: ({ before, projectIds, threadIds, person }) => sql`
       SELECT
         threads.thread_id AS id,
         json_extract(threads.payload_json, '$.title') AS title,
@@ -675,13 +680,13 @@ export const make = Effect.gen(function* () {
         json_extract(threads.payload_json, '$.opens') AS opens,
         json_extract(threads.payload_json, '$.createdAt') AS "createdAt",
         COALESCE(projects.title, '') AS "projectTitle",
-        ${latestUserMessageAt(sql)} AS "latestUserMessageAt",
         json_extract(threads.payload_json, '$.createdBy') AS "createdBy",
         json_extract(threads.payload_json, '$.pinnedAt') AS "pinnedAt"
       FROM orchestration_v2_projection_threads AS threads
       LEFT JOIN projection_projects AS projects
         ON projects.project_id = threads.project_id
       WHERE ${readableThread(sql, person)}
+        ${threadIds === null ? sql`` : sql`AND threads.thread_id IN (SELECT value FROM json_each(${threadIds}))`}
         AND threads.archived_at IS NULL
         AND json_extract(threads.payload_json, '$.settledOverride') = 'settled'
         AND json_extract(threads.payload_json, '$.settledAt') < ${before}
@@ -968,11 +973,16 @@ export const make = Effect.gen(function* () {
     const normalizedQuery = foldSearchQuery(query);
     const now = DateTime.toEpochMillis(yield* DateTime.now);
     const candidates = yield* read(
-      olderSettledTitleCandidates({ before, projectIds: projectIds ?? null, person }),
+      olderSettledTitleCandidates({
+        before,
+        projectIds: projectIds ?? null,
+        threadIds: threadIds ?? null,
+        person,
+      }),
     );
     const allowed = threadIds === undefined ? null : new Set(threadIds);
     const ranked = yield* rankTitles({
-      candidates: allowed ? candidates.filter((row) => allowed.has(row.id)) : candidates,
+      candidates,
       idOf: (row) => row.id,
       subjectOf: (row, latest) => {
         const opens = Option.getOrNull(decodeThreadOpens(row.opens));

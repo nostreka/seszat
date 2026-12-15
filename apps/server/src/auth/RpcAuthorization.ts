@@ -563,10 +563,10 @@ const threadOwnerOnlyError = () =>
 
 /** How an admitted person other than the environment owner reaches threads. */
 export interface PersonThreads {
-  /** Whether they see every thread the request names. */
-  readonly sees: (payload: unknown, newThreadId?: ThreadId) => Effect.Effect<boolean>;
-  /** Whether every thread the request acts on is theirs. */
-  readonly owns: (payload: unknown) => Effect.Effect<boolean>;
+  readonly checkAccess: (
+    payload: unknown,
+    newThreadId?: ThreadId,
+  ) => Effect.Effect<{ readonly sees: boolean; readonly owns: boolean }>;
 }
 
 /** A request that names a thread its caller does not see: someone else's, not shared with them. */
@@ -600,8 +600,9 @@ export const layer = (scopes: ReadonlyArray<AuthEnvironmentScope>, person?: Pers
           newThreadId = command.targetThreadId;
         }
       }
-      if (!(yield* person.sees(payload, newThreadId))) return yield* threadHiddenError();
-      if (access === "owns" && !(yield* person.owns(payload))) return yield* threadOwnerOnlyError();
+      const { sees, owns } = yield* person.checkAccess(payload, newThreadId);
+      if (!sees) return yield* threadHiddenError();
+      if (access === "owns" && !owns) return yield* threadOwnerOnlyError();
       return yield* effect;
     });
   });

@@ -1,7 +1,12 @@
-import { isModelRoutingWaiting } from "./ModelRoutingService.ts";
+import { modelRoutingWait } from "./ModelRoutingService.ts";
 import { ConversationLocationService } from "../conversationLocations/ConversationLocationService.ts";
 import { SourceLocationRestoreService } from "../sourceRecording/SourceLocationRestoreService.ts";
-import { CommandId, type RunId, SourceLocationRestoreError } from "@seszat/contracts";
+import {
+  CommandId,
+  MODEL_ROUTING_DEFAULT_RETRY_AFTER_MS,
+  type RunId,
+  SourceLocationRestoreError,
+} from "@seszat/contracts";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -36,6 +41,14 @@ import * as ThreadTitleRegenerationService from "./ThreadTitleRegenerationServic
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { continueRestartedRun } from "./RestartContinuation.ts";
+
+// Match the coordinator's 1 s to 15 min window. Spread simultaneous admissions by up to 1 s.
+function routingRetryDelay(retryAfterMs?: number): number {
+  if (retryAfterMs === undefined || !Number.isFinite(retryAfterMs))
+    return MODEL_ROUTING_DEFAULT_RETRY_AFTER_MS;
+  const delay = Math.max(1_000, retryAfterMs);
+  return Math.min(15 * 60_000, delay + Math.floor(Math.random() * Math.min(1_000, delay / 10)));
+}
 
 const isSourceRestoreError = Schema.is(SourceLocationRestoreError);
 const isProviderTurnControlError = Schema.is(ProviderTurnControlService.ProviderTurnControlError);
@@ -1070,7 +1083,8 @@ export const layerWithOptions = (
             }).pipe(Effect.onError((cause) => recoverPostSuccessSettlement(effect, cause)));
           }
 
-          const waitingForRouting = isModelRoutingWaiting(exit.cause);
+          const wait = modelRoutingWait(exit.cause);
+          const waitingForRouting = wait !== undefined;
           const failure = Cause.findErrorOption(exit.cause);
           const error =
             effect.request.type === "source.location.restore" &&
@@ -1106,7 +1120,7 @@ export const layerWithOptions = (
                     error,
                     preserveAttemptBudget: waitingForRouting,
                     delayMs: waitingForRouting
-                      ? 30_000
+                      ? routingRetryDelay(wait.retryAfterMs)
                       : Math.min(30_000, 100 * 2 ** Math.max(0, effect.attemptCount - 1)),
                   })
                   .pipe(Effect.onError((cause) => requeueClaim(effect, cause)));

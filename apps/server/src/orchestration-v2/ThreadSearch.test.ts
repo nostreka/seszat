@@ -206,6 +206,14 @@ it.layer(layerTest)("ThreadSearch", (it) => {
   it.effect("reads the newest hits without sorting all of them", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
+      const scoped = yield* sql<{
+        readonly detail: string;
+      }>`EXPLAIN QUERY PLAN ${ThreadSearch.messageHitsQuery(sql, { match: '"needle"', substrings: "[]", shortSpellings: "[]", hitLimit: 2000, projectIds: null, threadIds: ["scope"], person: "reader" })}`;
+      const details = scoped.map((row) => row.detail).join("\n");
+      assert.match(
+        details,
+        /SEARCH messages USING INDEX orchestration_v2_projection_messages_thread_created_idx.*orchestration_v2_message_search VIRTUAL TABLE INDEX [^\n]*=/s,
+      );
       for (const match of ['"needle"', null]) {
         for (const person of [null, "reader"]) {
           const plan = yield* sql<{
@@ -537,6 +545,15 @@ it.layer(layerTest)("ThreadSearch filters before it ranks", (it) => {
         hits.matches.map((hit) => [hit.threadId, hit.messageId, hit.createdAt, hit.snippet]),
         expected,
       );
+      // A small explicit scope must return the same ranked hits as global FTS, excluding private rows.
+      const scoped = (threadIds: ThreadId[]) =>
+        rpc[ORCHESTRATION_V2_WS_METHODS.searchThreads]({ ...query, threadIds });
+      const ids = [original, revision, other];
+      assert.deepEqual(
+        yield* scoped(ids),
+        yield* scoped([...ids, ...Array<ThreadId>(18).fill(other)]),
+      );
+      assert.deepEqual((yield* scoped([other])).matches, []);
       const context = rpc[ORCHESTRATION_V2_WS_METHODS.getMessageContext];
       const window = yield* context(target);
       assert.deepEqual(
