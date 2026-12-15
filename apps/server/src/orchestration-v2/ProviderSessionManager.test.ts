@@ -146,6 +146,7 @@ const layerFlakyReleaseEventSink = (flaky: FlakyReleaseWrites) =>
 const layerPausingAttachEventSink = (pause: {
   readonly armed: Ref.Ref<boolean>;
   readonly paused: Deferred.Deferred<void>;
+  readonly resume: Deferred.Deferred<void>;
 }) =>
   Layer.effect(
     EventSink.EventSinkV2,
@@ -158,7 +159,7 @@ const layerPausingAttachEventSink = (pause: {
             const attach = input.events.some((event) => event.type === "provider-session.attached");
             if (attach && (yield* Ref.getAndSet(pause.armed, false))) {
               yield* Deferred.succeed(pause.paused, undefined);
-              return yield* Effect.never;
+              yield* Deferred.await(pause.resume);
             }
             return yield* delegate.write(input);
           }),
@@ -1494,6 +1495,11 @@ it.effect(
   () =>
     Effect.gen(function* () {
       const state = yield* Ref.make(emptyState);
+      const pause = {
+        armed: yield* Ref.make(false),
+        paused: yield* Deferred.make<void>(),
+        resume: yield* Deferred.make<void>(),
+      };
       yield* Effect.gen(function* () {
         const eventSink = yield* EventSink.EventSinkV2;
         const idAllocator = yield* IdAllocator.IdAllocatorV2;
@@ -1517,12 +1523,6 @@ it.effect(
           modelSelection,
           runtimePolicy,
         });
-        yield* manager.open({
-          threadId: sibling,
-          providerSessionId,
-          modelSelection,
-          runtimePolicy,
-        });
         const providerThreadOf = (threadId: ThreadId) =>
           makeProviderThread({
             idAllocator,
@@ -1536,11 +1536,22 @@ it.effect(
         // startup scope must then leave the accepted turn busy until its terminal event.
         yield* Effect.scoped(
           Effect.gen(function* () {
-            yield* manager.holdForTurnStart({
-              providerSessionId,
-              providerThreadId: providerThreadOf(sibling).id,
-              runOrdinal: 1,
-            });
+            // A follow-up must not resume a closing runtime if idle expiry lands during reuse.
+            yield* Ref.set(pause.armed, true);
+            const reuse = yield* manager
+              .open({
+                threadId: sibling,
+                providerSessionId,
+                modelSelection,
+                runtimePolicy,
+                turnStart: { providerThreadId: providerThreadOf(sibling).id, runOrdinal: 1 },
+              })
+              .pipe(Effect.forkChild);
+            yield* Deferred.await(pause.paused);
+            yield* TestClock.adjust("1 hour");
+            yield* Deferred.succeed(pause.resume, undefined);
+            assert.strictEqual(yield* Fiber.join(reuse), runtime);
+            assert.isTrue(yield* manager.isLive(providerSessionId));
             yield* runtime.resumeThread({
               providerThread: providerThreadOf(sibling),
               threadId: sibling,
@@ -1618,7 +1629,9 @@ it.effect(
         });
         assert.equal((yield* startOnReleasedRuntime)._tag, "ProviderAdapterTurnStartError");
         assert.isTrue(yield* release(sibling));
-      }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 60 * 60_000 })));
+      }).pipe(
+        Effect.provide(layerTest({ state, idleTimeoutMs: 60 * 60_000, pauseAttachWrite: pause })),
+      );
     }),
 );
 
@@ -1684,6 +1697,8 @@ it.effect.each(["completed", "interrupted"] as const)(
   (outcome) =>
     Effect.gen(function* () {
       const state = yield* Ref.make(emptyState);
+      const scopeCloseReached = yield* Deferred.make<void>();
+      const scopeCloseGate = yield* Deferred.make<void>();
       yield* Effect.gen(function* () {
         const eventSink = yield* EventSink.EventSinkV2;
         const idAllocator = yield* IdAllocator.IdAllocatorV2;
@@ -1698,26 +1713,37 @@ it.effect.each(["completed", "interrupted"] as const)(
           events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
         });
         yield* manager.open({ threadId, providerSessionId, modelSelection, runtimePolicy });
+        // If idle expiry wins, startup waits for teardown before opening a replacement.
+        yield* TestClock.adjust("1 second");
+        yield* Deferred.await(scopeCloseReached);
+        const nativeThreadId = `native-${threadId}`;
         const providerThread = makeProviderThread({
           idAllocator,
           threadId,
           providerSessionId,
           now,
-          nativeThreadId: `native-${threadId}`,
+          nativeThreadId,
         });
         const baselineDone = yield* Deferred.make<void>();
         const baselineStarted = yield* Deferred.make<void>();
         const waiting = yield* Effect.gen(function* () {
-          yield* manager.holdForTurnStart({
+          const session = yield* manager.open({
+            threadId,
             providerSessionId,
-            providerThreadId: providerThread.id,
-            runOrdinal: 1,
+            modelSelection,
+            runtimePolicy,
+            initialNativeThreadId: nativeThreadId,
+            turnStart: { providerThreadId: providerThread.id, runOrdinal: 1 },
           });
+          yield* session.resumeThread({ providerThread, threadId });
           yield* Deferred.succeed(baselineStarted, undefined);
           yield* Deferred.await(baselineDone);
-        }).pipe(Effect.scoped, Effect.forkChild);
+        }).pipe(Effect.scoped, Effect.forkChild({ startImmediately: true }));
 
+        assert.equal((yield* Ref.get(state)).openCount, 1);
+        yield* Deferred.succeed(scopeCloseGate, undefined);
         yield* Deferred.await(baselineStarted);
+        assert.include(yield* Ref.get(state), { openCount: 2, closeCount: 1, resumeCount: 1 });
         yield* TestClock.adjust("5 seconds");
         assert.isTrue(yield* manager.isLive(providerSessionId));
 
@@ -1728,7 +1754,17 @@ it.effect.each(["completed", "interrupted"] as const)(
         }
         yield* TestClock.adjust("2 seconds");
         assert.isFalse(yield* manager.isLive(providerSessionId));
-      }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 1_000 })));
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 1_000,
+            hangSessionScopeClose: true,
+            scopeCloseReached,
+            scopeCloseGate,
+          }),
+        ),
+      );
     }),
 );
 it.effect("ProviderSessionManagerV2 interrupts event subscriptions on server shutdown", () =>

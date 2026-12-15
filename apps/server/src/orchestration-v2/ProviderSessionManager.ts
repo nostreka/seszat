@@ -273,6 +273,11 @@ export const ProviderSessionManagerV2Error = Schema.Union([
 ]);
 export type ProviderSessionManagerV2Error = typeof ProviderSessionManagerV2Error.Type;
 
+interface TurnStart {
+  readonly providerThreadId: ProviderThreadId;
+  readonly runOrdinal: number;
+}
+
 export interface ProviderSessionManagerV2Shape {
   readonly shutdown: Effect.Effect<void>;
   readonly open: (input: {
@@ -280,13 +285,15 @@ export interface ProviderSessionManagerV2Shape {
     readonly providerSessionId: ProviderSessionId;
     readonly modelSelection: ModelSelection;
     readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
+    readonly turnStart?: TurnStart;
     readonly expectedDriver?: ProviderDriverKind;
     readonly resumeFromSession?: OrchestrationV2ProviderSession;
     readonly initialNativeThreadId?: string;
     readonly initialProviderItemIdentityVersion?: 2;
   }) => Effect.Effect<
     ProviderAdapter.ProviderAdapterV2SessionRuntime,
-    ProviderSessionManagerV2Error
+    ProviderSessionManagerV2Error,
+    Scope.Scope
   >;
   /** Refuses, before any workspace change, a session `open` would refuse for its driver. */
   readonly checkCompatible: (input: {
@@ -323,12 +330,6 @@ export interface ProviderSessionManagerV2Shape {
     readonly releaseWhenIdle?: boolean;
     readonly handoffProviderThread?: OrchestrationV2ProviderThread;
   }) => Effect.Effect<void, ProviderSessionManagerV2Error>;
-  /** Keep a loaded session through startup until the adapter takes over, or startup exits. */
-  readonly holdForTurnStart: (input: {
-    readonly providerSessionId: ProviderSessionId;
-    readonly providerThreadId: ProviderThreadId;
-    readonly runOrdinal: number;
-  }) => Effect.Effect<void, never, Scope.Scope>;
   /**
    * Releases the session unless, at the moment of removal, a turn is busy on it other than one
    * of `ownProviderThreadIds` from a run up to `throughRunOrdinal`. Checked atomically with turn
@@ -2023,20 +2024,25 @@ export const layerWithOptions = (
               }),
             { discard: true },
           );
-          // Adapter probes yield; guard busyTurns and idleGeneration atomically when removing the entry.
-          yield* releaseEntry({
-            providerSessionId: input.providerSessionId,
-            reason: "idle_timeout",
-            cancelIdleFiber: false,
-            onlyIfIdleGeneration: input.generation,
-          }).pipe(
-            Effect.catchCause((cause) =>
-              Effect.logWarning("orchestration-v2.driver-session.idle-release-failed", {
+          // Finish idle teardown before a new open, or let reuse reserve the runtime first.
+          yield* sessionOpen
+            .withLock(
+              input.providerSessionId,
+              releaseEntry({
                 providerSessionId: input.providerSessionId,
-                cause,
+                reason: "idle_timeout",
+                cancelIdleFiber: false,
+                onlyIfIdleGeneration: input.generation,
               }),
-            ),
-          );
+            )
+            .pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning("orchestration-v2.driver-session.idle-release-failed", {
+                  providerSessionId: input.providerSessionId,
+                  cause,
+                }),
+              ),
+            );
         },
       );
 
@@ -2369,6 +2375,41 @@ export const layerWithOptions = (
             yield* scheduleThreadUnload(providerSessionId, providerThreadId);
           }),
         );
+
+      const finishOpen = Effect.fn("ProviderSessionManager.finishOpen")(function* (
+        entry: LiveSessionEntry,
+        turnStart?: TurnStart,
+      ) {
+        const { runtime, exposedRuntime } = entry;
+        const { providerSessionId } = runtime;
+        if (!turnStart) {
+          yield* scheduleIdleRelease(providerSessionId);
+          return exposedRuntime;
+        }
+        // The adapter claims its own busy turn before this scope closes.
+        const { providerThreadId, runOrdinal } = turnStart;
+        const held = yield* Effect.acquireRelease(
+          markBusy(
+            providerSessionId,
+            `${busyTurnKey(providerThreadId, runOrdinal)}:start`,
+            runtime,
+          ),
+          (held) =>
+            held
+              ? markIdle(providerSessionId, providerThreadId, runOrdinal, runtime).pipe(
+                  Effect.ignore,
+                )
+              : Effect.void,
+        );
+        if (!held) {
+          return yield* new ProviderSessionOpenError({
+            providerSessionId,
+            instanceId: runtime.instanceId,
+            cause: "The provider session was released while the turn started.",
+          });
+        }
+        return exposedRuntime;
+      });
 
       const hasBusyTurn = (entry: LiveSessionEntry, providerThreadId: ProviderThreadId) => {
         const prefix = busyTurnPrefix(providerThreadId);
@@ -3785,8 +3826,7 @@ export const layerWithOptions = (
                   threadId: input.threadId,
                   providerInstanceId: existing.runtime.instanceId,
                 });
-                yield* touchActivity(input.providerSessionId);
-                return existing.exposedRuntime;
+                return yield* finishOpen(existing, input.turnStart);
               }
 
               const adapter = yield* lookupAdapter(target);
@@ -3983,8 +4023,7 @@ export const layerWithOptions = (
               if (adapter.retired !== undefined) {
                 yield* releaseWhenRetired(entry, adapter.retired, sessionClosed);
               }
-              yield* scheduleIdleRelease(input.providerSessionId);
-              return exposedRuntime;
+              return yield* finishOpen(entry, input.turnStart);
             }),
           ),
         isLive: (providerSessionId) =>
@@ -4058,29 +4097,6 @@ export const layerWithOptions = (
             ),
         ),
         release: releaseEntry,
-        holdForTurnStart: Effect.fn("ProviderSessionManager.holdForTurnStart")(function* (input) {
-          // The adapter claims its own busy turn before this scope closes. Releasing the
-          // startup reservation must never clear that turn, even with the same ordinal.
-          const { providerSessionId, providerThreadId, runOrdinal } = input;
-          yield* Effect.acquireRelease(
-            Effect.gen(function* () {
-              const entry = (yield* Ref.get(sessions)).get(sessionKey(providerSessionId));
-              if (!entry) return;
-              const held = yield* markBusy(
-                providerSessionId,
-                `${busyTurnKey(providerThreadId, runOrdinal)}:start`,
-                entry.runtime,
-              );
-              return held ? entry.runtime : undefined;
-            }).pipe(Effect.orElseSucceed(() => undefined)),
-            (runtime) =>
-              runtime
-                ? markIdle(providerSessionId, providerThreadId, runOrdinal, runtime).pipe(
-                    Effect.ignore,
-                  )
-                : Effect.void,
-          );
-        }),
         releaseUnlessBusy: Effect.fn("ProviderSessionManager.releaseUnlessBusy")(function* (input) {
           const key = sessionKey(input.providerSessionId);
           const before = (yield* Ref.get(sessions)).get(key);
