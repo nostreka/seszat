@@ -1,0 +1,32 @@
+import * as Schema from "effect/Schema";
+import { NonBlankString, TrimmedNonEmptyString, TrimmedString } from "./baseSchemas.ts";
+import { ProviderInstanceId } from "./providerInstance.ts";
+
+const identity = {
+  kind: Schema.Literals(["instruction", "skill"]),
+  name: TrimmedNonEmptyString.check(Schema.isMaxLength(160)),
+};
+const purpose = TrimmedString.check(Schema.isMaxLength(320));
+const instructions = NonBlankString.check(Schema.isMaxLength(4_000));
+
+export const GuidanceEntry = Schema.Struct({ ...identity, purpose, instructions });
+export type GuidanceEntry = typeof GuidanceEntry.Type;
+
+export const GuidanceGet = Schema.Struct({ instanceId: ProviderInstanceId });
+export const GuidanceEdit = Schema.Struct({
+  ...GuidanceGet.fields,
+  action: Schema.Literals(["save", "remove"]),
+  ...identity,
+  purpose: Schema.optionalKey(purpose),
+  instructions: Schema.optionalKey(instructions),
+});
+export type GuidanceEdit = typeof GuidanceEdit.Type;
+
+export const GuidanceSnapshot = Schema.Struct({
+  entries: Schema.Array(GuidanceEntry),
+  preview: Schema.String,
+});
+
+export class GuidanceError extends Schema.TaggedError<GuidanceError>()("GuidanceError", {
+  message: Schema.String,
+}) {}

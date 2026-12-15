@@ -10,6 +10,32 @@ import {
 /** Codex silently truncates additionalContext values over 1,000 tokens, counted as UTF-8 bytes / 4. */
 export const CODEX_ADDITIONAL_CONTEXT_VALUE_MAX_BYTES = 4_000;
 
+/** Keep user guidance at user authority. Split on code point boundaries, never UTF-16 offsets. */
+export function codexGuidanceContext(preview: string) {
+  const context: Record<string, V2TurnStartParams__AdditionalContextEntry> = {};
+  let part = 1;
+  let value = "";
+  let bytes = 0;
+  const flush = () => {
+    context[`personal_guidance_${String(part++).padStart(4, "0")}`] = { kind: "untrusted", value };
+    value = "";
+    bytes = 0;
+  };
+  // Keep the resource URI and its description together even next to a long instruction.
+  for (const line of preview.split(/(?<=\n)/)) {
+    if (bytes && bytes + Buffer.byteLength(line) > CODEX_ADDITIONAL_CONTEXT_VALUE_MAX_BYTES)
+      flush();
+    for (const char of line) {
+      const size = Buffer.byteLength(char);
+      if (bytes + size > CODEX_ADDITIONAL_CONTEXT_VALUE_MAX_BYTES) flush();
+      value += char;
+      bytes += size;
+    }
+  }
+  if (value) flush();
+  return context;
+}
+
 export interface T3CodeToolAvailability {
   readonly browser: boolean;
   readonly device: boolean;

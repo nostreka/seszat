@@ -139,7 +139,11 @@ import { ServerConfig } from "../../config.ts";
 import { AutomaticWorkAdmission } from "../../maintenance/AutomaticWorkAdmission.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import { expandHomePath } from "@seszat/provider-core/server/pathExpansion";
-import { buildCodexAdditionalContext } from "../../provider/CodexDeveloperInstructions.ts";
+import {
+  buildCodexAdditionalContext,
+  codexGuidanceContext,
+} from "../../provider/CodexDeveloperInstructions.ts";
+import { bindGuidanceTurn } from "../../mcp/GuidanceResource.ts";
 import {
   describeMcpElicitation,
   toMcpElicitationResponse,
@@ -1087,13 +1091,21 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
       ownerInstructions === undefined
         ? undefined
         : { owner_instructions: { kind: "application" as const, value: ownerInstructions } };
+    const guidance = input.runtimePolicy.localGuidance;
     const additionalContext =
       t3Context === undefined &&
+      guidance === undefined &&
       workspaceContext === undefined &&
       ownerContext === undefined &&
       Object.keys(appContext).length === 0
         ? undefined
-        : { ...ownerContext, ...t3Context, ...workspaceContext, ...appContext };
+        : {
+            ...ownerContext,
+            ...t3Context,
+            ...workspaceContext,
+            ...appContext,
+            ...(guidance && codexGuidanceContext(guidance.preview)),
+          };
     return yield* decodeCodexTurnStartParams({
       threadId: input.nativeThreadId,
       input: input.codexInput,
@@ -2386,6 +2398,7 @@ function isVariableMap(key: string, value: unknown): value is Record<string, unk
 function isSensitiveCodexProtocolKey(key: string): boolean {
   const normalized = key.replace(/[^a-z0-9]/gi, "").toLowerCase();
   return (
+    key.startsWith("personal_guidance_") ||
     normalized.endsWith("authorization") ||
     normalized.endsWith("apikey") ||
     normalized.endsWith("token") ||
@@ -9469,6 +9482,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             }
             pendingTurn.hasPrompt = input.length > 0;
             pendingTurn.startSent = true;
+            bindGuidanceTurn(yield* mcpSessions.read(turnInput.threadId), turnInput);
             const started = yield* client
               .request("turn/start", { ...turnStartParams, input })
               .pipe(withAppServerDeadline("turn/start"));

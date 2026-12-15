@@ -254,6 +254,7 @@ import {
   McpGatewaySignInStartResult,
 } from "./provider.ts";
 import { ProviderInstanceId, ProviderInstanceMutation } from "./providerInstance.ts";
+import { GuidanceEdit, GuidanceError, GuidanceGet, GuidanceSnapshot } from "./guidance.ts";
 import {
   IssueCandidates,
   IssueCandidatesInput,
@@ -728,6 +729,8 @@ export const WS_METHODS = {
 
   // People this environment admits and who the caller is
   peopleGet: "people.get",
+  guidanceGet: "guidance.get",
+  guidanceEdit: "guidance.edit",
 
   workflowsSubscribe: "workflows.subscribe",
   workflowsCounts: "workflows.counts",
@@ -2731,6 +2734,17 @@ const WsScheduledTasksRunNowRpc = Rpc.make(WS_METHODS.scheduledTasksRunNow, {
   error: Schema.Union([ScheduledTaskError, EnvironmentAuthorizationError]),
 });
 
+const WsGuidanceGetRpc = Rpc.make(WS_METHODS.guidanceGet, {
+  payload: GuidanceGet,
+  success: GuidanceSnapshot,
+  error: Schema.Union([GuidanceError, EnvironmentAuthorizationError]),
+});
+const WsGuidanceEditRpc = Rpc.make(WS_METHODS.guidanceEdit, {
+  payload: GuidanceEdit,
+  success: GuidanceSnapshot,
+  error: Schema.Union([GuidanceError, EnvironmentAuthorizationError]),
+});
+
 const WsPeopleGetRpc = Rpc.make(WS_METHODS.peopleGet, {
   payload: Schema.Struct({}),
   success: EnvironmentPeople,
@@ -3125,6 +3139,8 @@ export const WsSeszatRpcGroup = RpcGroup.make(
   WsServerGetSharedSettingsRpc,
   WsServerUpdateSharedSettingsRpc,
   WsPeopleGetRpc,
+  WsGuidanceGetRpc,
+  WsGuidanceEditRpc,
   WsEditorOpenFileRpc,
   WsReviewGetConversationChangesRpc,
   WsReviewGetConversationRangeDiffRpc,

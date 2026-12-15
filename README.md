@@ -119,6 +119,16 @@ Search covers accessible history, including archived conversations. A title hit 
 
 For a location panel, pass `acceptLocationChanges: true` to `connection.subscribeThread(threadId, options)`. An authorized subscriber receives `{ kind: "locations-changed", threadId }` when it subscribes, reconnects or the stored selection changes. Refresh the location list on this hint. It has no sequence number and leaves the replay cursor unchanged. The list reports the last recorded repository and branch when available. Use VCS status for a visible checkout’s current branch.
 
+## Personal guidance for Codex
+
+`client.rpc("guidance.get", { instanceId })` reads the signed-in person’s local instructions and skills. Choose a provider from `(await client.getConfig()).providers` with `driver === "codex"`, `enabled`, `installed` and `availability !== "unavailable"`.
+
+Use `client.rpc("guidance.edit", { instanceId, action: "save", kind: "skill", name, purpose, instructions })` to create or replace an entry. Use `kind: "instruction"` for an always-on instruction. A name can have up to 160 characters, a purpose up to 320 and Markdown instructions up to 4,000. Only skills require a purpose. To remove an entry, send `action: "remove"` with its instance, kind and name. Both calls return `{ entries, preview }`.
+
+The host keeps entries in its local database outside settings sync. Private turns started by the owner receive instructions and skill descriptions. Codex can request a procedure from Seszat over MCP during that turn. Edits take effect on the next turn. Application, shared and delegated threads receive no personal guidance.
+
+These calls require a full owner session or an admitted account. A trusted local client without an account can use a bearer session issued with `--subject local-owner --scope orchestration:read --scope orchestration:operate`. Reserve this subject for the owner’s client. Ordinary conversation grants do not authorize guidance.
+
 ## Delegation and coordination
 
 An agent can use `delegate_task`, `task_status`, `task_cancel` and `task_close`. To continue with the same child, pass its `taskId` to `delegate_task`. A child cannot delegate again. A routing policy can select models by complexity, remaining capacity and model family exclusions. The local coordinator uses SQLite.

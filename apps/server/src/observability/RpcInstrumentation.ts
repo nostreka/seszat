@@ -299,6 +299,8 @@ const RPC_AGGREGATES = {
   [WS_METHODS.sourceLocationRestore]: "source",
   [WS_METHODS.sourceLocationRestoreRead]: "source",
   [WS_METHODS.peopleGet]: "people",
+  [WS_METHODS.guidanceGet]: "guidance",
+  [WS_METHODS.guidanceEdit]: "guidance",
 } as const satisfies Readonly<Record<WsRpcMethod, string>>;
 
 const RPC_SPAN_PREFIX = "ws.rpc";

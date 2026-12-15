@@ -1,5 +1,6 @@
 import {
   isRuntimeModeAbove,
+  GuidanceError,
   managedRuntimeModeCeilingMessage,
   ModelSelection,
   OrchestrationV2AppThread,
@@ -12,12 +13,14 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ProviderAdapter from "@seszat/provider-core/server/ProviderAdapter";
 import * as ServerSettings from "../serverSettings.ts";
 import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
 import * as OwnerInstructions from "./OwnerInstructions.ts";
+import * as LocalGuidance from "./LocalGuidance.ts";
 
 export class RuntimePolicyResolveError extends Schema.TaggedError<RuntimePolicyResolveError>()(
   "RuntimePolicyResolveError",
@@ -57,6 +60,7 @@ export const RuntimePolicyV2Error = Schema.Union([
   RuntimePolicyResolveError,
   RuntimePolicyAboveCeilingError,
   OwnerInstructions.OwnerInstructionsReadError,
+  GuidanceError,
 ]);
 export type RuntimePolicyV2Error = typeof RuntimePolicyV2Error.Type;
 
@@ -72,6 +76,7 @@ export interface RuntimePolicyV2Shape {
   readonly resolve: (input: {
     readonly thread: OrchestrationV2AppThread;
     readonly modelSelection: ModelSelection;
+    readonly ownerGuidance?: boolean | undefined;
   }) => Effect.Effect<ProviderAdapter.ProviderAdapterV2RuntimePolicy, RuntimePolicyV2Error>;
 }
 
@@ -132,6 +137,7 @@ export const layer: Layer.Layer<
   RuntimePolicyV2,
   never,
   | OwnerInstructions.OwnerInstructions
+  | SqlClient.SqlClient
   | ProviderInstanceRegistry.ProviderInstanceRegistry
   | ServerSettings.ServerSettingsService
   | WorkspaceFolders.WorkspaceFolders
@@ -141,6 +147,7 @@ export const layer: Layer.Layer<
     const workspaceFolders = yield* WorkspaceFolders.WorkspaceFolders;
     const providerInstances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
     const ownerInstructions = yield* OwnerInstructions.OwnerInstructions;
+    const sql = yield* SqlClient.SqlClient;
     // The same ceiling the orchestrator enforces, fixed for the server's life.
     const { managedPolicy } = yield* ServerSettings.ServerSettingsService;
     const maxRuntimeMode = managedPolicy?.limits?.maxRuntimeMode;
@@ -148,10 +155,7 @@ export const layer: Layer.Layer<
       resolve: Effect.fn("RuntimePolicyV2.resolve")(function* (input) {
         yield* refuseAboveCeiling(managedPolicy, input.thread);
         const instance = yield* providerInstances.getInstance(input.modelSelection.instanceId);
-        const supportedRuntimeModes =
-          instance === undefined
-            ? undefined
-            : (yield* instance.snapshot.getSnapshot).supportedRuntimeModes;
+        const provider = instance === undefined ? undefined : yield* instance.snapshot.getSnapshot;
         const cwd = input.thread.workspaceRoot;
         if (cwd === null) {
           return yield* new RuntimePolicyResolveError({
@@ -182,13 +186,27 @@ export const layer: Layer.Layer<
             ),
           );
         const owner = yield* ownerInstructions.forOwner(input.thread.ownerSubject);
+        const localGuidance =
+          input.ownerGuidance &&
+          LocalGuidance.privateThread(input.thread) &&
+          LocalGuidance.supported(provider)
+            ? yield* LocalGuidance.forTurn(
+                sql,
+                input.thread.ownerSubject ?? null,
+                input.modelSelection.instanceId,
+              )
+            : undefined;
         return ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
-          runtimeMode: providerRuntimeMode(input.thread.runtimeMode, supportedRuntimeModes),
+          runtimeMode: providerRuntimeMode(
+            input.thread.runtimeMode,
+            provider?.supportedRuntimeModes,
+          ),
           interactionMode: input.thread.interactionMode,
           cwd,
           ...(maxRuntimeMode === undefined ? {} : { maxRuntimeMode }),
           ...(workspace === undefined || workspace.folders.length === 0 ? {} : { workspace }),
           ...(owner === undefined ? {} : { ownerInstructions: owner }),
+          ...(localGuidance === undefined ? {} : { localGuidance }),
         });
       }),
     });

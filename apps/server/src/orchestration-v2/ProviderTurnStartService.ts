@@ -1496,6 +1496,7 @@ export const layer: Layer.Layer<
               ? projection.thread
               : { ...projection.thread, workspaceRoot: locationContext.executionCwd },
           modelSelection: run.modelSelection,
+          ownerGuidance: message.ownerGuidance,
         })
         .pipe(Effect.result);
       if (resolvedPolicy._tag === "Failure") {
