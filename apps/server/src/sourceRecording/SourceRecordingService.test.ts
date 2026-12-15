@@ -1,3 +1,4 @@
+import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
@@ -12,13 +13,14 @@ import * as Path from "effect/Path";
 import * as Result from "effect/Result";
 
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
-import { layerTest as configLayer } from "../config.ts";
+import { ServerConfig, layerTest as configLayer } from "../config.ts";
 import { ServerEnvironmentIdentity } from "../environment/ServerEnvironment.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
+import { makeForgePathAccess } from "../workspace/ForgePathAccess.ts";
 import { gitRecordingHookPaths } from "./GitRecordingHooks.ts";
 import * as SourceLocationRegistry from "./SourceLocationRegistry.ts";
 import * as SourceLocationStore from "./SourceLocationStore.ts";
@@ -55,6 +57,8 @@ function makeHarness() {
         ...real,
         captureCheckpoint: (input) =>
           park("capture").pipe(Effect.andThen(real.captureCheckpoint(input))),
+        captureHeadCheckpoint: (input) =>
+          park("capture").pipe(Effect.andThen(real.captureHeadCheckpoint(input))),
       });
     }),
   ).pipe(
@@ -91,7 +95,7 @@ function makeHarness() {
     Layer.provide(SqlitePersistence.layerMemory),
     Layer.provideMerge(GitVcsDriver.layer),
     Layer.provide(NodeCrypto.layer),
-    Layer.provide(configLayer(process.cwd(), { prefix: "source-recording-" })),
+    Layer.provideMerge(configLayer(process.cwd(), { prefix: "source-recording-" })),
     Layer.provideMerge(NodeServices.layer),
   );
   return {
@@ -350,3 +354,111 @@ it.live("does not recreate source history after a release overtakes a queued cap
     }
   }).pipe(Effect.scoped, Effect.provide(harness.layer));
 });
+
+// Catches reference-transaction preparing phase spawning Node or dropping the original hook's exit code,
+// and catches baseline journal files leaking in the spool after SQLite commit.
+it.live(
+  "skips Node for preparing phase while preserving original hook exit code and cleans baseline journals",
+  () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const config = yield* ServerConfig;
+      const registry = yield* SourceLocationRegistry.SourceLocationRegistry;
+      const recording = yield* SourceRecordingService.SourceRecordingService;
+      const store = yield* SourceLocationStore.SourceLocationStore;
+      const cwd = yield* makeRepository(yield* temporaryRoot, "hooks");
+      const originalHook = path.join(cwd, ".git", "hooks", "reference-transaction");
+      yield* fs.writeFileString(
+        originalHook,
+        '#!/bin/sh\n[ "$1" = "preparing" ] && exit 42\nexit 0\n',
+      );
+      yield* fs.chmod(originalHook, 0o755);
+
+      const location = yield* registry.adopt({ cwd, mode: "working" });
+      const baseline = yield* recording.prepare({
+        threadId,
+        runId: RunId.make("run:hook-check"),
+        cwd,
+        baselineKey: "hook-check",
+        location,
+      });
+
+      const journalPath = path.join(
+        config.stateDir,
+        "source-recording",
+        encodeURIComponent(location.id),
+        "baselines",
+        `${baseline.id}.json`,
+      );
+      assert.isFalse(yield* fs.exists(journalPath));
+
+      const paths = gitRecordingHookPaths({
+        gitDirectory: location.gitDirectory!,
+        gitCommonDirectory: location.gitCommonDirectory!,
+      });
+      const wrapperPath = path.join(paths.hooks, "reference-transaction");
+      // Remove the spool symlink temporarily; if preparing tried mktemp or Node it would fail to launch.
+      const spoolTarget = yield* fs.readLink(paths.spool);
+      yield* fs.remove(paths.spool);
+      try {
+        const result = NodeChildProcess.spawnSync(wrapperPath, ["preparing"], {
+          cwd,
+          input:
+            "0000000000000000000000000000000000000000 0000000000000000000000000000000000000000 refs/heads/main\n",
+          encoding: "utf8",
+        });
+        assert.strictEqual(result.status, 42);
+        assert.strictEqual(result.stderr, "");
+      } finally {
+        yield* fs.symlink(spoolTarget, paths.spool);
+      }
+
+      yield* recording.capture({ threadId, runId: RunId.make("run:hook-check") });
+      const latest = yield* store.latestObservations(location.id);
+      assert.strictEqual(latest.latestHead?.oid, baseline.headCommit);
+      assert.isNotNull(latest.latestSnapshot?.oid);
+    }).pipe(Effect.scoped, Effect.provide(harness.layer));
+  },
+);
+
+// Catches dangling symlink cycles causing infinite recursion in ForgePathAccess.resolveTarget.
+it.live(
+  "terminates on cyclic dangling symlinks and recognizes forge mirrors via single marker stat",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* temporaryRoot;
+      const access = makeForgePathAccess({ fileSystem: fs, path });
+
+      const cycleA = path.join(root, "cycle-a");
+      const cycleB = path.join(root, "cycle-b");
+      yield* fs.symlink(cycleB, cycleA);
+      yield* fs.symlink(cycleA, cycleB);
+      assert.isFalse(yield* access.isForgeMirror(cycleA));
+
+      const nestedA = path.join(root, "nested-a");
+      const nestedB = path.join(root, "nested-b");
+      yield* fs.symlink(path.join(nestedB, "missing"), nestedA);
+      yield* fs.symlink(path.join(nestedA, "missing"), nestedB);
+      assert.isFalse(yield* access.isForgeMirror(nestedA));
+
+      const mirror = path.join(root, "mirror");
+      yield* fs.makeDirectory(path.join(mirror, ".git"), { recursive: true });
+      yield* fs.writeFileString(path.join(mirror, ".git", "seszat-forge.json"), "{}\n");
+      const danglingToMirror = path.join(root, "dangling-to-mirror");
+      yield* fs.symlink(path.join(mirror, "does-not-exist"), danglingToMirror);
+      assert.isTrue(yield* access.isForgeMirror(mirror));
+      assert.isTrue(yield* access.isForgeMirror(danglingToMirror));
+
+      const worktree = path.join(root, "worktree");
+      yield* fs.makeDirectory(worktree);
+      yield* fs.writeFileString(
+        path.join(worktree, ".git"),
+        "gitdir: ../mirror/.git/worktrees/w\n",
+      );
+      assert.isFalse(yield* access.isForgeMirror(worktree));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);

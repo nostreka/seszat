@@ -190,7 +190,16 @@ function parseManifest(text: string): Manifest {
   return value;
 }
 
-async function atomicWrite(file: string, content: string, mode = 0o600) {
+async function syncDirectory(directory: string) {
+  const handle = await NodeFSP.open(directory, "r");
+  try {
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+
+async function atomicWriteWithoutDirSync(file: string, content: string, mode = 0o600) {
   const temp = `${file}.${NodeCrypto.randomUUID()}.tmp`;
   try {
     const handle = await NodeFSP.open(temp, "wx", mode);
@@ -201,15 +210,14 @@ async function atomicWrite(file: string, content: string, mode = 0o600) {
       await handle.close();
     }
     await NodeFSP.rename(temp, file);
-    const directory = await NodeFSP.open(NodePath.dirname(file), "r");
-    try {
-      await directory.sync();
-    } finally {
-      await directory.close();
-    }
   } finally {
     await NodeFSP.rm(temp, { force: true });
   }
+}
+
+async function atomicWrite(file: string, content: string, mode = 0o600) {
+  await atomicWriteWithoutDirSync(file, content, mode);
+  await syncDirectory(NodePath.dirname(file));
 }
 
 function quote(value: string) {
@@ -288,21 +296,63 @@ try {
     if (typeof phase !== "string" || !/^[a-z]+$/.test(phase))
       throw new Error("Invalid ref transaction phase: " + describe(phase));
     if (!["prepared", "committed", "aborted"].includes(phase)) { removePending(); process.exit(0); }
-    const updates = [];
+    const zero = value => /^0+$/.test(value);
+    const parsed = [];
     for (const line of lines) {
       const [oldOid, newOid, ref, ...extra] = line.split(" ");
       if (!refValue(oldOid) || !refValue(newOid) || !ref || extra.length)
         throw new Error("Invalid ref transaction input: " + describe(line));
       if (/^refs\/(?:seszat|t3|t3code)\//.test(ref)) continue;
+      parsed.push({ ref, oldOid, newOid });
+    }
+    if (!parsed.length) { removePending(); process.exit(0); }
+    const needFullRef = [];
+    const needOtherRef = [];
+    for (const item of parsed) {
+      const directKnown = oid(item.oldOid) && oid(item.newOid) &&
+        (phase === "committed" || !zero(item.oldOid));
+      if (!directKnown) {
+        if (item.ref.startsWith("refs/")) needFullRef.push(item.ref);
+        else needOtherRef.push(item.ref);
+      }
+    }
+    const resolvedMap = new Map();
+    const uniqueFullRefs = [...new Set(needFullRef)];
+    for (let i = 0; i < uniqueFullRefs.length; i += 500) {
+      const chunk = uniqueFullRefs.slice(i, i + 500);
+      const res = git(["for-each-ref", "--format=%(refname) %(objectname)", "--", ...chunk]);
+      if (res.status !== 0) throw new Error("Cannot resolve references");
+      for (const entry of res.stdout.split("\n")) {
+        if (!entry) continue;
+        const sep = entry.indexOf(" ");
+        if (sep < 1) throw new Error("Cannot resolve references");
+        const refName = entry.slice(0, sep);
+        const value = entry.slice(sep + 1);
+        if (!oid(value)) throw new Error("Cannot resolve reference " + refName);
+        resolvedMap.set(refName, value);
+      }
+    }
+    for (const ref of new Set(needOtherRef)) {
       const resolved = git(["rev-parse", "--verify", "--end-of-options", ref]);
       const resolvedOid = resolved.status === 0 ? resolved.stdout.trim() : null;
       if ((resolved.status !== 0 && resolved.status !== 1 && resolved.status !== 128) ||
           (resolvedOid !== null && !oid(resolvedOid))) throw new Error("Cannot resolve reference " + ref);
+      resolvedMap.set(ref, resolvedOid);
+    }
+    const updates = [];
+    for (const { ref, oldOid, newOid } of parsed) {
+      let resolvedOid;
+      if (oid(oldOid) && oid(newOid) && (phase === "committed" || !zero(oldOid))) {
+        resolvedOid = phase === "committed"
+          ? (zero(newOid) ? null : newOid)
+          : oldOid;
+      } else {
+        resolvedOid = resolvedMap.get(ref) ?? null;
+      }
       updates.push({ ref, oldOid, newOid, resolvedOid });
       if (phase === "prepared") { retain(oldOid); retain(newOid); retain(resolvedOid); }
     }
     payload = { type: hook, phase, updates };
-    if (!updates.length) { removePending(); process.exit(0); }
   } else if (hook === "post-rewrite") {
     if (!["amend", "rebase"].includes(phase)) throw new Error("Unknown rewrite command");
     const rewrites = lines.map(line => {
@@ -342,6 +392,17 @@ function wrapper(common: string, original: string, hook: string) {
   }
   return [
     "#!/bin/sh",
+    ...(hook === "reference-transaction"
+      ? [
+          'case "$1" in',
+          "  prepared|committed|aborted) ;;",
+          "  *)",
+          `    ${forward}`,
+          "    exit 0",
+          "    ;;",
+          "esac",
+        ]
+      : []),
     "git_dir=$(git rev-parse --absolute-git-dir 2>/dev/null) || {",
     `  ${forward}`,
     "  exit 0",
@@ -603,13 +664,16 @@ async function outdatedHookFiles(
       mode: 0o700,
     })),
   ];
-  const writes: typeof expected = [];
-  for (const item of expected) {
-    const current =
-      (await readOptional(item.file)) === item.content &&
-      (item.mode !== 0o700 || ((await NodeFSP.stat(item.file)).mode & 0o100) !== 0);
-    if (!current) writes.push(item);
-  }
+  const checks = await Promise.all(
+    expected.map(async (item) => {
+      const current =
+        (await readOptional(item.file)) === item.content &&
+        (item.mode !== 0o700 ||
+          (((await NodeFSP.stat(item.file).catch(() => null))?.mode ?? 0) & 0o100) !== 0);
+      return current ? null : item;
+    }),
+  );
+  const writes = checks.filter((item): item is (typeof expected)[number] => item !== null);
   const pushHook = NodePath.join(paths.hooks, "push-to-checkout");
   const removals =
     !forwardsPushCheckout && (await readOptional(pushHook)) === wrapperFor("push-to-checkout")
@@ -757,8 +821,23 @@ export async function installGitRecordingHooks(
         if (priorSpoolTarget !== null) await NodeFSP.unlink(paths.spool);
         await NodeFSP.symlink(input.spoolDirectory, paths.spool, "dir");
       }
-      for (const file of files.removals) await NodeFSP.unlink(file);
-      for (const item of files.writes) await atomicWrite(item.file, item.content, item.mode);
+      if (files.removals.length) {
+        await Promise.all(files.removals.map((file) => NodeFSP.unlink(file)));
+      }
+      if (files.writes.length) {
+        await Promise.all(
+          files.writes.map((item) => atomicWriteWithoutDirSync(item.file, item.content, item.mode)),
+        );
+      }
+      const mutatedDirs = [
+        ...new Set([
+          ...files.removals.map((file) => NodePath.dirname(file)),
+          ...files.writes.map((item) => NodePath.dirname(item.file)),
+        ]),
+      ];
+      if (mutatedDirs.length) {
+        await Promise.all(mutatedDirs.map(syncDirectory));
+      }
       if (oldBinding !== binding) await atomicWrite(paths.binding, binding);
       if (oldManifestText !== manifestText) await atomicWrite(paths.manifest, manifestText);
       if (!configured)

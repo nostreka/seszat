@@ -19,6 +19,8 @@ export class ForgeMirrorReadOnlyError extends Schema.TaggedError<ForgeMirrorRead
 
 export const isForgeMirrorReadOnlyError = Schema.is(ForgeMirrorReadOnlyError);
 
+const MAX_SYMLINK_DEPTH = 40;
+
 /** Inspect the actual destination without Git, registration, or filesystem writes. */
 export function makeForgePathAccess({
   fileSystem: fs,
@@ -27,35 +29,67 @@ export function makeForgePathAccess({
   readonly fileSystem: FileSystem.FileSystem;
   readonly path: Path.Path;
 }) {
-  const resolveTarget = Effect.fn("ForgePathAccess.resolveTarget")(function* (
+  let cachedReadOnlyRoot: { readonly raw: string; readonly resolved: string } | null = null;
+
+  const resolveTarget = (
     target: string,
-  ): Effect.fn.Return<string, PlatformError> {
-    const absolute = path.resolve(target);
-    const real = yield* fs.realPath(absolute).pipe(
-      Effect.catchIf(
-        (error) => error.reason._tag === "NotFound",
-        () => Effect.succeed(null),
-      ),
-    );
-    if (real !== null) return real;
-    // A dangling file or directory link can still lead into a mirror.
-    const link = yield* fs.readLink(absolute).pipe(
-      Effect.catchIf(
-        (error) => error.reason._tag === "NotFound",
-        () => Effect.succeed(null),
-      ),
-    );
-    if (link !== null) return yield* resolveTarget(path.resolve(path.dirname(absolute), link));
-    const parent = path.dirname(absolute);
-    if (parent === absolute) return absolute;
-    return path.join(yield* resolveTarget(parent), path.basename(absolute));
-  });
+    depth = 0,
+    visited = new Set<string>(),
+  ): Effect.Effect<string, PlatformError> =>
+    Effect.gen(function* () {
+      const absolute = path.resolve(target);
+      const real = yield* fs.realPath(absolute).pipe(
+        Effect.catchIf(
+          (error) => error.reason._tag === "NotFound" || error.reason._tag === "BadResource",
+          () => Effect.succeed(null),
+        ),
+      );
+      if (real !== null) return real;
+      // A dangling file or directory link can still lead into a mirror; bound depth and
+      // track visited link paths so cyclic dangling symlinks terminate instead of recursing forever.
+      if (depth < MAX_SYMLINK_DEPTH && !visited.has(absolute)) {
+        const link = yield* fs.readLink(absolute).pipe(
+          Effect.catchIf(
+            (error) =>
+              error.reason._tag === "NotFound" ||
+              error.reason._tag === "BadResource" ||
+              error.reason._tag === "InvalidData" ||
+              error.reason._tag === "Unknown",
+            () => Effect.succeed(null),
+          ),
+        );
+        if (link !== null) {
+          const nextVisited = new Set(visited);
+          nextVisited.add(absolute);
+          return yield* resolveTarget(
+            path.resolve(path.dirname(absolute), link),
+            depth + 1,
+            nextVisited,
+          );
+        }
+      }
+      const parent = path.dirname(absolute);
+      if (parent === absolute || visited.has(absolute)) return absolute;
+      const nextVisited = new Set(visited);
+      nextVisited.add(absolute);
+      return path.join(yield* resolveTarget(parent, depth, nextVisited), path.basename(absolute));
+    }).pipe(Effect.withSpan("ForgePathAccess.resolveTarget"));
 
   const isForgeMirror = Effect.fn("ForgePathAccess.isForgeMirror")(function* (target: string) {
     const canonical = yield* resolveTarget(target);
     const root = yield* Config.String("SESZAT_READ_ONLY_ROOT").pipe(Config.option, Effect.orDie);
     if (Option.isSome(root) && root.value !== "") {
-      const relative = path.relative(yield* resolveTarget(root.value), canonical);
+      const resolvedRoot =
+        cachedReadOnlyRoot !== null && cachedReadOnlyRoot.raw === root.value
+          ? cachedReadOnlyRoot.resolved
+          : yield* resolveTarget(root.value).pipe(
+              Effect.tap((resolved) =>
+                Effect.sync(() => {
+                  cachedReadOnlyRoot = { raw: root.value, resolved };
+                }),
+              ),
+            );
+      const relative = path.relative(resolvedRoot, canonical);
       if (
         relative === "" ||
         (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
@@ -65,23 +99,19 @@ export function makeForgePathAccess({
     let directory = canonical;
     const targetStat = yield* fs.stat(directory).pipe(
       Effect.catchIf(
-        (error) => error.reason._tag === "NotFound",
+        (error) => error.reason._tag === "NotFound" || error.reason._tag === "BadResource",
         () => Effect.succeed(null),
       ),
     );
     if (targetStat !== null && targetStat.type !== "Directory") directory = path.dirname(directory);
     while (true) {
-      const gitEntry = yield* fs.stat(path.join(directory, ".git")).pipe(
+      const marker = yield* fs.stat(path.join(directory, FORGE_CHECKOUT_MARKER_FILE)).pipe(
         Effect.catchIf(
-          (error) => error.reason._tag === "NotFound",
+          (error) => error.reason._tag === "NotFound" || error.reason._tag === "BadResource",
           () => Effect.succeed(null),
         ),
       );
-      if (
-        gitEntry?.type === "Directory" &&
-        (yield* fs.exists(path.join(directory, FORGE_CHECKOUT_MARKER_FILE)))
-      )
-        return true;
+      if (marker !== null) return true;
       const parent = path.dirname(directory);
       if (parent === directory) return false;
       directory = parent;

@@ -160,11 +160,50 @@ export const layer = Layer.effect(
     const git = yield* GitVcsDriver;
     const repositories = yield* RepositoryIdentityResolver;
     const delegatedState = makeDelegatedWorkspacePreparationStore({ config, fs, path });
-    const waiters = new Map<CommandId, Deferred.Deferred<void>>();
+    const waiters = new Map<
+      CommandId,
+      { readonly deferred: Deferred.Deferred<void>; count: number }
+    >();
     const settled = Effect.fn("ConversationLocationService.settled")(function* (id: CommandId) {
       const waiter = waiters.get(id);
       waiters.delete(id);
-      if (waiter) yield* Deferred.succeed(waiter, undefined);
+      if (waiter) yield* Deferred.succeed(waiter.deferred, undefined);
+    });
+    const resolvePreparedLocation = Effect.fn(
+      "ConversationLocationService.resolvePreparedLocation",
+    )(function* (
+      prepared: {
+        readonly cwd: string;
+        readonly baseline: { readonly locationId: LocationId } | null;
+        readonly setupScript: { readonly status: string } | null;
+      },
+      role: "working" | "reference",
+      alreadyAdopted?: SourceLocation,
+    ) {
+      const setupRan =
+        prepared.setupScript !== null &&
+        (prepared.setupScript.status === "started" || prepared.setupScript.status === "completed");
+      if (!setupRan) {
+        if (prepared.baseline !== null) {
+          const stored = yield* sourceStore.get(prepared.baseline.locationId);
+          if (
+            stored !== null &&
+            !stored.releasePending &&
+            stored.location.cwd === prepared.cwd &&
+            (role === "reference" || stored.health.state !== "read-only")
+          ) {
+            return stored.location;
+          }
+        } else if (alreadyAdopted !== undefined && alreadyAdopted.cwd === prepared.cwd) {
+          return alreadyAdopted;
+        }
+      }
+      const location = yield* registry.adopt({ cwd: prepared.cwd, mode: role });
+      if (prepared.baseline && prepared.baseline.locationId !== location.id)
+        return yield* fail(
+          "The prepared location changed during setup. Retry after checking the directory.",
+        );
+      return location;
     });
 
     const loadThread = Effect.fn("ConversationLocationService.loadThread")(function* (
@@ -544,11 +583,13 @@ export const layer = Layer.effect(
                         ? { onResolved: (resolved) => update({ preparation: resolved }) }
                         : {}),
                     });
-                    const location = yield* registry.adopt({ cwd: prepared.cwd, mode: role });
-                    if (prepared.baseline && prepared.baseline.locationId !== location.id)
-                      return yield* fail(
-                        "The prepared location changed during setup. Retry after checking the directory.",
-                      );
+                    const location = yield* resolvePreparedLocation(
+                      prepared,
+                      role,
+                      index === 0 && change.type === "attach" && role === "reference"
+                        ? sourceLocation
+                        : undefined,
+                    );
                     return { id, prepared, location };
                   }),
                 { concurrency: 4 },
@@ -838,11 +879,7 @@ export const layer = Layer.effect(
                 baselineId: baseline.id,
               }),
       });
-      const location = yield* registry.adopt({ cwd: prepared.cwd, mode: "working" });
-      if (prepared.baseline && prepared.baseline.locationId !== location.id)
-        return yield* fail(
-          "The prepared location changed during setup. Retry after checking the directory.",
-        );
+      const location = yield* resolvePreparedLocation(prepared, "working");
       const result: OrchestrationV2PreparedWorkspace = {
         location,
         executionCwd: prepared.cwd,
@@ -895,18 +932,34 @@ export const layer = Layer.effect(
       (operationId: CommandId) =>
         wrap(
           Effect.gen(function* () {
-            const waiter = waiters.get(operationId) ?? Deferred.makeUnsafe<void>();
-            waiters.set(operationId, waiter);
-            const before = yield* store.operation(operationId);
-            if (before === null || before.status === "ready" || before.status === "failed") {
-              yield* settled(operationId);
-              return before ?? (yield* fail("Location operation was not found."));
+            let entry = waiters.get(operationId);
+            if (entry === undefined) {
+              entry = { deferred: Deferred.makeUnsafe<void>(), count: 0 };
+              waiters.set(operationId, entry);
             }
-            yield* Deferred.await(waiter);
-            const result = yield* store.operation(operationId);
-            if (result === null)
-              return yield* fail("Location operation disappeared before completion.");
-            return result;
+            entry.count += 1;
+            const tracked = entry;
+            return yield* Effect.gen(function* () {
+              const before = yield* store.operation(operationId);
+              if (before === null || before.status === "ready" || before.status === "failed") {
+                yield* settled(operationId);
+                return before ?? (yield* fail("Location operation was not found."));
+              }
+              yield* Deferred.await(tracked.deferred);
+              const result = yield* store.operation(operationId);
+              if (result === null)
+                return yield* fail("Location operation disappeared before completion.");
+              return result;
+            }).pipe(
+              Effect.ensuring(
+                Effect.sync(() => {
+                  tracked.count -= 1;
+                  if (tracked.count <= 0 && waiters.get(operationId) === tracked) {
+                    waiters.delete(operationId);
+                  }
+                }),
+              ),
+            );
           }),
         ),
     );

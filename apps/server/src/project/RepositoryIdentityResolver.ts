@@ -400,23 +400,53 @@ const resolveRepositoryIdentityFromCacheKey = Effect.fn(
     remoteResult.value.stdout,
     parseConfiguredRemoteUrls(resolved),
   );
-  const branchResult =
-    remotes.size < 2
-      ? null
-      : yield* runGit([
-          "for-each-ref",
-          "--format=%(HEAD)%09%(upstream:remotename)%09%(push:remotename)",
-          "refs/heads",
-        ]);
-  const configured =
-    branchResult?._tag === "Some" && branchResult.value.code === 0
-      ? (branchResult.value.stdout
-          .split("\n")
-          .find((line) => line.startsWith("*"))
-          ?.split("\t")
-          .slice(1)
-          .filter(Boolean) ?? [])
-      : [];
+  let configured: Array<string> = [];
+  if (remotes.size >= 2) {
+    const headRefResult = yield* runGit(["symbolic-ref", "--quiet", "HEAD"]);
+    const headRef =
+      headRefResult._tag === "Some" && headRefResult.value.code === 0
+        ? headRefResult.value.stdout.trim()
+        : "";
+    if (headRef.startsWith("refs/heads/")) {
+      const branchName = headRef.slice("refs/heads/".length);
+      const escaped = branchName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const branchConfig = yield* runGit([
+        "config",
+        "--get-regexp",
+        `^(branch\\.${escaped}\\.(remote|merge|pushremote)|remote\\.pushdefault)$`,
+      ]);
+      if (branchConfig._tag === "Some" && branchConfig.value.code === 0) {
+        const remotePrefix = `branch.${branchName}.remote `;
+        const mergePrefix = `branch.${branchName}.merge `;
+        const pushRemotePrefix = `branch.${branchName}.pushremote `;
+        const pushDefaultPrefix = "remote.pushdefault ";
+        let branchRemote: string | undefined;
+        let branchMerge: string | undefined;
+        let branchPushRemote: string | undefined;
+        let pushDefault: string | undefined;
+        for (const line of branchConfig.value.stdout.split("\n")) {
+          if (line.startsWith(remotePrefix)) {
+            const value = line.slice(remotePrefix.length).trim();
+            if (value) branchRemote = value;
+          } else if (line.startsWith(mergePrefix)) {
+            const value = line.slice(mergePrefix.length).trim();
+            if (value) branchMerge = value;
+          } else if (line.startsWith(pushRemotePrefix)) {
+            const value = line.slice(pushRemotePrefix.length).trim();
+            if (value) branchPushRemote = value;
+          } else if (line.startsWith(pushDefaultPrefix)) {
+            const value = line.slice(pushDefaultPrefix.length).trim();
+            if (value) pushDefault = value;
+          }
+        }
+        const upstreamRemote = branchMerge ? branchRemote : undefined;
+        const pushRemote = branchPushRemote ?? pushDefault ?? branchRemote;
+        configured = [upstreamRemote, pushRemote].filter(
+          (value): value is string => value !== undefined && value.length > 0,
+        );
+      }
+    }
+  }
   const remote = pickPrimaryRemote(remotes, configured, resolved);
   if (!remote) return null;
   const originUrl = remotes.get("origin");
@@ -491,6 +521,9 @@ export const make = Effect.fn("RepositoryIdentityResolver.make")(function* (
     const oneDevServerUrl =
       options.oneDevServerUrl === undefined ? undefined : yield* options.oneDevServerUrl;
     if (!oneDevServerUrl) return identity;
+    if (recognizeOneDevRemote(identity.locator.remoteUrl, oneDevServerUrl) === undefined) {
+      return identity;
+    }
     const oneDevIdentity = buildRepositoryIdentity({
       remoteName: identity.locator.remoteName,
       remoteUrl: identity.locator.remoteUrl,

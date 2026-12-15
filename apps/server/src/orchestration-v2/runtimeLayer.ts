@@ -11,7 +11,6 @@ import {
 import { layer as sourceLocationRestoreQueueLayer } from "../sourceRecording/SourceLocationRestoreQueue.ts";
 import { layer as sourceLocationStoreLayer } from "../sourceRecording/SourceLocationStore.ts";
 import { layer as conversationLocationServiceLayer } from "../conversationLocations/ConversationLocationService.ts";
-import { layer as repositoryIdentityResolverLayer } from "../project/RepositoryIdentityResolver.ts";
 import { layer as workingLocationPreparationLayer } from "../workspace/WorkingLocationPreparation.ts";
 import { layer as gitVcsDriverLayer } from "../vcs/GitVcsDriver.ts";
 import { layer as projectFileLoaderLayer } from "../project/T3ProjectFileLoader.ts";
@@ -375,7 +374,6 @@ const layerConversationLocationsProvided = conversationLocationServiceLayer.pipe
       layerThreadManagementProvided,
       layerProviderTurnControlServiceProvided,
       layerWorkingLocationPreparation,
-      repositoryIdentityResolverLayer,
       gitVcsDriverLayer,
       EffectOutbox.layer,
     ),

@@ -1199,6 +1199,13 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
       : []),
   ] as const;
 
+  // Internal checkpoint refs are ignored by Seszat's reference-transaction hook; skip
+  // repository hooks for them so checkpoints avoid cold hook spawns just to discard the ref.
+  const noHooksForInternalRef = (ref: string) =>
+    hostPlatform !== "win32" && /^refs\/(?:seszat|t3|t3code)\//.test(ref)
+      ? (["-c", "core.hooksPath=/dev/null"] as const)
+      : ([] as const);
+
   // Checkpoints must handle existing paths beyond Windows MAX_PATH, even when
   // core.longpaths is disabled in the user's Git configuration.
   const longPaths = hostPlatform === "win32" ? ["-c", "core.longpaths=true"] : [];
@@ -2171,7 +2178,13 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
         yield* execute({
           operation,
           cwd: input.cwd,
-          args: [...durableWrite, "update-ref", input.checkpointRef, commitOid],
+          args: [
+            ...noHooksForInternalRef(input.checkpointRef),
+            ...durableWrite,
+            "update-ref",
+            input.checkpointRef,
+            commitOid,
+          ],
         });
         if (captureIndex !== undefined && keptIndex) {
           yield* captureIndexes.save({
@@ -2303,7 +2316,13 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
         yield* execute({
           operation,
           cwd: input.cwd,
-          args: [...durableWrite, "update-ref", input.checkpointRef, commit.stdout.trim()],
+          args: [
+            ...noHooksForInternalRef(input.checkpointRef),
+            ...durableWrite,
+            "update-ref",
+            input.checkpointRef,
+            commit.stdout.trim(),
+          ],
         });
       },
     ),
@@ -2320,7 +2339,14 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
         operation: VcsProcess.CHECKPOINT_CAPTURE_OPERATION,
         cwd: input.cwd,
         // An empty old value creates the ref only if it is absent.
-        args: [...durableWrite, "update-ref", input.toCheckpointRef, commit, ""],
+        args: [
+          ...noHooksForInternalRef(input.toCheckpointRef),
+          ...durableWrite,
+          "update-ref",
+          input.toCheckpointRef,
+          commit,
+          "",
+        ],
       }).pipe(
         Effect.as(true),
         Effect.catch((error) =>
@@ -2401,7 +2427,13 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
       yield* execute({
         operation,
         cwd: input.cwd,
-        args: [...durableWrite, "update-ref", input.toCheckpointRef, commit],
+        args: [
+          ...noHooksForInternalRef(input.toCheckpointRef),
+          ...durableWrite,
+          "update-ref",
+          input.toCheckpointRef,
+          commit,
+        ],
       });
       return true;
     }),
@@ -3005,7 +3037,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
             execute({
               operation: "GitVcsDriver.checkpoints.deleteCheckpointRefs",
               cwd: input.cwd,
-              args: ["update-ref", "-d", checkpointRef],
+              args: [...noHooksForInternalRef(checkpointRef), "update-ref", "-d", checkpointRef],
             }),
           { discard: true },
         );

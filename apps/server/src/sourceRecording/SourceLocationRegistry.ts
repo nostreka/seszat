@@ -75,8 +75,32 @@ export const recordingRoot = (location: Pick<SourceLocation, "cwd" | "gitCommonD
   location.gitCommonDirectory ?? location.cwd;
 
 const BTRFS_SUPER_MAGIC = 0x9123683e;
+const BTRFS_VOLUME_CACHE_TTL_MS = 15_000;
 // Linux encodes the major number in bits 8–19 and 44–63 of dev_t.
 const isAnonymousLinuxDevice = (dev: bigint) => (dev & 0xfffff000000fff00n) === 0n;
+
+const defaultBtrfsVolumeId = Effect.fnUntraced(function* (cwd: string) {
+  const unavailable = (cause: unknown) =>
+    new SourceLocationRegistryError({
+      operation: "inspect",
+      cwd,
+      message: "Filesystem identity is unavailable.",
+      cause,
+    });
+  const { type } = yield* Effect.tryPromise({
+    try: () => NodeFSP.statfs(cwd),
+    catch: unavailable,
+  });
+  if (type !== BTRFS_SUPER_MAGIC) return null;
+  // On Btrfs, statfs f_fsid includes the subvolume ID. Node exposes only the type.
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const output = yield* spawner
+    .string(ChildProcess.make("stat", ["-f", "-c", "%t:%i", "--", cwd], { stderr: "ignore" }))
+    .pipe(Effect.timeout("1 second"), Effect.mapError(unavailable));
+  const id = /^9123683e:([0-9a-f]{1,16})$/u.exec(output.trim())?.[1];
+  if (id === undefined) return yield* unavailable("stat did not report a Btrfs filesystem ID.");
+  return id;
+});
 
 export const BtrfsVolumeId = Context.Reference<
   (
@@ -87,29 +111,7 @@ export const BtrfsVolumeId = Context.Reference<
     ChildProcessSpawner.ChildProcessSpawner
   >
 >("t3/sourceRecording/BtrfsVolumeId", {
-  defaultValue: () =>
-    Effect.fnUntraced(function* (cwd) {
-      const unavailable = (cause: unknown) =>
-        new SourceLocationRegistryError({
-          operation: "inspect",
-          cwd,
-          message: "Filesystem identity is unavailable.",
-          cause,
-        });
-      const { type } = yield* Effect.tryPromise({
-        try: () => NodeFSP.statfs(cwd),
-        catch: unavailable,
-      });
-      if (type !== BTRFS_SUPER_MAGIC) return null;
-      // On Btrfs, statfs f_fsid includes the subvolume ID. Node exposes only the type.
-      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const output = yield* spawner
-        .string(ChildProcess.make("stat", ["-f", "-c", "%t:%i", "--", cwd], { stderr: "ignore" }))
-        .pipe(Effect.timeout("1 second"), Effect.mapError(unavailable));
-      const id = /^9123683e:([0-9a-f]{1,16})$/u.exec(output.trim())?.[1];
-      if (id === undefined) return yield* unavailable("stat did not report a Btrfs filesystem ID.");
-      return id;
-    }),
+  defaultValue: () => defaultBtrfsVolumeId,
 });
 
 export const layer = Layer.effect(
@@ -156,8 +158,57 @@ export const layer = Layer.effect(
       effect.pipe(
         Effect.mapError((cause) => (isRegistryError(cause) ? cause : fail(operation, cwd, cause))),
       );
+    const btrfsVolumeCache = new Map<
+      bigint,
+      { readonly volumeId: string; readonly expiresAt: number }
+    >();
+    const resolveBtrfsVolume = Effect.fnUntraced(function* (
+      cwd: string,
+      dev: bigint,
+      localVolumes?: Map<bigint, string | null>,
+    ) {
+      if (localVolumes?.has(dev)) return localVolumes.get(dev)!;
+      if (btrfsVolumeId === defaultBtrfsVolumeId) {
+        const unavailable = (cause: unknown) =>
+          new SourceLocationRegistryError({
+            operation: "inspect",
+            cwd,
+            message: "Filesystem identity is unavailable.",
+            cause,
+          });
+        const { type } = yield* Effect.tryPromise({
+          try: () => NodeFSP.statfs(cwd),
+          catch: unavailable,
+        });
+        if (type !== BTRFS_SUPER_MAGIC) {
+          localVolumes?.set(dev, null);
+          return null;
+        }
+        const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+        const cached = btrfsVolumeCache.get(dev);
+        if (cached !== undefined && cached.expiresAt > nowMs) {
+          localVolumes?.set(dev, cached.volumeId);
+          return cached.volumeId;
+        }
+        const output = yield* spawner
+          .string(ChildProcess.make("stat", ["-f", "-c", "%t:%i", "--", cwd], { stderr: "ignore" }))
+          .pipe(Effect.timeout("1 second"), Effect.mapError(unavailable));
+        const id = /^9123683e:([0-9a-f]{1,16})$/u.exec(output.trim())?.[1];
+        if (id === undefined)
+          return yield* unavailable("stat did not report a Btrfs filesystem ID.");
+        btrfsVolumeCache.set(dev, { volumeId: id, expiresAt: nowMs + BTRFS_VOLUME_CACHE_TTL_MS });
+        localVolumes?.set(dev, id);
+        return id;
+      }
+      const volume = yield* btrfsVolumeId(cwd).pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      );
+      localVolumes?.set(dev, volume);
+      return volume;
+    });
     const directoryIdentity = Effect.fn("SourceLocationRegistry.directoryIdentity")(function* (
       cwd: string,
+      localVolumes?: Map<bigint, string | null>,
     ) {
       const stat = yield* fs.stat(cwd);
       if (stat.type !== "Directory" || Option.isNone(stat.ino) || Option.isNone(stat.birthtime)) {
@@ -165,9 +216,7 @@ export const layer = Layer.effect(
       }
       const volume =
         platform === "linux" && isAnonymousLinuxDevice(stat.dev)
-          ? yield* btrfsVolumeId(cwd).pipe(
-              Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-            )
+          ? yield* resolveBtrfsVolume(cwd, stat.dev, localVolumes)
           : null;
       const device = volume === null ? stat.dev.toString() : `btrfs-${volume}`;
       return `${device}:${stat.ino.value}:${stat.birthtime.value.getTime()}`;
@@ -176,7 +225,8 @@ export const layer = Layer.effect(
       const requested = yield* fs.realPath(requestedCwd);
       // Another user's folder is a plain folder here, whatever its owner keeps in it.
       // One Git process answers the whole identity: worktree root, git-dir and common-dir.
-      const identity = (yield* isForeignFolder(fs, requested))
+      const requestedForeign = yield* isForeignFolder(fs, requested);
+      const identity = requestedForeign
         ? null
         : yield* git.execute({
             cwd: requested,
@@ -207,12 +257,15 @@ export const layer = Layer.effect(
           "Git could not establish the repository identity.",
         );
       }
+      const localVolumes = new Map<bigint, string | null>();
       const cwd = directories === null ? requested : yield* fs.realPath(directories[1]!);
-      const physicalIdentity = yield* directoryIdentity(cwd);
+      const foreign = requestedForeign || (cwd !== requested && (yield* isForeignFolder(fs, cwd)));
+      const physicalIdentity = yield* directoryIdentity(cwd, localVolumes);
       const gitDirectory = directories === null ? null : yield* fs.realPath(directories[2]!);
       const gitCommonDirectory = directories === null ? null : yield* fs.realPath(directories[3]!);
       const mirror = yield* forgePaths.isForgeMirror(cwd);
       return {
+        foreign,
         environmentId: yield* environment.getEnvironmentId,
         cwd,
         kind: mirror
@@ -224,7 +277,9 @@ export const layer = Layer.effect(
         gitDirectory,
         gitCommonDirectory,
         gitCommonDirectoryIdentity:
-          gitCommonDirectory === null ? null : yield* directoryIdentity(gitCommonDirectory),
+          gitCommonDirectory === null
+            ? null
+            : yield* directoryIdentity(gitCommonDirectory, localVolumes),
       };
     });
     const matches = (
@@ -319,8 +374,8 @@ export const layer = Layer.effect(
             );
           }
           // Another user's folder is registered like a reference: no marker, nothing recorded.
-          const reference =
-            input.mode === "reference" || (yield* isForeignFolder(fs, physical.cwd));
+          const reference = input.mode === "reference" || physical.foreign;
+          const { foreign: _foreign, ...physicalLocation } = physical;
           if (!reference && physical.kind === "forge-mirror") {
             return yield* fail(
               "adopt",
@@ -364,7 +419,7 @@ export const layer = Layer.effect(
                 ? existing.location
                 : null;
             location = reusable ?? {
-              ...physical,
+              ...physicalLocation,
               id: reference ? referenceId : LocationId.make(`location:${NodeCrypto.randomUUID()}`),
               registeredAt: DateTime.formatIso(yield* DateTime.now),
             };

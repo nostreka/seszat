@@ -10,7 +10,6 @@ import {
   type ConversationRangeDiffResult,
   type OrchestrationV2ThreadShell,
   type SourceBaseline,
-  type SourceRecordingEvent,
   type ThreadId,
 } from "@seszat/contracts";
 import * as Context from "effect/Context";
@@ -22,7 +21,10 @@ import { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
 import { OneDevCli } from "@seszat/source-control-onedev/server/OneDevCli";
 import { SourceHistoryReader } from "../sourceRecording/SourceHistoryReader.ts";
 import { SourceRecordingService } from "../sourceRecording/SourceRecordingService.ts";
-import type { StoredSourceLocation } from "../sourceRecording/SourceLocationStore.ts";
+import {
+  SourceLocationStore,
+  type StoredSourceLocation,
+} from "../sourceRecording/SourceLocationStore.ts";
 
 /**
  * Whole-conversation Changes composed from retained source evidence of the thread and its
@@ -77,25 +79,6 @@ const ONEDEV_RECEIPT_LIMIT =
 
 const fail = (message: string) => new ConversationChangesError({ message });
 
-const observedHead = (event: SourceRecordingEvent): string | null => {
-  switch (event.payload.type) {
-    case "reflog":
-      return event.payload.newOid;
-    case "checkpoint":
-      return event.payload.headCommit;
-    case "reference-transaction": {
-      if (event.payload.phase !== "committed") return null;
-      const head = event.payload.updates.find((update) => update.ref === "HEAD");
-      // A symbolic update (ref:<target>) attaches HEAD without naming a commit.
-      return head && !/^0+$/.test(head.newOid) && !head.newOid.startsWith("ref:")
-        ? head.newOid
-        : null;
-    }
-    default:
-      return null;
-  }
-};
-
 const emptyRange = (
   locationId: ConversationChangeLocation["locationId"],
   kind: ConversationChangeRange["kind"],
@@ -120,6 +103,7 @@ export const layer = Layer.effect(
   ConversationChangesService,
   Effect.gen(function* () {
     const recording = yield* SourceRecordingService;
+    const store = yield* SourceLocationStore;
     const history = yield* SourceHistoryReader;
     const projections = yield* ProjectionStoreV2;
     const path = yield* Path.Path;
@@ -140,7 +124,7 @@ export const layer = Layer.effect(
     const participants = Effect.fn("ConversationChangesService.participants")(function* (
       threadId: ThreadId,
     ) {
-      const shell = yield* projections.getShellSnapshot();
+      const shell = yield* Effect.flatten(projections.readShellSnapshot({ familyOf: threadId }));
       const threads = [...shell.threads, ...shell.archivedThreads];
       const result: Array<Participant> = [
         { threadId, origin: "conversation", shell: threads.find((t) => t.id === threadId) },
@@ -167,36 +151,28 @@ export const layer = Layer.effect(
       stored: StoredSourceLocation,
     ) {
       const locationId = stored.location.id;
-      let page = yield* recording.read({ threadId: member.threadId, locationId, limit: 200 });
-      const baseline = yield* history.origin({ threadId: member.threadId, locationId });
-      let latestHead: Observation | null = null;
-      let latestSnapshot: Observation | null = null;
-      for (;;) {
-        for (const event of page.events) {
-          const head = observedHead(event);
-          if (head !== null) latestHead = { oid: head, at: event.observedAt };
-          if (
-            event.payload.type === "checkpoint" &&
-            event.payload.error === null &&
-            event.payload.snapshotCommit !== null
-          )
-            latestSnapshot = { oid: event.payload.snapshotCommit, at: event.observedAt };
-        }
-        if (page.nextSequence === null) break;
-        page = yield* recording.read({
-          threadId: member.threadId,
-          locationId,
-          afterSequence: page.nextSequence,
-          limit: 200,
-        });
-      }
+      // Reconcile once with a zero-event read, then query only the latest head and snapshot
+      // in reverse sequence order instead of paginating from sequence 0.
+      const page = yield* recording.read({
+        threadId: member.threadId,
+        locationId,
+        afterSequence: Number.MAX_SAFE_INTEGER,
+        limit: 1,
+      });
+      const [observations, baseline] = yield* Effect.all(
+        [
+          store.latestObservations(locationId),
+          history.origin({ threadId: member.threadId, locationId }),
+        ],
+        { concurrency: 2 },
+      );
       return {
         threadId: member.threadId,
         origin: member.origin,
         stored: { location: page.location, health: page.health },
         baseline,
-        latestHead,
-        latestSnapshot,
+        latestHead: observations.latestHead,
+        latestSnapshot: observations.latestSnapshot,
       } satisfies LocationEvidence;
     });
 
@@ -207,18 +183,20 @@ export const layer = Layer.effect(
       const { location, health } = item.stored;
       const baseline = item.baseline;
       const targetRef = baseline?.targetRef ?? null;
-      const probe = yield* history.inspect({
+      const from = baseline?.baseCommit ?? baseline?.headCommit ?? null;
+      const fallbackHead: Observation | null =
+        item.latestHead ??
+        (baseline?.headCommit ? { oid: baseline.headCommit, at: baseline.capturedAt } : null);
+      const facts = yield* history.inspect({
         threadId: item.threadId,
         locationId: location.id,
         targetRef,
-        ranges: [],
+        ranges:
+          from !== null ? [{ from, to: fallbackHead?.oid ?? null, preferLiveHead: true }] : [],
         ancestry: [],
       });
-      const live = probe.headCommit !== null;
-      const head: Observation | null = live
-        ? { oid: probe.headCommit!, at: now }
-        : (item.latestHead ??
-          (baseline?.headCommit ? { oid: baseline.headCommit, at: baseline.capturedAt } : null));
+      const live = facts.headCommit !== null;
+      const head: Observation | null = live ? { oid: facts.headCommit!, at: now } : fallbackHead;
       const drafts: Array<RangeDraft> = [];
       const draft = (range: RangeDraft["range"]) =>
         drafts.push({
@@ -227,17 +205,24 @@ export const layer = Layer.effect(
           locationId: location.id,
           range,
         });
-      const from = baseline?.baseCommit ?? baseline?.headCommit ?? null;
       if (from && head && from !== head.oid) {
-        draft(
-          emptyRange(
-            location.id,
-            "committed",
-            targetRef ? `Commits since ${targetRef}` : "Commits since attach",
-            from,
-            head,
-          ),
+        const range = emptyRange(
+          location.id,
+          "committed",
+          targetRef ? `Commits since ${targetRef}` : "Commits since attach",
+          from,
+          head,
         );
+        const inspected = facts.ranges[0];
+        if (inspected !== undefined) {
+          range.commitCount = inspected.commitCount;
+          range.mergeCount = inspected.mergeCount;
+          range.integration =
+            targetRef && facts.targetCommit && inspected.integrated !== null
+              ? { targetRef, targetCommit: facts.targetCommit, integrated: inspected.integrated }
+              : null;
+        }
+        draft(range);
       }
       if (baseline?.dirtyStatus && baseline.headCommit && baseline.snapshotCommit) {
         draft(
@@ -263,28 +248,6 @@ export const layer = Layer.effect(
           ),
         );
       }
-      const committed = drafts.filter((entry) => entry.range.kind === "committed");
-      if (committed.length) {
-        const facts = yield* history.inspect({
-          threadId: item.threadId,
-          locationId: location.id,
-          targetRef,
-          ranges: committed.map((entry) => ({
-            from: entry.range.fromCommit,
-            to: entry.range.toCommit,
-          })),
-          ancestry: [],
-        });
-        committed.forEach((entry, index) => {
-          const range = facts.ranges[index]!;
-          entry.range.commitCount = range.commitCount;
-          entry.range.mergeCount = range.mergeCount;
-          entry.range.integration =
-            targetRef && facts.targetCommit && range.integrated !== null
-              ? { targetRef, targetCommit: facts.targetCommit, integrated: range.integrated }
-              : null;
-        });
-      }
       const availability: ConversationChangeLocation["availability"] =
         location.kind === "forge-mirror" || health.state === "read-only"
           ? "read-only"
@@ -302,55 +265,57 @@ export const layer = Layer.effect(
       cwd: string | null,
       limits: Set<string>,
     ) {
-      const deliveries: Array<ConversationChangeDelivery> = [];
-      for (const member of members) {
-        for (const link of member.shell?.pullRequests ?? []) {
-          const host = link.host.toLowerCase();
-          if (repositoryKey !== `${host}/${link.repository}`) continue;
-          const delivery: ConversationChangeDelivery = {
-            threadId: member.threadId,
-            repository: link.repository,
-            number: link.number,
-            url: link.url,
-            state: link.snapshot?.state ?? "open",
-            headCommit: null,
-            baseCommit: null,
-            mergeStrategy: null,
-            targetHeadCommit: null,
-            mergeCommit: null,
-          };
-          if (host !== oneDevHost) {
-            limits.add(`Merge receipts are only read from OneDev; ${link.host} is not queried.`);
-            deliveries.push(delivery);
-            continue;
-          }
-          const reference = `${link.repository}#${link.number}`;
-          if (cwd === null) {
-            limits.add(
-              `Pull request ${reference} was not queried: no repository directory remains for it.`,
-            );
-            deliveries.push(delivery);
-            continue;
-          }
-          const summary = yield* oneDev
-            .getPullRequest({ cwd, reference })
-            .pipe(Effect.orElseSucceed(() => null));
-          if (summary === null) {
-            limits.add(`Pull request ${reference} could not be read from OneDev.`);
-            deliveries.push(delivery);
-            continue;
-          }
-          limits.add(ONEDEV_RECEIPT_LIMIT);
-          deliveries.push({
-            ...delivery,
-            state: summary.state,
-            headCommit: summary.headCommit,
-            baseCommit: summary.baseCommit,
-            mergeStrategy: summary.mergeStrategy,
-          });
-        }
-      }
-      return deliveries;
+      const links = members.flatMap((member) =>
+        (member.shell?.pullRequests ?? [])
+          .filter((link) => repositoryKey === `${link.host.toLowerCase()}/${link.repository}`)
+          .map((link) => ({ member, link })),
+      );
+      return yield* Effect.forEach(
+        links,
+        ({ member, link }) =>
+          Effect.gen(function* () {
+            const host = link.host.toLowerCase();
+            const delivery: ConversationChangeDelivery = {
+              threadId: member.threadId,
+              repository: link.repository,
+              number: link.number,
+              url: link.url,
+              state: link.snapshot?.state ?? "open",
+              headCommit: null,
+              baseCommit: null,
+              mergeStrategy: null,
+              targetHeadCommit: null,
+              mergeCommit: null,
+            };
+            if (host !== oneDevHost) {
+              limits.add(`Merge receipts are only read from OneDev; ${link.host} is not queried.`);
+              return delivery;
+            }
+            const reference = `${link.repository}#${link.number}`;
+            if (cwd === null) {
+              limits.add(
+                `Pull request ${reference} was not queried: no repository directory remains for it.`,
+              );
+              return delivery;
+            }
+            const summary = yield* oneDev
+              .getPullRequest({ cwd, reference })
+              .pipe(Effect.orElseSucceed(() => null));
+            if (summary === null) {
+              limits.add(`Pull request ${reference} could not be read from OneDev.`);
+              return delivery;
+            }
+            limits.add(ONEDEV_RECEIPT_LIMIT);
+            return {
+              ...delivery,
+              state: summary.state,
+              headCommit: summary.headCommit,
+              baseCommit: summary.baseCommit,
+              mergeStrategy: summary.mergeStrategy,
+            };
+          }),
+        { concurrency: 4 },
+      );
     });
 
     const read: ConversationChangesService["Service"]["read"] = Effect.fn(
@@ -477,14 +442,28 @@ export const layer = Layer.effect(
           }
         const witness = committed[0];
         if (witness && questions.length) {
+          const uniquePairs: Array<{ readonly ancestor: string; readonly descendant: string }> = [];
+          const pairIndices = new Map<string, number>();
+          const questionIndices = questions.map((question) => {
+            const key = `${question.ancestor}\0${question.descendant}`;
+            let index = pairIndices.get(key);
+            if (index === undefined) {
+              index = uniquePairs.length;
+              pairIndices.set(key, index);
+              uniquePairs.push({ ancestor: question.ancestor, descendant: question.descendant });
+            }
+            return index;
+          });
           const facts = yield* history.inspect({
             threadId: witness.threadId,
             locationId: witness.locationId,
             targetRef: null,
             ranges: [],
-            ancestry: questions,
+            ancestry: uniquePairs,
           });
-          questions.forEach((question, index) => question.apply(facts.ancestry[index] ?? null));
+          questions.forEach((question, index) =>
+            question.apply(facts.ancestry[questionIndices[index]!] ?? null),
+          );
         }
         const matched = new Set(committed.map((entry) => entry.range.delivery));
         repositories.push({

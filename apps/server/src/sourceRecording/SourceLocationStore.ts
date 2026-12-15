@@ -31,6 +31,16 @@ export interface ReflogCursor {
   readonly observedLength: number;
 }
 
+export interface SourceLocationObservation {
+  readonly oid: string;
+  readonly at: string;
+}
+
+export interface SourceLocationLatestObservations {
+  readonly latestHead: SourceLocationObservation | null;
+  readonly latestSnapshot: SourceLocationObservation | null;
+}
+
 export class SourceLocationStore extends Context.Service<
   SourceLocationStore,
   {
@@ -50,6 +60,10 @@ export class SourceLocationStore extends Context.Service<
     readonly forThread: (
       threadId: ThreadId,
     ) => Effect.Effect<ReadonlyArray<StoredSourceLocation>, SourceLocationStoreError>;
+    readonly getForThread: (
+      threadId: ThreadId,
+      locationId: LocationId,
+    ) => Effect.Effect<StoredSourceLocation | null, SourceLocationStoreError>;
     readonly setHealth: (
       health: Omit<SourceRecordingHealth, "hasCoverageGaps">,
     ) => Effect.Effect<void, SourceLocationStoreError>;
@@ -115,6 +129,9 @@ export class SourceLocationStore extends Context.Service<
     readonly latestSequence: (
       locationId: LocationId,
     ) => Effect.Effect<number, SourceLocationStoreError>;
+    readonly latestObservations: (
+      locationId: LocationId,
+    ) => Effect.Effect<SourceLocationLatestObservations, SourceLocationStoreError>;
     readonly events: (
       locationId: LocationId,
       afterSequence: number,
@@ -175,6 +192,25 @@ const decodeBaselineJson = Schema.decodeEffect(BaselineJson);
 const encodeBaselineJson = Schema.encodeEffect(BaselineJson);
 const decodeEventJson = Schema.decodeEffect(EventJson);
 const encodeEventJson = Schema.encodeEffect(EventJson);
+
+const observedHeadFromEvent = (event: SourceRecordingEvent): string | null => {
+  switch (event.payload.type) {
+    case "reflog":
+      return event.payload.newOid;
+    case "checkpoint":
+      return event.payload.headCommit;
+    case "reference-transaction": {
+      if (event.payload.phase !== "committed") return null;
+      const head = event.payload.updates.find((update) => update.ref === "HEAD");
+      // A symbolic update (ref:<target>) attaches HEAD without naming a commit.
+      return head && !/^0+$/.test(head.newOid) && !head.newOid.startsWith("ref:")
+        ? head.newOid
+        : null;
+    }
+    default:
+      return null;
+  }
+};
 export const layer = Layer.effect(
   SourceLocationStore,
   Effect.gen(function* () {
@@ -211,12 +247,8 @@ export const layer = Layer.effect(
       readonly threadId?: ThreadId;
       readonly locationId?: LocationId;
     }) =>
-      sql<{ readonly baseline_id: string }>`
-        UPDATE source_baselines
-        SET
-          thread_id = owner.to_thread_id,
-          payload_json = json_set(source_baselines.payload_json, '$.threadId', owner.to_thread_id)
-        FROM (
+      Effect.gen(function* () {
+        const candidates = sql`
           SELECT
             baseline.baseline_id,
             attachment.thread_id AS to_thread_id
@@ -229,14 +261,15 @@ export const layer = Layer.effect(
            AND attachment.attachment_id = 'prepared:' || attachment.thread_id || ':' || attachment.location_id
            AND attachment.thread_id != baseline.thread_id
            AND json_extract(attachment.payload_json, '$.role') = 'working'
-           AND json_extract(attachment.payload_json, '$.baselineId') = baseline.baseline_id
+           -- Strip TEXT affinity so SQLite can seek the JSON expression index.
+           AND json_extract(attachment.payload_json, '$.baselineId') = +baseline.baseline_id
           WHERE baseline.run_id IS NULL
             ${scope?.locationId === undefined ? sql`` : sql`AND baseline.location_id = ${scope.locationId}`}
             ${scope?.threadId === undefined ? sql`` : sql`AND (baseline.thread_id = ${scope.threadId} OR attachment.thread_id = ${scope.threadId})`}
             AND NOT EXISTS (
               SELECT 1 FROM conversation_location_attachments AS other
               WHERE other.attachment_id != attachment.attachment_id
-                AND json_extract(other.payload_json, '$.baselineId') = baseline.baseline_id
+                AND json_extract(other.payload_json, '$.baselineId') = +baseline.baseline_id
             )
             AND (
               EXISTS (
@@ -250,10 +283,23 @@ export const layer = Layer.effect(
                   AND json_extract(child.payload_json, '$.lineage.parentThreadId') = baseline.thread_id
               )
             )
-        ) AS owner
-        WHERE source_baselines.baseline_id = owner.baseline_id
-        RETURNING source_baselines.baseline_id
-      `.pipe(Effect.map((rows) => rows.length));
+        `;
+        // Read-first check so clean databases take no SQLite write lock.
+        const pending = yield* sql<{ readonly baseline_id: string }>`
+          SELECT baseline_id FROM (${candidates}) LIMIT 1
+        `;
+        if (pending.length === 0) return 0;
+        const updated = yield* sql<{ readonly baseline_id: string }>`
+          UPDATE source_baselines
+          SET
+            thread_id = owner.to_thread_id,
+            payload_json = json_set(source_baselines.payload_json, '$.threadId', owner.to_thread_id)
+          FROM (${candidates}) AS owner
+          WHERE source_baselines.baseline_id = owner.baseline_id
+          RETURNING source_baselines.baseline_id
+        `;
+        return updated.length;
+      });
 
     return SourceLocationStore.of({
       register: Effect.fn("SourceLocationStore.register")(({ location, health }) =>
@@ -308,14 +354,44 @@ export const layer = Layer.effect(
               readonly release_pending: number;
               readonly health_json: string;
             }>`
-        SELECT location.payload_json, location.health_json, location.release_pending FROM source_locations AS location
-        WHERE EXISTS (SELECT 1 FROM source_baselines AS baseline
-          WHERE baseline.location_id = location.location_id AND baseline.thread_id = ${threadId})
-          OR EXISTS (SELECT 1 FROM conversation_location_attachments AS attachment
-            WHERE attachment.location_id = location.location_id AND attachment.thread_id = ${threadId})
+        SELECT location.payload_json, location.health_json, location.release_pending
+        FROM source_locations AS location
+        WHERE location.location_id IN (
+          SELECT location_id FROM source_baselines WHERE thread_id = ${threadId}
+          UNION
+          SELECT location_id FROM conversation_location_attachments WHERE thread_id = ${threadId}
+        )
         ORDER BY location.location_id
       `;
             return yield* Effect.forEach(rows, decodeLocation);
+          }),
+        ),
+      ),
+      getForThread: Effect.fn("SourceLocationStore.getForThread")((threadId, locationId) =>
+        wrap(
+          "getForThread",
+          Effect.gen(function* () {
+            const rows = yield* sql<{
+              readonly payload_json: string;
+              readonly release_pending: number;
+              readonly health_json: string;
+            }>`
+        SELECT location.payload_json, location.health_json, location.release_pending
+        FROM source_locations AS location
+        WHERE location.location_id = ${locationId}
+          AND (
+            EXISTS (
+              SELECT 1 FROM source_baselines AS baseline
+              WHERE baseline.location_id = ${locationId} AND baseline.thread_id = ${threadId}
+            )
+            OR EXISTS (
+              SELECT 1 FROM conversation_location_attachments AS attachment
+              WHERE attachment.location_id = ${locationId} AND attachment.thread_id = ${threadId}
+            )
+          )
+        LIMIT 1
+      `;
+            return rows[0] ? yield* decodeLocation(rows[0]) : null;
           }),
         ),
       ),
@@ -588,6 +664,81 @@ export const layer = Layer.effect(
           sql<{ readonly sequence: number }>`
       SELECT COALESCE(MAX(sequence), 0) AS sequence FROM source_recording_events WHERE location_id = ${id}
     `.pipe(Effect.map((rows) => rows[0]?.sequence ?? 0)),
+        ),
+      ),
+      latestObservations: Effect.fn("SourceLocationStore.latestObservations")((id) =>
+        wrap(
+          "latestObservations",
+          Effect.gen(function* () {
+            const pageSize = 100;
+            let latestHead: SourceLocationObservation | null = null;
+            let latestSnapshot: SourceLocationObservation | null = null;
+            let beforeSequence: number | null = null;
+            for (;;) {
+              const rows: ReadonlyArray<{
+                readonly sequence: number;
+                readonly payload_json: string;
+              }> =
+                beforeSequence === null
+                  ? yield* sql<{ readonly sequence: number; readonly payload_json: string }>`
+                      SELECT sequence, payload_json FROM source_recording_events
+                      WHERE location_id = ${id}
+                      ORDER BY sequence DESC LIMIT ${pageSize}
+                    `
+                  : yield* sql<{ readonly sequence: number; readonly payload_json: string }>`
+                      SELECT sequence, payload_json FROM source_recording_events
+                      WHERE location_id = ${id} AND sequence < ${beforeSequence}
+                      ORDER BY sequence DESC LIMIT ${pageSize}
+                    `;
+              for (const row of rows) {
+                const event = yield* decodeEventJson(row.payload_json);
+                if (latestHead === null) {
+                  const head = observedHeadFromEvent(event);
+                  if (head !== null) latestHead = { oid: head, at: event.observedAt };
+                }
+                if (
+                  latestSnapshot === null &&
+                  event.payload.type === "checkpoint" &&
+                  event.payload.error === null &&
+                  event.payload.snapshotCommit !== null
+                ) {
+                  latestSnapshot = { oid: event.payload.snapshotCommit, at: event.observedAt };
+                }
+                if (latestHead !== null && latestSnapshot !== null) {
+                  return { latestHead, latestSnapshot };
+                }
+              }
+              if (rows.length < pageSize) break;
+              const oldestInPage = rows.at(-1)!.sequence;
+              // If only the latest successful checkpoint is still missing after the recent tail,
+              // let SQLite locate it directly in descending sequence order instead of decoding
+              // every intervening ref update in JS.
+              if (latestHead !== null && latestSnapshot === null) {
+                const checkpointRows = yield* sql<{ readonly payload_json: string }>`
+                  SELECT payload_json FROM source_recording_events
+                  WHERE location_id = ${id}
+                    AND sequence < ${oldestInPage}
+                    AND json_extract(payload_json, '$.payload.type') = 'checkpoint'
+                    AND json_extract(payload_json, '$.payload.error') IS NULL
+                    AND json_extract(payload_json, '$.payload.snapshotCommit') IS NOT NULL
+                  ORDER BY sequence DESC LIMIT 1
+                `;
+                if (checkpointRows[0]) {
+                  const event = yield* decodeEventJson(checkpointRows[0].payload_json);
+                  if (
+                    event.payload.type === "checkpoint" &&
+                    event.payload.error === null &&
+                    event.payload.snapshotCommit !== null
+                  ) {
+                    latestSnapshot = { oid: event.payload.snapshotCommit, at: event.observedAt };
+                  }
+                }
+                break;
+              }
+              beforeSequence = oldestInPage;
+            }
+            return { latestHead, latestSnapshot };
+          }),
         ),
       ),
       events: Effect.fn("SourceLocationStore.events")((id, afterSequence, limit) =>
