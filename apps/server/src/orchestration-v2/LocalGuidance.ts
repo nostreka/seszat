@@ -86,6 +86,42 @@ function render(entries: readonly GuidanceEntry[], skillIds?: readonly string[])
 }
 
 const storageError = () => new GuidanceError({ message: "Could not access local guidance." });
+
+// Codex accepts multiple spellings of the same UUID on resume.
+function sessionKey(id: string) {
+  const compact = id.replace(/^urn:uuid:/i, "").replace(/[{}-]/g, "");
+  return /^[\da-f]{32}$/i.test(compact)
+    ? `${compact.slice(0, 8)}-${compact.slice(8, 12)}-${compact.slice(12, 16)}-${compact.slice(16, 20)}-${compact.slice(20)}`.toLowerCase()
+    : id;
+}
+
+export const nativeRevision = Effect.fn("LocalGuidance.nativeRevision")(function* (
+  sql: SqlClient.SqlClient,
+  nativeId: string,
+) {
+  const [row] = yield* sql<{ revision: string }>`
+    SELECT revision FROM codex_guidance_sessions WHERE native_id = ${sessionKey(nativeId)}
+  `.pipe(Effect.mapError(storageError));
+  return row?.revision;
+});
+
+// Before delivering anything, verify the ID Codex actually returned. A previously marked
+// session cannot be reassigned to another revision or used without authorization.
+export const bindNative = Effect.fn("LocalGuidance.bindNative")(function* (
+  sql: SqlClient.SqlClient,
+  nativeId: string | null | undefined,
+  revision: string | undefined,
+) {
+  if (!nativeId) return yield* storageError();
+  if (revision !== undefined) {
+    yield* sql`INSERT INTO codex_guidance_sessions (native_id, revision) VALUES (${sessionKey(nativeId)}, ${revision})
+      ON CONFLICT(native_id) DO NOTHING`.pipe(Effect.mapError(storageError));
+  }
+  if ((yield* nativeRevision(sql, nativeId)) !== revision) {
+    return yield* new GuidanceError({ message: "Cannot reuse a private Codex history." });
+  }
+});
+
 const decodeEntries = Schema.decodeUnknownEffect(
   Schema.fromJsonString(Schema.Array(GuidanceEntry)),
 );

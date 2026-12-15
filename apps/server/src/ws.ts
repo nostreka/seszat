@@ -2709,6 +2709,25 @@ export const layerWsRpc = (
                   : {}),
               }).pipe(
                 Effect.andThen(
+                  command.type === "thread.create" &&
+                    command.importedNativeThread?.ref.driver === "codex"
+                    ? LocalGuidance.bindNative(
+                        sql,
+                        command.importedNativeThread.ref.nativeId,
+                        undefined,
+                      ).pipe(
+                        Effect.mapError(
+                          (error) =>
+                            new OrchestrationV2DispatchCommandError({
+                              commandId: command.commandId,
+                              commandType: command.type,
+                              message: error.message,
+                            }),
+                        ),
+                      )
+                    : Effect.void,
+                ),
+                Effect.andThen(
                   startup
                     .enqueueCommand(
                       (command.type === "prepared-run.retry"

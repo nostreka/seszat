@@ -10,4 +10,9 @@ export default Effect.gen(function* () {
     entries_json TEXT NOT NULL,
     PRIMARY KEY (owner, instance_id)
   )`;
+  // A retired rollout can outlive the conversation and the library that created it.
+  yield* sql`CREATE TABLE codex_guidance_sessions (
+    native_id TEXT PRIMARY KEY COLLATE NOCASE,
+    revision TEXT NOT NULL
+  )`;
 });

@@ -71,7 +71,18 @@ it.effect("keeps a skill private to its owner, instance and requesting turn", ()
     assert.equal(first.readSkill(skillId(first.preview)), skill.instructions);
     assert.isUndefined(second.readSkill(skillId(first.preview)));
     assert.equal(second.readSkill(skillId(second.preview)), "Second version");
+    const nativeId = crypto.randomUUID();
+    yield* Guidance.bindNative(sql, nativeId, first.revision);
     yield* Guidance.edit(sql, null, { ...skill, action: "remove" });
     assert.isUndefined(yield* Guidance.forTurn(sql, null, instanceId));
+    assert.equal(yield* Guidance.nativeRevision(sql, nativeId), first.revision);
+    assert.isTrue(
+      yield* Effect.isFailure(Guidance.bindNative(sql, nativeId.toUpperCase(), undefined)),
+    );
+    assert.isTrue(
+      yield* Effect.isFailure(
+        Guidance.bindNative(sql, nativeId.replaceAll("-", ""), second.revision),
+      ),
+    );
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
