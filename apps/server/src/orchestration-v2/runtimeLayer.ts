@@ -546,7 +546,6 @@ export const layerProduction = Layer.mergeAll(
   layerThreadLaunch,
   layerThreadLifecycleProvided,
   layerThreadRetentionProvided,
-  layerModelRoutingProvided,
   layerConversationLocationsProvided,
   SourceLocationRestoreLive,
   ConversationChangesLive,
@@ -567,6 +566,7 @@ export const layerProduction = Layer.mergeAll(
 ).pipe(
   Layer.provide(ResourceCleanupService.layer.pipe(Layer.provide(layerScheduledTaskProvided))),
   Layer.provide(AutomaticWorkAdmission.layer),
+  Layer.provideMerge(layerModelRoutingProvided),
   Layer.provideMerge(layerLeaves),
   Layer.provideMerge(layerProjectService),
   Layer.provide(Scheduler.layer),

@@ -4,6 +4,7 @@ import {
   ModelFamily,
   MODEL_ROUTING_OBSERVATION_STALE_MS,
   ProviderDriverKind,
+  hasApplicationProviders,
   resolveEphemeralModelSelection,
   resolveInitialThreadModel,
   resolveProjectProviderInstanceEnabled,
@@ -116,6 +117,9 @@ export function isModelRoutingWaiting(error: unknown): boolean {
   return modelRoutingWait(error) !== undefined;
 }
 
+const applicationUnavailable =
+  "No application Codex instance is available. Enable one with a clean Codex home and an eligible model.";
+
 interface IndependentJob {
   readonly settings: ServerSettings;
   readonly projectId: ProjectId | null;
@@ -215,7 +219,13 @@ function jobProviders(job: IndependentJob, snapshots: readonly ServerProvider[],
     const id = snapshot.instanceId;
     if (job.applicationAgent && !ApplicationAgents.supportsIsolation(snapshot.driver)) continue;
     if (pin && pin.instanceId !== id) continue;
-    if (!resolveProjectProviderInstanceEnabled(settings, projectId, id)) continue;
+    if (
+      (snapshot.applicationOnly === true) !==
+      (settings.providerInstances[id]?.applicationOnly === true)
+    )
+      continue;
+    if (!resolveProjectProviderInstanceEnabled(settings, projectId, id, job.applicationAgent))
+      continue;
     if (
       runtimeMode &&
       snapshot.supportedRuntimeModes &&
@@ -456,6 +466,7 @@ const make = Effect.gen(function* () {
       return yield* routingError(`Routing tier ${input.complexity} is disabled.`);
     const job = input.job;
     let now = yield* Clock.currentTimeMillis;
+    const dedicated = job?.applicationAgent && hasApplicationProviders(job.settings);
     let snapshots = yield* providers.getProviders;
     if (job) {
       snapshots = jobProviders(job, snapshots, now);
@@ -463,14 +474,17 @@ const make = Effect.gen(function* () {
         !document &&
         !job.pin &&
         !job.ephemeral &&
-        resolveInitialThreadModel(job.settings, snapshots, job.projectId, now).pending
+        resolveInitialThreadModel(job.settings, snapshots, job.projectId, now, job.applicationAgent)
+          .pending
       ) {
         // Wait for the first provider check as normal thread creation does, then
         // take a fresh snapshot so the offer and its budgets are from one read.
-        yield* modelForNewThread(providers, job.settings, job.projectId);
+        yield* modelForNewThread(providers, job.settings, job.projectId, job.applicationAgent);
         now = yield* Clock.currentTimeMillis;
         snapshots = jobProviders(job, yield* providers.getProviders, now);
       }
+    } else {
+      snapshots = snapshots.filter((provider) => !provider.applicationOnly);
     }
     let parentSelection = input.parentSelection;
     if (job && !document) {
@@ -478,10 +492,17 @@ const make = Effect.gen(function* () {
         job.pin ??
         (job.ephemeral
           ? resolveEphemeralModelSelection(job.settings)
-          : (resolveInitialThreadModel(job.settings, snapshots, job.projectId, now)
-              .modelSelection ?? undefined));
+          : (resolveInitialThreadModel(
+              job.settings,
+              snapshots,
+              job.projectId,
+              now,
+              job.applicationAgent,
+            ).modelSelection ?? undefined));
       if (!parentSelection)
-        return yield* routingError("No eligible model is available for this job.");
+        return yield* routingError(
+          dedicated ? applicationUnavailable : "No eligible model is available for this job.",
+        );
     }
     const requirements = {
       context: job
@@ -512,6 +533,7 @@ const make = Effect.gen(function* () {
     ) {
       return yield* exhaustedError("The eligible local models are temporarily exhausted.");
     }
+    if (eligible.length === 0 && dedicated) return yield* routingError(applicationUnavailable);
     if (eligible.length === 0)
       return yield* routingError(
         (exclusions.size === 0

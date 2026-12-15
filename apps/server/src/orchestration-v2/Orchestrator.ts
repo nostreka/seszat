@@ -93,6 +93,7 @@ import {
   isRuntimeModeAbove,
   resolveProviderInstanceEnabled,
   resolveProjectProviderInstanceEnabled,
+  providerMatchesRole,
   type ProviderSessionId,
   type ProviderThreadId,
   type ProviderDriverKind,
@@ -5206,6 +5207,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       nativeThreadId: ref.nativeId,
     });
 
+  const assertProviderRole = Effect.fn("Orchestrator.assertProviderRole")(function* (
+    command: Pick<OrchestrationV2Command, "type" | "commandId">,
+    instanceId: ProviderInstanceId,
+    applicationAgent: boolean,
+  ) {
+    const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
+    if (!providerMatchesRole(settings, instanceId, applicationAgent)) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: applicationAgent
+          ? "Select an application Codex instance for this conversation."
+          : "This Codex instance is reserved for application agents.",
+      });
+    }
+  });
+
   const dispatchThreadCreate = Effect.fn("orchestrationV2.dispatch.threadCreate")(function* (
     command: Extract<OrchestrationV2Command, { readonly type: "thread.create" }>,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
@@ -5236,6 +5254,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Thread ${command.threadId} needs its own folder, not a worktree, for a neutral context.`,
       });
     }
+    yield* assertProviderRole(
+      command,
+      command.modelSelection.instanceId,
+      command.applicationAgent !== undefined,
+    );
     if (command.applicationAgent !== undefined && command.importedNativeThread !== undefined) {
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
@@ -6387,6 +6410,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       : null;
     let providerSwitchPlan = null;
     if (command.type === "thread.model-selection.set" || command.type === "provider.switch") {
+      yield* assertProviderRole(
+        command,
+        command.modelSelection.instanceId,
+        thread.applicationAgent !== undefined,
+      );
       yield* providerAdapters.get(command.modelSelection.instanceId).pipe(
         Effect.mapError(
           (cause) =>
@@ -9736,6 +9764,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       projection = applyToProjection(projection, event);
     }
     let modelSelection = command.modelSelection ?? projection.thread.modelSelection;
+    if (command.modelSelection)
+      yield* assertProviderRole(
+        command,
+        modelSelection.instanceId,
+        projection.thread.applicationAgent !== undefined,
+      );
     // Native goal commands must not steer an existing turn.
     const parsedGoalCommand = parseGoalCommand(command);
     const goalCommand =
@@ -14486,6 +14520,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             settings,
             thread.projectId,
             thread.providerInstanceId,
+            thread.applicationAgent !== undefined,
           )
         ) {
           return yield* new OrchestratorDispatchError({

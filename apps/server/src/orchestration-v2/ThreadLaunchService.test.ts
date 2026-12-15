@@ -204,7 +204,12 @@ function makeHarness(options: HarnessOptions = {}) {
   ).pipe(Layer.provide(Layer.mock(ConversationLocationService)({})));
   const layerServerSettings = ServerSettings.layerTest(options.serverSettings);
   const layerReceipts = CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase));
+  const routing = Layer.mock(ModelRoutingService)({
+    independent: ({ pin }) =>
+      Effect.succeed({ selection: pin ?? modelSelection, reason: "Synthetic provider" }),
+  });
   const layerThreadManagement = ThreadManagement.layer.pipe(
+    Layer.provide(routing),
     Layer.provide(layerOrchestrator),
     Layer.provide(layerServerSettings),
     Layer.provide(layerReceipts),
@@ -340,10 +345,7 @@ function makeHarness(options: HarnessOptions = {}) {
     }),
     layerServerSettings,
     ProviderRegistryMock.layer(options.providers),
-    Layer.mock(ModelRoutingService)({
-      independent: ({ pin }) =>
-        Effect.succeed({ selection: pin ?? modelSelection, reason: "Synthetic provider" }),
-    }),
+    routing,
     managedFolders,
     options.taskFolders ??
       Layer.mock(TaskFolders.TaskFolders)({ plan: () => Effect.succeed(null) }),

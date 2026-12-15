@@ -8,6 +8,7 @@ import { expandAssistantCitationsForProvider } from "@seszat/shared/assistantCit
 import {
   CommandId,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
+  providerMatchesRole,
   findProviderHandoffAtRewindBoundary,
   latestProviderTurnForAttempt,
   ORCHESTRATION_V2_LOCATION_CONTEXT_UNAVAILABLE_FAILURE_CODE,
@@ -1211,6 +1212,21 @@ export const layer: Layer.Layer<
         },
       );
       const binding = projection.thread.applicationAgent;
+      // A queued or recovered run may have been accepted before the pool changed.
+      const currentSettings = yield* serverSettings.getSettings.pipe(Effect.orDie);
+      if (!providerMatchesRole(currentSettings, run.providerInstanceId, binding !== undefined)) {
+        const problem = binding
+          ? "Select an application Codex instance for this conversation."
+          : "This Codex instance is reserved for application agents.";
+        yield* settleStartFailure({
+          signal: "provider-role-mismatch",
+          title: "Provider unavailable",
+          error: new Error(problem),
+          message: problem,
+          failureClass: "validation_error",
+        });
+        return;
+      }
       const application =
         binding && Option.isSome(applications)
           ? applications.value.forRun(
