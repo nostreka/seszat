@@ -14433,9 +14433,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         answers !== undefined
       ) {
         const questionIds = new Set(approvalTurnItem.questions.map((question) => question.id));
-        const unknownKey = Object.keys(answers).find((key) => !questionIds.has(key));
+        const unknownKey = [
+          ...Object.keys(answers),
+          ...Object.keys(command.attachmentsByQuestionId ?? {}),
+        ].find((key) => !questionIds.has(key));
         if (unknownKey !== undefined) {
-          return yield* new OrchestratorDispatchError({
+          return yield* new OrchestratorCommandRejectedError({
             commandId: command.commandId,
             commandType: command.type,
             cause: `No question has the id "${unknownKey}". Key each answer by a question id.`,
