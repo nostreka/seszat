@@ -201,7 +201,11 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
   ) {
     const instance = yield* instances.getInstance(instanceId);
     const driver = instance?.driverKind;
-    if (driver !== ANTIGRAVITY && driver !== CODEX && driver !== CLAUDE) {
+    if (
+      !instance ||
+      (driver !== ANTIGRAVITY && driver !== CODEX && driver !== CLAUDE) ||
+      (yield* instance.snapshot.getSnapshot).applicationOnly
+    ) {
       return yield* new ProviderSetupError({
         instanceId,
         operation,

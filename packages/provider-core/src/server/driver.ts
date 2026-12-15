@@ -127,6 +127,7 @@ export function defaultProviderContinuationIdentity(input: {
 }
 
 export interface ProviderDriverCreateInput<Config> {
+  readonly applicationOnly?: boolean | undefined;
   readonly instanceId: ProviderInstanceId;
   readonly displayName: string | undefined;
   readonly accentColor?: string | undefined;

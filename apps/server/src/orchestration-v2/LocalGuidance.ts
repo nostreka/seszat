@@ -52,6 +52,7 @@ export const privateThread = (thread: OrchestrationV2AppThread) =>
 
 export const supported = (provider: ServerProvider | undefined) =>
   provider?.driver === "codex" &&
+  !provider.applicationOnly &&
   provider.enabled &&
   provider.installed &&
   provider.availability !== "unavailable";

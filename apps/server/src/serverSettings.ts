@@ -701,6 +701,7 @@ function migrateLegacyProviderSettings(
     if (existing !== undefined) {
       // Older builds saved enabled-only default instances and still read config from the legacy blob.
       if (
+        !existing.applicationOnly &&
         existing.config === undefined &&
         existing.driver === driver &&
         Object.keys(config).length > 0

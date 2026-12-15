@@ -64,6 +64,8 @@ export function projectServerPreferences(settings: ServerSettings): SharedPrefer
     PORTABLE_SERVER_KEYS.map((key) => [`server.${key}`, settings[key]]),
   );
   for (const [id, instance] of Object.entries(instances(settings))) {
+    // Syncing even the label would create a regular provider on other hosts.
+    if (instance.applicationOnly) continue;
     const config = object(instance.config);
     values[`providers.${id}`] = projectPortableProvider({
       driver: instance.driver,
@@ -120,6 +122,7 @@ export const serverPatchFromPreferences = Effect.fn(function* (
   for (const [key, value] of Object.entries(values)) {
     if (!key.startsWith("providers.") || samePreference(value, currentProjection[key])) continue;
     const id = yield* decodeProviderId(key.slice(10));
+    if (hydrated[id]?.applicationOnly) continue;
     providersChanged = true;
     if (value === null) {
       delete nextInstances[id];

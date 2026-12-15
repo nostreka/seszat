@@ -685,7 +685,7 @@ export const make = Effect.gen(function* () {
     access: "allowed" | "unasked" = "allowed",
   ) {
     const entries = Object.entries(settings.providerInstances).filter(
-      ([, instance]) => instance.driver === driver.driverKind,
+      ([, instance]) => instance.driver === driver.driverKind && !instance.applicationOnly,
     );
     const defaultId = defaultInstanceIdForDriver(driver.driverKind);
     if (
@@ -769,6 +769,7 @@ export const make = Effect.gen(function* () {
     const grokDirectories = yield* Effect.forEach(
       Object.values(settings.providerInstances).filter(
         (instance) =>
+          !instance.applicationOnly &&
           instance.driver === "grok" &&
           instance.usageAccess === "allowed" &&
           grokInstanceEnabled(instance),
@@ -923,6 +924,7 @@ export const make = Effect.gen(function* () {
     usagePriceOverrides: settings.usagePriceOverrides,
     usageModelAliases: settings.usageModelAliases,
     providerInstances: Object.entries(settings.providerInstances)
+      .filter(([, instance]) => !instance.applicationOnly)
       .map(([id, instance]) => {
         const instanceConfig =
           typeof instance.config === "object" && instance.config !== null
