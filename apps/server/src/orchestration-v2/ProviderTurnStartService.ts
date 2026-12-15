@@ -1656,7 +1656,7 @@ export const layer: Layer.Layer<
           ...(application && !requiresSignIn && !workspaceMissing
             ? {
                 message:
-                  "Could not start isolated Codex. Check the configured CLI and its writable temporary directory. Global AGENTS files require working bubblewrap (bwrap) on Linux or a separate clean Codex home.",
+                  "Could not start isolated Codex. Check the configured CLI, its clean Codex home and its writable temporary directory.",
               }
             : {}),
           ...(workspaceMissing

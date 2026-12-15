@@ -25,6 +25,10 @@ We built Seszat to give developers that foundation as a standalone service. Weâ€
 
 A single host stores history in SQLite and can run on its own. Seszat sends no product telemetry. Model providers and tools you authorize may still send data to their own services.
 
+Application agents require a clean Codex profile. Set the instance's `homePath` to an independently configured `CODEX_HOME` and sign in there with Codex. Keep the official model catalog and instructions. If Codex reports instruction files, the host refuses the application turn. Ordinary coding threads keep their normal profile and tools.
+
+An application starts an ephemeral Codex thread in an empty working directory with no execution environment and a read-only sandbox. Its role and selected skills are developer instructions. The model still receives Codex's own policy and may see descriptions of native tools. For example, Codex 0.177.4 can advertise `apply_patch` even though it rejects the operation without an execution environment.
+
 If you want a ready-to-use app for working with agents today, we recommend [T3 Code](https://t3.codes).
 
 ## Install from GitHub Releases
