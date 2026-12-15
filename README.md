@@ -129,7 +129,7 @@ The host keeps entries in its local database outside settings sync. Private turn
 
 Codex retains context and tool results in its own local history. Seszat keeps the same native thread while guidance and access stay unchanged. Before a turn would reuse private history with different guidance, a different instance or different access, Seszat starts a fresh native thread and transfers visible conversation text within the provider’s context budget. Previous files remain in the Seszat conversation. Attach them again if the new session needs their contents. The current message and its attachments are sent once.
 
-Deleting an entry does not erase old Codex history or text the model already quoted in a reply. Seszat excludes private resource reads from conversation items and skips prompt suggestions on turns with private guidance.
+Deleting an entry does not erase old Codex history or text the model already quoted in a reply. Seszat keeps each private Codex session ID and its revision in the local database so that direct and project imports cannot reopen it, even after deletion. Seszat excludes private resource reads from conversation items and skips prompt suggestions on turns with private guidance.
 
 These calls require a full owner session or an admitted account. A trusted local client without an account can use a bearer session issued with `--subject local-owner --scope orchestration:read --scope orchestration:operate`. Reserve this subject for the owner’s client. Ordinary conversation grants do not authorize guidance.
 
