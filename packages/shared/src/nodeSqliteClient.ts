@@ -196,6 +196,9 @@ const hasLargeBinding = (params: ReadonlyArray<unknown>): boolean => {
 // A reader refuses a database outside WAL mode with this code; retrying cannot change that.
 const NOT_WAL = "ERR_SQLITE_NOT_WAL";
 
+// This pragma has no columns but returns one empty row per reclaimed page. run() stops after one.
+const incrementalVacuum = /^\s*PRAGMA\s+incremental_vacuum\b/i;
+
 // Inline worker source also runs in bundles and single-executable builds without module files.
 const workerSource = `
 const { parentPort, workerData } = require("node:worker_threads");
@@ -213,7 +216,7 @@ try {
     readOnly: workerData.readOnly,
     allowExtension: workerData.allowExtension,
   });
-  next.exec("PRAGMA busy_timeout = 5000;");
+  next.exec("PRAGMA busy_timeout = 5000; PRAGMA cache_size = -32768;");
   // Reads the header, so a file that is not a database fails here rather than on first use.
   const mode = String(next.prepare("PRAGMA journal_mode").get().journal_mode).toLowerCase();
   // Without WAL a reader's shared lock blocks the writer's commits, so refuse.
@@ -288,7 +291,7 @@ parentPort.on("message", (request) => {
     } else {
       // A discarded result is read as BigInt: see the same line in the in-process client.
       if (!raw) statement.setReadBigInts(true);
-      const result = statement.run(...params);
+      const result = !raw && ${incrementalVacuum}.test(sql) ? statement.all(...params) : statement.run(...params);
       parentPort.postMessage({ id, rows: raw ? result : [] });
     }
   } catch (error) {
@@ -869,7 +872,10 @@ const make = Effect.fn("makeWithDatabase")(function* (
             // throws on conversion after the statement already took effect, so a discarded
             // result is read as BigInt.
             if (mode !== "raw") statement.setReadBigInts(true);
-            const value = statement.run(...(params as any));
+            const value =
+              mode !== "raw" && incrementalVacuum.test(statement.sourceSQL)
+                ? statement.all(...(params as any))
+                : statement.run(...(params as any));
             result = Exit.succeed(
               mode === "raw" ? (value as unknown as ReadonlyArray<unknown>) : [],
             );
@@ -948,6 +954,14 @@ const make = Effect.fn("makeWithDatabase")(function* (
     : Effect.succeed(yield* makeConnection);
   // Opening now fails the layer for a file that is not a database, not its first query.
   const opened = yield* writerConnection;
+  if (!writerWorker) yield* opened.executeUnprepared("PRAGMA cache_size = -32768", [], undefined);
+  if (!options.readonly) {
+    // Auto-vacuum must be chosen before the first schema write. Leave existing files alone.
+    const [header] = yield* opened.executeUnprepared("PRAGMA page_count", [], undefined);
+    if (header?.page_count === 0) {
+      yield* opened.executeUnprepared("PRAGMA auto_vacuum = INCREMENTAL", [], undefined);
+    }
+  }
   // Started after the writer, so it stops first and the writer's close can checkpoint.
   if (writerWorker && options.readonly !== true) {
     checkpointAfterWrite = yield* startCheckpointWorker(options.filename);

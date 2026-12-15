@@ -2836,8 +2836,8 @@ export const layerWsRpc = (
           ),
         [ORCHESTRATION_V2_WS_METHODS.getWorktreeThreadIds]: (input) =>
           taskFolders.worktreeThreadIds(input.worktreePath).pipe(
-            Effect.flatMap((ids) => Effect.filter(ids, (id) => threadPeople.sees(person, [id]))),
-            Effect.map((threadIds) => ({ threadIds })),
+            Effect.flatMap((ids) => threadPeople.checkAccess(person, ids, [])),
+            Effect.map(({ visibleThreadIds }) => ({ threadIds: visibleThreadIds })),
             Effect.mapError(
               (cause) =>
                 new OrchestrationV2GetShellSnapshotError({
@@ -4909,14 +4909,15 @@ export const layer = Layer.unwrap(
                   person === null
                     ? undefined
                     : {
-                        sees: (payload, newThreadId) =>
+                        checkAccess: (payload, newThreadId) =>
                           threadPeople
-                            .sees(person, ThreadPeople.namedThreadIds(payload), newThreadId)
-                            .pipe(Effect.orElseSucceed(() => false)),
-                        owns: (payload) =>
-                          threadPeople
-                            .owns(person, ThreadPeople.namedThreadIds(payload, 0))
-                            .pipe(Effect.orElseSucceed(() => false)),
+                            .checkAccess(
+                              person,
+                              ThreadPeople.namedThreadIds(payload),
+                              ThreadPeople.namedThreadIds(payload, 0),
+                              newThreadId,
+                            )
+                            .pipe(Effect.orElseSucceed(() => ({ sees: false, owns: false }))),
                       },
                 ),
                 rpcInstrumentationLayer,

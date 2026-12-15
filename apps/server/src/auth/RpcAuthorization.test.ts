@@ -904,9 +904,11 @@ it.effect("keeps a person who is not the environment owner to their own conversa
     const authorize = yield* RpcScopeAuthorization.pipe(
       Effect.provide(
         RpcAuthorization.layer(AuthPersonClientScopes, {
-          sees: () => Effect.succeed(true),
-          owns: (payload) =>
-            Effect.succeed((payload as { readonly threadId?: string }).threadId !== shared),
+          checkAccess: (payload) =>
+            Effect.succeed({
+              sees: true,
+              owns: (payload as { readonly threadId?: string }).threadId !== shared,
+            }),
         }),
       ),
     );

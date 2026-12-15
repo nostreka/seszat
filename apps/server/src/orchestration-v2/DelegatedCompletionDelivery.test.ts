@@ -347,6 +347,49 @@ const seedParentWithTerminalTask = (input: {
   });
 
 it.layer(layerTest)("delegated completion delivery repairs", (it) => {
+  // Narrow close reads must still cancel the task card while leaving unrelated tasks alone.
+  it.effect("closes only the requested child's collaboration", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const parent = {
+        threadId: ThreadId.make("thread:close-parent"),
+        projectId: ProjectId.make("project:close-parent"),
+        runId: RunId.make("run:close-parent"),
+        rootNodeId: NodeId.make("node:close-parent"),
+        now: yield* DateTime.now,
+      };
+      const other = NodeId.make("node:other-task");
+      yield* seedParentWithTerminalTask({
+        ...parent,
+        taskId: other,
+        deliveryState: "acknowledged",
+      });
+      const child = yield* delegateChild({
+        ...parent,
+        name: "close-child",
+        turnItem: true,
+        status: "queued",
+      });
+      yield* orchestrator.dispatch({
+        type: "delegated_task.close",
+        commandId: CommandId.make("command:close-child"),
+        parentThreadId: parent.threadId,
+        taskId: child.task.id,
+      });
+      const result = yield* orchestrator.getThreadProjection(parent.threadId);
+      assert.equal(
+        (yield* orchestrator.getThreadProjection(child.childThreadId)).runs[0]?.status,
+        "cancelled",
+      );
+      assert.isDefined(result.subagents.find((row) => row.id === child.task.id)?.closedAt);
+      assert.isUndefined(result.subagents.find((row) => row.id === other)?.closedAt);
+      assert.equal(
+        result.turnItems.find((item) => item.nodeId === child.task.id)?.status,
+        "cancelled",
+      );
+    }),
+  );
+
   it.effect.each([
     // The delivery run has ended, but the successor delivery is not claimed yet.
     { name: "reserved", reserved: true, held: ["subagent"], parentRunStatus: "completed" as const },
@@ -1309,7 +1352,7 @@ const subagentTurnItemEvent = (input: {
   },
 });
 
-// A delegated child with a running task on the parent and a running run of its own.
+// A delegated child with a running task on the parent and a run of its own.
 const delegateChild = (input: {
   readonly threadId: ThreadId;
   readonly projectId: ProjectId;
@@ -1317,6 +1360,7 @@ const delegateChild = (input: {
   readonly rootNodeId: NodeId;
   readonly name: string;
   readonly turnItem?: boolean;
+  readonly status?: "queued" | "running";
   readonly now: DateTime.Utc;
 }) =>
   Effect.gen(function* () {
@@ -1327,7 +1371,7 @@ const delegateChild = (input: {
       threadId: childThreadId,
       runId: RunId.make(`run:${input.name}`),
       ordinal: 1,
-      status: "running",
+      status: input.status ?? "running",
       now: input.now,
     });
     yield* sink.write({

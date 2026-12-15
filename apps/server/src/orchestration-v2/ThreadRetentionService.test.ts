@@ -261,7 +261,14 @@ it.layer(TestLayer)("thread retention", (it) => {
       assert.equal(nativeBlocked.failedDeletionCount, 1);
       assert.isTrue((yield* maintenance.verify).valid);
       yield* Ref.set(cleanupFailed, false);
+      // A single SQLite step reclaims just one page even when incremental_vacuum requests more.
+      yield* sql`CREATE TABLE reclaimable (data BLOB)`;
+      yield* sql`INSERT INTO reclaimable VALUES (zeroblob(131072))`;
+      yield* sql`DROP TABLE reclaimable`;
+      const free = sql<{ readonly freelist_count: number }>`PRAGMA freelist_count`;
+      assert.isAbove((yield* free)[0]!.freelist_count, 1);
       const result = yield* retention.runOnce;
+      assert.equal((yield* free)[0]!.freelist_count, 0);
 
       assert.equal(result.purgedThreadCount, 1);
       const childRows = yield* sql<{ readonly count: number }>`

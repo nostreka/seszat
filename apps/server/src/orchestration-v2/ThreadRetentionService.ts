@@ -62,7 +62,8 @@ const retainedChildReference = (sql: SqlClient.SqlClient, threadId: ThreadId) =>
   EXISTS (
     SELECT 1
     FROM orchestration_v2_projection_threads AS child
-    WHERE json_extract(child.payload_json, '$.lineage.parentThreadId') = ${threadId}
+    WHERE json_valid(child.payload_json)
+      AND json_extract(child.payload_json, '$.lineage.parentThreadId') = ${threadId}
   )
 `;
 
@@ -127,7 +128,9 @@ export const make = Effect.fn("ThreadRetentionService.make")(function* <CleanupE
         AND NOT EXISTS (
           SELECT 1
           FROM orchestration_v2_projection_threads AS child
-          WHERE json_extract(child.payload_json, '$.lineage.parentThreadId') = thread.thread_id
+          -- Strip TEXT affinity so SQLite can seek the JSON expression index.
+          WHERE json_valid(child.payload_json)
+            AND json_extract(child.payload_json, '$.lineage.parentThreadId') = +thread.thread_id
         )
       ORDER BY thread.deleted_at ASC, thread.thread_id ASC
       LIMIT 1
@@ -321,6 +324,15 @@ export const make = Effect.fn("ThreadRetentionService.make")(function* <CleanupE
         break;
       }
       yield* Effect.yieldNow;
+    }
+
+    if (purgedThreadCount > 0) {
+      yield* Effect.gen(function* () {
+        const [mode] = yield* sql<{ readonly auto_vacuum: number }>`PRAGMA auto_vacuum`;
+        if (mode?.auto_vacuum === 2) yield* sql`PRAGMA incremental_vacuum(1000)`;
+      }).pipe(
+        Effect.catch((cause) => Effect.logWarning("Unable to reclaim purged pages", { cause })),
+      );
     }
 
     return {

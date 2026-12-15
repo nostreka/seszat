@@ -90,6 +90,7 @@ import {
   CheckpointId,
   EnvironmentId,
   ThreadId,
+  TrimmedNonEmptyString,
   TurnItemId,
   NodeId,
   ProjectId,
@@ -219,6 +220,7 @@ export type ProjectionRecoveryKind =
   | "queued-runs"
   | "runtime"
   | "restart-continuations"
+  | "delegated-input"
   | "subagent-results"
   | "delegated-completions"
   | "unread-steers";
@@ -699,6 +701,14 @@ export interface OlderSettledThreadsListing {
   readonly counts: ReadonlyArray<OrchestrationV2OlderSettledCount>;
 }
 
+const ThreadAccessMeta = Schema.Struct({
+  threadId: ThreadId,
+  deletedAt: Schema.NullOr(Schema.String),
+  ownerSubject: Schema.fromJsonString(Schema.NullOr(TrimmedNonEmptyString)),
+  sharedWith: Schema.fromJsonString(Schema.Array(TrimmedNonEmptyString)),
+});
+const decodeThreadAccess = Schema.decodeUnknownEffect(Schema.Array(ThreadAccessMeta));
+
 export interface ProjectionStoreV2Shape {
   readonly searchThreadStream: (
     input: OrchestrationV2SearchThreadInput,
@@ -829,6 +839,9 @@ export interface ProjectionStoreV2Shape {
     Effect.Effect<OrchestrationV2ThreadShellSnapshot, ProjectionStoreV2Error>,
     ProjectionStoreV2Error
   >;
+  readonly getThreadAccessMeta: (
+    threadIds: ReadonlyArray<ThreadId>,
+  ) => Effect.Effect<ReadonlyMap<ThreadId, typeof ThreadAccessMeta.Type>, ProjectionStoreV2Error>;
   readonly getThreadShell: (
     threadId: ThreadId,
   ) => Effect.Effect<OrchestrationV2ThreadShell | null, ProjectionStoreV2Error>;
@@ -6395,6 +6408,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                     OR json_type(payload_json, '$.delegatedCompletion.delivery') = 'object'
                   ELSE 0 END
               `;
+            case "delegated-input":
+              return sql`
+                SELECT DISTINCT thread_id FROM orchestration_v2_projection_runtime_requests
+                WHERE status = 'pending' AND kind = 'user_input'
+              `;
             case "subagent-results":
               return sql`
                 SELECT child.thread_id FROM orchestration_v2_projection_threads AS child
@@ -10939,8 +10957,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               workspaceRoot === undefined
                 ? sql``
                 : sql` AND CASE WHEN json_valid(t.payload_json) THEN COALESCE(
-                    json_extract(t.payload_json, '$.workspaceRoot'),
-                    json_extract(t.payload_json, '$.worktreePath')
+                    json_extract(t.payload_json, '$.worktreePath'),
+                    json_extract(t.payload_json, '$.workspaceRoot')
                   ) END = ${workspaceRoot}`
             }${threadIds === undefined ? sql`` : sql` AND t.thread_id IN (SELECT value FROM json_each(${encodeIdList(threadIds)}))`}${
               groupId === undefined
@@ -12120,6 +12138,21 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       );
     }, Effect.mapError(shellSnapshotReadError));
 
+    const getThreadAccessMeta = Effect.fn("ProjectionStore.getThreadAccessMeta")(function* (
+      threadIds: ReadonlyArray<ThreadId>,
+    ) {
+      if (threadIds.length === 0) return new Map<ThreadId, typeof ThreadAccessMeta.Type>();
+      // Keep tombstones distinct from unused IDs. The JSON operator preserves types for validation.
+      const rows = yield* sql`
+        SELECT thread_id AS "threadId", deleted_at AS "deletedAt",
+          COALESCE(payload_json -> '$.ownerSubject', 'null') AS "ownerSubject",
+          COALESCE(payload_json -> '$.sharedWith', '[]') AS "sharedWith"
+        FROM orchestration_v2_projection_threads
+        WHERE thread_id IN (SELECT value FROM json_each(${encodeIdList(threadIds)}))
+      `.pipe(Effect.flatMap(decodeThreadAccess));
+      return new Map(rows.map((row) => [row.threadId, row]));
+    }, Effect.mapError(shellSnapshotReadError));
+
     const getThreadTitles = Effect.fn("ProjectionStore.getThreadTitles")(function* (
       threadIds: ReadonlyArray<ThreadId>,
     ) {
@@ -12322,6 +12355,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       listThreadEntries: readOnReader(listThreadEntries),
       readShellSnapshot: readOnReader(readShellSnapshot),
       listOlderSettledThreads: readOnReader(listOlderSettledThreads),
+      getThreadAccessMeta: readOnReader(getThreadAccessMeta),
       getThreadShell: readOnReader(getThreadShell),
       hasProviderThread: readOnReader(hasProviderThread),
       findGuestShareThreadId: readOnReader(findGuestShareThreadId),

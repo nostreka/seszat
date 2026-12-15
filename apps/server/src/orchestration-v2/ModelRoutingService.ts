@@ -79,32 +79,40 @@ export class ModelRoutingError extends Schema.TaggedError<ModelRoutingError>()(
     message: Schema.String,
     retryable: Schema.Boolean,
     exhausted: Schema.optionalKey(Schema.Boolean),
+    retryAfterMs: Schema.optional(Schema.Number),
     cause: Schema.optional(Schema.Defect()),
   },
 ) {}
 
 // Wrappers preserve the routing error as a cause. Waiting is not a failed
 // provider start and must never spend the provider's automatic retry budget.
-export function isModelRoutingWaiting(error: unknown): boolean {
+export function modelRoutingWait(error: unknown) {
   const seen = new Set<unknown>();
-  const visit = (value: unknown): boolean => {
-    if (value === null || typeof value !== "object" || seen.has(value)) return false;
+  const visit = (value: unknown): { retryAfterMs?: number } | undefined => {
+    if (value === null || typeof value !== "object" || seen.has(value)) return undefined;
     seen.add(value);
     const entry = value as {
       _tag?: string;
       retryable?: boolean;
+      retryAfterMs?: number;
       cause?: unknown;
       error?: unknown;
       reasons?: readonly unknown[];
     };
-    return (
-      (entry._tag === "ModelRoutingError" && entry.retryable === true) ||
-      visit(entry.cause) ||
-      visit(entry.error) ||
-      (entry.reasons?.some(visit) ?? false)
-    );
+    if (entry._tag === "ModelRoutingError" && entry.retryable === true) return entry;
+    const nested = visit(entry.cause) ?? visit(entry.error);
+    if (nested) return nested;
+    for (const reason of entry.reasons ?? []) {
+      const wait = visit(reason);
+      if (wait) return wait;
+    }
+    return undefined;
   };
   return visit(error);
+}
+
+export function isModelRoutingWaiting(error: unknown): boolean {
+  return modelRoutingWait(error) !== undefined;
 }
 
 interface IndependentJob {
@@ -143,8 +151,8 @@ const decodeFamilies = Schema.decodeUnknownEffect(Schema.Array(ModelFamily));
 const encodeAllocation = Schema.encodeEffect(Schema.fromJsonString(ModelRoutingAllocation));
 const routingError = (message: string, retryable = false) =>
   new ModelRoutingError({ message, retryable });
-const exhaustedError = (message: string) =>
-  new ModelRoutingError({ message, retryable: true, exhausted: true });
+const exhaustedError = (message: string, retryAfterMs?: number) =>
+  new ModelRoutingError({ message, retryable: true, exhausted: true, retryAfterMs });
 const requestFingerprint = Schema.Struct({
   complexity: Schema.String,
   role: Schema.String,
@@ -643,7 +651,8 @@ const make = Effect.gen(function* () {
       });
       let response = yield* admit();
       if (response.status === "policyStale") response = yield* admit(response.document);
-      if (response.status === "waiting") return yield* exhaustedError(response.reason);
+      if (response.status === "waiting")
+        return yield* exhaustedError(response.reason, response.retryAfterMs);
       if (response.status === "unsatisfiable") return yield* routingError(response.reason);
       if (response.status === "policyStale")
         return yield* routingError(
@@ -760,16 +769,19 @@ const make = Effect.gen(function* () {
   const reconcileUnlocked = Effect.gen(function* () {
     // Closing a task releases the collaboration. Idle open tasks retain their
     // allocation, while only canonical non-terminal runs contribute load.
-    yield* sql`UPDATE model_routing_allocations SET release_requested = 1,
-      settlement = COALESCE((SELECT CASE subagent.status WHEN 'completed' THEN 'completed' WHEN 'failed' THEN 'failed' ELSE 'cancelled' END
-        FROM orchestration_v2_projection_subagents AS subagent
-        WHERE subagent.subagent_id = COALESCE(model_routing_allocations.task_id, model_routing_allocations.execution_id)), 'cancelled')
-      WHERE release_requested = 0 AND COALESCE(task_id, execution_id) IN (
-      SELECT subagent_id FROM orchestration_v2_projection_subagents
-      WHERE json_extract(payload_json, '$.closedAt') IS NOT NULL
-        OR (json_extract(payload_json, '$.childThreadId') IS NULL AND status IN ('cancelled', 'failed')))`;
+    // The explicit <> 2 predicate selects the partial index of open allocations.
+    yield* sql`
+      UPDATE model_routing_allocations AS allocation
+      SET release_requested = 1, settlement = CASE subagent.status
+        WHEN 'completed' THEN 'completed' WHEN 'failed' THEN 'failed' ELSE 'cancelled' END
+      FROM orchestration_v2_projection_subagents AS subagent
+      WHERE allocation.release_requested <> 2 AND allocation.release_requested = 0
+        AND subagent.subagent_id = COALESCE(allocation.task_id, allocation.execution_id)
+        AND (json_extract(subagent.payload_json, '$.closedAt') IS NOT NULL
+          OR (json_extract(subagent.payload_json, '$.childThreadId') IS NULL AND subagent.status IN ('cancelled', 'failed')))
+    `;
     yield* sql`UPDATE model_routing_allocations SET release_requested = 1, settlement = 'cancelled'
-      WHERE release_requested = 0 AND execution_id LIKE ${REMOTE_DELEGATE_PREFIX + "%"}
+      WHERE release_requested <> 2 AND release_requested = 0 AND execution_id LIKE ${REMOTE_DELEGATE_PREFIX + "%"}
       AND execution_id IN (SELECT thread_id FROM orchestration_v2_projection_threads WHERE deleted_at IS NOT NULL)`;
     const rows =
       yield* sql<AllocationRow>`SELECT * FROM model_routing_allocations WHERE release_requested <> 2`;
@@ -803,13 +815,14 @@ const make = Effect.gen(function* () {
       SELECT local.execution_id, local.run_id FROM model_routing_runs AS local
       JOIN orchestration_v2_projection_runs AS run ON run.run_id = local.run_id
       WHERE run.status IN ('starting', 'running', 'waiting')`;
+    const runsByExecution = Map.groupBy(runs, (run) => run.execution_id);
     const executions = rows
       .filter((row) => !row.release_requested)
       .map((row) => ({
         executionId: ModelRoutingExecutionId.make(row.wire_execution_id),
-        openRunIds: runs
-          .filter((run) => run.execution_id === row.execution_id)
-          .map((run) => ModelRoutingRunId.make(wireId(run.run_id))),
+        openRunIds: (runsByExecution.get(row.execution_id) ?? []).map((run) =>
+          ModelRoutingRunId.make(wireId(run.run_id)),
+        ),
       }));
     // Batches never claim absence: another allocation can be admitted while
     // this network request is in flight. Explicit durable release owns that.

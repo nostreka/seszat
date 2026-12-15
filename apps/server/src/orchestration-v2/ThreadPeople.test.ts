@@ -13,7 +13,6 @@ import {
   RuntimeRequestId,
   ThreadId,
   type AuthEnvironmentScope,
-  type OrchestrationV2ThreadShell,
 } from "@seszat/contracts";
 import { expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
@@ -21,6 +20,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Etag from "effect/http/Etag";
 import * as HttpPlatform from "effect/http/HttpPlatform";
 import * as HttpRouter from "effect/http/HttpRouter";
@@ -35,6 +35,7 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
 import * as OrchestrationHttp from "./http.ts";
 import * as ProjectStore from "./ProjectStore.ts";
+import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 import * as ThreadPeople from "./ThreadPeople.ts";
 
@@ -69,22 +70,26 @@ const writeAccounts = (settings: Record<string, unknown>) =>
 
 const NOW = DateTime.makeUnsafe("2026-01-01T00:00:00.000Z");
 
-const shellsById: Readonly<Record<string, OrchestrationV2ThreadShell>> = {
-  [threadId]: { id: threadId, ownerSubject: MEMBER, deletedAt: null } as OrchestrationV2ThreadShell,
-  [ownerThreadId]: {
-    id: ownerThreadId,
-    ownerSubject: OWNER,
-    deletedAt: null,
-  } as OrchestrationV2ThreadShell,
-  [deletedThreadId]: {
-    id: deletedThreadId,
-    ownerSubject: MEMBER,
-    deletedAt: NOW,
-  } as OrchestrationV2ThreadShell,
-};
+const accessStore = Layer.merge(
+  ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layerDigest)),
+  Layer.effectDiscard(
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      for (const shell of [
+        { id: threadId, ownerSubject: MEMBER, deletedAt: null },
+        { id: ownerThreadId, ownerSubject: OWNER, sharedWith: [OTHER], deletedAt: null },
+        { id: deletedThreadId, ownerSubject: MEMBER, deletedAt: NOW },
+      ]) {
+        yield* sql`INSERT INTO orchestration_v2_projection_threads
+        (thread_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, deleted_at, payload_json)
+        VALUES (${shell.id}, 'Thread', 'codex', 'full-access', 'default', 'now', 'now',
+          ${shell.deletedAt === null ? null : DateTime.formatIso(shell.deletedAt)}, ${JSON.stringify(shell)})`;
+      }
+    }),
+  ),
+).pipe(Layer.provide(SqlitePersistence.layerMemory));
 
 const mockThreadManagement = Layer.mock(ThreadManagement.ThreadManagementService)({
-  getThreadShell: (id) => Effect.succeed(shellsById[id] ?? null),
   getThreadTranscript: (id) =>
     Effect.succeed({
       threadId: id,
@@ -173,6 +178,24 @@ it.effect(
       expect(yield* people.sees(MEMBER, [missingThreadId, threadId], threadId)).toBe(false);
       expect(yield* people.sees(MEMBER, [deletedThreadId])).toBe(false);
       expect(yield* people.sees(MEMBER, [deletedThreadId], deletedThreadId)).toBe(false);
+      expect(
+        yield* people.checkAccess(OTHER, [
+          ownerThreadId,
+          threadId,
+          missingThreadId,
+          deletedThreadId,
+        ]),
+      ).toEqual({
+        sees: false,
+        owns: false,
+        visibleThreadIds: [ownerThreadId],
+      });
+      expect(yield* people.checkAccess(OTHER, [ownerThreadId], [ownerThreadId])).toMatchObject({
+        sees: true,
+        owns: false,
+      });
+      expect(yield* people.owns(MEMBER, [deletedThreadId])).toBe(false);
+      expect(yield* people.owns(MEMBER, [missingThreadId])).toBe(false);
       expect(yield* people.sees(null, [threadId, missingThreadId, deletedThreadId])).toBe(true);
       expect(ThreadPeople.namedThreadIds({ command: { parentThreadId: threadId }, n: 1 })).toEqual([
         threadId,
@@ -218,7 +241,7 @@ it.effect(
     }).pipe(
       Effect.provide(
         Layer.mergeAll(
-          mockThreadManagement,
+          accessStore,
           ServerConfig.layerTest(process.cwd(), { prefix: "seszat-thread-people-" }),
         ).pipe(Layer.provideMerge(NodeServices.layer)),
       ),
@@ -312,7 +335,7 @@ it.effect(
     }).pipe(
       Effect.provide(
         Layer.mergeAll(
-          mockThreadManagement,
+          accessStore,
           ServerConfig.layerTest(process.cwd(), { prefix: "seszat-thread-people-http-" }),
         ).pipe(Layer.provideMerge(NodeServices.layer)),
       ),

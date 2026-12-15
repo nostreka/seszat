@@ -2273,22 +2273,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     });
   });
 
+  const taskToClose = (
+    command: Extract<OrchestrationV2Command, { type: "delegated_task.close" }>,
+  ) =>
+    loadProjectionForCommand(command, ["subagents"], { subagentIds: [command.taskId] }).pipe(
+      Effect.map(({ subagents }) =>
+        subagents.find((task) => task.id === command.taskId && task.origin === "app_owned"),
+      ),
+    );
+
   const dispatchDelegatedTaskClose = Effect.fn("orchestrationV2.dispatch.delegatedTaskClose")(
     function* (
       command: Extract<OrchestrationV2Command, { readonly type: "delegated_task.close" }>,
       events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
       effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
     ) {
-      const projection = yield* projectionStore
-        .getThreadProjection(command.parentThreadId)
-        .pipe(
-          Effect.mapError(
-            (cause) => new OrchestratorProjectionError({ threadId: command.parentThreadId, cause }),
-          ),
-        );
-      const task = projection.subagents.find(
-        (candidate) => candidate.id === command.taskId && candidate.origin === "app_owned",
-      );
+      const task = yield* taskToClose(command);
       if (task === undefined) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
@@ -2317,11 +2317,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const emitEvent = emit(events, command);
       // Every follow-up to the child has its own task row; closing the
       // collaboration closes all of them, so no row keeps an owed wake alive.
-      const rows = projection.subagents.filter(
-        (candidate) =>
-          candidate.origin === "app_owned" &&
-          (candidate.id === task.id ||
-            (task.childThreadId !== null && candidate.childThreadId === task.childThreadId)),
+      const { subagents, runs } = yield* loadProjectionForCommand(command, ["subagents", "runs"], {
+        subagentChildThreadIds: task.childThreadId === null ? [] : [task.childThreadId],
+        runStatuses: ["queued"],
+      });
+      const rows =
+        task.childThreadId === null
+          ? [task]
+          : subagents.filter((row) => row.origin === "app_owned");
+      const taskIds = rows.map((row) => row.id);
+      const projection = yield* loadProjectionForCommand(
+        command,
+        ["nodes", "turnItems", "messages", "attempts"],
+        {
+          nodeIds: [...taskIds, ...runs.flatMap((run) => run.rootNodeId ?? [])],
+          turnItemTypes: ["subagent"],
+          turnItemNodeIds: taskIds,
+          messageIds: runs.map((run) => run.userMessageId),
+          attemptIds: runs.flatMap((run) => run.activeAttemptId ?? []),
+        },
       );
       for (const row of rows) {
         const stillOpen = !isTerminalDelegatedTaskStatus(row.status);
@@ -2386,7 +2400,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
       // Both pre-child failure notifications and ordinary child messages can
       // be queued behind the parent. Closing disposes either kind.
-      for (const run of projection.runs.filter((candidate) => candidate.status === "queued")) {
+      for (const run of runs) {
         const message = projection.messages.find((candidate) => candidate.id === run.userMessageId);
         const routingFailure = rows.some(
           (row) => run.userMessageId === `message:routing-failed:${row.id}`,
@@ -20526,16 +20540,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       // Lock order child-outgoing -> parent -> child, as child sends do. Once the
       // parent lock is held the task's child is final; if it is not the locked
       // one, release everything and lock the right set.
-      const childThreadIdOf = projectionStore.getThreadProjection(command.parentThreadId).pipe(
-        Effect.mapError(
-          (cause) => new OrchestratorProjectionError({ threadId: command.parentThreadId, cause }),
-        ),
-        Effect.map(
-          (parent) =>
-            parent.subagents.find(
-              (task) => task.id === command.taskId && task.origin === "app_owned",
-            )?.childThreadId ?? null,
-        ),
+      const childThreadIdOf = taskToClose(command).pipe(
+        Effect.map((task) => task?.childThreadId ?? null),
       );
       const closeWithLocks = (
         lockedChildThreadId: ThreadId | null,
@@ -21059,27 +21065,29 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           stored.event.payload.type === "user_input_request"),
     ),
     Stream.runForEach(handleDelegatedInputRequest),
-    Effect.forkDetach,
+    Effect.forkScoped,
   );
 
-  const recover = projectionStore.getShellSnapshot().pipe(
-    Effect.flatMap((shell) =>
+  const recover = projectionStore.getRecoveryThreadIds("delegated-input").pipe(
+    Effect.flatMap((threadIds) =>
       Effect.forEach(
-        [...shell.threads, ...shell.archivedThreads].filter(
-          (thread) => thread.lineage.relationshipToParent === "subagent",
-        ),
-        (thread) =>
-          projectionStore.getThreadProjection(thread.id).pipe(
-            Effect.flatMap((projection) =>
-              Effect.forEach(
-                projection.runtimeRequests.filter(
-                  (request) => request.kind === "user_input" && request.status === "pending",
-                ),
-                (request) => interruptDelegatedInputRequest(thread.id, request.id),
-                { concurrency: 1, discard: true },
-              ),
-            ),
-          ),
+        threadIds,
+        (threadId) =>
+          Effect.gen(function* () {
+            const { thread, runtimeRequests } = yield* projectionStore.getThreadRecords(
+              threadId,
+              ["runtimeRequests"],
+              {
+                runtimeRequestStatuses: ["pending"],
+              },
+            );
+            if (thread.lineage.relationshipToParent !== "subagent") return;
+            for (const request of runtimeRequests) {
+              if (request.kind === "user_input" && request.status === "pending") {
+                yield* interruptDelegatedInputRequest(threadId, request.id);
+              }
+            }
+          }),
         { concurrency: 8, discard: true },
       ),
     ),

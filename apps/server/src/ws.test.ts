@@ -1786,7 +1786,12 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
   Layer.mock(ThreadWorktreeRestore)({}),
   Layer.mock(ThreadPeople.ThreadPeople)({
     personForSession: () => Effect.succeed(null),
-    sees: (person) => Effect.succeed(person === null),
+    checkAccess: (person, ids) =>
+      Effect.succeed({
+        sees: person === null,
+        owns: person === null,
+        visibleThreadIds: person === null ? ids : [],
+      }),
   }),
   Layer.mock(ConversationLocations.ConversationLocationService)({}),
   Layer.mock(SourceRestores.SourceLocationRestoreService)({}),
