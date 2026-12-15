@@ -21,12 +21,13 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
-import { HttpClient, HttpClientResponse } from "effect/http";
+import { FetchHttpClient, HttpClient, HttpClientResponse } from "effect/http";
 
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -804,6 +805,139 @@ it.effect(
           label: (provider) => Effect.succeed(provider),
           read: (references) =>
             Effect.succeed(references.map(() => (secretReady ? "resolved-secret" : undefined))),
+          invalidate: () => Effect.void,
+        }),
+        Layer.succeed(HttpClient.HttpClient, client),
+        NodeCrypto.layer,
+      ]),
+    );
+  },
+);
+
+it.effect(
+  "enforces redirect error on management requests, bounds optional credits fetches, and reuses cached auth_index labels for readLastAccount",
+  () => {
+    // Catches: Bearer management key sent across redirects, hung credit fetches stalling account reads, or readLastAccount refetching /auth-files on cache hit.
+    let authFilesRequests = 0;
+    let lastAttemptIndex = "idx-1";
+    let includeSecondAccount = false;
+    const observedRedirects: Array<string | undefined> = [];
+    const client = HttpClient.make((request) =>
+      Effect.gen(function* () {
+        const init = yield* Effect.serviceOption(FetchHttpClient.RequestInit);
+        observedRedirects.push(Option.getOrUndefined(init)?.redirect);
+        const url = new URL(request.url);
+        if (url.pathname.endsWith("/auth-files")) {
+          authFilesRequests += 1;
+          return HttpClientResponse.fromWeb(
+            request,
+            Response.json({
+              files: [
+                {
+                  id: "first.json",
+                  auth_index: "idx-1",
+                  provider: "codex",
+                  email: "first@example.com",
+                  usage_snapshot: {
+                    checked_at: "2026-11-13T12:00:00.000Z",
+                    stale: false,
+                    usage: {
+                      plan_type: "pro",
+                      rate_limit: {
+                        primary_window: {
+                          used_percent: 25,
+                          reset_at: 4070908800,
+                          limit_window_seconds: 18000,
+                        },
+                      },
+                    },
+                  },
+                },
+                ...(includeSecondAccount
+                  ? [
+                      {
+                        id: "second.json",
+                        auth_index: "idx-2",
+                        provider: "codex",
+                        email: "second@example.com",
+                      },
+                    ]
+                  : []),
+              ],
+            }),
+          );
+        }
+        if (url.pathname.endsWith("/api-call")) {
+          // Hang optional credit lookup to verify the 2-second timeout yields undefined instead of stalling.
+          return yield* Effect.never;
+        }
+        if (url.pathname.endsWith("/statistics/records")) {
+          return HttpClientResponse.fromWeb(
+            request,
+            Response.json({
+              records: [
+                {
+                  session_id: "codex:thread-1",
+                  account_index: lastAttemptIndex,
+                  started_at: "2026-11-13T12:00:00.000Z",
+                },
+              ],
+            }),
+          );
+        }
+        return HttpClientResponse.fromWeb(request, Response.json({ models: [] }));
+      }),
+    );
+    return Effect.gen(function* () {
+      yield* TestClock.setTime(NOW);
+      const sources = yield* UsageLimitSources.make;
+      // Advance clock so startup refresh's 2-second credits timeout settles.
+      yield* TestClock.adjust("3 seconds");
+      const refreshFiber = yield* Effect.forkChild(sources.refresh);
+      yield* TestClock.adjust("3 seconds");
+      yield* Fiber.join(refreshFiber);
+
+      const [snapshot] = yield* sources.current;
+      expect(snapshot?.accounts[0]?.usageLimits.windows[0]?.usedPercent).toBe(25);
+      expect(snapshot?.accounts[0]?.usageLimits.resetCredits).toBeUndefined();
+      expect(observedRedirects.length).toBeGreaterThan(0);
+      expect(observedRedirects.every((mode) => mode === "error")).toBe(true);
+
+      const authFilesBeforeCachedLookup = authFilesRequests;
+      const cached = yield* sources.readLastAccount("thread-1");
+      expect(cached).toEqual({
+        label: "first@example.com",
+        requestedAt: "2026-11-13T12:00:00.000Z",
+      });
+      expect(authFilesRequests).toBe(authFilesBeforeCachedLookup);
+
+      // Cache miss falls back to fetching /auth-files.
+      includeSecondAccount = true;
+      lastAttemptIndex = "idx-2";
+      const missed = yield* sources.readLastAccount("thread-1");
+      expect(missed).toEqual({
+        label: "second@example.com",
+        requestedAt: "2026-11-13T12:00:00.000Z",
+      });
+      expect(authFilesRequests).toBe(authFilesBeforeCachedLookup + 1);
+    }).pipe(
+      Effect.provide([
+        ServerSettings.layerTest({
+          usageLimitSources: {
+            [UsageLimitSourceId.make("hub")]: {
+              kind: "cliproxy",
+              url: "https://hub.test",
+              managementKey: "secret-key",
+              enabled: true,
+            },
+          },
+        }),
+        Layer.mock(BackgroundPolicy.BackgroundPolicy)({
+          shouldRunScopeWork: () => Effect.succeed(false),
+        }),
+        Layer.succeed(SecretResolver.SecretResolver, {
+          label: (provider) => Effect.succeed(provider),
+          read: (references) => Effect.succeed(references.map(() => undefined)),
           invalidate: () => Effect.void,
         }),
         Layer.succeed(HttpClient.HttpClient, client),

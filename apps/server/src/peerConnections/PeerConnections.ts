@@ -18,6 +18,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
@@ -235,13 +236,14 @@ export const make = Effect.fn("PeerConnections.make")(function* (
     const target = file.members.find((member) => member.environmentId === input.environmentId);
     if (target === undefined) return yield* forbidden();
     // Recheck persisted auth: an RPC connection's captured principal may predate revocation.
-    const active = yield* sessions.listActive().pipe(Effect.mapError(unavailable));
-    const current = active.find((session) => session.sessionId === caller.sessionId);
-    if (current === undefined) return yield* forbidden();
+    const current = yield* sessions
+      .getActiveById(caller.sessionId)
+      .pipe(Effect.mapError(unavailable));
+    if (Option.isNone(current)) return yield* forbidden();
     // Account access is bounded by its directory and must not mint independent peer access.
-    if (OidcAuth.oidcAccountSubject(current) !== null) return yield* forbidden();
+    if (OidcAuth.oidcAccountSubject(current.value) !== null) return yield* forbidden();
     const scopes = AuthStandardClientScopes.filter(
-      (scope) => caller.scopes.includes(scope) && current.scopes.includes(scope),
+      (scope) => caller.scopes.includes(scope) && current.value.scopes.includes(scope),
     );
     if (scopes.length === 0) return yield* forbidden();
     const request: PeerSessionRequest = {

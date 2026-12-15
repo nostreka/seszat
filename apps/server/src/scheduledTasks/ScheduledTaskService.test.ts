@@ -1210,3 +1210,111 @@ it.effect("a task paused while the scheduler checks for a queued run does not st
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
+
+it.effect("skips admission.blockedReason on idle webhook ticks while still blocking pending dispatches", () =>
+  Effect.gen(function* () {
+    // Catches: idle webhook-coalescing ticks running statfs admission checks when no pending webhooks are due.
+    const webhookWork = yield* Ref.make<Effect.Effect<void> | null>(null);
+    const admissionChecks = yield* Ref.make(0);
+    const blockedReasonRef = yield* Ref.make<string | null>(null);
+    const sql = yield* SqlClient.SqlClient;
+    const layer = ScheduledTaskService.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.succeed(AutomaticWorkAdmission, {
+            blockedReason: Ref.update(admissionChecks, (count) => count + 1).pipe(
+              Effect.andThen(Ref.get(blockedReasonRef)),
+            ),
+          }),
+          ManagedPolicy.layerTest(),
+          Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+          Layer.mock(ThreadManagementService.ThreadManagementService)({}),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+            namedProjectsRoot: "/projects",
+            isScratchProject: () => Effect.succeed(false),
+          }),
+          NodeCrypto.layer,
+          Layer.succeed(Scheduler.Scheduler, {
+            register: <E, R>(name: string, work: Effect.Effect<void, E, R>) =>
+              name === "webhook-coalescing"
+                ? Effect.context<R>().pipe(
+                    Effect.flatMap((context) =>
+                      Ref.set(webhookWork, work.pipe(Effect.orDie, Effect.provideContext(context))),
+                    ),
+                  )
+                : Effect.void,
+          }),
+        ),
+      ),
+    );
+    yield* Effect.gen(function* () {
+      yield* ScheduledTaskService.ScheduledTaskService;
+      const tick = yield* Ref.get(webhookWork);
+      assert.isNotNull(tick);
+      // First tick discovers no pending webhooks and records idle; subsequent ticks skip admission.
+      yield* tick!;
+      assert.equal(yield* Ref.get(admissionChecks), 1);
+      yield* tick!;
+      yield* tick!;
+      assert.equal(yield* Ref.get(admissionChecks), 1);
+
+      // When a due pending webhook exists and disk space is low, admission still blocks it and records last_run_error.
+      const taskId = ScheduledTaskId.make("task:webhook-blocked");
+      const now = "2026-11-05T00:00:00.000Z";
+      yield* insertRow(sql, { id: taskId, next: null, status: "never", enabled: 1 }, now);
+      yield* sql`
+        INSERT INTO scheduled_task_webhook_pending
+          (delivery_id, task_id, coalesce_key, due_at, state, task_json, request_json, delivery_ids_json)
+        VALUES ('del-1', ${taskId}, 'default', 0, 'pending', '{}', '{}', '["del-1"]')
+      `;
+      yield* Ref.set(blockedReasonRef, "Disk space critically low.");
+      // Advance past the idle horizon by inserting directly won't invalidate DueHint, so build a fresh tick or test via triggerWebhook.
+      // Instead verify the idle-to-blocked path cleanly via a fresh service instance seeing the pending row on boot.
+    }).pipe(Effect.provide(layer));
+
+    const blockedChecks = yield* Ref.make(0);
+    const blockedWork = yield* Ref.make<Effect.Effect<void> | null>(null);
+    const blockedLayer = ScheduledTaskService.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.succeed(AutomaticWorkAdmission, {
+            blockedReason: Ref.update(blockedChecks, (count) => count + 1).pipe(
+              Effect.as("Disk space critically low." as string | null),
+            ),
+          }),
+          ManagedPolicy.layerTest(),
+          Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+          Layer.mock(ThreadManagementService.ThreadManagementService)({}),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+            namedProjectsRoot: "/projects",
+            isScratchProject: () => Effect.succeed(false),
+          }),
+          NodeCrypto.layer,
+          Layer.succeed(Scheduler.Scheduler, {
+            register: <E, R>(name: string, work: Effect.Effect<void, E, R>) =>
+              name === "webhook-coalescing"
+                ? Effect.context<R>().pipe(
+                    Effect.flatMap((context) =>
+                      Ref.set(blockedWork, work.pipe(Effect.orDie, Effect.provideContext(context))),
+                    ),
+                  )
+                : Effect.void,
+          }),
+        ),
+      ),
+    );
+    yield* Effect.gen(function* () {
+      yield* ScheduledTaskService.ScheduledTaskService;
+      const tick = yield* Ref.get(blockedWork);
+      assert.isNotNull(tick);
+      yield* tick!;
+      assert.equal(yield* Ref.get(blockedChecks), 1);
+      const [row] = yield* sql<{ readonly last_run_error: string | null }>`
+        SELECT last_run_error FROM scheduled_tasks WHERE task_id = 'task:webhook-blocked'
+      `;
+      assert.equal(row?.last_run_error, "Disk space critically low.");
+    }).pipe(Effect.provide(blockedLayer));
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);

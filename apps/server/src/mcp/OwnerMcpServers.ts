@@ -11,6 +11,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as NodeOS from "node:os";
@@ -56,15 +57,54 @@ export const make = Effect.fn("OwnerMcpServers.make")(function* (
   const people = yield* OidcAuth.loadPeople(env);
   const directory = path.join(home, ".agents", "people");
 
+  const cache = new Map<
+    string,
+    {
+      readonly mtimeMs: number;
+      readonly size: FileSystem.File.Info["size"];
+      readonly value: McpServers;
+    }
+  >();
+
   const readServers = (file: string, decode: ReturnType<typeof decodeFile>) =>
-    fs.readFileString(file).pipe(
-      Effect.flatMap(decode),
-      Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined),
+    Effect.gen(function* () {
+      const info = yield* fs.stat(file);
+      const mtimeMs = Option.isSome(info.mtime) ? info.mtime.value.getTime() : NaN;
+      const cached = cache.get(file);
+      if (
+        cached !== undefined &&
+        Number.isFinite(mtimeMs) &&
+        cached.mtimeMs === mtimeMs &&
+        cached.size === info.size
+      ) {
+        return cached.value;
+      }
+      const value = yield* fs.readFileString(file).pipe(Effect.flatMap(decode));
+      if (Number.isFinite(mtimeMs)) {
+        cache.set(file, { mtimeMs, size: info.size, value });
+      } else {
+        cache.delete(file);
+      }
+      return value;
+    }).pipe(
+      Effect.catchReason("PlatformError", "NotFound", () =>
+        Effect.sync(() => {
+          cache.delete(file);
+          return undefined;
+        }),
+      ),
       Effect.catch((cause) =>
-        Effect.logWarning("Cannot read the thread owner's MCP servers.", {
-          file,
-          reason: cause._tag,
-        }).pipe(Effect.as({})),
+        Effect.sync(() => {
+          cache.delete(file);
+        }).pipe(
+          Effect.andThen(
+            Effect.logWarning("Cannot read the thread owner's MCP servers.", {
+              file,
+              reason: cause._tag,
+            }),
+          ),
+          Effect.as({}),
+        ),
       ),
     );
 

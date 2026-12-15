@@ -2786,6 +2786,8 @@ export const layer = Layer.effect(
     const dispatchPending = Effect.fn("ScheduledTaskService.dispatchPendingWebhooks", {
       attributes: routineSpan,
     })(function* () {
+      const now = DateTime.toEpochMillis(yield* localNow);
+      if (yield* pendingWebhooks.isIdle(now)) return;
       const storageReason = yield* admission.blockedReason;
       if (storageReason !== null) {
         const rows = yield* sql`UPDATE scheduled_tasks SET last_run_error = ${storageReason}
@@ -2794,8 +2796,6 @@ export const layer = Layer.effect(
         if (rows.length > 0) yield* notifyChanged;
         return;
       }
-      const now = DateTime.toEpochMillis(yield* localNow);
-      if (yield* pendingWebhooks.isIdle(now)) return;
       const readVersion = yield* pendingWebhooks.version;
       yield* sql`UPDATE scheduled_task_webhook_pending SET state = 'dispatching' WHERE state = 'pending' AND due_at <= ${now}`;
       const tasks = yield* sql<{ task_id: ScheduledTaskId }>`

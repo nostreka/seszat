@@ -5,6 +5,8 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeOS from "node:os";
 import * as NodeProcess from "node:process";
 
+import * as HostProcess from "@seszat/shared/HostProcess";
+import * as KeyedLock from "@seszat/shared/KeyedLock";
 import { resolveCommandPath } from "@seszat/shared/shell";
 import {
   EditorSessionBusyError,
@@ -20,7 +22,6 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
-import * as Semaphore from "effect/Semaphore";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import * as ServerConfig from "../config.ts";
@@ -75,13 +76,27 @@ const make = Effect.gen(function* () {
 
   // One open at a time per session. Two rapid first clicks would otherwise both
   // find no editor and both launch one, the second landing on the first's socket.
-  const openLocks = new Map<string, Semaphore.Semaphore>();
-  const lockFor = Effect.fn("editorSession.lockFor")(function* (key: string) {
-    const existing = openLocks.get(key);
-    if (existing !== undefined) return existing;
-    const created = yield* Semaphore.make(1);
-    openLocks.set(key, created);
-    return created;
+  const openLocks = yield* KeyedLock.make<string>();
+
+  let cachedExecutable: {
+    readonly pathEnv: string | undefined;
+    readonly executable: string;
+  } | null = null;
+  const resolveNvimExecutable = Effect.fn("editorSession.resolveExecutable")(function* (
+    forceRefresh = false,
+  ) {
+    const env = yield* HostProcess.Environment;
+    const pathEnv = env.PATH ?? env.Path ?? env.path;
+    if (!forceRefresh && cachedExecutable !== null && cachedExecutable.pathEnv === pathEnv) {
+      return { executable: cachedExecutable.executable, fromCache: true as const };
+    }
+    const executable = yield* resolveCommandPath(NVIM_COMMAND);
+    if (executable === null) {
+      cachedExecutable = null;
+      return null;
+    }
+    cachedExecutable = { pathEnv, executable };
+    return { executable, fromCache: false as const };
   });
 
   /**
@@ -171,13 +186,14 @@ const make = Effect.gen(function* () {
       return yield* new EditorSessionUnavailableError({ reason: "unsupported-platform" });
     }
 
-    const executable = yield* resolveCommandPath(NVIM_COMMAND);
-    if (executable === null) {
+    const resolved = yield* resolveNvimExecutable();
+    if (resolved === null) {
       return yield* new EditorSessionUnavailableError({
         reason: "not-installed",
         command: NVIM_COMMAND,
       });
     }
+    let executable = resolved.executable;
 
     // `cwd` is the directory the RPC boundary verified against this
     // conversation's attached locations; see `resolveEditorLocationCwd`.
@@ -193,7 +209,28 @@ const make = Effect.gen(function* () {
       terminalId,
     });
 
-    const reused = yield* navigateExistingSession(executable, socket, absolutePath, input.line);
+    const socketExists = yield* fileSystem.exists(socket).pipe(Effect.orElseSucceed(() => false));
+    let reused = socketExists
+      ? yield* navigateExistingSession(executable, socket, absolutePath, input.line)
+      : false;
+    if (
+      socketExists &&
+      !reused &&
+      resolved.fromCache &&
+      !(yield* fileSystem.exists(executable).pipe(Effect.orElseSucceed(() => false)))
+    ) {
+      const refreshed = yield* resolveNvimExecutable(true);
+      if (refreshed === null) {
+        return yield* new EditorSessionUnavailableError({
+          reason: "not-installed",
+          command: NVIM_COMMAND,
+        });
+      }
+      if (refreshed.executable !== executable) {
+        executable = refreshed.executable;
+        reused = yield* navigateExistingSession(executable, socket, absolutePath, input.line);
+      }
+    }
     if (reused) {
       return {
         terminalId,
@@ -215,22 +252,44 @@ const make = Effect.gen(function* () {
     yield* fileSystem
       .makeDirectory(path.dirname(socket), { recursive: true })
       .pipe(Effect.ignoreCause);
-    yield* fileSystem.remove(socket).pipe(Effect.ignoreCause);
+    if (socketExists) {
+      yield* fileSystem.remove(socket).pipe(Effect.ignoreCause);
+    }
 
-    yield* terminals.open({
-      threadId: input.threadId,
-      terminalId,
-      cwd,
-      ...(input.worktreePath === undefined ? {} : { worktreePath: input.worktreePath }),
-      commandArgv: [
-        executable,
-        "--listen",
-        socket,
-        ...(input.line === undefined ? [] : [`+${Math.trunc(input.line)}`]),
-        "--",
-        absolutePath,
-      ],
-    });
+    const openTerminal = (bin: string) =>
+      terminals.open({
+        threadId: input.threadId,
+        terminalId,
+        cwd,
+        ...(input.worktreePath === undefined ? {} : { worktreePath: input.worktreePath }),
+        commandArgv: [
+          bin,
+          "--listen",
+          socket,
+          ...(input.line === undefined ? [] : [`+${Math.trunc(input.line)}`]),
+          "--",
+          absolutePath,
+        ],
+      });
+
+    yield* openTerminal(executable).pipe(
+      Effect.catch((error) =>
+        Effect.gen(function* () {
+          if (!resolved.fromCache) return yield* Effect.fail(error);
+          const refreshed = yield* resolveNvimExecutable(true);
+          if (refreshed === null) {
+            return yield* new EditorSessionUnavailableError({
+              reason: "not-installed",
+              command: NVIM_COMMAND,
+            });
+          }
+          if (refreshed.executable === executable) {
+            return yield* Effect.fail(error);
+          }
+          return yield* openTerminal(refreshed.executable);
+        }),
+      ),
+    );
 
     return {
       terminalId,
@@ -247,13 +306,13 @@ const make = Effect.gen(function* () {
     function* (input: EditorSessionOpenInput) {
       // The lock is keyed the same way the session is, so opens race only with
       // opens of the same editor.
-      const lock = yield* lockFor(
+      return yield* openLocks.withLock(
         `${input.threadId}\u0000${editorSessionTerminalId({
           ...(input.locationId === undefined ? {} : { locationId: input.locationId }),
           cwd: input.cwd,
         })}`,
+        openFileInContext(input),
       );
-      return yield* lock.withPermits(1)(openFileInContext(input));
     },
     Effect.provideService(FileSystem.FileSystem, fileSystem),
     Effect.provideService(Path.Path, path),

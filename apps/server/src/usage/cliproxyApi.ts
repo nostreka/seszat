@@ -13,7 +13,13 @@ import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { HttpClient, HttpClientError, HttpClientRequest, HttpClientResponse } from "effect/http";
+import {
+  FetchHttpClient,
+  HttpClient,
+  HttpClientError,
+  HttpClientRequest,
+  HttpClientResponse,
+} from "effect/http";
 
 import { codexPlanLabel } from "../provider/CodexProvider.ts";
 import { codexRateLimitsToLimits } from "../provider/codexUsageLimits.ts";
@@ -296,6 +302,7 @@ export const makeCliproxyApi = Effect.gen(function* () {
       .pipe(
         Effect.flatMap(HttpClientResponse.filterStatusOk),
         Effect.flatMap((response) => response.json),
+        Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
         Effect.timeout("15 seconds"),
         Effect.mapError(
           (error) => new UsageLimitSourceError({ detail: describeManagementFailure(error) }),
@@ -470,7 +477,11 @@ export const makeCliproxyApi = Effect.gen(function* () {
                 : { windowDurationMins: window.limit_window_seconds / 60 }),
             }
           : null;
-      const available = yield* credits(config, account).pipe(Effect.orElseSucceed(() => undefined));
+      const available = yield* credits(config, account).pipe(
+        Effect.timeoutOption("2 seconds"),
+        Effect.map(Option.getOrUndefined),
+        Effect.orElseSucceed(() => undefined),
+      );
       const next = available?.[0];
       const planType =
         usage.plan_type ?? account.id_token?.plan_type ?? account.id_token?.chatgpt_plan_type;
@@ -521,6 +532,7 @@ export const makeCliproxyApi = Effect.gen(function* () {
     {
       readonly accounts: ReadonlyArray<UsageLimitSourceAccount>;
       readonly unreadProviders: ReadonlyArray<string>;
+      readonly accountLabels: ReadonlyMap<string, string>;
     },
     UsageLimitSourceError
   > {
@@ -530,6 +542,9 @@ export const makeCliproxyApi = Effect.gen(function* () {
           ? error
           : new UsageLimitSourceError({ detail: "The hub could not list accounts." }),
       ),
+    );
+    const accountLabels = new Map(
+      accounts.map((account) => [account.auth_index, account.email?.trim() || account.id]),
     );
     const readable = accounts.flatMap((account) => {
       const driver = HUB_DRIVERS.get(account.provider);
@@ -567,12 +582,14 @@ export const makeCliproxyApi = Effect.gen(function* () {
         return listed && Option.isSome(listed) ? { ...reading, models: listed.value } : reading;
       }),
       unreadProviders,
+      accountLabels,
     };
   });
 
   const readLastAccount = Effect.fn("CliproxyApi.readLastAccount")(function* (
     config: CliproxyHub,
     sessionId: string,
+    cachedAccountLabels?: ReadonlyMap<string, string>,
   ): Effect.fn.Return<ProviderThreadLastAccount | null, UsageLimitSourceError> {
     const query = new URLSearchParams({
       kind: "attempts",
@@ -588,6 +605,10 @@ export const makeCliproxyApi = Effect.gen(function* () {
     );
     const attempt = records[0];
     if (!attempt || attempt.session_id !== sessionId || !attempt.account_index) return null;
+    const cachedLabel = cachedAccountLabels?.get(attempt.account_index);
+    if (cachedLabel !== undefined) {
+      return { label: cachedLabel, requestedAt: attempt.started_at };
+    }
     const files = yield* authFiles(config).pipe(
       Effect.mapError(
         () => new UsageLimitSourceError({ detail: "The hub could not list accounts." }),

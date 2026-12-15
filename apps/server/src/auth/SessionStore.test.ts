@@ -1,6 +1,6 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { EnvironmentId } from "@seszat/contracts";
+import { AuthSessionId, EnvironmentId } from "@seszat/contracts";
 import { expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -578,5 +578,45 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("SessionStore.lay
         expect(revokedClientWebSocket.revokedAt.epochMilliseconds).toBeGreaterThanOrEqual(0);
       }
     }).pipe(Effect.provide(layerSessionStore())),
+  );
+
+  it.effect(
+    "looks up a single active session by id with the same expiry, connection, and revocation rules as listActive",
+    () =>
+      Effect.gen(function* () {
+        // Catches: getActiveById diverging from listActive on expired, connected, revoked, or missing sessions.
+        const sessions = yield* SessionStore.SessionStore;
+        const active = yield* sessions.issue({
+          subject: "active",
+          ttl: Duration.minutes(5),
+        });
+        const expiringConnected = yield* sessions.issue({
+          subject: "expiring-connected",
+          ttl: Duration.seconds(10),
+        });
+        const expiringDisconnected = yield* sessions.issue({
+          subject: "expiring-disconnected",
+          ttl: Duration.seconds(10),
+        });
+        yield* sessions.markConnected(expiringConnected.sessionId);
+
+        const activeFound = yield* sessions.getActiveById(active.sessionId);
+        expect(Option.isSome(activeFound)).toBe(true);
+        expect(Option.getOrUndefined(activeFound)?.sessionId).toBe(active.sessionId);
+        expect(
+          Option.isNone(yield* sessions.getActiveById(AuthSessionId.make("missing-session"))),
+        ).toBe(true);
+
+        yield* TestClock.adjust(Duration.seconds(11));
+        expect(Option.isSome(yield* sessions.getActiveById(expiringConnected.sessionId))).toBe(
+          true,
+        );
+        expect(Option.isNone(yield* sessions.getActiveById(expiringDisconnected.sessionId))).toBe(
+          true,
+        );
+
+        yield* sessions.revoke(active.sessionId);
+        expect(Option.isNone(yield* sessions.getActiveById(active.sessionId))).toBe(true);
+      }).pipe(Effect.scoped, Effect.provide(Layer.merge(layerSessionStore(), TestClock.layer()))),
   );
 });

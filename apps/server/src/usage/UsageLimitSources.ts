@@ -185,6 +185,8 @@ export const make = Effect.gen(function* () {
     return settingsSecretLiteral(resolved.managementKey);
   });
   const stateRef = yield* Ref.make<ReadonlyArray<UsageLimitSourceSnapshot>>([]);
+  const accountLabelsBySource = new Map<string, ReadonlyMap<string, string>>();
+  const sourceCacheKey = (id: string, url: string) => `${id}\0${url}`;
   const changes = yield* Effect.acquireRelease(
     PubSub.unbounded<ReadonlyArray<UsageLimitSourceSnapshot>>(),
     PubSub.shutdown,
@@ -255,7 +257,8 @@ export const make = Effect.gen(function* () {
       yield* Effect.logDebug("usage limit source read failed", { id, cause: accounts.failure });
       return { ...base, accounts: [], error: accounts.failure.detail };
     }
-    const { unreadProviders } = accounts.success;
+    const { unreadProviders, accountLabels } = accounts.success;
+    accountLabelsBySource.set(sourceCacheKey(id, config.url), accountLabels);
     return {
       ...base,
       accounts: accounts.success.accounts,
@@ -281,6 +284,10 @@ export const make = Effect.gen(function* () {
     const entries = Object.entries(settings?.usageLimitSources ?? {}).filter(
       ([, config]) => config.enabled,
     );
+    const activeKeys = new Set(entries.map(([id, config]) => sourceCacheKey(id, config.url)));
+    for (const key of accountLabelsBySource.keys()) {
+      if (!activeKeys.has(key)) accountLabelsBySource.delete(key);
+    }
     const snapshots = yield* Effect.forEach(
       entries,
       ([id, config]) => readSource(id as UsageLimitSourceId, config),
@@ -325,12 +332,16 @@ export const make = Effect.gen(function* () {
       Effect.mapError(() => new UsageLimitSourceError({ detail: "Could not read hub settings." })),
     );
     const accounts = yield* Effect.forEach(
-      Object.values(settings.usageLimitSources).filter((source) => source.enabled),
-      (source) =>
+      Object.entries(settings.usageLimitSources).filter(([, source]) => source.enabled),
+      ([id, source]) =>
         readManagementKey(source).pipe(
           Effect.flatMap((managementKey) =>
             managementKey.length > 0
-              ? api.readLastAccount({ url: source.url, managementKey }, `codex:${nativeThreadId}`)
+              ? api.readLastAccount(
+                  { url: source.url, managementKey },
+                  `codex:${nativeThreadId}`,
+                  accountLabelsBySource.get(sourceCacheKey(id, source.url)),
+                )
               : Effect.succeed(null),
           ),
         ),
