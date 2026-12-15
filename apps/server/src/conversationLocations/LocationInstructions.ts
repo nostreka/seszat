@@ -118,26 +118,56 @@ export const layer = Layer.effect(
         });
 
         if (location.gitDirectory !== null) {
-          const files = yield* git.execute({
-            cwd: location.cwd,
-            operation: "conversation.instructions",
-            // Local instruction files (especially CLAUDE.local.md) are often ignored.
-            // Restrict discovery by filename rather than by the repository's ignore rules.
-            args: [
-              "ls-files",
-              "--cached",
-              "--others",
-              "-z",
-              "--",
-              ...[...instructionNames].map((name) => `:(glob)**/${name}`),
-              ":(glob)**/.claude/rules/**/*.md",
-              ...[...excludedDirectories].map((name) => `:(glob,exclude)**/${name}/**`),
+          const excludeArgs = [...excludedDirectories].map(
+            (name) => `:(glob,exclude)**/${name}/**`,
+          );
+          // Respect ignore rules so large build trees (Library/, target/, .venv/, dist/) are
+          // not walked, while a second --directory pass finds gitignored local override files
+          // in non-ignored directories without descending into ignored directories.
+          const [standardFiles, ignoredLocalFiles] = yield* Effect.all(
+            [
+              git.execute({
+                cwd: location.cwd,
+                operation: "conversation.instructions",
+                args: [
+                  "ls-files",
+                  "--cached",
+                  "--others",
+                  "--exclude-standard",
+                  "-z",
+                  "--",
+                  ...[...instructionNames].map((name) => `:(glob)**/${name}`),
+                  ":(glob)**/.claude/rules/**/*.md",
+                  ...excludeArgs,
+                ],
+                maxOutputBytes: 8 * 1024 * 1024,
+              }),
+              git.execute({
+                cwd: location.cwd,
+                operation: "conversation.instructions.local",
+                args: [
+                  "ls-files",
+                  "--others",
+                  "--ignored",
+                  "--exclude-standard",
+                  "--directory",
+                  "-z",
+                  "--",
+                  ":(glob)**/CLAUDE.local.md",
+                  ":(glob)**/AGENTS.override.md",
+                  ...excludeArgs,
+                ],
+                maxOutputBytes: 8 * 1024 * 1024,
+              }),
             ],
-            maxOutputBytes: 8 * 1024 * 1024,
-          });
-          if (files.stdoutTruncated) return yield* fail("Instruction paths exceed 8 MiB.");
-          for (const file of files.stdout.split("\0"))
+            { concurrency: 2 },
+          );
+          if (standardFiles.stdoutTruncated || ignoredLocalFiles.stdoutTruncated)
+            return yield* fail("Instruction paths exceed 8 MiB.");
+          for (const file of standardFiles.stdout.split("\0"))
             if (file) yield* add(path.join(location.cwd, file));
+          for (const file of ignoredLocalFiles.stdout.split("\0"))
+            if (file && !file.endsWith("/")) yield* add(path.join(location.cwd, file));
         } else {
           yield* walk(location.cwd);
         }
@@ -155,6 +185,35 @@ export const layer = Layer.effect(
           directory = parent;
         }
 
+        const MAX_INSTRUCTION_BYTES = 4 * 1024 * 1024;
+        type LoadedFile = { readonly size: number; readonly content: string | null };
+        const fileCache = new Map<string, LoadedFile | null>();
+        const readFileEntry = Effect.fnUntraced(function* (
+          sourcePath: string,
+        ): Effect.fn.Return<LoadedFile | null, PlatformError> {
+          if (fileCache.has(sourcePath)) return fileCache.get(sourcePath) ?? null;
+          const stat = yield* fs.stat(sourcePath).pipe(
+            Effect.catchIf(
+              (error) => error.reason._tag === "NotFound" || error.reason._tag === "BadResource",
+              () => Effect.succeed(null),
+            ),
+          );
+          if (stat === null || stat.type !== "File") {
+            fileCache.set(sourcePath, null);
+            return null;
+          }
+          const size = Number(stat.size);
+          if (size > MAX_INSTRUCTION_BYTES) {
+            const oversized: LoadedFile = { size, content: null };
+            fileCache.set(sourcePath, oversized);
+            return oversized;
+          }
+          const content = yield* fs.readFileString(sourcePath);
+          const loaded: LoadedFile = { size, content };
+          fileCache.set(sourcePath, loaded);
+          return loaded;
+        });
+
         const result: ConversationLocationInstruction[] = [];
         let totalBytes = 0;
         const visited = new Set<string>();
@@ -169,17 +228,16 @@ export const layer = Layer.effect(
           const key = `${kind}\0${scopePath}\0${sourcePath}\0${importedFrom ?? ""}\0${inheritedPaths.join("\0")}`;
           if (visited.has(key)) return;
           visited.add(key);
-          if (!(yield* fs.exists(sourcePath))) {
+          const loaded = yield* readFileEntry(sourcePath);
+          if (loaded === null) {
             // Claude leaves unresolved @tokens as prose (package names and handles
             // are common). Keep the original text without inventing imported evidence.
             return;
           }
-          const stat = yield* fs.stat(sourcePath);
-          if (stat.type !== "File") return;
-          totalBytes += Number(stat.size);
-          if (totalBytes > 4 * 1024 * 1024)
+          totalBytes += loaded.size;
+          if (totalBytes > MAX_INSTRUCTION_BYTES || loaded.content === null)
             return yield* fail("Instruction content exceeds 4 MiB.");
-          const content = yield* fs.readFileString(sourcePath);
+          const content = loaded.content;
           let paths = inheritedPaths;
           const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/u.exec(content);
           if (kind === "claude-rule" && importedFrom === null && frontmatter) {
@@ -193,11 +251,14 @@ export const layer = Layer.effect(
           if (kind === "agents" || depth >= 4) return;
           // Claude imports outside code spans are resolved relative to their source;
           // imported text retains the importing rule's scope instead of becoming global.
+          // Match explicit path prefixes (@./, @../, @~/, @/) or relative file paths with an
+          // extension so prose @handles and @scope/package names do not trigger filesystem stats.
           const prose = content.replace(/```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`]*`/gu, "");
           for (const match of prose.matchAll(
-            /(?:^|\s)@((?:\.{0,2}\/|~\/)[^\s<>`]+|[\w.-]+(?:\/[\w./-]+)?)/gu,
+            /(?:^|\s)@((?:\.{0,2}\/|~\/)[^\s<>`]+|[\w.-]+(?:\/[\w.-]+)*\.[A-Za-z][A-Za-z0-9]{0,9})/gu,
           )) {
-            const imported = match[1]!;
+            const imported = match[1]!.replace(/[.,;:!?)]+$/, "");
+            if (!imported) continue;
             const target = imported.startsWith("~/")
               ? path.join(NodeOS.homedir(), imported.slice(2))
               : path.resolve(path.dirname(sourcePath), imported);
@@ -210,11 +271,19 @@ export const layer = Layer.effect(
             aa.scopePath.split(path.sep).length - bb.scopePath.split(path.sep).length ||
             a.localeCompare(b),
         );
+        const preloadPaths = new Set<string>();
+        for (const [file] of ordered) {
+          preloadPaths.add(file);
+          if (path.basename(file) === "AGENTS.md") {
+            preloadPaths.add(path.join(path.dirname(file), "AGENTS.override.md"));
+          }
+        }
+        yield* Effect.forEach(preloadPaths, readFileEntry, { concurrency: 8, discard: true });
         for (const [file, { scopePath, kind }] of ordered) {
           if (path.basename(file) === "AGENTS.md") {
             const override = path.join(path.dirname(file), "AGENTS.override.md");
-            if ((yield* fs.exists(override)) && (yield* fs.readFileString(override)).trim())
-              continue;
+            const overrideFile = yield* readFileEntry(override);
+            if (overrideFile !== null && overrideFile.content?.trim()) continue;
           }
           yield* capture(file, scopePath, kind, null);
         }
