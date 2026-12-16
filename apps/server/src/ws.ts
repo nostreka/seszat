@@ -30,6 +30,8 @@ import {
   makeBrowserVerifier,
 } from "./mcp/BrowserTabs.ts";
 import { PreviewAutomationBroker } from "./mcp/PreviewAutomationBroker.ts";
+import { browserDevServers } from "./mcp/BrowserDevServers.ts";
+import { PreviewTunnel } from "./preview/PreviewTunnel.ts";
 import {
   makeThreadReadVerifier,
   threadReadAuthorization,
@@ -2006,6 +2008,10 @@ export const layerWsRpc = (
   loopback = false,
   browserApproval?: BrowserApproval,
   threadReadProof?: ThreadReadProof,
+  previewTunnel?: {
+    readonly service: PreviewTunnel["Service"];
+    readonly servedPort: number | undefined;
+  },
 ) =>
   Layer.effectContext(
     Effect.gen(function* () {
@@ -2734,6 +2740,12 @@ export const layerWsRpc = (
       const browserClientId = NodeCrypto.createHash("sha256")
         .update(currentSessionId)
         .digest("hex");
+      const devServers = browserDevServers(
+        person === null || (selfSubject !== null && selfSubject === environmentOwnerSubject)
+          ? previewTunnel?.service
+          : undefined,
+        previewTunnel?.servedPort,
+      );
 
       const sessionHandlers = ServerWsRpcGroups.session.of({
         [ORCHESTRATION_V2_WS_METHODS.registerApplicationAgent]: applications.register,
@@ -3356,35 +3368,40 @@ export const layerWsRpc = (
           Stream.unwrap(
             Effect.gen(function* () {
               if (scope) {
-                if (browserSession) return browserSession.subscribe(proof, scope);
+                if (browserSession) return devServers.track(browserSession.subscribe(proof, scope));
                 return yield* rpcAuthorizationError(AuthOrchestrationOperateScope);
               }
               const broker = yield* browserFor(proof);
-              return yield* broker.connect(
-                {
-                  clientId: browserClientId,
-                  environmentId: yield* serverEnvironment.getEnvironmentId,
-                  supportedOperations: browserOperations,
-                },
-                {
-                  authorize: ({ thread, client, capabilities }) =>
-                    threadManagement.getThreadShell(thread.threadId).pipe(
-                      Effect.map(
-                        (shell) =>
-                          client === undefined &&
-                          capabilities.has("preview") &&
-                          shell !== null &&
-                          shell.ownerSubject == null &&
-                          shell.linkOrigin === undefined &&
-                          shell.deletedAt === null &&
-                          isLiveCallerShell(shell, thread.providerInstanceId),
+              return devServers.track(
+                yield* broker.connect(
+                  {
+                    clientId: browserClientId,
+                    environmentId: yield* serverEnvironment.getEnvironmentId,
+                    supportedOperations: browserOperations,
+                  },
+                  {
+                    authorize: ({ thread, client, capabilities }) =>
+                      threadManagement.getThreadShell(thread.threadId).pipe(
+                        Effect.map(
+                          (shell) =>
+                            client === undefined &&
+                            capabilities.has("preview") &&
+                            shell !== null &&
+                            shell.ownerSubject == null &&
+                            shell.linkOrigin === undefined &&
+                            shell.deletedAt === null &&
+                            isLiveCallerShell(shell, thread.providerInstanceId),
+                        ),
+                        Effect.orElseSucceed(() => false),
                       ),
-                      Effect.orElseSucceed(() => false),
-                    ),
-                },
+                  },
+                ),
               );
             }),
           ),
+        [WS_METHODS.subscribeBrowserDevServer]: devServers.subscribe,
+        [WS_METHODS.writeBrowserDevServer]: devServers.write,
+        [WS_METHODS.closeBrowserDevServer]: devServers.close,
         [WS_METHODS.browserTabCheckpoint]: ({ proof, connectionId }) =>
           Effect.gen(function* () {
             const broker = yield* browserFor(proof);
@@ -4975,6 +4992,7 @@ export const layer = Layer.unwrap(
     const verifyBrowser = makeBrowserVerifier(
       yield* secrets.getOrCreateRandom("browser-operator", 32),
     );
+    const previewTunnel = yield* PreviewTunnel;
     const verifyThreadRead = makeThreadReadVerifier(
       yield* secrets.getOrCreateRandom("thread-read-operator", 32),
     );
@@ -5086,6 +5104,10 @@ export const layer = Layer.unwrap(
                 request.headers["x-seszat-thread-read"],
                 url.value.searchParams.getAll("wsTicket"),
               ),
+              {
+                service: previewTunnel,
+                servedPort: NodeHttpServerRequest.toIncomingMessage(request).socket.localPort,
+              },
             ).pipe(
               Layer.provideMerge(RpcSerialization.layerJson),
               // Handler-context reporters see only request defects, not server-wide defects.

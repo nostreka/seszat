@@ -657,6 +657,9 @@ export const WS_METHODS = {
   previewReportStatus: "preview.reportStatus",
   subscribeBrowserTabs: "preview.subscribeBrowserTabs",
   browserTabCheckpoint: "preview.browserTabCheckpoint",
+  subscribeBrowserDevServer: "preview.subscribeBrowserDevServer",
+  writeBrowserDevServer: "preview.writeBrowserDevServer",
+  closeBrowserDevServer: "preview.closeBrowserDevServer",
   respondBrowserTab: "preview.respondBrowserTab",
   previewStopLocalServer: "preview.stopLocalServer",
 
@@ -2308,6 +2311,32 @@ const WsBrowserTabCheckpointRpc = Rpc.make(WS_METHODS.browserTabCheckpoint, {
   error: EnvironmentAuthorizationError,
 });
 
+const BrowserDevServerTarget = Schema.Struct({
+  threadId: ThreadId,
+  requestId: TrimmedNonEmptyString,
+});
+const BrowserDevServerStream = BrowserDevServerTarget.mapFields((fields) => ({
+  ...fields,
+  streamId: Schema.String.check(Schema.isUUID(4)),
+}));
+const WsSubscribeBrowserDevServerRpc = Rpc.make(WS_METHODS.subscribeBrowserDevServer, {
+  payload: BrowserDevServerStream,
+  success: Schema.Uint8ArrayFromBase64,
+  error: EnvironmentAuthorizationError,
+  stream: true,
+});
+const WsWriteBrowserDevServerRpc = Rpc.make(WS_METHODS.writeBrowserDevServer, {
+  payload: BrowserDevServerStream.mapFields((fields) => ({
+    ...fields,
+    data: Schema.Uint8ArrayFromBase64.check(Schema.isMaxLength(65536)),
+  })),
+  error: EnvironmentAuthorizationError,
+});
+const WsCloseBrowserDevServerRpc = Rpc.make(WS_METHODS.closeBrowserDevServer, {
+  payload: BrowserDevServerTarget,
+  error: EnvironmentAuthorizationError,
+});
+
 const WsRespondBrowserTabRpc = Rpc.make(WS_METHODS.respondBrowserTab, {
   payload: PreviewAutomationResponse.mapFields(({ clientId: _, ...fields }) => ({
     ...fields,
@@ -3105,6 +3134,9 @@ export const WsSessionRpcGroup = RpcGroup.make(
   WsPreviewReportStatusRpc,
   WsSubscribeBrowserTabsRpc,
   WsBrowserTabCheckpointRpc,
+  WsSubscribeBrowserDevServerRpc,
+  WsWriteBrowserDevServerRpc,
+  WsCloseBrowserDevServerRpc,
   WsRespondBrowserTabRpc,
   WsSubscribePreviewEventsRpc,
   WsSubscribeHtmlPreviewThemeRpc,

@@ -262,6 +262,9 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.previewReportStatus]: AuthPreviewOperateScope,
   [WS_METHODS.subscribeBrowserTabs]: AuthOrchestrationOperateScope,
   [WS_METHODS.browserTabCheckpoint]: AuthOrchestrationOperateScope,
+  [WS_METHODS.subscribeBrowserDevServer]: AuthOrchestrationOperateScope,
+  [WS_METHODS.writeBrowserDevServer]: AuthOrchestrationOperateScope,
+  [WS_METHODS.closeBrowserDevServer]: AuthOrchestrationOperateScope,
   [WS_METHODS.respondBrowserTab]: AuthOrchestrationOperateScope,
   [WS_METHODS.previewStopLocalServer]: AuthTerminalOperateScope,
   [WS_METHODS.subscribePreviewEvents]: AuthOrchestrationReadScope,
@@ -441,6 +444,9 @@ const PERSON_READS: ReadonlySet<string> = new Set([
 
 /** These drive a thread, so the thread must be theirs: a shared one runs as its owner. */
 const PERSON_ACTS: ReadonlySet<string> = new Set([
+  WS_METHODS.subscribeBrowserDevServer,
+  WS_METHODS.writeBrowserDevServer,
+  WS_METHODS.closeBrowserDevServer,
   WS_METHODS.threadReadResource,
   WS_METHODS.guidanceGet,
   WS_METHODS.guidanceEdit,
