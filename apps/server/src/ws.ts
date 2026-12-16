@@ -22,7 +22,7 @@ import * as NodeHttpServerRequest from "@effect/platform-node/NodeHttpServerRequ
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as AgentMcpServers from "./mcp/AgentMcpServers.ts";
 import * as OwnerMcpServers from "./mcp/OwnerMcpServers.ts";
-import { browserOperations, browserTabSession } from "./mcp/BrowserTabs.ts";
+import { type BrowserChannel, browserOperations, browserTabSession } from "./mcp/BrowserTabs.ts";
 import { PreviewAutomationBroker } from "./mcp/PreviewAutomationBroker.ts";
 import { isLiveCallerShell } from "./mcp/threadAccess.ts";
 import { listAgentTools } from "./mcp/resolveAgentTools.ts";
@@ -1992,6 +1992,7 @@ export const layerWsRpc = (
   directFileAttachments?: ExecutionEnvironmentCapabilities["fileAttachments"],
   browserBroker?: PreviewAutomationBroker["Service"],
   loopback = false,
+  browserChannel?: BrowserChannel,
 ) =>
   Layer.effectContext(
     Effect.gen(function* () {
@@ -2653,6 +2654,7 @@ export const layerWsRpc = (
           person,
           yield* serverEnvironment.getEnvironmentId,
           threadManagement.getThreadShell,
+          browserChannel,
         );
       // Paired clients can hold the same scopes. Only the local launcher can prove this session.
       const browserFor = (
@@ -2662,6 +2664,7 @@ export const layerWsRpc = (
         if (
           config.browserTabs &&
           loopback &&
+          !browserChannel &&
           browserBroker &&
           person === null &&
           secret &&

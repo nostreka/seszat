@@ -8,6 +8,7 @@ import {
   EnvironmentId,
   RunId,
   ThreadId,
+  WsRpcGroup,
 } from "@seszat/contracts";
 import { Deferred, Effect, Fiber, Stream } from "effect";
 import { browserTabSession } from "./BrowserTabs.ts";
@@ -110,5 +111,62 @@ it.effect("pins the approved run to a one-use browser even with a preferred serv
       _tag: "PreviewAutomationNoAvailableHostError",
       browserReason: "disconnected",
     });
+  }).pipe(Effect.provide(NodeCrypto.layer)),
+);
+
+// Catches a resumed operator route reusing a pending approval from the same device and account.
+it.effect("only the approved channel can consume a browser grant", () =>
+  Effect.gen(function* () {
+    const broker = yield* make;
+    const environmentId = EnvironmentId.make("host");
+    const sessionId = AuthSessionId.make("same-session");
+    const person = "alice";
+    const threadId = ThreadId.make("one");
+    const scope = { threadId, runId: RunId.make("run:mcp-test"), access: "control" as const };
+    const proof = randomBytes(32).toString("hex");
+    const browserId = createHash("sha256").update(proof).digest("hex");
+    const channel = { id: "opening", device: "device" };
+    const subscribe = (binding: typeof channel) =>
+      browserTabSession(
+        broker,
+        {
+          sessionId,
+          method: "bearer-access-token",
+          subject: "oidc:alice",
+          scopes: AuthPersonClientScopes,
+        },
+        person,
+        environmentId,
+        () => Effect.succeed({ ...liveThreadShell(threadId), ownerSubject: person }),
+        {
+          ...binding,
+          environmentId,
+          person,
+          signal: new AbortController().signal,
+          current: () => true,
+        },
+      )
+        .subscribe(proof, scope)
+        .pipe(Stream.runHead);
+    expect(
+      [...WsRpcGroup.requests.keys()].filter((tag) =>
+        /approveBrowser|consumeBrowserApproval/i.test(tag),
+      ),
+    ).toEqual([]);
+    yield* broker.approveBrowser({
+      ...scope,
+      environmentId,
+      sessionId,
+      person,
+      browserId,
+      channel,
+    });
+    for (const other of [
+      { ...channel, id: "resume" },
+      { ...channel, device: "other" },
+    ]) {
+      expect((yield* Effect.flip(subscribe(other)))._tag).toBe("EnvironmentAuthorizationError");
+    }
+    expect(yield* subscribe(channel)).toMatchObject({ value: { type: "connected" } });
   }).pipe(Effect.provide(NodeCrypto.layer)),
 );
