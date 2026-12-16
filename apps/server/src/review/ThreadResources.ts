@@ -4,6 +4,7 @@ import {
   isDelegatedAppThread,
   isRuntimeModeAbove,
   type ConversationChangeLocation,
+  type ReviewDiffFileStat,
   type ThreadId,
   type ThreadReadResourceInput,
   type ThreadReadResourceResult,
@@ -38,7 +39,7 @@ export const makeThreadReader = Effect.gen(function* () {
   const internal = yield* makeIsServerInternalPath;
 
   const access = Effect.fnUntraced(function* (threadId: ThreadId) {
-    const thread = yield* projections.getThread(threadId);
+    const { thread, run, attempt } = yield* projections.getThreadReadContext(threadId);
     if (
       thread.applicationAgent ||
       thread.workflowRun ||
@@ -47,7 +48,6 @@ export const makeThreadReader = Effect.gen(function* () {
       thread.archivedAt
     )
       return yield* denied();
-    const { run, attempt } = yield* projections.getRunningTurnContext(threadId);
     const modelSelection = run?.modelSelection ?? thread.modelSelection;
     const instance = yield* providers.getInstance(modelSelection.instanceId);
     if (!instance?.enabled || !instance.threadReadScope) return yield* denied();
@@ -106,9 +106,15 @@ export const makeThreadReader = Effect.gen(function* () {
     roots?: readonly string[],
   ): Effect.fn.Return<ThreadReadResourceResult, unknown> {
     if (input.kind === "file") {
-      const file = yield* files
-        .readFile({ cwd, relativePath: input.path }, roots)
-        .pipe(Effect.result);
+      // Resolve links such as ../notes.md on the host. The actual target is
+      // checked against the agent's roots after resolving symbolic links.
+      const relativePath =
+        !path.isAbsolute(input.path) &&
+        !input.path.startsWith("~/") &&
+        input.path.split("/").includes("..")
+          ? cwd + path.sep + input.path
+          : input.path;
+      const file = yield* files.readFile({ cwd, relativePath }, roots).pipe(Effect.result);
       if (file._tag === "Failure")
         return {
           kind: "unavailable",
@@ -165,31 +171,51 @@ export const makeThreadReader = Effect.gen(function* () {
       (item) => item.locationId === input.locationId && item.rangeId === input.rangeId,
     );
     if (!source) return { kind: "unavailable", reason: "changed" };
-    if (source.locationId && source.rangeId) {
-      const range = locations
-        .find((item) => item.locationId === source.locationId)
-        ?.ranges.find((item) => item.id === source.rangeId);
-      if (!range) return { kind: "unavailable", reason: "changed" };
-      const patch = yield* changes.rangeDiff({
-        threadId,
-        locationId: source.locationId,
-        fromCommit: range.fromCommit,
-        toCommit: range.toCommit,
-      });
-      return { kind: "diff", diff: patch.diff, files: patch.files, truncated: patch.truncated };
-    }
-    const result = yield* review.getDiffPreview(
-      { cwd: source.cwd, sourceKind: "working-tree" },
-      allowed,
-    );
-    const patch = result.sources.find((item) => item.kind === "working-tree");
+    const preview = Effect.fnUntraced(function* (file?: ReviewDiffFileStat) {
+      if (source.locationId && source.rangeId) {
+        const range = locations
+          .find((item) => item.locationId === source.locationId)
+          ?.ranges.find((item) => item.id === source.rangeId);
+        if (!range) return;
+        const patch = yield* changes.rangeDiff({
+          threadId,
+          locationId: source.locationId,
+          fromCommit: range.fromCommit,
+          toCommit: range.toCommit,
+          ...(file ? { file } : {}),
+        });
+        return { diff: patch.diff, files: patch.files, truncated: patch.truncated };
+      }
+      const result = yield* review.getDiffPreview(
+        {
+          cwd: source.cwd,
+          sourceKind: "working-tree",
+          ...(file
+            ? { file: { ...file, sourceKind: "working-tree" as const } }
+            : input.path
+              ? { metadataOnly: true }
+              : {}),
+        },
+        allowed,
+      );
+      const patch = result.sources.find((item) => item.kind === "working-tree");
+      if (!patch) return;
+      return {
+        diff: patch.diff,
+        files: patch.files ?? [],
+        truncated: patch.truncated || !!result.incomplete || !!patch.patchesDeferred,
+      };
+    });
+    const patch = yield* preview();
     if (!patch) return { kind: "unavailable", reason: "no-repository" };
-    return {
-      kind: "diff",
-      diff: patch.diff,
-      files: patch.files ?? [],
-      truncated: patch.truncated || !!result.incomplete || !!patch.patchesDeferred,
-    };
+    if (!input.path) return { kind: "diff", ...patch };
+    // A large comparison can omit a whole file. Only forward paths and
+    // rename pairs confirmed by Git for this comparison.
+    const file = patch.files.find((item) => item.path === input.path);
+    const single = file && (yield* preview(file));
+    if (!single || single.files.length !== 1 || single.files[0]?.path !== input.path)
+      return { kind: "unavailable", reason: "changed" };
+    return { kind: "diff", ...single };
   });
 
   return (

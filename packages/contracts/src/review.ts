@@ -267,6 +267,7 @@ export const ThreadReadResourceInput = Schema.Union([
     kind: Schema.Literal("diff"),
     locationId: Schema.NullOr(LocationId),
     rangeId: Schema.NullOr(TrimmedNonEmptyString),
+    path: Schema.optionalKey(Schema.NonEmptyString.check(Schema.isMaxLength(4096))),
   }),
 ]);
 export type ThreadReadResourceInput = typeof ThreadReadResourceInput.Type;
