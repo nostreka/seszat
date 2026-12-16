@@ -138,6 +138,12 @@ Search covers accessible history, including archived conversations. A title hit 
 
 For a location panel, pass `acceptLocationChanges: true` to `connection.subscribeThread(threadId, options)`. An authorized subscriber receives `{ kind: "locations-changed", threadId }` when it subscribes, reconnects or the stored selection changes. Refresh the location list on this hint. It has no sequence number and leaves the replay cursor unchanged. The list reports the last recorded repository and branch when available. Use VCS status for a visible checkout’s current branch.
 
+## Private turn context for applications
+
+An application can register with `turnContext: "application"`. The server calls its handler with `name: "seszat_turn_context"`, the current thread, run and user message IDs, and the selected `driver` and `instanceId` in `arguments`. Return a string for the model. The callback runs when the turn starts, including after a queue wait. The server keeps this text and the application tools’ arguments and results out of the conversation projection. The model still receives them and can quote them. Existing messages keep their original content.
+
+A work operator can register with `turnContext: "work"` and no tools or installation key on a dedicated SDK connection. The server binds launches on that connection to that registration. Check the original job, sender, Space and recipient on each callback. Return an array of instructions (`kind`, `name`, `instructions`) and skill descriptions (`kind`, `id`, `name`, `purpose`). Return an empty array for an unselected instance. A later `seszat_read_skill` request includes `entryId` and returns Markdown. Reject the callback on a lost grant or unavailable required content. A disconnected registration cannot answer a pending turn.
+
 ## Personal guidance for Codex and Claude Code
 
 `client.rpc("guidance.get", { threadId, instanceId })` reads the signed-in person’s local instructions and skills. Choose an enabled, installed provider from `(await client.getConfig()).providers` with `driver` set to `codex` or `claudeAgent`. Exclude application-only and unavailable instances. A host advertising `environment.capabilities.scopedGuidance` requires an existing private thread for both calls. Standalone hosts without a space policy also accept the original calls without `threadId`.

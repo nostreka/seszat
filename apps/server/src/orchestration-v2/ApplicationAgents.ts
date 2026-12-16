@@ -58,6 +58,11 @@ const error = (message: string) => new ApplicationAgentError({ message });
 const json = Schema.encodeSync(Schema.fromJsonString(Schema.Json));
 const isArguments = Schema.is(Schema.Record(Schema.String, Schema.Json));
 
+export const WorkContext = Context.Reference<ApplicationBinding | undefined>(
+  "@seszat/server/WorkContext",
+  { defaultValue: () => undefined },
+);
+
 interface Registration {
   readonly binding: ApplicationBinding;
   readonly manifest: ApplicationAgent;
@@ -161,6 +166,16 @@ const make = Effect.gen(function* () {
             const key = installationKey === undefined ? undefined : Redacted.value(installationKey);
             if (key !== undefined && !/^[a-f0-9]{64}$/i.test(key))
               return yield* error("Invalid installation key.");
+            if (
+              manifest.turnContext === "work" &&
+              (key !== undefined || tools.length || workBinding())
+            )
+              return yield* error("Work context requires a dedicated registration.");
+            if (
+              manifest.turnContext &&
+              tools.some((t) => t.name === "seszat_turn_context" || t.name === "seszat_read_skill")
+            )
+              return yield* error("Private callback names cannot be registered as tools.");
             if (lookup(agentId))
               return yield* error(
                 "This application agent is already registered on this connection.",
@@ -180,7 +195,7 @@ const make = Effect.gen(function* () {
               person ?? "",
               agentId,
               key === undefined ? "session" : "installation",
-              key ?? sessionId,
+              manifest.turnContext === "work" ? yield* randomUuidV4 : (key ?? sessionId),
             );
             const queue = yield* Queue.unbounded<ApplicationAgentEvent, Cause.Done>();
             const entry: Registration = {
@@ -193,7 +208,7 @@ const make = Effect.gen(function* () {
             active.set(id, entry);
             local.set(agentId, entry);
             if (old) yield* disconnect(old);
-            yield* Queue.offer(queue, { type: "ready" });
+            yield* Queue.offer(queue, { type: "ready", turnContext: manifest.turnContext });
             return entry;
           }),
           (entry) => {
@@ -216,6 +231,8 @@ const make = Effect.gen(function* () {
         if (!completed) return yield* error("This application tool call has already ended.");
         return;
       }
+      if (entry.manifest.turnContext === "work")
+        return yield* error("A context source cannot bind conversations.");
       const { threadId, agentId } = input;
       yield* dispatch({
         type: "thread.metadata.update",
@@ -238,7 +255,20 @@ const make = Effect.gen(function* () {
         ),
       );
     });
-    return { register, command, binding: (agentId: string) => lookup(agentId)?.binding };
+    function workBinding() {
+      for (const entry of local.values())
+        if (entry.manifest.turnContext === "work") return entry.binding;
+      return undefined;
+    }
+    return {
+      register,
+      command,
+      workBinding,
+      binding: (agentId: string) => {
+        const entry = lookup(agentId);
+        return entry?.manifest.turnContext === "work" ? undefined : entry?.binding;
+      },
+    };
   };
 
   const forRun = (
@@ -248,6 +278,38 @@ const make = Effect.gen(function* () {
   ) => {
     const entry = active.get(binding.sessionId);
     if (!entry || entry.binding.agentId !== binding.agentId) return undefined;
+    const exchange = Effect.fn("ApplicationAgents.exchange")(function* (input: {
+      callId: string;
+      name: string;
+      arguments: Record<string, Schema.Json>;
+    }) {
+      const callId = yield* digest(run.threadId, run.id, input.callId);
+      const reply = yield* Deferred.make<Schema.Json, string>();
+      if (!(yield* current) || active.get(binding.sessionId) !== entry || entry.pending.has(callId))
+        return yield* Effect.fail("This application call is no longer active.");
+      entry.pending.set(callId, { runId: run.id, reply });
+      return yield* Queue.offer(entry.queue, {
+        type: "call",
+        callId,
+        name: input.name,
+        arguments: input.arguments,
+        threadId: run.threadId,
+        runId: run.id,
+        userMessageId: run.userMessageId,
+      }).pipe(
+        Effect.andThen(Deferred.await(reply)),
+        Effect.timeoutOrElse({
+          duration: "5 minutes",
+          orElse: () => Effect.fail("Application tool timed out."),
+        }),
+        Effect.ensuring(
+          Effect.gen(function* () {
+            entry.pending.delete(callId);
+            yield* Queue.offer(entry.queue, { type: "cancel", callId });
+          }),
+        ),
+      );
+    });
     const call: NonNullable<ProviderAdapter.ProviderAdapterV2TurnInput["callApplicationTool"]> =
       Effect.fn("ApplicationAgents.call")(function* (input) {
         const tool = entry.manifest.tools.find((candidate) => candidate.name === input.name);
@@ -257,42 +319,28 @@ const make = Effect.gen(function* () {
           Result.isFailure(yield* checkOutput(tool.inputSchema, json(input.arguments)))
         )
           return yield* Effect.fail("Invalid application tool arguments.");
-        const callId = yield* digest(run.threadId, run.id, input.callId);
-        const reply = yield* Deferred.make<Schema.Json, string>();
-        if (
-          !(yield* current) ||
-          active.get(binding.sessionId) !== entry ||
-          entry.pending.has(callId)
-        )
-          return yield* Effect.fail("This application call is no longer active.");
-        entry.pending.set(callId, { runId: run.id, reply });
-        return yield* Queue.offer(entry.queue, {
-          type: "call",
-          callId,
-          name: tool.name,
-          arguments: input.arguments,
-          threadId: run.threadId,
-          runId: run.id,
-          userMessageId: run.userMessageId,
-        }).pipe(
-          Effect.andThen(Deferred.await(reply)),
-          Effect.timeoutOrElse({
-            duration: "5 minutes",
-            orElse: () => Effect.fail("Application tool timed out."),
-          }),
-          Effect.ensuring(
-            Effect.gen(function* () {
-              entry.pending.delete(callId);
-              yield* Queue.offer(entry.queue, { type: "cancel", callId });
-            }),
-          ),
-        );
+        return yield* exchange({ ...input, arguments: input.arguments });
       });
+    const context = Effect.fnUntraced(function* (driver: string, entryId?: string) {
+      if (!entry.manifest.turnContext) return yield* Effect.fail("No private context source.");
+      const value = yield* exchange({
+        callId: yield* randomUuidV4,
+        name: entryId === undefined ? "seszat_turn_context" : "seszat_read_skill",
+        arguments: {
+          driver,
+          instanceId: run.providerInstanceId,
+          ...(entryId === undefined ? {} : { entryId }),
+        },
+      });
+      if (active.get(binding.sessionId) !== entry || !(yield* current))
+        return yield* Effect.fail("Context source disconnected.");
+      return value;
+    });
     const cancel = Effect.gen(function* () {
       for (const pending of entry.pending.values())
         if (pending.runId === run.id) yield* Deferred.fail(pending.reply, "The run ended.");
     });
-    return { manifest: entry.manifest, call, cancel };
+    return { manifest: entry.manifest, call, cancel, context };
   };
   return { connection, forRun };
 });

@@ -84,9 +84,11 @@ export const ProviderAdapterV2RuntimePolicy = Schema.Struct({
   localGuidance: Schema.optional(
     Schema.Struct({
       revision: Schema.String,
+      remote: Schema.optional(Schema.Literal(true)),
       preview: Schema.String,
       readSkill: Schema.declare(
-        (value): value is (id: string) => string | undefined => typeof value === "function",
+        (value): value is (id: string) => string | undefined | Effect.Effect<string, string> =>
+          typeof value === "function",
       ),
     }),
   ),

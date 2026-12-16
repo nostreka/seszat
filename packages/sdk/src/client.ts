@@ -1194,6 +1194,8 @@ export interface SeszatClient {
      * To survive credential rotation, keep a private random 32-byte installationKey (hex)
      * for this application, person and host. Without it only this session can reconnect.
      * Authorize side effects in the handler using the supplied IDs and honor its abort signal.
+     * With turnContext set, handle seszat_turn_context privately for the routed driver and instanceId.
+     * Return application context as a string, or work entries and on-demand seszat_read_skill results.
      */
     readonly register: (
       agent: ApplicationAgent & { readonly installationKey?: string },
@@ -1565,6 +1567,13 @@ export function createSeszatClient(options: SeszatClientOptions): SeszatClient {
               Effect.sync(() => {
                 if (event.type === "ready") {
                   cancelCalls();
+                  if (event.turnContext !== definition.turnContext) {
+                    ready.reject(
+                      new Error("The server did not accept the private context callback."),
+                    );
+                    controller.abort();
+                    return;
+                  }
                   ready.resolve();
                 } else if (event.type === "cancel") {
                   calls.get(event.callId)?.abort();

@@ -10134,7 +10134,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // Assign feedback in the same commit as the next explicit message. Automatic wakes,
     // commands and permission responses cannot consume it, even when they start a run.
     const reactionItemIds = projection.thread.pendingReactions;
-    const ownerGuidance =
+    const workContext = yield* ApplicationAgents.WorkContext;
+    const messageGuidance =
       (yield* GuidanceOwner) === (projection.thread.ownerSubject ?? null) &&
       !command.context?.excludePersonalGuidance &&
       command.createdBy === "user" &&
@@ -10145,7 +10146,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.linkedSender === undefined &&
       notification === undefined
         ? { ownerGuidance: true as const }
-        : {};
+        : workContext && !projection.thread.applicationAgent && command.createdBy === "user"
+          ? { workContext }
+          : {};
     const feedback =
       reactionItemIds?.length &&
       command.createdBy === "user" &&
@@ -10634,7 +10637,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         completedAt: null,
       };
       const message: OrchestrationV2ConversationMessage = {
-        ...ownerGuidance,
+        ...messageGuidance,
         ...feedback,
         createdBy: command.createdBy,
         creationSource: command.creationSource,
@@ -11070,7 +11073,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         completedAt: null,
       };
       const message: OrchestrationV2ConversationMessage = {
-        ...ownerGuidance,
+        ...messageGuidance,
         ...feedback,
         createdBy: command.createdBy,
         creationSource: command.creationSource,
@@ -11929,7 +11932,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       completedAt: null,
     };
     const message: OrchestrationV2ConversationMessage = {
-      ...ownerGuidance,
+      ...messageGuidance,
       ...feedback,
       createdBy: command.createdBy,
       creationSource: command.creationSource,

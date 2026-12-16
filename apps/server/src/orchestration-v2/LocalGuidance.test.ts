@@ -201,3 +201,30 @@ it.effect("offers Claude only the selected instructions and an on-demand skill f
     assert.isTrue(yield* Effect.isFailure(Guidance.bindNative(sql, nativeThreadId, undefined)));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
+
+// A work preview must not preload a procedure or outlive the grant authorizing its next read.
+it.effect("checks work skills on demand against the original live source", () =>
+  Effect.gen(function* () {
+    let granted = true;
+    const context = yield* Guidance.privateContext(
+      "work",
+      "claudeAgent",
+      crypto.randomUUID(),
+      (driver, id) => {
+        assert.equal(driver, "claudeAgent");
+        if (!id)
+          return Effect.succeed([{ kind: "skill", name: "offer", purpose: "Compare", id: "key" }]);
+        assert.equal(id, "key");
+        return granted ? Effect.succeed("Check dates") : Effect.fail("Revoked");
+      },
+    );
+    if (!context) throw new Error("Missing work context");
+    assert.notInclude(context.preview, "Check dates");
+    const uri = context.preview.match(/seszat:\/\/guidance\/([\w-]+)/)?.[1];
+    if (!uri) throw new Error("Missing work resource");
+    assert.isUndefined(context.readSkill("key"));
+    assert.equal(yield* context.readSkill(uri)!, "Check dates");
+    granted = false;
+    assert.isTrue(yield* Effect.isFailure(context.readSkill(uri)!));
+  }),
+);

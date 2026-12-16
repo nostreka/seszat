@@ -3135,6 +3135,10 @@ export const layerWsRpc = (
                     ),
                     Effect.provide(intakeContext),
                     Effect.provideService(LocalGuidance.GuidanceOwner, guidanceOwner),
+                    Effect.provideService(
+                      ApplicationAgents.WorkContext,
+                      applications.workBinding(),
+                    ),
                   ),
                 )
                 .pipe(
