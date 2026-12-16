@@ -3,6 +3,7 @@ import type {
   CheckpointId,
   MessageId,
   NodeId,
+  OrchestrationMessageContext,
   OrchestrationV2Checkpoint,
   OrchestrationV2CheckpointFileTotals,
   OrchestrationV2DomainEvent,
@@ -475,8 +476,27 @@ function capCheckpointItemFiles(item: OrchestrationV2TurnItem): OrchestrationV2T
   return item.type === "checkpoint" ? capCheckpointFiles(item) : item;
 }
 
+// The embedding host reserves a custom kind even before the application reconnects.
+// Keep link identities so clients can remove the original context markers from the text.
+const privateContextKind = process.env.SESZAT_PRIVATE_CONTEXT_KIND;
+
+export function projectMessageContextForWire<
+  T extends { readonly context?: OrchestrationMessageContext | undefined },
+>(message: T): T {
+  const { context } = message;
+  if (!privateContextKind || !context?.records.some((row) => row.kind === privateContextKind)) {
+    return message;
+  }
+  const records = context.records.map((row) =>
+    row.kind === privateContextKind && "payload" in row ? { ...row, payload: null } : row,
+  );
+  return { ...message, context: { ...context, records } };
+}
+
 function projectTurnItemForWireBase(item: OrchestrationV2TurnItem): OrchestrationV2TurnItem {
   switch (item.type) {
+    case "user_message":
+      return projectMessageContextForWire(item);
     case "notification": {
       if (item.source.kind !== "command") return item;
       const detail = truncateDetail(item.detail);
@@ -587,6 +607,8 @@ function boundToolOutput(output: unknown): unknown {
 
 export function projectTurnItemForDetail(item: OrchestrationV2TurnItem): OrchestrationV2TurnItem {
   switch (item.type) {
+    case "user_message":
+      return projectMessageContextForWire(item);
     case "notification":
       return item.source.kind === "command" && item.detail !== undefined
         ? { ...item, detail: truncateDetail(item.detail, MAX_ON_DEMAND_BYTES) ?? "" }
@@ -678,6 +700,9 @@ export function projectThreadProjectionForWire(
   };
   return {
     ...projection,
+    messages: privateContextKind
+      ? projection.messages.map(projectMessageContextForWire)
+      : projection.messages,
     checkpoints: projection.checkpoints.map(projectRewindCheckpoint),
     contextHandoffs: projection.contextHandoffs.map(projectContextHandoffForWire),
     ...(options?.compactItemBodies === true
@@ -695,6 +720,10 @@ export function projectDomainEventForWire(
   event: OrchestrationV2DomainEvent,
 ): OrchestrationV2WireDomainEvent {
   switch (event.type) {
+    case "message.updated": {
+      const payload = projectMessageContextForWire(event.payload);
+      return payload === event.payload ? event : { ...event, payload };
+    }
     case "turn-item.updated":
       return { ...event, payload: projectTurnItemForWire(event.payload) };
     case "context-handoff.updated":
