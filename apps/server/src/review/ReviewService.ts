@@ -36,6 +36,7 @@ export class ReviewService extends Context.Service<
     ) => Effect.Effect<ReviewBranchCommitsResult, ReviewDiffPreviewError>;
     readonly getDiffPreview: (
       input: ReviewDiffPreviewInput,
+      allowRoot?: (root: string) => Effect.Effect<boolean>,
     ) => Effect.Effect<ReviewDiffPreviewResult, ReviewDiffPreviewError>;
     readonly getDiffFileContents: (
       input: ReviewDiffFileContentsInput,
@@ -112,11 +113,12 @@ export const make = Effect.gen(function* () {
 
   const getDiffPreview: ReviewService["Service"]["getDiffPreview"] = Effect.fn(
     "ReviewService.getDiffPreview",
-  )(function* (input) {
+  )(function* (input, allowRoot) {
     yield* assertWorkspaceBoundCwd("ReviewService.getDiffPreview", input.cwd);
 
     const handle = yield* vcsRegistry.detect({ cwd: input.cwd, requestedKind: "auto" });
-    if (!handle) {
+    // A Git worktree can extend above the subdirectory mounted in an agent's sandbox.
+    if (!handle || (allowRoot && !(yield* allowRoot(handle.repository.rootPath)))) {
       return {
         cwd: input.cwd,
         generatedAt: yield* DateTime.now,

@@ -232,6 +232,8 @@ import {
   ConversationChangesResult,
   ConversationRangeDiffInput,
   ConversationRangeDiffResult,
+  ThreadReadResourceInput,
+  ThreadReadResourceResult,
   ReviewBranchCommitsInput,
   ReviewBranchCommitsResult,
   ReviewDiffFileContentsInput,
@@ -634,6 +636,7 @@ export const WS_METHODS = {
   reviewGetDiffFileContents: "review.getDiffFileContents",
   reviewGetConversationChanges: "review.getConversationChanges",
   reviewGetConversationRangeDiff: "review.getConversationRangeDiff",
+  threadReadResource: "thread.readResource",
 
   terminalOpen: "terminal.open",
   terminalAttach: "terminal.attach",
@@ -2193,6 +2196,12 @@ const WsReviewGetConversationRangeDiffRpc = Rpc.make(WS_METHODS.reviewGetConvers
   error: Schema.Union([ConversationChangesError, EnvironmentAuthorizationError]),
 });
 
+const WsThreadReadResourceRpc = Rpc.make(WS_METHODS.threadReadResource, {
+  payload: ThreadReadResourceInput,
+  success: ThreadReadResourceResult,
+  error: EnvironmentAuthorizationError,
+});
+
 const WsTerminalOpenRpc = Rpc.make(WS_METHODS.terminalOpen, {
   payload: TerminalOpenInput,
   success: TerminalSessionSnapshot,
@@ -3153,6 +3162,7 @@ export const WsSeszatRpcGroup = RpcGroup.make(
   WsEditorOpenFileRpc,
   WsReviewGetConversationChangesRpc,
   WsReviewGetConversationRangeDiffRpc,
+  WsThreadReadResourceRpc,
 ).middleware(RpcScopeAuthorization);
 
 /**

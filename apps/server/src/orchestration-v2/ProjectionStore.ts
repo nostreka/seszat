@@ -1011,7 +1011,7 @@ export interface ProjectionStoreV2Shape {
   readonly getRunningTurnContext: (
     threadId: ThreadId,
   ) => Effect.Effect<
-    Pick<ProjectionProviderControlContext, "run" | "providerThread" | "providerTurn">,
+    Pick<ProjectionProviderControlContext, "run" | "providerThread" | "providerTurn" | "attempt">,
     ProjectionStoreV2Error
   >;
   readonly getThreadProviderContext: (
@@ -7633,13 +7633,20 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         .withTransaction(
           Effect.gen(function* () {
             yield* requireThread(threadId);
-            const rows =
-              yield* sql<PayloadRow>`SELECT payload_json FROM orchestration_v2_projection_runs
-          WHERE thread_id = ${threadId} AND status = 'running' ORDER BY ordinal ASC LIMIT 1`;
+            const rows = yield* sql<PayloadRow & { readonly attempt: string | null }>`
+          SELECT r.payload_json, a.payload_json AS attempt FROM orchestration_v2_projection_runs r
+          LEFT JOIN orchestration_v2_projection_run_attempts a
+            ON a.thread_id = r.thread_id AND a.attempt_id = json_extract(r.payload_json, '$.activeAttemptId')
+          WHERE r.thread_id = ${threadId} AND r.status = 'running' ORDER BY r.ordinal ASC LIMIT 1`;
             const run =
               rows[0] === undefined ? undefined : yield* decodeRunPayload(rows[0].payload_json);
             if (run === undefined)
-              return { run, providerThread: undefined, providerTurn: undefined };
+              return {
+                run,
+                attempt: undefined,
+                providerThread: undefined,
+                providerTurn: undefined,
+              };
             const threadRows =
               yield* sql<PayloadRow>`SELECT payload_json FROM orchestration_v2_projection_provider_threads WHERE provider_thread_id = ${run.providerThreadId}`;
             const turnRows =
@@ -7650,6 +7657,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             AND status = 'running'`;
             return {
               run,
+              attempt: rows[0]?.attempt
+                ? yield* decodeRunAttemptPayload(rows[0].attempt)
+                : undefined,
               providerThread:
                 threadRows[0] === undefined
                   ? undefined

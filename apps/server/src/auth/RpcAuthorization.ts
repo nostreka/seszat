@@ -243,6 +243,7 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.reviewGetDiffFileContents]: AuthFilesystemReadScope,
   [WS_METHODS.reviewGetConversationChanges]: AuthOrchestrationReadScope,
   [WS_METHODS.reviewGetConversationRangeDiff]: AuthFilesystemReadScope,
+  [WS_METHODS.threadReadResource]: AuthOrchestrationReadScope,
   [WS_METHODS.terminalOpen]: AuthTerminalOperateScope,
   [WS_METHODS.terminalAttach]: AuthTerminalOperateScope,
   [WS_METHODS.terminalObserve]: AuthTerminalReadScope,
@@ -439,6 +440,7 @@ const PERSON_READS: ReadonlySet<string> = new Set([
 
 /** These drive a thread, so the thread must be theirs: a shared one runs as its owner. */
 const PERSON_ACTS: ReadonlySet<string> = new Set([
+  WS_METHODS.threadReadResource,
   WS_METHODS.guidanceGet,
   WS_METHODS.guidanceEdit,
   ORCHESTRATION_V2_WS_METHODS.registerApplicationAgent,

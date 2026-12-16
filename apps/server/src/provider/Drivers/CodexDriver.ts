@@ -27,6 +27,7 @@ import { expandHomePath } from "@seszat/provider-core/server/pathExpansion";
 import * as ProviderEventLoggers from "@seszat/provider-core/server/ProviderEventLoggers";
 import {
   createCodexAdapterV2,
+  codexTurnPermissions,
   type CodexAdapterV2DriverEnv,
 } from "../../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import { ProviderDriverError } from "../Errors.ts";
@@ -550,6 +551,22 @@ export const CodexDriver: ProviderDriver<
       enabled,
       snapshot,
       ...(applicationOnly ? {} : { snapshotForCwd, consumeResetCredit, auth }),
+      threadReadScope: (policy) =>
+        codexTurnPermissions(policy).pipe(
+          Effect.map(({ sandboxPolicy }) => {
+            switch (sandboxPolicy?.type) {
+              case "dangerFullAccess":
+                return "host" as const;
+              case "workspaceWrite":
+              case "readOnly":
+                return "workspace" as const;
+              default:
+                // An external sandbox can run in a different filesystem namespace.
+                return undefined;
+            }
+          }),
+          Effect.orElseSucceed(() => undefined),
+        ),
       orchestrationAdapter,
       textGeneration,
       investigatesCheckout: true,

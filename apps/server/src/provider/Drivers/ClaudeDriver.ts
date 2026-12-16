@@ -24,6 +24,7 @@ import { expandHomePath } from "@seszat/provider-core/server/pathExpansion";
 import * as ProviderEventLoggers from "@seszat/provider-core/server/ProviderEventLoggers";
 import {
   createClaudeAdapterV2,
+  claudeRuntimeQueryPolicyForRuntimePolicy,
   resolveClaudeModeAvailability,
   type ClaudeAdapterV2DriverEnv,
 } from "../../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
@@ -518,6 +519,16 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       ),
     );
 
+    const availabilityFor = (cwd: string) =>
+      resolveClaudeModeAvailability({
+        settings: effectiveConfig,
+        homePath: configDir,
+        customHome,
+        cwd,
+        fileSystem,
+        path,
+      }).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDirectory));
+
     return {
       instanceId,
       driverKind: DRIVER_KIND,
@@ -531,23 +542,29 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       snapshot,
       invalidateCaches: Cache.invalidateAll(capabilitiesProbeCache),
       workspaceRescans: Stream.fromQueue(workspaceRescans),
+      threadReadScope: (policy) => {
+        if (!policy.cwd || policy.sandboxPolicy !== undefined) return Effect.succeed(undefined);
+        return availabilityFor(policy.cwd).pipe(
+          Effect.map((available) =>
+            available.restrictedReads
+              ? undefined
+              : claudeRuntimeQueryPolicyForRuntimePolicy(policy, available).permissionMode ===
+                  "bypassPermissions"
+                ? ("host" as const)
+                : ("workspace" as const),
+          ),
+          Effect.orElseSucceed(() => undefined),
+        );
+      },
       // Unreadable settings report no limit; the thread's own notice covers a refused mode.
       runtimeModeLimitsForCwd: (cwd: string) =>
-        resolveClaudeModeAvailability({
-          settings: effectiveConfig,
-          homePath: configDir,
-          customHome,
-          cwd,
-          fileSystem,
-          path,
-        }).pipe(
+        availabilityFor(cwd).pipe(
           Effect.map((availability) =>
             availability.autoDisabledBy === undefined
               ? []
               : [{ mode: "auto" as const, reason: availability.autoDisabledBy }],
           ),
           Effect.orElseSucceed(() => []),
-          Effect.provideService(HostProcess.HomeDirectory, homeDirectory),
         ),
       snapshotForCwd: (cwd: string) =>
         snapshot.getSnapshot.pipe(

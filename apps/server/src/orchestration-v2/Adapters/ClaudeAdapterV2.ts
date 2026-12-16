@@ -4335,6 +4335,7 @@ export interface ClaudeRuntimeQueryPolicy {
 interface ClaudeBypassAvailability {
   readonly bypassDisabled: boolean;
   readonly autoDisabled: boolean;
+  readonly restrictedReads?: boolean;
   /** The settings that turn auto mode off; the broadest one when several do. */
   readonly autoDisabledBy?: ProviderRuntimeModeLimitReason;
 }
@@ -4571,7 +4572,26 @@ export const resolveClaudeModeAvailability = Effect.fn("ClaudeAdapterV2.resolveM
       path,
     });
     const launch = yield* decodeClaudeLaunchArgBypassSettings(launchArgSettings ?? {});
-    const sources = [resolved.effective, home, remote, launch].map(claudeBypassAvailability);
+    const settings = [resolved.effective, home, remote, launch];
+    const sources = settings.map(claudeBypassAvailability);
+    // The operator cannot reproduce Claude's glob matching or tool approval prompts.
+    const flags = parseCliArgs(input.settings.launchArgs, claudeLaunchArgParseOptions).flags;
+    const restrictedReads =
+      ["tools", "disallowedTools", "disallowed-tools"].some((key) => key in flags) ||
+      settings.some((value: typeof ClaudeBypassSettings.Type) => {
+        const sandbox = value.sandbox;
+        if (sandbox && typeof sandbox === "object" && "filesystem" in sandbox) return true;
+        return [value.permissions?.deny, value.permissions?.ask].some(
+          (rules) =>
+            rules !== undefined &&
+            (!Array.isArray(rules) ||
+              rules.some(
+                (rule) =>
+                  typeof rule !== "string" ||
+                  /^(?:Read|NotebookRead|\*)(?:\(|$)/i.test(rule.trim()),
+              )),
+        );
+      });
     const autoDisabledBy = new Set<ProviderRuntimeModeLimitReason>();
     if (claudeBypassAvailability(remote).autoDisabled) autoDisabledBy.add("managed-settings");
     // Seszat's own launch arguments and a custom Claude home are the person's, like user settings.
@@ -4593,6 +4613,7 @@ export const resolveClaudeModeAvailability = Effect.fn("ClaudeAdapterV2.resolveM
     const autoDisabled = sources.some((source) => source.autoDisabled);
     return {
       bypassDisabled: sources.some((source) => source.bypassDisabled),
+      ...(restrictedReads ? { restrictedReads } : {}),
       autoDisabled,
       ...(autoDisabled
         ? {

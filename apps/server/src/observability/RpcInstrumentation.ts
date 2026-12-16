@@ -287,6 +287,7 @@ const RPC_AGGREGATES = {
   [WS_METHODS.editorOpenFile]: "editor",
   [WS_METHODS.providerGetThreadLastAccount]: "provider",
   [WS_METHODS.reviewGetConversationChanges]: "review",
+  [WS_METHODS.threadReadResource]: "review",
   [WS_METHODS.reviewGetConversationRangeDiff]: "review",
   [WS_METHODS.serverAuthorizePeerConnection]: "server",
   [WS_METHODS.serverRunEphemeral]: "server",
@@ -309,6 +310,7 @@ const DEFAULT_RPC_SPAN_ATTRIBUTES = {
   "rpc.system": "effect-rpc",
 } as const;
 const RPC_METHODS_WITH_TRACING_DISABLED: ReadonlySet<string> = new Set([
+  WS_METHODS.threadReadResource,
   WS_METHODS.serverRunEphemeral,
   WS_METHODS.serverGetTraceDiagnostics,
   WS_METHODS.serverGetProcessDiagnostics,

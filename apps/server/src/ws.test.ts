@@ -239,6 +239,7 @@ import * as EventStore from "./orchestration-v2/EventStore.ts";
 import * as ThreadManagement from "./orchestration-v2/ThreadManagementService.ts";
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import * as ProjectionStore from "./orchestration-v2/ProjectionStore.ts";
+import { RuntimePolicyV2 } from "./orchestration-v2/RuntimePolicy.ts";
 import * as EventSink from "./orchestration-v2/EventSink.ts";
 import * as ThreadCommandExecutor from "./orchestration-v2/ThreadCommandExecutor.ts";
 import * as IdAllocator from "@seszat/provider-core/server/IdAllocator";
@@ -1796,6 +1797,7 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
   Layer.mock(ConversationLocations.ConversationLocationService)({}),
   Layer.mock(SourceRestores.SourceLocationRestoreService)({}),
   Layer.mock(ConversationChanges.ConversationChangesService)({}),
+  Layer.mock(RuntimePolicyV2)({}),
   Layer.mock(SourceRestoreQueue.SourceLocationRestoreQueue)({}),
   Layer.mock(ModelRouting.ModelRoutingService)({}),
   Layer.mock(EditorSession.EditorSessionService)({}),

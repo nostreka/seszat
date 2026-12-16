@@ -51,6 +51,10 @@ export interface ProviderInstance {
   readonly accentColor?: string | undefined;
   readonly enabled: boolean;
   readonly snapshot: ManagedServerProvider;
+  /** Reads the operator can perform without prompting, using this instance's effective policy. */
+  readonly threadReadScope?: (
+    policy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
+  ) => Effect.Effect<"host" | "workspace" | undefined>;
   readonly snapshotForCwd?: (
     cwd: string,
   ) => Effect.Effect<ProviderWorkspaceSnapshot, ProviderDriverError>;

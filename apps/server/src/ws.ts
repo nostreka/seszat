@@ -3,6 +3,7 @@ import { normalizeProjectPathForComparison } from "@seszat/shared/path";
 import { ConversationLocationService } from "./conversationLocations/ConversationLocationService.ts";
 import { SourceLocationRestoreService } from "./sourceRecording/SourceLocationRestoreService.ts";
 import { ConversationChangesService } from "./review/ConversationChangesService.ts";
+import { makeThreadReader } from "./review/ThreadResources.ts";
 import { SourceLocationRestoreQueue } from "./sourceRecording/SourceLocationRestoreQueue.ts";
 import { ModelRoutingService } from "./orchestration-v2/ModelRoutingService.ts";
 import { SettingsSyncError } from "@seszat/contracts";
@@ -2059,6 +2060,7 @@ export const layerWsRpc = (
       const conversationLocations = yield* ConversationLocationService;
       const sourceRestores = yield* SourceLocationRestoreService;
       const conversationChanges = yield* ConversationChangesService;
+      const readThreadResource = yield* makeThreadReader;
       const sourceRestoreQueue = yield* SourceLocationRestoreQueue;
       const commandOutputHub = yield* CommandOutputHub.CommandOutputHub;
       const threadViewers = yield* ThreadViewers.ThreadViewers;
@@ -2677,14 +2679,17 @@ export const layerWsRpc = (
         },
       );
 
-      const { selfSubject, environmentOwnerSubject } = yield* threadPeople.describe(person);
+      const { selfSubject, environmentOwnerSubject } =
+        threadReadProof || (browserApproval && browserBroker)
+          ? yield* threadPeople.describe(person)
+          : { selfSubject: null, environmentOwnerSubject: null };
       const authorizeThreadRead = threadReadAuthorization(
         currentSession,
         threadReadProof?.(yield* serverEnvironment.getEnvironmentId, selfSubject) === true,
         selfSubject,
         environmentOwnerSubject,
-        sessions.getActiveById,
-        threadManagement.getThreadShell,
+        (id) => sessions.getActiveById(id),
+        (id) => threadManagement.getThreadShell(id),
       );
       const browserSession =
         browserApproval &&
@@ -4932,6 +4937,8 @@ export const layerWsRpc = (
         [WS_METHODS.conversationLocationsChange]: (input) => conversationLocations.request(input),
         [WS_METHODS.conversationLocationsRetry]: (input) => conversationLocations.retry(input),
         [WS_METHODS.reviewGetConversationChanges]: (input) => conversationChanges.read(input),
+        [WS_METHODS.threadReadResource]: (input) =>
+          readThreadResource(input, authorizeThreadRead(input.threadId)),
         [WS_METHODS.reviewGetConversationRangeDiff]: (input) =>
           conversationChanges.rangeDiff(input),
       });
