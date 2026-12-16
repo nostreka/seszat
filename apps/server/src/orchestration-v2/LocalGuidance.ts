@@ -70,7 +70,7 @@ export function sessionOwner(
     : undefined;
 }
 
-export const privateThread = (thread: OrchestrationV2AppThread, environmentId: string) =>
+export const privateConversation = (thread: OrchestrationV2AppThread) =>
   (!requiresThread || thread.ownerSubject == null) &&
   !isMaintenanceThread(thread) &&
   !thread.applicationAgent &&
@@ -82,8 +82,10 @@ export const privateThread = (thread: OrchestrationV2AppThread, environmentId: s
   !thread.lineage.sideChat &&
   !thread.lineage.workflowStep &&
   thread.deletedAt === null &&
-  thread.archivedAt === null &&
-  personalThread(environmentId, thread.id);
+  thread.archivedAt === null;
+
+export const privateThread = (thread: OrchestrationV2AppThread, environmentId: string) =>
+  privateConversation(thread) && personalThread(environmentId, thread.id);
 
 export const supportsDriver = (driver: string | undefined) =>
   driver === "codex" || driver === "claudeAgent";
@@ -104,7 +106,9 @@ export const availableDriver = Effect.fnUntraced(function* (
   return provider && supported(provider) ? provider.driver : undefined;
 });
 
-function render(driver: string, entries: readonly GuidanceEntry[], skillIds?: readonly string[]) {
+type Preview = Pick<GuidanceEntry, "kind" | "name"> &
+  Partial<Pick<GuidanceEntry, "instructions" | "purpose">>;
+function render(driver: string, entries: readonly Preview[], skillIds?: readonly string[]) {
   if (entries.length === 0) return "";
   const lines = ["Personal guidance for this turn replaces earlier personal guidance."];
   for (const entry of entries) {
@@ -125,6 +129,59 @@ function render(driver: string, entries: readonly GuidanceEntry[], skillIds?: re
   }
   return lines.join("\n\n");
 }
+
+const sharedEntries = Schema.is(
+  Schema.Array(
+    Schema.Union([
+      Schema.Struct({
+        kind: Schema.Literal("instruction"),
+        name: GuidanceEntry.fields.name,
+        instructions: GuidanceEntry.fields.instructions,
+      }),
+      Schema.Struct({
+        kind: Schema.Literal("skill"),
+        name: GuidanceEntry.fields.name,
+        purpose: GuidanceEntry.fields.purpose,
+        id: Schema.String,
+      }),
+    ]),
+  ).check(Schema.isMaxLength(80)),
+);
+
+// Resolve only when the adapter is about to send this turn. A lost connection or a
+// changed grant must never fall back to a previous run's preview or procedure.
+export const privateContext = Effect.fnUntraced(function* (
+  mode: "application" | "work",
+  driver: string,
+  revision: string,
+  request: (driver: string, entryId?: string) => Effect.Effect<Schema.Json, string>,
+) {
+  const result = yield* request(driver);
+  if (mode === "application" && typeof result === "string" && result.length <= 64000)
+    return { revision, preview: result, readSkill: () => undefined };
+  if (mode !== "work" || !sharedEntries(result)) return yield* Effect.fail("Invalid turn context.");
+  if (!result.length) return undefined;
+  if (!supportsDriver(driver)) return yield* Effect.fail("Unsupported recipient.");
+  const skills = new Map<string, string>();
+  for (const entry of result)
+    if (entry.kind === "skill") skills.set(`${revision}-${skills.size + 1}`, entry.id);
+  return {
+    revision,
+    remote: true as const,
+    preview: render(driver, result, [...skills.keys()]),
+    readSkill: (id: string) => {
+      const key = skills.get(id);
+      if (!key) return undefined;
+      return request(driver, key).pipe(
+        Effect.flatMap((value) =>
+          typeof value === "string" && value.length <= 4000
+            ? Effect.succeed(value)
+            : Effect.fail("Skill unavailable."),
+        ),
+      );
+    },
+  };
+});
 
 const storageError = () => new GuidanceError({ message: "Could not access local guidance." });
 

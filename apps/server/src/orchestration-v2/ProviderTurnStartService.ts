@@ -1232,10 +1232,11 @@ export const layer: Layer.Layer<
         });
         return;
       }
-      const application =
-        binding && Option.isSome(applications)
+      const source = binding ?? message.workContext;
+      const registered =
+        source && Option.isSome(applications)
           ? applications.value.forRun(
-              binding,
+              source,
               run,
               projectionStore.getRun(threadId, runId).pipe(
                 Effect.map(
@@ -1245,6 +1246,23 @@ export const layer: Layer.Layer<
               ),
             )
           : undefined;
+      const application = binding ? registered : undefined;
+      const work = !binding && message.workContext !== undefined;
+      if (
+        work &&
+        (registered?.manifest.turnContext !== "work" ||
+          !LocalGuidance.privateConversation(projection.thread))
+      ) {
+        const problem = "Reconnect the work host before starting this private turn.";
+        yield* settleStartFailure({
+          signal: "work-context-unavailable",
+          title: problem,
+          error: new Error(problem),
+          message: problem,
+          failureClass: "validation_error",
+        });
+        return;
+      }
       if (binding) {
         const problem = !application
           ? "Reconnect the registered application agent to continue this conversation."
@@ -1538,7 +1556,11 @@ export const layer: Layer.Layer<
       const baseRuntimePolicy = resolvedPolicy.success;
       // Codex and Claude retain personal context and resource results in native history. Never resume
       // or fork a private history across a change of content, owner, instance or access.
-      const guidanceRevision = baseRuntimePolicy.localGuidance?.revision;
+      // Work grants are live and scoped to one request. Never resume their native histories.
+      const guidanceRevision =
+        work && LocalGuidance.supportsDriver(providerThread.driver)
+          ? crypto.randomUUID()
+          : baseRuntimePolicy.localGuidance?.revision;
       const acceptsHistory = (source: OrchestrationV2ProviderThread) =>
         source.nativeThreadRef?.nativeId == null
           ? Effect.succeed(true)
@@ -1888,11 +1910,17 @@ export const layer: Layer.Layer<
       });
       let effectiveHandoffs = application ? [] : handoffs;
       let resumeFellBack = false;
+      // Keep older application records in history. On a retry or dequeue the application
+      // supplies its own context live instead of resending the older copy.
+      const records = providerMessage.context?.records ?? [];
       const messageText = withMessageSenderNote(
         providerMessage,
         projectComposerContextForProvider({
           text: providerMessage.text,
-          records: providerMessage.context?.records ?? [],
+          records:
+            application?.manifest.turnContext === "application"
+              ? records.filter((row) => row.kind !== application.manifest.agentId)
+              : records,
         }),
       );
       const slashCommand = isSlashCommandMessage(providerMessage);
@@ -3533,11 +3561,42 @@ export const layer: Layer.Layer<
         !application && (carriesPendingContext || locationContext !== null)
           ? makeDeliverySession(session, startWithHandoffs)
           : session;
+      // Only the launching registration can answer this request. Resolve after provider
+      // startup, so a queued turn cannot carry stale private text through the projection.
+      const contextMode = registered?.manifest.turnContext;
+      const startTurn: typeof session.startTurn =
+        registered && contextMode
+          ? (input) =>
+              LocalGuidance.privateContext(
+                contextMode,
+                session.driver,
+                guidanceRevision ?? "application",
+                registered.context,
+              ).pipe(
+                Effect.mapError(
+                  () =>
+                    new ProviderAdapter.ProviderAdapterTurnStartError({
+                      driver: session.driver,
+                      threadId,
+                      providerThreadId: providerThread.id,
+                      runId,
+                      cause: "Private turn context is unavailable. Reconnect its source.",
+                      refusedBeforePrompt: true,
+                    }),
+                ),
+                Effect.flatMap((localGuidance) =>
+                  deliverySession.startTurn({
+                    ...input,
+                    runtimePolicy: { ...input.runtimePolicy, localGuidance },
+                  }),
+                ),
+              )
+          : deliverySession.startTurn;
       return runExecution.startRootRun({
         commandId: CommandId.make(`command:effect:provider-turn.start:${run.id}`),
         appThread: projection.thread,
         providerSessionId,
-        session: deliverySession,
+        session: contextMode ? { ...deliverySession, startTurn } : deliverySession,
         run: runningRun,
         rootNode: runningRootNode,
         checkpointScope,
@@ -3545,7 +3604,7 @@ export const layer: Layer.Layer<
         attempt: runningAttempt,
         attemptId: attempt.id,
         baseline,
-        ...(application ? { application } : { recoverLostNativeSession }),
+        ...(application ? { application } : work ? {} : { recoverLostNativeSession }),
         loadInheritedBackgroundTurnItems: runControls.loadInheritedBackgroundTurnItems,
         relatedThreadIds: routableSubagents.flatMap((subagent) =>
           subagent.childThreadId === null ? [] : [subagent.childThreadId],

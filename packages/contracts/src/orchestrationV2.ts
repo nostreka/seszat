@@ -101,6 +101,8 @@ import { ThreadTokenUsageSnapshot } from "./providerRuntime.ts";
 
 const ApplicationName = TrimmedNonEmptyString.check(Schema.isPattern(/^[a-zA-Z0-9_-]{1,64}$/));
 export const ApplicationAgent = Schema.Struct({
+  /** Private callback on this registration, never a tool in the model catalog. */
+  turnContext: Schema.optional(Schema.Literals(["application", "work"])),
   agentId: ApplicationName,
   instructions: TrimmedNonEmptyString,
   skills: Schema.optional(
@@ -125,7 +127,10 @@ const ApplicationEvent = Schema.Struct({
   eventId: TrimmedNonEmptyString,
 });
 export const ApplicationAgentEvent = Schema.Union([
-  Schema.Struct({ type: Schema.Literal("ready") }),
+  Schema.Struct({
+    type: Schema.Literal("ready"),
+    turnContext: ApplicationAgent.fields.turnContext,
+  }),
   Schema.Struct({ type: Schema.Literal("cancel"), callId: TrimmedNonEmptyString }),
   Schema.Struct({
     type: Schema.Literal("call"),
@@ -1929,6 +1934,8 @@ export type OrchestrationV2IdleCompaction = typeof OrchestrationV2IdleCompaction
 export const OrchestrationV2ConversationMessage = Schema.Struct({
   /** The server accepted this message directly from the thread owner. */
   ownerGuidance: Schema.optional(Schema.Literal(true)),
+  /** Opaque binding stamped by the launching socket. No private content is stored here. */
+  workContext: Schema.optional(ApplicationBinding),
   applicationEvent: Schema.optional(ApplicationEvent),
   reactionItemIds: reactionItems,
   notification: Schema.optional(OrchestrationV2Notification),
