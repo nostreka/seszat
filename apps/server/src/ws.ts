@@ -3385,6 +3385,14 @@ export const layerWsRpc = (
               );
             }),
           ),
+        [WS_METHODS.browserTabCheckpoint]: ({ proof, connectionId }) =>
+          Effect.gen(function* () {
+            const broker = yield* browserFor(proof);
+            const next = yield* broker.checkpoint(browserClientId, connectionId);
+            if (next === undefined)
+              return yield* rpcAuthorizationError(AuthOrchestrationOperateScope);
+            return next;
+          }),
         [WS_METHODS.respondBrowserTab]: ({ proof, scope, ...response }) =>
           scope
             ? browserSession

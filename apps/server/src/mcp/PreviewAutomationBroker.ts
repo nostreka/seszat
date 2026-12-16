@@ -72,6 +72,10 @@ export class PreviewAutomationBroker extends Context.Service<
       host: PreviewAutomationHost,
       options?: PreviewAutomationConnectOptions,
     ) => Effect.Effect<Stream.Stream<PreviewAutomationStreamEvent>>;
+    readonly checkpoint: (
+      clientId: string,
+      connectionId: string,
+    ) => Effect.Effect<number | undefined>;
     readonly focusHost: (host: PreviewAutomationHostFocus) => Effect.Effect<void>;
     readonly respond: (
       response: PreviewAutomationResponse,
@@ -128,8 +132,9 @@ interface PreviewAutomationRequestErrorContext {
 
 interface BrokerState {
   readonly clients: ReadonlyMap<string, ClientConnection>;
-  // A disconnected explicit route cannot silently send the next action to a default browser.
-  readonly assignments: ReadonlyMap<string, HostAssignment | null>;
+  // An explicit choice belongs to the thread even before its first tool call.
+  readonly threadHosts: ReadonlyMap<string, string>;
+  readonly assignments: ReadonlyMap<string, HostAssignment>;
   readonly pending: ReadonlyMap<string, PendingRequest>;
   readonly requestSequence: number;
   readonly focusSequence: number;
@@ -146,9 +151,7 @@ const removeConnectionFromState = (
   const disconnected: PendingRequest[] = [];
   if (current.clients.get(clientId)?.queue === queue) clients.delete(clientId);
   for (const [assignmentKey, assignment] of assignments) {
-    if (assignment?.queue !== queue) continue;
-    if (current.clients.get(clientId)?.threadId !== undefined) assignments.set(assignmentKey, null);
-    else assignments.delete(assignmentKey);
+    if (assignment.queue === queue) assignments.delete(assignmentKey);
   }
   for (const [requestId, entry] of pending) {
     if (entry.queue !== queue) continue;
@@ -173,6 +176,9 @@ const selectorDiagnosticsFromInput = (
   }
   return {};
 };
+
+const threadKey = (environmentId: string, threadId: string) =>
+  JSON.stringify([environmentId, threadId]);
 
 /** Codex/OpenCode share sessions across threads; include thread id to isolate tabs and ownership. */
 export const hostAssignmentKey = (scope: McpInvocationContext.McpThreadInvocationScope): string =>
@@ -384,6 +390,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
   const random = yield* SecureRandom.SecureRandom;
   const state = yield* SynchronizedRef.make<BrokerState>({
     clients: new Map(),
+    threadHosts: new Map(),
     assignments: new Map(),
     pending: new Map(),
     requestSequence: 0,
@@ -457,13 +464,20 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
       const focusSequence = removed.state.focusSequence + 1;
       const registeredConnection = { ...connection, focusOrder: focusSequence };
       clients.set(clientId, registeredConnection);
+      const threadHosts =
+        connection.threadId === undefined
+          ? removed.state.threadHosts
+          : new Map(removed.state.threadHosts).set(
+              threadKey(host.environmentId, connection.threadId),
+              clientId,
+            );
       return [
         {
           previousConnection,
           disconnected: removed.disconnected,
           registeredConnection,
         },
-        { ...removed.state, clients, focusSequence },
+        { ...removed.state, clients, threadHosts, focusSequence },
       ] as const;
     });
     if (registration.previousConnection) {
@@ -483,6 +497,14 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
       ),
     ),
   );
+
+  // Take the boundary at dispatch, before asynchronous authorization or delivery.
+  const checkpoint: PreviewAutomationBroker["Service"]["checkpoint"] = (clientId, connectionId) =>
+    SynchronizedRef.get(state).pipe(
+      Effect.map(({ clients, requestSequence }) =>
+        clients.get(clientId)?.connectionId === connectionId ? requestSequence : undefined,
+      ),
+    );
 
   const focusHost: PreviewAutomationBroker["Service"]["focusHost"] = Effect.fn(
     "PreviewAutomationBroker.focusHost",
@@ -543,23 +565,20 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
     const deferred = yield* Deferred.make<unknown, PreviewAutomationError>();
     let browserReason: PreviewAutomationNoAvailableHostError["browserReason"];
     const route = yield* SynchronizedRef.modify(state, (current) => {
-      const assignments = new Map(
-        Array.from(current.assignments).filter(([, assignment]) => {
-          if (assignment === null) return true;
-          const connection = current.clients.get(assignment.clientId);
-          return (
-            connection?.connectionId === assignment.connectionId &&
-            connection.queue === assignment.queue
-          );
-        }),
-      );
       const assignmentKey = hostAssignmentKey(input.scope);
-      const assigned = assignments.get(assignmentKey);
-      const selected = Array.from(current.clients.values()).find(
-        (host) =>
-          host.environmentId === input.scope.environmentId &&
-          host.threadId === input.scope.thread.threadId,
+      const assigned = current.assignments.get(assignmentKey);
+      const selectedId = current.threadHosts.get(
+        threadKey(input.scope.environmentId, input.scope.thread.threadId),
       );
+      const selected = selectedId === undefined ? undefined : current.clients.get(selectedId);
+      if (
+        selectedId !== undefined &&
+        (selected?.threadId !== input.scope.thread.threadId ||
+          selected.environmentId !== input.scope.environmentId)
+      ) {
+        browserReason = "disconnected";
+        return [undefined, current] as const;
+      }
       const assignedConnection =
         selected ?? (assigned ? current.clients.get(assigned.clientId) : undefined);
       const hasLiveAssignment = assignedConnection?.environmentId === input.scope.environmentId;
@@ -577,7 +596,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
       const connection =
         hasLiveAssignment && supportsRequest(assignedConnection)
           ? assignedConnection
-          : hasLiveAssignment || assigned === null
+          : hasLiveAssignment
             ? undefined
             : Array.from(current.clients.values())
                 .filter(
@@ -597,9 +616,8 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
                     right.focusOrder - left.focusOrder,
                 )[0];
       if (!connection) {
-        if (selected && assigned?.queue !== selected.queue) assignments.set(assignmentKey, null);
-        browserReason = selected ? "unsupported" : assigned === null ? "disconnected" : undefined;
-        return [undefined, { ...current, assignments }] as const;
+        browserReason = selected ? "unsupported" : undefined;
+        return [undefined, current] as const;
       }
       // First open may install Chromium for ten minutes; keep it alive without replaying effects.
       const timeoutMs =
@@ -608,6 +626,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
         assigned != null &&
         assigned.connectionId === connection.connectionId &&
         assigned.queue === connection.queue;
+      const assignments = new Map(current.assignments);
       assignments.set(assignmentKey, {
         clientId: connection.clientId,
         connectionId: connection.connectionId,
@@ -681,6 +700,8 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
           connectionId: connection.connectionId,
           request: {
             requestId,
+            ...(connection.authorize &&
+              connection.threadId === undefined && { sequence: requestSequence }),
             threadId: input.scope.thread.threadId,
             tabId: requestContext.tabId,
             tabIdExplicit: input.tabId !== undefined,
@@ -774,6 +795,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
 
   return PreviewAutomationBroker.of({
     connect,
+    checkpoint,
     focusHost,
     respond,
     invoke,

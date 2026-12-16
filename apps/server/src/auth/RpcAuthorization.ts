@@ -261,6 +261,7 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.previewReportProfiles]: AuthPreviewOperateScope,
   [WS_METHODS.previewReportStatus]: AuthPreviewOperateScope,
   [WS_METHODS.subscribeBrowserTabs]: AuthOrchestrationOperateScope,
+  [WS_METHODS.browserTabCheckpoint]: AuthOrchestrationOperateScope,
   [WS_METHODS.respondBrowserTab]: AuthOrchestrationOperateScope,
   [WS_METHODS.previewStopLocalServer]: AuthTerminalOperateScope,
   [WS_METHODS.subscribePreviewEvents]: AuthOrchestrationReadScope,

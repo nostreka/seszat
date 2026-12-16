@@ -91,12 +91,19 @@ it.effect("pins the approved run to a one-use browser even with a preferred serv
         input: {},
       });
     expect(yield* invoke(threadId)).toBe("default");
+    // Pausing before the first scoped operation must also override an older default assignment.
+    yield* Stream.runHead(subscribe);
+    expect(yield* Effect.flip(invoke(threadId))).toMatchObject({ browserReason: "disconnected" });
+    const nextProof = randomBytes(32).toString("hex");
+    const next = socket(
+      approval(key, createHash("sha256").update(nextProof).digest("hex"), "watch"),
+    );
     const connected = yield* Deferred.make<void>();
-    const client = yield* subscribe.pipe(
+    const client = yield* next.subscribe(nextProof, scope).pipe(
       Stream.runForEach((event) =>
         event.type === "connected"
           ? Deferred.succeed(connected, undefined).pipe(Effect.asVoid)
-          : session.respond(proof, scope, {
+          : next.respond(nextProof, scope, {
               connectionId: event.connectionId,
               requestId: event.request.requestId,
               ok: true,
@@ -119,6 +126,66 @@ it.effect("pins the approved run to a one-use browser even with a preferred serv
       browserReason: "disconnected",
     });
   }).pipe(Effect.provide(NodeCrypto.layer)),
+);
+
+// A queued open without a tab ID must stay on the old side of a login handoff.
+it.effect(
+  "checkpoints the local queue before slow authorization and binds it to one connection",
+  () =>
+    Effect.gen(function* () {
+      const broker = yield* make;
+      const environmentId = EnvironmentId.make("local");
+      const threadId = ThreadId.make("local-thread");
+      const ready = yield* Deferred.make<string>();
+      const started = yield* Deferred.make<void>();
+      const allow = yield* Deferred.make<boolean>();
+      const events = yield* broker.connect(
+        { clientId: "local", environmentId },
+        {
+          authorize: () =>
+            Deferred.succeed(started, undefined).pipe(Effect.andThen(Deferred.await(allow))),
+        },
+      );
+      yield* events.pipe(
+        Stream.runForEach((event) =>
+          event.type === "connected"
+            ? Deferred.succeed(ready, event.connectionId).pipe(Effect.asVoid)
+            : broker.respond({
+                clientId: "local",
+                connectionId: event.connectionId,
+                requestId: event.request.requestId,
+                ok: true,
+                result: event.request.sequence,
+              }),
+        ),
+        Effect.forkScoped,
+      );
+      const connection = yield* Deferred.await(ready);
+      const open = broker.invoke<number>({
+        scope: {
+          environmentId,
+          thread: {
+            threadId,
+            providerSessionId: "ps",
+            providerInstanceId: liveThreadShell(threadId).providerInstanceId,
+          },
+          client: undefined,
+          issuedAt: 1,
+          requestNamespace: "test",
+          capabilities: new Set(["preview"]),
+        },
+        operation: "open",
+        input: {},
+      });
+      const delayed = yield* open.pipe(Effect.forkScoped);
+      yield* Deferred.await(started);
+      expect(yield* broker.checkpoint("local", "stale")).toBeUndefined();
+      expect(yield* broker.checkpoint("other", connection)).toBeUndefined();
+      const firstAllowed = yield* broker.checkpoint("local", connection);
+      yield* Deferred.succeed(allow, true);
+      expect(firstAllowed).toBeGreaterThan(yield* Fiber.join(delayed));
+      expect(yield* open).toBe(firstAllowed);
+    }).pipe(Effect.provide(NodeCrypto.layer)),
 );
 
 function approval(

@@ -627,6 +627,8 @@ export type PreviewAutomationHostFocus = typeof PreviewAutomationHostFocus.Type;
 
 export const PreviewAutomationRequest = Schema.Struct({
   requestId: TrimmedNonEmptyString,
+  /** Local browser queue position before delivery to the native host. */
+  sequence: Schema.optionalKey(Schema.Int),
   threadId: ThreadId,
   tabId: Schema.optional(PreviewTabId),
   tabIdExplicit: Schema.optional(Schema.Boolean),

@@ -414,6 +414,7 @@ import {
   PreviewSessionSnapshot,
 } from "./preview.ts";
 import {
+  PreviewAutomationConnectionId,
   PreviewAutomationError,
   PreviewAutomationResponse,
   PreviewAutomationStreamEvent,
@@ -655,6 +656,7 @@ export const WS_METHODS = {
   previewReportProfiles: "preview.reportProfiles",
   previewReportStatus: "preview.reportStatus",
   subscribeBrowserTabs: "preview.subscribeBrowserTabs",
+  browserTabCheckpoint: "preview.browserTabCheckpoint",
   respondBrowserTab: "preview.respondBrowserTab",
   previewStopLocalServer: "preview.stopLocalServer",
 
@@ -2300,6 +2302,12 @@ const WsSubscribeBrowserTabsRpc = Rpc.make(WS_METHODS.subscribeBrowserTabs, {
   stream: true,
 });
 
+const WsBrowserTabCheckpointRpc = Rpc.make(WS_METHODS.browserTabCheckpoint, {
+  payload: Schema.Struct({ proof: Schema.String, connectionId: PreviewAutomationConnectionId }),
+  success: Schema.Int,
+  error: EnvironmentAuthorizationError,
+});
+
 const WsRespondBrowserTabRpc = Rpc.make(WS_METHODS.respondBrowserTab, {
   payload: PreviewAutomationResponse.mapFields(({ clientId: _, ...fields }) => ({
     ...fields,
@@ -3096,6 +3104,7 @@ export const WsSessionRpcGroup = RpcGroup.make(
   WsPreviewReportProfilesRpc,
   WsPreviewReportStatusRpc,
   WsSubscribeBrowserTabsRpc,
+  WsBrowserTabCheckpointRpc,
   WsRespondBrowserTabRpc,
   WsSubscribePreviewEventsRpc,
   WsSubscribeHtmlPreviewThemeRpc,
