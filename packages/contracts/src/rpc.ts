@@ -81,6 +81,7 @@ import {
   IsoDateTime,
   NonNegativeInt,
   ProjectId,
+  RunId,
   ThreadId,
   TrimmedNonEmptyString,
   TurnItemId,
@@ -2276,8 +2277,15 @@ const WsPreviewReportStatusRpc = Rpc.make(WS_METHODS.previewReportStatus, {
   error: Schema.Union([PreviewError, EnvironmentAuthorizationError]),
 });
 
+export const BrowserTabScope = Schema.Struct({
+  threadId: ThreadId,
+  runId: RunId,
+  access: Schema.Literals(["watch", "control"]),
+});
+export type BrowserTabScope = typeof BrowserTabScope.Type;
+
 const WsSubscribeBrowserTabsRpc = Rpc.make(WS_METHODS.subscribeBrowserTabs, {
-  payload: Schema.Struct({ proof: Schema.String }),
+  payload: Schema.Struct({ proof: Schema.String, scope: Schema.optionalKey(BrowserTabScope) }),
   success: PreviewAutomationStreamEvent,
   error: EnvironmentAuthorizationError,
   stream: true,
@@ -2287,6 +2295,7 @@ const WsRespondBrowserTabRpc = Rpc.make(WS_METHODS.respondBrowserTab, {
   payload: PreviewAutomationResponse.mapFields(({ clientId: _, ...fields }) => ({
     ...fields,
     proof: Schema.String,
+    scope: Schema.optionalKey(BrowserTabScope),
   })),
   error: Schema.Union([PreviewAutomationError, EnvironmentAuthorizationError]),
 });
