@@ -75,6 +75,10 @@ export const browserOperations = [
   "open",
   "navigate",
   "snapshot",
+  "waitFor",
+  "hover",
+  "setColorScheme",
+  "evaluate",
   "click",
   "type",
   "press",
@@ -136,7 +140,7 @@ export function browserTabSession(
               clientId: clientId(scope),
               environmentId,
               supportedOperations:
-                scope.access === "control" ? browserOperations : ["status", "snapshot"],
+                scope.access === "control" ? browserOperations : ["status", "snapshot", "waitFor"],
             },
             {
               threadId: scope.threadId,

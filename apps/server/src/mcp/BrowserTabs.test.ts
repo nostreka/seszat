@@ -73,7 +73,10 @@ it.effect("pins the approved run to a one-use browser even with a preferred serv
       Effect.forkScoped,
     );
     yield* Deferred.await(ready);
-    const invoke = (id: ThreadId, operation: "status" | "click" = "status") =>
+    const invoke = (
+      id: ThreadId,
+      operation: "status" | "waitFor" | "click" | "evaluate" = "status",
+    ) =>
       broker.invoke({
         scope: {
           environmentId,
@@ -114,6 +117,10 @@ it.effect("pins the approved run to a one-use browser even with a preferred serv
     );
     yield* Deferred.await(connected);
     expect(yield* invoke(threadId)).toBe("watch");
+    expect(yield* invoke(threadId, "waitFor")).toBe("watch");
+    expect(yield* Effect.flip(invoke(threadId, "evaluate"))).toMatchObject({
+      browserReason: "unsupported",
+    });
     expect(yield* invoke(ThreadId.make("other"))).toBe("default");
     expect(yield* Effect.flip(invoke(threadId, "click"))).toMatchObject({
       _tag: "PreviewAutomationNoAvailableHostError",
