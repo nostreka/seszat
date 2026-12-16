@@ -6,6 +6,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { McpServer } from "effect/ai";
+import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 import { availableDriver, privateThread } from "../orchestration-v2/LocalGuidance.ts";
 import { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
 import { ProviderInstanceRegistry } from "../provider/ProviderInstanceRegistry.ts";
@@ -45,6 +46,7 @@ export function bindGuidanceTurn(
 
 export const layer = Layer.effectDiscard(
   Effect.gen(function* () {
+    const environmentId = yield* (yield* ServerEnvironment).getEnvironmentId;
     const sessions = yield* McpProviderSessions;
     const projections = yield* ProjectionStoreV2;
     const providers = yield* ProviderInstanceRegistry;
@@ -81,7 +83,7 @@ export const layer = Layer.effectDiscard(
             .pipe(Effect.mapError(() => "Skill unavailable."));
           const run = runs[0];
           if (
-            !privateThread(thread) ||
+            !privateThread(thread, environmentId) ||
             (thread.ownerSubject ?? null) !== turn.owner ||
             run?.id !== turn.runId ||
             run.status !== "running" ||

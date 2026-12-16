@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 import {
   AuthPersonClientScopes,
   AuthStandardClientScopes,
@@ -18,6 +19,29 @@ import type * as SqlClient from "effect/sql/SqlClient";
 import type { AuthenticatedSession } from "../auth/EnvironmentAuth.ts";
 import type { ProviderInstanceRegistry } from "../provider/ProviderInstanceRegistry.ts";
 
+// An embedding application may scope local guidance to a host-owned set of personal threads.
+// No cache: moves and removals must also affect later resource reads within the same turn.
+const personalThreadsDb = process.env.SESZAT_PERSONAL_THREADS_DB;
+export const requiresThread = personalThreadsDb !== undefined;
+
+export function personalThread(environmentId: string, threadId: string, path = personalThreadsDb) {
+  if (path === undefined) return true;
+  try {
+    const db = new DatabaseSync(path, { readOnly: true });
+    try {
+      return !!db
+        .prepare(
+          "SELECT 1 FROM seszat_personal_threads WHERE environment_id = ? AND thread_id = ? LIMIT 1",
+        )
+        .get(environmentId, threadId);
+    } finally {
+      db.close();
+    }
+  } catch {
+    return false;
+  }
+}
+
 /** Undefined for grants, null for the local owner, otherwise an admitted account. */
 export const GuidanceOwner = Context.Reference<string | null | undefined>(
   "@seszat/server/GuidanceOwner",
@@ -30,6 +54,13 @@ export function sessionOwner(
   admitted: boolean,
 ) {
   if (!AuthPersonClientScopes.every((scope) => session.scopes.includes(scope))) return undefined;
+  if (requiresThread) {
+    return person === null &&
+      session.method === "bearer-access-token" &&
+      session.subject === "local-home-owner"
+      ? null
+      : undefined;
+  }
   if (person !== null) return admitted ? person : undefined;
   // A local app can hold just the two conversation scopes. Generic scoped tokens,
   // including MCP service grants, also have those scopes but do not represent the user.
@@ -39,7 +70,8 @@ export function sessionOwner(
     : undefined;
 }
 
-export const privateThread = (thread: OrchestrationV2AppThread) =>
+export const privateThread = (thread: OrchestrationV2AppThread, environmentId: string) =>
+  (!requiresThread || thread.ownerSubject == null) &&
   !isMaintenanceThread(thread) &&
   !thread.applicationAgent &&
   !thread.guestShare &&
@@ -47,8 +79,11 @@ export const privateThread = (thread: OrchestrationV2AppThread) =>
   !thread.linkOrigin &&
   !thread.workflowRun &&
   !isDelegatedAppThread(thread) &&
+  !thread.lineage.sideChat &&
+  !thread.lineage.workflowStep &&
   thread.deletedAt === null &&
-  thread.archivedAt === null;
+  thread.archivedAt === null &&
+  personalThread(environmentId, thread.id);
 
 export const supportsDriver = (driver: string | undefined) =>
   driver === "codex" || driver === "claudeAgent";

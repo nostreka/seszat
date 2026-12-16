@@ -2115,12 +2115,30 @@ export const layerWsRpc = (
       const portDiscovery = yield* PortScanner.PortDiscovery;
       const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
       const providerInstances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
-      const requireGuidanceOwner = Effect.fnUntraced(function* (instanceId: ProviderInstanceId) {
-        if (guidanceOwner === undefined) {
-          return yield* new EnvironmentAuthorizationError({
-            message: "Personal guidance requires a user session.",
-            requiredScope: AuthOrchestrationOperateScope,
-          });
+      const requireGuidanceOwner = Effect.fnUntraced(function* (
+        instanceId: ProviderInstanceId,
+        threadId: ThreadId | undefined,
+      ) {
+        const denied = new EnvironmentAuthorizationError({
+          message: "Personal guidance is unavailable for this conversation.",
+          requiredScope: AuthOrchestrationOperateScope,
+        });
+        if (
+          guidanceOwner === undefined ||
+          (threadId === undefined && LocalGuidance.requiresThread)
+        ) {
+          return yield* denied;
+        }
+        if (threadId !== undefined) {
+          const { thread } = yield* threadManagement
+            .getThreadRecords(threadId, [])
+            .pipe(Effect.mapError(() => denied));
+          if (
+            (thread.ownerSubject ?? null) !== guidanceOwner ||
+            !LocalGuidance.privateThread(thread, yield* serverEnvironment.getEnvironmentId)
+          ) {
+            return yield* denied;
+          }
         }
         const driver = yield* LocalGuidance.availableDriver(providerInstances, instanceId);
         if (!driver) {
@@ -2710,9 +2728,8 @@ export const layerWsRpc = (
                   : {}),
               }).pipe(
                 Effect.andThen(
-                  command.type === "thread.create" &&
-                    command.importedNativeThread !== undefined &&
-                    LocalGuidance.supportsDriver(command.importedNativeThread.ref.driver)
+                  // A client-supplied driver must not bypass a private history marker.
+                  command.type === "thread.create" && command.importedNativeThread !== undefined
                     ? LocalGuidance.bindNative(
                         sql,
                         command.importedNativeThread.ref.nativeId,
@@ -4809,14 +4826,14 @@ export const layerWsRpc = (
       });
       const seszatHandlers = ServerWsRpcGroups.seszat.of({
         [WS_METHODS.peopleGet]: () => threadPeople.describe(person),
-        [WS_METHODS.guidanceGet]: ({ instanceId }) =>
-          requireGuidanceOwner(instanceId).pipe(
+        [WS_METHODS.guidanceGet]: ({ instanceId, threadId }) =>
+          requireGuidanceOwner(instanceId, threadId).pipe(
             Effect.flatMap(({ owner, driver }) =>
               LocalGuidance.read(sql, owner, instanceId, driver),
             ),
           ),
         [WS_METHODS.guidanceEdit]: (input) =>
-          requireGuidanceOwner(input.instanceId).pipe(
+          requireGuidanceOwner(input.instanceId, input.threadId).pipe(
             Effect.flatMap(({ owner, driver }) => LocalGuidance.edit(sql, owner, input, driver)),
           ),
         // Inline handlers share the RPC instrumentation span.

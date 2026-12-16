@@ -1,3 +1,7 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { assert, it } from "@effect/vitest";
 import {
   AuthPersonClientScopes,
@@ -34,6 +38,31 @@ it("distinguishes an owner session from a grant with the same conversation scope
       false,
     ),
   );
+});
+
+// A moved thread must immediately lose access, even if a stale client keeps using the same ID.
+it("checks personal thread membership against the current host and fails closed", () => {
+  const dir = mkdtempSync(join(tmpdir(), "guidance-"));
+  const path = join(dir, "scope.sqlite");
+  const eligible = () => Guidance.personalThread("home", "thread", path);
+  try {
+    assert.isFalse(eligible());
+    const db = new DatabaseSync(path);
+    try {
+      assert.isFalse(eligible());
+      db.exec(`CREATE TABLE seszat_personal_threads(environment_id, thread_id);
+        INSERT INTO seszat_personal_threads VALUES ('other','thread'), ('home','unrelated')`);
+      assert.isFalse(eligible());
+      db.exec(`INSERT INTO seszat_personal_threads VALUES ('home','thread')`);
+      assert.isTrue(eligible());
+      db.exec(`DELETE FROM seszat_personal_threads WHERE environment_id='home'`);
+      assert.isFalse(eligible());
+    } finally {
+      db.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
 });
 
 // A saved procedure must not leak into previews, another library or a different turn via a stale URI.

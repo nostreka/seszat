@@ -1,5 +1,5 @@
 import * as Schema from "effect/Schema";
-import { NonBlankString, TrimmedNonEmptyString, TrimmedString } from "./baseSchemas.ts";
+import { ThreadId, NonBlankString, TrimmedNonEmptyString, TrimmedString } from "./baseSchemas.ts";
 import { ProviderInstanceId } from "./providerInstance.ts";
 
 const identity = {
@@ -12,7 +12,11 @@ const instructions = NonBlankString.check(Schema.isMaxLength(4_000));
 export const GuidanceEntry = Schema.Struct({ ...identity, purpose, instructions });
 export type GuidanceEntry = typeof GuidanceEntry.Type;
 
-export const GuidanceGet = Schema.Struct({ instanceId: ProviderInstanceId });
+export const GuidanceGet = Schema.Struct({
+  instanceId: ProviderInstanceId,
+  /** Required when the host verifies personal thread membership. */
+  threadId: Schema.optionalKey(ThreadId),
+});
 export const GuidanceEdit = Schema.Struct({
   ...GuidanceGet.fields,
   action: Schema.Literals(["save", "remove"]),

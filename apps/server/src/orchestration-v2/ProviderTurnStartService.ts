@@ -1540,7 +1540,7 @@ export const layer: Layer.Layer<
       // or fork a private history across a change of content, owner, instance or access.
       const guidanceRevision = baseRuntimePolicy.localGuidance?.revision;
       const acceptsHistory = (source: OrchestrationV2ProviderThread) =>
-        !LocalGuidance.supportsDriver(source.driver) || source.nativeThreadRef?.nativeId == null
+        source.nativeThreadRef?.nativeId == null
           ? Effect.succeed(true)
           : LocalGuidance.nativeRevision(sql, source.nativeThreadRef.nativeId).pipe(
               Effect.map((revision) => revision === guidanceRevision),
