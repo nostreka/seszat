@@ -1,5 +1,5 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off - A fresh challenge for the simulated browser.
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { expect, it } from "@effect/vitest";
 import {
@@ -11,7 +11,7 @@ import {
   WsRpcGroup,
 } from "@seszat/contracts";
 import { Deferred, Effect, Fiber, Stream } from "effect";
-import { browserTabSession } from "./BrowserTabs.ts";
+import { browserTabSession, makeBrowserVerifier } from "./BrowserTabs.ts";
 import { liveThreadShell } from "./McpToolAccess.testkit.ts";
 import { make } from "./PreviewAutomationBroker.ts";
 
@@ -24,25 +24,32 @@ it.effect("pins the approved run to a one-use browser even with a preferred serv
     const sessionId = AuthSessionId.make("client");
     const person = "alice";
     const shell = { ...liveThreadShell(threadId), ownerSubject: person };
-    const session = browserTabSession(
-      broker,
-      {
-        sessionId,
-        method: "bearer-access-token",
-        subject: "oidc:alice",
-        scopes: AuthPersonClientScopes,
-      },
-      person,
-      environmentId,
-      () => Effect.succeed(shell),
-    );
     const scope = { threadId, runId: RunId.make("run:mcp-test"), access: "watch" as const };
     const proof = randomBytes(32).toString("hex");
     const browserId = createHash("sha256").update(proof).digest("hex");
+    const key = randomBytes(32);
+    const verify = makeBrowserVerifier(key);
+    const header = approval(key, browserId, "watch");
+    const socket = (value?: string) =>
+      browserTabSession(
+        broker,
+        {
+          sessionId,
+          method: "bearer-access-token",
+          subject: "oidc:alice",
+          scopes: AuthPersonClientScopes,
+        },
+        { selfSubject: person, environmentOwnerSubject: "owner" },
+        environmentId,
+        () => Effect.succeed(shell),
+        verify(value, ["ticket"]),
+      );
+    const session = socket(header);
     const subscribe = session.subscribe(proof, scope);
     const denied = (events: typeof subscribe) => Stream.runHead(events).pipe(Effect.flip);
-    expect((yield* denied(subscribe))._tag).toBe("EnvironmentAuthorizationError");
-    yield* broker.approveBrowser({ ...scope, environmentId, sessionId, person, browserId });
+    expect((yield* denied(socket().subscribe(proof, scope)))._tag).toBe(
+      "EnvironmentAuthorizationError",
+    );
     expect((yield* denied(session.subscribe(proof, { ...scope, access: "control" })))._tag).toBe(
       "EnvironmentAuthorizationError",
     );
@@ -114,59 +121,68 @@ it.effect("pins the approved run to a one-use browser even with a preferred serv
   }).pipe(Effect.provide(NodeCrypto.layer)),
 );
 
-// Catches a resumed operator route reusing a pending approval from the same device and account.
-it.effect("only the approved channel can consume a browser grant", () =>
-  Effect.gen(function* () {
-    const broker = yield* make;
-    const environmentId = EnvironmentId.make("host");
-    const sessionId = AuthSessionId.make("same-session");
-    const person = "alice";
-    const threadId = ThreadId.make("one");
-    const scope = { threadId, runId: RunId.make("run:mcp-test"), access: "control" as const };
-    const proof = randomBytes(32).toString("hex");
-    const browserId = createHash("sha256").update(proof).digest("hex");
-    const channel = { id: "opening", device: "device" };
-    const subscribe = (binding: typeof channel) =>
-      browserTabSession(
-        broker,
-        {
-          sessionId,
-          method: "bearer-access-token",
-          subject: "oidc:alice",
-          scopes: AuthPersonClientScopes,
-        },
-        person,
-        environmentId,
-        () => Effect.succeed({ ...liveThreadShell(threadId), ownerSubject: person }),
-        {
-          ...binding,
-          environmentId,
-          person,
-          signal: new AbortController().signal,
-          current: () => true,
-        },
-      )
-        .subscribe(proof, scope)
-        .pipe(Stream.runHead);
-    expect(
-      [...WsRpcGroup.requests.keys()].filter((tag) =>
-        /approveBrowser|consumeBrowserApproval/i.test(tag),
-      ),
-    ).toEqual([]);
-    yield* broker.approveBrowser({
-      ...scope,
-      environmentId,
-      sessionId,
-      person,
-      browserId,
-      channel,
-    });
-    for (const other of [
-      { ...channel, id: "resume" },
-      { ...channel, device: "other" },
-    ]) {
-      expect((yield* Effect.flip(subscribe(other)))._tag).toBe("EnvironmentAuthorizationError");
-    }
-    expect(yield* subscribe(channel)).toMatchObject({ value: { type: "connected" } });
-  }).pipe(Effect.provide(NodeCrypto.layer)),
-);
+function approval(
+  key: Uint8Array,
+  browserId: string,
+  access: string,
+  expires = Date.now() + 30_000,
+) {
+  const opening = "o".repeat(43);
+  const device = "d".repeat(43);
+  const signature = createHmac("sha256", key)
+    .update(
+      JSON.stringify([
+        "ticket",
+        opening,
+        device,
+        expires,
+        "host",
+        "alice",
+        browserId,
+        "one",
+        "run:mcp-test",
+        access,
+      ]),
+    )
+    .digest("hex");
+  return [opening, device, expires, signature].join(".");
+}
+
+// Catches a resumed route or a different RPC client replaying an operator approval.
+it("binds one browser to the verified operator opening and the actual session ticket", () => {
+  const key = randomBytes(32);
+  const verify = makeBrowserVerifier(key);
+  const claim = {
+    environmentId: EnvironmentId.make("host"),
+    person: "alice",
+    browserId: "a".repeat(64),
+    threadId: ThreadId.make("one"),
+    runId: RunId.make("run:mcp-test"),
+    access: "control" as const,
+  };
+  const header = approval(key, claim.browserId, claim.access);
+  const check = (value = header, tickets = ["ticket"]) => verify(value, tickets)?.(claim);
+  expect(
+    [...WsRpcGroup.requests.keys()].filter((tag) =>
+      /approveBrowser|consumeBrowserApproval/i.test(tag),
+    ),
+  ).toEqual([]);
+  expect(check(header, ["other"])).toBe(false);
+  expect(check(header, ["ticket", "other"])).toBeUndefined();
+  expect(check(header.replace("o".repeat(43), "r".repeat(43)))).toBe(false);
+  expect(check(header.replace("d".repeat(43), "x".repeat(43)))).toBe(false);
+  expect(check(approval(key, claim.browserId, claim.access, Date.now() - 1))).toBe(false);
+  expect(check(approval(randomBytes(32), claim.browserId, claim.access))).toBe(false);
+  const consume = verify(header, ["ticket"]);
+  for (const change of [
+    { person: null },
+    { browserId: "other" },
+    { environmentId: EnvironmentId.make("other") },
+    { threadId: ThreadId.make("other") },
+    { runId: RunId.make("other") },
+  ]) {
+    expect(consume?.({ ...claim, ...change })).toBe(false);
+  }
+  expect(check()).toBe(true);
+  expect(check()).toBe(false);
+});

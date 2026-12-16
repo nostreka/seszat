@@ -22,7 +22,12 @@ import * as NodeHttpServerRequest from "@effect/platform-node/NodeHttpServerRequ
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as AgentMcpServers from "./mcp/AgentMcpServers.ts";
 import * as OwnerMcpServers from "./mcp/OwnerMcpServers.ts";
-import { type BrowserChannel, browserOperations, browserTabSession } from "./mcp/BrowserTabs.ts";
+import {
+  type BrowserApproval,
+  browserOperations,
+  browserTabSession,
+  makeBrowserVerifier,
+} from "./mcp/BrowserTabs.ts";
 import { PreviewAutomationBroker } from "./mcp/PreviewAutomationBroker.ts";
 import { isLiveCallerShell } from "./mcp/threadAccess.ts";
 import { listAgentTools } from "./mcp/resolveAgentTools.ts";
@@ -306,6 +311,7 @@ import * as DefectReporter from "./observability/DefectReporter.ts";
 import * as EventLoopMonitor from "./observability/EventLoopMonitor.ts";
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
+import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import { requiredScopeForDeviceList, rpcAuthorizationError } from "./auth/RpcAuthorization.ts";
 import * as RpcAuthorization from "./auth/RpcAuthorization.ts";
 import { RpcInstrumentation, rpcInstrumentationLayer } from "./observability/RpcInstrumentation.ts";
@@ -1992,7 +1998,7 @@ export const layerWsRpc = (
   directFileAttachments?: ExecutionEnvironmentCapabilities["fileAttachments"],
   browserBroker?: PreviewAutomationBroker["Service"],
   loopback = false,
-  browserChannel?: BrowserChannel,
+  browserApproval?: BrowserApproval,
 ) =>
   Layer.effectContext(
     Effect.gen(function* () {
@@ -2647,14 +2653,15 @@ export const layerWsRpc = (
       );
 
       const browserSession =
+        browserApproval &&
         browserBroker &&
         browserTabSession(
           browserBroker,
           currentSession,
-          person,
+          yield* threadPeople.describe(person),
           yield* serverEnvironment.getEnvironmentId,
           threadManagement.getThreadShell,
-          browserChannel,
+          browserApproval,
         );
       // Paired clients can hold the same scopes. Only the local launcher can prove this session.
       const browserFor = (
@@ -2664,7 +2671,7 @@ export const layerWsRpc = (
         if (
           config.browserTabs &&
           loopback &&
-          !browserChannel &&
+          !browserApproval &&
           browserBroker &&
           person === null &&
           secret &&
@@ -3305,7 +3312,10 @@ export const layerWsRpc = (
         [WS_METHODS.subscribeBrowserTabs]: ({ proof, scope }) =>
           Stream.unwrap(
             Effect.gen(function* () {
-              if (scope && browserSession) return browserSession.subscribe(proof, scope);
+              if (scope) {
+                if (browserSession) return browserSession.subscribe(proof, scope);
+                return yield* rpcAuthorizationError(AuthOrchestrationOperateScope);
+              }
               const broker = yield* browserFor(proof);
               return yield* broker.connect(
                 {
@@ -3333,8 +3343,10 @@ export const layerWsRpc = (
             }),
           ),
         [WS_METHODS.respondBrowserTab]: ({ proof, scope, ...response }) =>
-          scope && browserSession
-            ? browserSession.respond(proof, scope, response)
+          scope
+            ? browserSession
+              ? browserSession.respond(proof, scope, response)
+              : Effect.fail(rpcAuthorizationError(AuthOrchestrationOperateScope))
             : browserFor(proof).pipe(
                 Effect.flatMap((broker) =>
                   broker.respond({ ...response, clientId: browserClientId }),
@@ -4904,6 +4916,10 @@ export const layer = Layer.unwrap(
   Effect.gen(function* () {
     const serverBrowser = yield* ServerBrowser.ServerBrowser;
     const browserBroker = yield* PreviewAutomationBroker;
+    const secrets = yield* ServerSecretStore.ServerSecretStore;
+    const verifyBrowser = makeBrowserVerifier(
+      yield* secrets.getOrCreateRandom("browser-operator", 32),
+    );
     const providerMaintenanceRunner = yield* ProviderMaintenanceRunner.ProviderMaintenanceRunner;
     const pullRequests = yield* PullRequestService.PullRequestService;
     const peers = yield* PeerConnections.PeerConnections;
@@ -5004,6 +5020,10 @@ export const layer = Layer.unwrap(
                 : undefined,
               browserBroker,
               isLoopbackPeerRequest(request),
+              verifyBrowser(
+                request.headers["x-seszat-browser"],
+                url.value.searchParams.getAll("wsTicket"),
+              ),
             ).pipe(
               Layer.provideMerge(RpcSerialization.layerJson),
               // Handler-context reporters see only request defects, not server-wide defects.
@@ -5090,4 +5110,4 @@ export const layer = Layer.unwrap(
       ),
     );
   }),
-);
+).pipe(Layer.provide(ServerSecretStore.layer));

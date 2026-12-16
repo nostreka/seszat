@@ -1,11 +1,11 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off - Hash the browser's one-use challenge.
-import { createHash } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import {
   AuthOrchestrationOperateScope,
   EnvironmentAuthorizationError,
-  type AuthSessionId,
   type BrowserTabScope,
   type EnvironmentId,
+  type EnvironmentPeople,
   type PreviewAutomationResponse,
 } from "@seszat/contracts";
 import * as Effect from "effect/Effect";
@@ -15,63 +15,54 @@ import type { ThreadManagementService } from "../orchestration-v2/ThreadManageme
 import type { PreviewAutomationBroker } from "./PreviewAutomationBroker.ts";
 import { isLiveCallerShell } from "./threadAccess.ts";
 
-export interface BrowserApproval extends BrowserTabScope {
+interface BrowserClaim extends BrowserTabScope {
   readonly browserId: string;
   readonly environmentId: EnvironmentId;
-  readonly sessionId: AuthSessionId;
   readonly person: string | null;
-  readonly channel?: Pick<BrowserChannel, "id" | "device">;
 }
 
-// Supplied by the trusted operator for this socket, never by the RPC payload.
-export interface BrowserChannel {
-  readonly id: string;
-  readonly device: string;
-  readonly environmentId: EnvironmentId;
-  readonly person: string | null;
-  readonly signal: AbortSignal;
-  readonly current: () => boolean;
+export type BrowserApproval = (claim: BrowserClaim) => boolean;
+
+// The local operator alone knows the key and the real session ticket. Connect
+// carries a one-use ticket handle. Nothing on the RPC socket can set this header.
+export function makeBrowserVerifier(key: Uint8Array) {
+  const used = new Map<string, number>();
+  return (header: string | undefined, tickets: string[]): BrowserApproval | undefined => {
+    if (!header || key.length !== 32 || tickets.length !== 1 || !tickets[0]?.trim()) return;
+    const fields = /^([\w-]{43})\.([\w-]{43})\.(\d{13})\.([a-f0-9]{64})$/.exec(header);
+    if (!fields?.[4]) return;
+    const [, opening, device, deadline, signature] = fields;
+    const expires = Number(deadline);
+    return ({ environmentId, person, browserId, threadId, runId, access }) => {
+      const now = Date.now();
+      if (expires <= now || expires > now + 60_000 || used.has(signature)) return false;
+      const expected = createHmac("sha256", key)
+        .update(
+          JSON.stringify([
+            tickets[0],
+            opening,
+            device,
+            expires,
+            environmentId,
+            person,
+            browserId,
+            threadId,
+            runId,
+            access,
+          ]),
+        )
+        .digest();
+      if (!timingSafeEqual(expected, Buffer.from(signature, "hex"))) return false;
+      for (const [id, until] of used) if (until <= now) used.delete(id);
+      used.set(signature, expires);
+      return true;
+    };
+  };
 }
 
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 const sameScope = (a: BrowserTabScope, b: BrowserTabScope) =>
   a.threadId === b.threadId && a.runId === b.runId && a.access === b.access;
-
-// Host authority only. Neither an RPC nor an authenticated session can issue an approval.
-export function makeBrowserApprovals() {
-  const pending = new Map<string, BrowserApproval & { expires: number }>();
-  return {
-    approveBrowser: (grant: BrowserApproval) =>
-      Effect.sync(() => {
-        const now = Date.now();
-        for (const [id, entry] of pending) if (entry.expires <= now) pending.delete(id);
-        const channel = grant.channel;
-        pending.set(grant.threadId, {
-          ...grant,
-          ...(channel && { channel: { id: channel.id, device: channel.device } }),
-          expires: now + 60_000,
-        });
-      }),
-    consumeBrowserApproval: (claim: BrowserApproval) =>
-      Effect.sync(() => {
-        const grant = pending.get(claim.threadId);
-        if (
-          !grant ||
-          grant.expires <= Date.now() ||
-          grant.browserId !== claim.browserId ||
-          grant.environmentId !== claim.environmentId ||
-          grant.sessionId !== claim.sessionId ||
-          grant.person !== claim.person ||
-          grant.channel?.id !== claim.channel?.id ||
-          grant.channel?.device !== claim.channel?.device ||
-          !sameScope(grant, claim)
-        )
-          return false;
-        pending.delete(claim.threadId);
-        return true;
-      }),
-  };
-}
 
 const denied = () =>
   new EnvironmentAuthorizationError({
@@ -96,31 +87,27 @@ export const browserOperations = [
 export function browserTabSession(
   broker: PreviewAutomationBroker["Service"],
   session: AuthenticatedSession,
-  person: string | null,
+  {
+    selfSubject: person,
+    environmentOwnerSubject,
+  }: Pick<EnvironmentPeople, "selfSubject" | "environmentOwnerSubject">,
   environmentId: EnvironmentId,
   getThread: ThreadManagementService["Service"]["getThreadShell"],
-  channel?: BrowserChannel,
+  approve?: BrowserApproval,
 ) {
   const active = new Map<string, BrowserTabScope>();
-  const connected = () =>
-    channel === undefined ||
-    (channel.environmentId === environmentId &&
-      channel.person === person &&
-      !channel.signal.aborted &&
-      channel.current());
   const clientId = (scope: BrowserTabScope) =>
     "thread-browser:" + digest(JSON.stringify([environmentId, scope.threadId]));
   const current = (scope: BrowserTabScope) =>
     getThread(scope.threadId).pipe(
       Effect.map((shell) =>
-        connected() &&
         shell &&
         shell.activeRunId === scope.runId &&
         shell.deletedAt === null &&
         shell.archivedAt === null &&
         shell.settledAt === null &&
         shell.linkOrigin === undefined &&
-        (shell.ownerSubject ?? null) === person
+        (shell.ownerSubject ?? environmentOwnerSubject) === person
           ? shell
           : null,
       ),
@@ -132,18 +119,15 @@ export function browserTabSession(
         Effect.gen(function* () {
           if (
             session.method !== "bearer-access-token" ||
-            !connected() ||
             !/^[0-9a-f]{64}$/.test(proof) ||
-            !(yield* broker.consumeBrowserApproval({
+            !approve?.({
               threadId: scope.threadId,
               runId: scope.runId,
               access: scope.access,
-              ...(channel && { channel }),
               environmentId,
               person,
-              sessionId: session.sessionId,
               browserId: digest(proof),
-            })) ||
+            }) ||
             !(yield* current(scope))
           )
             return yield* denied();
@@ -169,18 +153,7 @@ export function browserTabSession(
             },
           );
           active.set(proof, scope);
-          const stream = events.pipe(Stream.ensuring(Effect.sync(() => active.delete(proof))));
-          if (!channel) return stream;
-          return stream.pipe(
-            Stream.interruptWhen(
-              Effect.callback<void>((resume) => {
-                const stop = () => resume(Effect.void);
-                if (!connected()) return stop();
-                channel.signal.addEventListener("abort", stop, { once: true });
-                return Effect.sync(() => channel.signal.removeEventListener("abort", stop));
-              }),
-            ),
-          );
+          return events.pipe(Stream.ensuring(Effect.sync(() => active.delete(proof))));
         }),
       ),
     respond: (

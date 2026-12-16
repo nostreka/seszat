@@ -41,7 +41,6 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SynchronizedRef from "effect/SynchronizedRef";
 
-import { makeBrowserApprovals } from "./BrowserTabs.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 
 const HOST_RESPONSE_GRACE_MS = 1_000;
@@ -69,10 +68,6 @@ export interface PreviewAutomationConnectOptions {
 export class PreviewAutomationBroker extends Context.Service<
   PreviewAutomationBroker,
   {
-    readonly approveBrowser: ReturnType<typeof makeBrowserApprovals>["approveBrowser"];
-    readonly consumeBrowserApproval: ReturnType<
-      typeof makeBrowserApprovals
-    >["consumeBrowserApproval"];
     readonly connect: (
       host: PreviewAutomationHost,
       options?: PreviewAutomationConnectOptions,
@@ -778,7 +773,6 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
   });
 
   return PreviewAutomationBroker.of({
-    ...makeBrowserApprovals(),
     connect,
     focusHost,
     respond,
