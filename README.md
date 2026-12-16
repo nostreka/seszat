@@ -142,6 +142,8 @@ For a location panel, pass `acceptLocationChanges: true` to `connection.subscrib
 
 An application can register with `turnContext: "application"`. The server calls its handler with `name: "seszat_turn_context"`, the current thread, run and user message IDs, and the selected `driver` and `instanceId` in `arguments`. Return a string for the model. The callback runs when the turn starts, including after a queue wait. The server keeps this text and the application tools’ arguments and results out of the conversation projection. The model still receives them and can quote them. Existing messages keep their original content.
 
+If an earlier version stored private data in a custom message context record, start the host with `SESZAT_PRIVATE_CONTEXT_KIND` set to that record’s `kind`. The host returns `payload: null` for that kind to all conversation clients, even while the application is offline. This preserves the stored records, message text, attachments and other context kinds. It does not redact replies or historical tool results.
+
 A work operator can register with `turnContext: "work"` and no tools or installation key on a dedicated SDK connection. The server binds launches on that connection to that registration. Check the original job, sender, Space and recipient on each callback. Return an array of instructions (`kind`, `name`, `instructions`) and skill descriptions (`kind`, `id`, `name`, `purpose`). Return an empty array for an unselected instance. A later `seszat_read_skill` request includes `entryId` and returns Markdown. Reject the callback on a lost grant or unavailable required content. A disconnected registration cannot answer a pending turn.
 
 ## Personal guidance for Codex and Claude Code
