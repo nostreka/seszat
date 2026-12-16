@@ -331,6 +331,8 @@ export type GuestMessageAttribution = typeof GuestMessageAttribution.Type;
 export const OrchestrationMessageContext = Schema.Struct({
   version: Schema.Literal(1),
   guest: Schema.optional(GuestMessageAttribution),
+  /** A client can withhold the owner’s local guidance when sending outside a personal space. */
+  excludePersonalGuidance: Schema.optional(Schema.Literal(true)),
   records: Schema.Array(Schema.Unknown)
     .check(
       Schema.isMaxLength(COMPOSER_CONTEXT_MAX_RECORDS),

@@ -281,6 +281,7 @@ export const make = Effect.gen(function* () {
       shellOlderSettled: true,
       threadReactions: true,
       threadModelRouting: true,
+      scopedGuidance: process.env.SESZAT_PERSONAL_THREADS_DB !== undefined,
       ...(serverConfig.browserTabs ? { browserTabs: true } : {}),
       scopedThreadSearch: true,
       ephemeralGeneration: true,

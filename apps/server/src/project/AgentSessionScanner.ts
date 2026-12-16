@@ -1910,7 +1910,21 @@ export const make = Effect.gen(function* () {
       }
     >();
 
+    const sessionId = ({ filePath }: TranscriptCandidate) =>
+      source === "codex"
+        ? (CODEX_ROLLOUT_ID_PATTERN.exec(filePath)?.[1] ?? "")
+        : path.basename(filePath, ".jsonl");
+    // The full import still checks the id inside the file, including for renamed transcripts.
+    const isPrivate =
+      LocalGuidance.supportsDriver(source) && transcripts.length
+        ? yield* LocalGuidance.privateSessions(sql, transcripts.map(sessionId)).pipe(
+            Effect.mapError(
+              (cause) => new AgentSessionScanError({ operation: "read-projects", cause }),
+            ),
+          )
+        : undefined;
     for (const transcript of transcripts) {
+      if (isPrivate?.(sessionId(transcript))) continue;
       // Unchanged imported transcripts keep their import cwd, so they never spend the read budget.
       // Codex is excluded: its first record carries the cwd and the subagent marker, and
       // rollouts imported before subagents were skipped must still be excluded by it.
@@ -2522,7 +2536,7 @@ export const make = Effect.gen(function* () {
             return Option.some<AgentSessionRecentThread>({ _tag: "Skipped" });
           }
           let savedTitle: string | undefined;
-          if (candidate.source === "codex") {
+          if (LocalGuidance.supportsDriver(candidate.source)) {
             const revision = yield* LocalGuidance.nativeRevision(
               sql,
               parsedThread.providerSessionId,
@@ -2532,6 +2546,8 @@ export const make = Effect.gen(function* () {
               ),
             );
             if (revision !== undefined) return Option.none<AgentSessionRecentThread>();
+          }
+          if (candidate.source === "codex") {
             const names =
               codexThreadNamesByHome.get(candidate.homePath) ??
               (yield* readCodexThreadNames(candidate.homePath));

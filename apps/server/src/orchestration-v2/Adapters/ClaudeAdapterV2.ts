@@ -194,7 +194,10 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as SqlClient from "effect/sql/SqlClient";
 
+import { bindGuidanceTurn } from "../../mcp/GuidanceResource.ts";
+import * as LocalGuidance from "../LocalGuidance.ts";
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
 import { snapshotMcpApp } from "../../mcpApps/McpAppSnapshot.ts";
 import {
@@ -1815,6 +1818,7 @@ export const layerQueryRunner: Layer.Layer<
   | Path.Path
   | PortScanner.PortDiscovery
   | ProviderEventLoggers.ProviderEventLoggers
+  | SqlClient.SqlClient
 > = Layer.effect(
   ClaudeAgentSdkQueryRunner,
   Effect.gen(function* () {
@@ -1822,6 +1826,13 @@ export const layerQueryRunner: Layer.Layer<
     const fileSystem = yield* FileSystem.FileSystem;
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const path = yield* Path.Path;
+    const sql = yield* SqlClient.SqlClient;
+    const historyError = (cause: unknown) => queryRunnerError(cause, "guidance");
+    const inheritGuidance = (sourceId: string, targetId: string) =>
+      LocalGuidance.nativeRevision(sql, sourceId).pipe(
+        Effect.flatMap((revision) => LocalGuidance.bindNative(sql, targetId, revision)),
+        Effect.mapError(historyError),
+      );
     const { native: nativeEventLogger } = yield* ProviderEventLoggers.ProviderEventLoggers;
     const agentScope = yield* AgentScope;
     const providerProcesses = yield* ProviderProcesses.ProviderProcesses;
@@ -1951,8 +1962,13 @@ export const layerQueryRunner: Layer.Layer<
 
     // The open span below is the tracing boundary for both attempts.
     const openQuery = Effect.fnUntraced(function* (input: ClaudeAgentSdkQueryOpenInput) {
+      const nativeId = input.options.sessionId ?? input.options.resume;
+      const revision = yield* LocalGuidance.nativeRevision(sql, nativeId).pipe(
+        Effect.mapError(historyError),
+      );
       const protocolLogger = makeClaudeAgentSdkProtocolLogger({
-        nativeEventLogger,
+        // Raw SDK frames can contain private hook attachments and Markdown tool results.
+        nativeEventLogger: revision === undefined ? nativeEventLogger : undefined,
         threadId: input.threadId,
         providerSessionId: input.providerSessionId,
       });
@@ -2260,6 +2276,15 @@ export const layerQueryRunner: Layer.Layer<
               }
             }),
           ),
+          // /clear and the SDK can replace a session id without opening another query.
+          Stream.tap((message) =>
+            message.type === "system" &&
+            message.subtype === "init" &&
+            message.session_id &&
+            message.session_id !== nativeId
+              ? inheritGuidance(nativeId, message.session_id)
+              : Effect.void,
+          ),
           // The result waits for the turn's last tree read, so a session closed on it keeps that job.
           Stream.tap((message) =>
             descendants === undefined
@@ -2516,10 +2541,10 @@ export const layerQueryRunner: Layer.Layer<
           Effect.catchIf(
             (error) => isClaudeMcpRegistrationTimeoutError(error.cause),
             Effect.fnUntraced(function* () {
-              const { resume, ...options } = input.options;
-              if (resume !== undefined) return yield* openQuery(input);
+              if (input.options.resume !== undefined) return yield* openQuery(input);
               const sessionId = yield* random.uuidV4();
-              return yield* openQuery({ ...input, options: { ...options, sessionId } });
+              yield* inheritGuidance(input.options.sessionId, sessionId);
+              return yield* openQuery({ ...input, options: { ...input.options, sessionId } });
             }),
           ),
         );
@@ -2562,6 +2587,7 @@ export const layerQueryRunner: Layer.Layer<
             );
         const result = yield* fork.pipe(
           Effect.mapError((cause) => queryRunnerError(cause, "forkSession")),
+          Effect.tap((copy) => inheritGuidance(input.sessionId, copy.sessionId)),
         );
         yield* logProtocolEvent({
           direction: "incoming",
@@ -2826,7 +2852,49 @@ const subagentInstructions =
       },
     });
 
+function isGuidanceResource(input: unknown) {
+  const uri = field(input, "uri");
+  return typeof uri === "string" && uri.startsWith("seszat://guidance/");
+}
+
+// Keep the owner’s text at user authority, separate from slash commands and the visible prompt.
+function guidanceHooks(preview: string): NonNullable<ClaudeQueryOptions["hooks"]> {
+  return {
+    UserPromptSubmit: [
+      {
+        hooks: [
+          async (input) =>
+            input.hook_event_name === "UserPromptSubmit" &&
+            !input.agent_id &&
+            (!input.source || input.source === "sdk")
+              ? {
+                  hookSpecificOutput: {
+                    hookEventName: "UserPromptSubmit",
+                    additionalContext: preview,
+                  },
+                }
+              : {},
+        ],
+      },
+    ],
+    PreToolUse: [
+      {
+        matcher: "ReadMcpResource.*",
+        hooks: [
+          async (input) =>
+            input.hook_event_name === "PreToolUse" &&
+            input.agent_id &&
+            isGuidanceResource(input.tool_input)
+              ? { decision: "block", reason: "Skill unavailable." }
+              : {},
+        ],
+      },
+    ],
+  };
+}
+
 export function makeClaudeQueryOptions(input: {
+  readonly guidancePreview?: string;
   readonly locationContext?: ProviderAdapter.ProviderAdapterV2RuntimePolicy["locationContext"];
   readonly modelSelection: ModelSelection;
   /** Catalog the picker offered the selection from; defaults to the bundled one. */
@@ -3031,9 +3099,13 @@ export function makeClaudeQueryOptions(input: {
         ...launchAppendSystemPrompt,
       ].join("\n\n"),
     },
-    ...(deviceInstructions || browserInstructions || input.onStop !== undefined
+    ...(deviceInstructions ||
+    browserInstructions ||
+    input.onStop !== undefined ||
+    input.guidancePreview !== undefined
       ? {
           hooks: {
+            ...(input.guidancePreview === undefined ? {} : guidanceHooks(input.guidancePreview)),
             ...(deviceInstructions || browserInstructions
               ? {
                   SubagentStart: [
@@ -4263,6 +4335,7 @@ export interface ClaudeRuntimeQueryPolicy {
 interface ClaudeBypassAvailability {
   readonly bypassDisabled: boolean;
   readonly autoDisabled: boolean;
+  readonly restrictedReads?: boolean;
   /** The settings that turn auto mode off; the broadest one when several do. */
   readonly autoDisabledBy?: ProviderRuntimeModeLimitReason;
 }
@@ -4499,7 +4572,26 @@ export const resolveClaudeModeAvailability = Effect.fn("ClaudeAdapterV2.resolveM
       path,
     });
     const launch = yield* decodeClaudeLaunchArgBypassSettings(launchArgSettings ?? {});
-    const sources = [resolved.effective, home, remote, launch].map(claudeBypassAvailability);
+    const settings = [resolved.effective, home, remote, launch];
+    const sources = settings.map(claudeBypassAvailability);
+    // The operator cannot reproduce Claude's glob matching or tool approval prompts.
+    const flags = parseCliArgs(input.settings.launchArgs, claudeLaunchArgParseOptions).flags;
+    const restrictedReads =
+      ["tools", "disallowedTools", "disallowed-tools"].some((key) => key in flags) ||
+      settings.some((value: typeof ClaudeBypassSettings.Type) => {
+        const sandbox = value.sandbox;
+        if (sandbox && typeof sandbox === "object" && "filesystem" in sandbox) return true;
+        return [value.permissions?.deny, value.permissions?.ask].some(
+          (rules) =>
+            rules !== undefined &&
+            (!Array.isArray(rules) ||
+              rules.some(
+                (rule) =>
+                  typeof rule !== "string" ||
+                  /^(?:Read|NotebookRead|\*)(?:\(|$)/i.test(rule.trim()),
+              )),
+        );
+      });
     const autoDisabledBy = new Set<ProviderRuntimeModeLimitReason>();
     if (claudeBypassAvailability(remote).autoDisabled) autoDisabledBy.add("managed-settings");
     // Seszat's own launch arguments and a custom Claude home are the person's, like user settings.
@@ -4521,6 +4613,7 @@ export const resolveClaudeModeAvailability = Effect.fn("ClaudeAdapterV2.resolveM
     const autoDisabled = sources.some((source) => source.autoDisabled);
     return {
       bypassDisabled: sources.some((source) => source.bypassDisabled),
+      ...(restrictedReads ? { restrictedReads } : {}),
       autoDisabled,
       ...(autoDisabled
         ? {
@@ -6188,6 +6281,7 @@ interface ActiveClaudeTurnContext {
   readonly rootModels: Set<string>;
   readonly subagentsByTaskId: Map<string, ActiveClaudeSubagent>;
   readonly subagentsByToolUseId: Map<string, ActiveClaudeSubagent>;
+  privateResourceItems?: Set<string>;
   readonly promptUuid: string | null;
   promptEcho: "pending" | "confirmed";
   // MCP app notes this turn's prompt carries, recorded as delivered only if the turn completes.
@@ -13730,6 +13824,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
 
           const toolPresentations = claudeToolPresentationsFromAssistantMessage(message);
           for (const toolUse of claudeToolUseBlocksFromAssistantMessage(message)) {
+            if (toolUse.name.startsWith("ReadMcpResource") && isGuidanceResource(toolUse.input)) {
+              (context.privateResourceItems ??= new Set()).add(toolUse.id);
+              continue;
+            }
             const nativeToolInput = claudeNativeToolInputFromUnknown(toolUse.input);
             if (toolUse.name === "Agent") {
               rememberClaudeSubagentLaunch(
@@ -13775,6 +13873,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           }
 
           for (const { toolResult, output } of claudeToolResultEntriesFromMessage(message)) {
+            if (context.privateResourceItems?.has(toolResult.tool_use_id)) continue;
             // A foreground fork's stream opens with a placeholder result for its own launch call.
             if (parentToolUseIdFromSdkMessage(message) === toolResult.tool_use_id) continue;
             const subagent = yield* resolveSubagentByToolUseId(context, toolResult.tool_use_id);
@@ -15510,6 +15609,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             ...(turnInput.runtimePolicy.workspace === undefined
               ? {}
               : { workspace: turnInput.runtimePolicy.workspace }),
+            ...(turnInput.runtimePolicy.localGuidance === undefined
+              ? {}
+              : { guidancePreview: turnInput.runtimePolicy.localGuidance.preview }),
             ...(turnInput.runtimePolicy.ownerInstructions === undefined
               ? {}
               : { ownerInstructions: turnInput.runtimePolicy.ownerInstructions }),
@@ -15517,7 +15619,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             settings: adapterOptions.settings,
             // Delegated threads have no one typing, so they never ask for suggestions.
             promptSuggestions:
-              !isDelegatedAppThread(turnInput.appThread) && (yield* promptSuggestionsEnabled),
+              turnInput.runtimePolicy.localGuidance === undefined &&
+              !isDelegatedAppThread(turnInput.appThread) &&
+              (yield* promptSuggestionsEnabled),
             ...(sdkSettings === undefined ? {} : { sdkSettings }),
             environment: claudeQueryEnvironment(
               adapterOptions.environment,
@@ -16085,6 +16189,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               executedModel: undefined,
             };
             const attachTurn = Effect.gen(function* () {
+              bindGuidanceTurn(yield* mcpSessions.read(turnInput.threadId), turnInput);
               // Set before claiming: a query that exits after the claim finalizes this turn; one that exits before it fails the start.
               yield* Ref.set(activeTurn, context);
               const attached = yield* Ref.modify(queryContext, (current) => {

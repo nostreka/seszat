@@ -15,6 +15,7 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { ServerEnvironmentIdentity } from "../environment/ServerEnvironment.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ProviderAdapter from "@seszat/provider-core/server/ProviderAdapter";
 import * as ServerSettings from "../serverSettings.ts";
@@ -136,6 +137,7 @@ export const layerEnforcingCeiling: Layer.Layer<
 export const layer: Layer.Layer<
   RuntimePolicyV2,
   never,
+  | ServerEnvironmentIdentity
   | OwnerInstructions.OwnerInstructions
   | SqlClient.SqlClient
   | ProviderInstanceRegistry.ProviderInstanceRegistry
@@ -144,6 +146,7 @@ export const layer: Layer.Layer<
 > = Layer.effect(
   RuntimePolicyV2,
   Effect.gen(function* () {
+    const environmentId = yield* (yield* ServerEnvironmentIdentity).getEnvironmentId;
     const workspaceFolders = yield* WorkspaceFolders.WorkspaceFolders;
     const providerInstances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
     const ownerInstructions = yield* OwnerInstructions.OwnerInstructions;
@@ -188,12 +191,14 @@ export const layer: Layer.Layer<
         const owner = yield* ownerInstructions.forOwner(input.thread.ownerSubject);
         const localGuidance =
           input.ownerGuidance &&
-          LocalGuidance.privateThread(input.thread) &&
+          LocalGuidance.privateThread(input.thread, environmentId) &&
+          provider !== undefined &&
           LocalGuidance.supported(provider)
             ? yield* LocalGuidance.forTurn(
                 sql,
                 input.thread.ownerSubject ?? null,
                 input.modelSelection.instanceId,
+                provider.driver,
               )
             : undefined;
         return ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({

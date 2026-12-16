@@ -1,0 +1,174 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off - Hash the browser's one-use challenge.
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import {
+  AuthOrchestrationOperateScope,
+  EnvironmentAuthorizationError,
+  type BrowserTabScope,
+  type EnvironmentId,
+  type EnvironmentPeople,
+  type PreviewAutomationResponse,
+} from "@seszat/contracts";
+import * as Effect from "effect/Effect";
+import * as Stream from "effect/Stream";
+import type { AuthenticatedSession } from "../auth/EnvironmentAuth.ts";
+import type { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
+import type { PreviewAutomationBroker } from "./PreviewAutomationBroker.ts";
+import { isLiveCallerShell } from "./threadAccess.ts";
+
+interface BrowserClaim extends BrowserTabScope {
+  readonly browserId: string;
+  readonly environmentId: EnvironmentId;
+  readonly person: string | null;
+}
+
+export type BrowserApproval = (claim: BrowserClaim) => boolean;
+
+// The local operator alone knows the key and the real session ticket. Connect
+// carries a one-use ticket handle. Nothing on the RPC socket can set this header.
+export function makeBrowserVerifier(key: Uint8Array) {
+  const used = new Map<string, number>();
+  return (header: string | undefined, tickets: string[]): BrowserApproval | undefined => {
+    if (!header || key.length !== 32 || tickets.length !== 1 || !tickets[0]?.trim()) return;
+    const fields = /^([\w-]{43})\.([\w-]{43})\.(\d{13})\.([a-f0-9]{64})$/.exec(header);
+    if (!fields?.[4]) return;
+    const [, opening, device, deadline, signature] = fields;
+    const expires = Number(deadline);
+    return ({ environmentId, person, browserId, threadId, runId, access }) => {
+      const now = Date.now();
+      if (expires <= now || expires > now + 60_000 || used.has(signature)) return false;
+      const expected = createHmac("sha256", key)
+        .update(
+          JSON.stringify([
+            tickets[0],
+            opening,
+            device,
+            expires,
+            environmentId,
+            person,
+            browserId,
+            threadId,
+            runId,
+            access,
+          ]),
+        )
+        .digest();
+      if (!timingSafeEqual(expected, Buffer.from(signature, "hex"))) return false;
+      for (const [id, until] of used) if (until <= now) used.delete(id);
+      used.set(signature, expires);
+      return true;
+    };
+  };
+}
+
+const digest = (value: string) => createHash("sha256").update(value).digest("hex");
+const sameScope = (a: BrowserTabScope, b: BrowserTabScope) =>
+  a.threadId === b.threadId && a.runId === b.runId && a.access === b.access;
+
+const denied = () =>
+  new EnvironmentAuthorizationError({
+    message: "Authorize this browser for the current thread and run.",
+    requiredScope: AuthOrchestrationOperateScope,
+  });
+
+export const browserOperations = [
+  "status",
+  "open",
+  "navigate",
+  "snapshot",
+  "waitFor",
+  "hover",
+  "setColorScheme",
+  "evaluate",
+  "click",
+  "type",
+  "press",
+  "scroll",
+  "select",
+  "close",
+] as const;
+
+// One instance per authenticated RPC socket. A reconnect can't answer or replay a prior stream.
+export function browserTabSession(
+  broker: PreviewAutomationBroker["Service"],
+  session: AuthenticatedSession,
+  {
+    selfSubject: person,
+    environmentOwnerSubject,
+  }: Pick<EnvironmentPeople, "selfSubject" | "environmentOwnerSubject">,
+  environmentId: EnvironmentId,
+  getThread: ThreadManagementService["Service"]["getThreadShell"],
+  approve?: BrowserApproval,
+) {
+  const active = new Map<string, BrowserTabScope>();
+  const clientId = (scope: BrowserTabScope) =>
+    "thread-browser:" + digest(JSON.stringify([environmentId, scope.threadId]));
+  const current = (scope: BrowserTabScope) =>
+    getThread(scope.threadId).pipe(
+      Effect.map((shell) =>
+        shell &&
+        shell.activeRunId === scope.runId &&
+        shell.deletedAt === null &&
+        shell.archivedAt === null &&
+        shell.settledAt === null &&
+        shell.linkOrigin === undefined &&
+        (shell.ownerSubject ?? environmentOwnerSubject) === person
+          ? shell
+          : null,
+      ),
+      Effect.orElseSucceed(() => null),
+    );
+  return {
+    subscribe: (proof: string, scope: BrowserTabScope) =>
+      Stream.unwrap(
+        Effect.gen(function* () {
+          if (
+            session.method !== "bearer-access-token" ||
+            !/^[0-9a-f]{64}$/.test(proof) ||
+            !approve?.({
+              threadId: scope.threadId,
+              runId: scope.runId,
+              access: scope.access,
+              environmentId,
+              person,
+              browserId: digest(proof),
+            }) ||
+            !(yield* current(scope))
+          )
+            return yield* denied();
+          const events = yield* broker.connect(
+            {
+              clientId: clientId(scope),
+              environmentId,
+              supportedOperations:
+                scope.access === "control" ? browserOperations : ["status", "snapshot", "waitFor"],
+            },
+            {
+              threadId: scope.threadId,
+              authorize: ({ thread, client, capabilities }) =>
+                current(scope).pipe(
+                  Effect.map(
+                    (shell) =>
+                      client === undefined &&
+                      thread.threadId === scope.threadId &&
+                      capabilities.has("preview") &&
+                      isLiveCallerShell(shell, thread.providerInstanceId),
+                  ),
+                ),
+            },
+          );
+          active.set(proof, scope);
+          return events.pipe(Stream.ensuring(Effect.sync(() => active.delete(proof))));
+        }),
+      ),
+    respond: (
+      proof: string,
+      scope: BrowserTabScope,
+      response: Omit<PreviewAutomationResponse, "clientId">,
+    ) =>
+      Effect.gen(function* () {
+        const grant = active.get(proof);
+        if (!grant || !sameScope(grant, scope) || !(yield* current(scope))) return yield* denied();
+        return yield* broker.respond({ ...response, clientId: clientId(scope) });
+      }),
+  };
+}

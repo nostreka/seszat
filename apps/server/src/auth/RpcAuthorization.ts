@@ -243,6 +243,7 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.reviewGetDiffFileContents]: AuthFilesystemReadScope,
   [WS_METHODS.reviewGetConversationChanges]: AuthOrchestrationReadScope,
   [WS_METHODS.reviewGetConversationRangeDiff]: AuthFilesystemReadScope,
+  [WS_METHODS.threadReadResource]: AuthOrchestrationReadScope,
   [WS_METHODS.terminalOpen]: AuthTerminalOperateScope,
   [WS_METHODS.terminalAttach]: AuthTerminalOperateScope,
   [WS_METHODS.terminalObserve]: AuthTerminalReadScope,
@@ -260,6 +261,10 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.previewReportProfiles]: AuthPreviewOperateScope,
   [WS_METHODS.previewReportStatus]: AuthPreviewOperateScope,
   [WS_METHODS.subscribeBrowserTabs]: AuthOrchestrationOperateScope,
+  [WS_METHODS.browserTabCheckpoint]: AuthOrchestrationOperateScope,
+  [WS_METHODS.subscribeBrowserDevServer]: AuthOrchestrationOperateScope,
+  [WS_METHODS.writeBrowserDevServer]: AuthOrchestrationOperateScope,
+  [WS_METHODS.closeBrowserDevServer]: AuthOrchestrationOperateScope,
   [WS_METHODS.respondBrowserTab]: AuthOrchestrationOperateScope,
   [WS_METHODS.previewStopLocalServer]: AuthTerminalOperateScope,
   [WS_METHODS.subscribePreviewEvents]: AuthOrchestrationReadScope,
@@ -439,6 +444,10 @@ const PERSON_READS: ReadonlySet<string> = new Set([
 
 /** These drive a thread, so the thread must be theirs: a shared one runs as its owner. */
 const PERSON_ACTS: ReadonlySet<string> = new Set([
+  WS_METHODS.subscribeBrowserDevServer,
+  WS_METHODS.writeBrowserDevServer,
+  WS_METHODS.closeBrowserDevServer,
+  WS_METHODS.threadReadResource,
   WS_METHODS.guidanceGet,
   WS_METHODS.guidanceEdit,
   ORCHESTRATION_V2_WS_METHODS.registerApplicationAgent,
@@ -523,6 +532,11 @@ const personAccess = (method: string, payload: unknown): "sees" | "owns" | undef
       ? "sees"
       : undefined;
   }
+  if (method === WS_METHODS.subscribeBrowserTabs || method === WS_METHODS.respondBrowserTab) {
+    return typeof payload === "object" && payload !== null && "scope" in payload
+      ? "owns"
+      : undefined;
+  }
   if (!PERSON_ACTS.has(method)) return undefined;
   if (method === ORCHESTRATION_V2_WS_METHODS.launchThread) {
     const launch = payload as OrchestrationV2ThreadLaunchInput;
@@ -602,7 +616,15 @@ export const layer = (scopes: ReadonlyArray<AuthEnvironmentScope>, person?: Pers
           newThreadId = command.targetThreadId;
         }
       }
-      const { sees, owns } = yield* person.checkAccess(payload, newThreadId);
+      const target =
+        (rpc._tag === WS_METHODS.subscribeBrowserTabs ||
+          rpc._tag === WS_METHODS.respondBrowserTab) &&
+        typeof payload === "object" &&
+        payload !== null &&
+        "scope" in payload
+          ? payload.scope
+          : payload;
+      const { sees, owns } = yield* person.checkAccess(target, newThreadId);
       if (!sees) return yield* threadHiddenError();
       if (access === "owns" && !owns) return yield* threadOwnerOnlyError();
       return yield* effect;

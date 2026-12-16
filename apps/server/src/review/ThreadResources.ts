@@ -1,0 +1,237 @@
+import {
+  AuthOrchestrationOperateScope,
+  EnvironmentAuthorizationError,
+  isDelegatedAppThread,
+  isRuntimeModeAbove,
+  type ConversationChangeLocation,
+  type ReviewDiffFileStat,
+  type ThreadId,
+  type ThreadReadResourceInput,
+  type ThreadReadResourceResult,
+} from "@seszat/contracts";
+import { Effect, FileSystem, Path } from "effect";
+import { makeIsServerInternalPath } from "../auth/serverInternalPaths.ts";
+import { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
+import { RuntimePolicyV2 } from "../orchestration-v2/RuntimePolicy.ts";
+import { ProviderInstanceRegistry } from "../provider/ProviderInstanceRegistry.ts";
+import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
+import { WorkspaceFileSystem } from "../workspace/WorkspaceFileSystem.ts";
+import { ConversationChangesService } from "./ConversationChangesService.ts";
+import { ReviewService } from "./ReviewService.ts";
+
+const denied = () =>
+  new EnvironmentAuthorizationError({
+    message: "Thread file access is unavailable.",
+    requiredScope: AuthOrchestrationOperateScope,
+  });
+
+type Source = Extract<ThreadReadResourceResult, { kind: "changes" }>["sources"][number];
+
+export const makeThreadReader = Effect.gen(function* () {
+  const projections = yield* ProjectionStoreV2;
+  const providers = yield* ProviderInstanceRegistry;
+  const policies = yield* RuntimePolicyV2;
+  const files = yield* WorkspaceFileSystem;
+  const changes = yield* ConversationChangesService;
+  const review = yield* ReviewService;
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const internal = yield* makeIsServerInternalPath;
+
+  const access = Effect.fnUntraced(function* (threadId: ThreadId) {
+    const { thread, run, attempt } = yield* projections.getThreadReadContext(threadId);
+    if (
+      thread.applicationAgent ||
+      thread.workflowRun ||
+      isDelegatedAppThread(thread) ||
+      thread.deletedAt ||
+      thread.archivedAt
+    )
+      return yield* denied();
+    const modelSelection = run?.modelSelection ?? thread.modelSelection;
+    const instance = yield* providers.getInstance(modelSelection.instanceId);
+    if (!instance?.enabled || !instance.threadReadScope) return yield* denied();
+    const provider = yield* instance.snapshot.getSnapshot;
+    if (
+      !provider.enabled ||
+      !provider.installed ||
+      provider.applicationOnly ||
+      provider.availability === "unavailable"
+    )
+      return yield* denied();
+    // Widening permissions while a turn is running takes effect on its next turn.
+    const started = attempt?.startedModes;
+    if (run && (!started || attempt?.providerInstanceId !== modelSelection.instanceId))
+      return yield* denied();
+    const policy = yield* policies.resolve({
+      thread: started
+        ? {
+            ...thread,
+            runtimeMode: isRuntimeModeAbove(thread.runtimeMode, started.runtimeMode)
+              ? started.runtimeMode
+              : thread.runtimeMode,
+            interactionMode: started.interactionMode === "plan" ? "plan" : thread.interactionMode,
+          }
+        : thread,
+      modelSelection,
+    });
+    const scope = yield* instance.threadReadScope(policy);
+    if (!scope || !policy.cwd || policy.applicationAgent) return yield* denied();
+    const cwd = policy.cwd;
+    const roots =
+      scope === "workspace"
+        ? yield* Effect.forEach([cwd, ...(policy.workspace?.extraRoots ?? [])], (root) =>
+            fs.realPath(root),
+          )
+        : undefined;
+    const revision = JSON.stringify([
+      run?.id,
+      attempt?.id,
+      thread.ownerSubject,
+      thread.runtimeMode,
+      policy.runtimeMode,
+      thread.interactionMode,
+      policy.interactionMode,
+      thread.modelSelection.instanceId,
+      modelSelection.instanceId,
+      cwd,
+      roots,
+    ]);
+    return { instance, cwd, roots, revision };
+  });
+
+  const read = Effect.fnUntraced(function* (
+    input: ThreadReadResourceInput,
+    cwd: string,
+    roots?: readonly string[],
+  ): Effect.fn.Return<ThreadReadResourceResult, unknown> {
+    if (input.kind === "file") {
+      // Resolve links such as ../notes.md on the host. The actual target is
+      // checked against the agent's roots after resolving symbolic links.
+      const relativePath =
+        !path.isAbsolute(input.path) &&
+        !input.path.startsWith("~/") &&
+        input.path.split("/").includes("..")
+          ? cwd + path.sep + input.path
+          : input.path;
+      const file = yield* files.readFile({ cwd, relativePath }, roots).pipe(Effect.result);
+      if (file._tag === "Failure")
+        return {
+          kind: "unavailable",
+          reason: file.failure._tag === "WorkspaceBinaryFileError" ? "binary" : "missing",
+        };
+      if (file.success.exists === false) return { kind: "unavailable", reason: "missing" };
+      return {
+        kind: "file",
+        path: file.success.relativePath,
+        contents: file.success.contents,
+        truncated: file.success.truncated,
+      };
+    }
+
+    // Use this thread's recorded roots and revision pairs, never a caller's cwd or refs.
+    const { threadId } = input;
+    const allowed = Effect.fnUntraced(function* (directory: string) {
+      if (yield* internal(directory)) return false;
+      if (!roots) return true;
+      const real = yield* fs.realPath(directory).pipe(Effect.orElseSucceed(() => undefined));
+      return !!real && roots.some((root) => isWithinRoot(path, real, root));
+    });
+    const evidence = yield* changes.read({ threadId }, allowed);
+    const sources: Source[] = [];
+    const locations: ConversationChangeLocation[] = [];
+    for (const repo of evidence.repositories) {
+      for (const location of repo.locations) {
+        if (
+          location.threadId !== threadId ||
+          location.origin !== "conversation" ||
+          location.kind !== "git-worktree" ||
+          !(yield* allowed(location.cwd))
+        )
+          continue;
+        const { locationId, cwd } = location;
+        locations.push(location);
+        if (location.availability === "live")
+          sources.push({ locationId, rangeId: null, cwd, title: repo.name });
+        for (const range of location.ranges) {
+          sources.push({ locationId, rangeId: range.id, cwd, title: range.title });
+        }
+      }
+    }
+    // A project opened before location recording can still have a live worktree.
+    if (
+      !sources.some((source) => source.cwd === cwd && !source.rangeId) &&
+      (yield* allowed(cwd)) &&
+      (yield* fs.exists(path.join(cwd, ".git")))
+    ) {
+      sources.unshift({ locationId: null, rangeId: null, cwd, title: path.basename(cwd) });
+    }
+    if (input.kind === "changes") return { kind: "changes", sources };
+    const source = sources.find(
+      (item) => item.locationId === input.locationId && item.rangeId === input.rangeId,
+    );
+    if (!source) return { kind: "unavailable", reason: "changed" };
+    const preview = Effect.fnUntraced(function* (file?: ReviewDiffFileStat) {
+      if (source.locationId && source.rangeId) {
+        const range = locations
+          .find((item) => item.locationId === source.locationId)
+          ?.ranges.find((item) => item.id === source.rangeId);
+        if (!range) return;
+        const patch = yield* changes.rangeDiff({
+          threadId,
+          locationId: source.locationId,
+          fromCommit: range.fromCommit,
+          toCommit: range.toCommit,
+          ...(file ? { file } : {}),
+        });
+        return { diff: patch.diff, files: patch.files, truncated: patch.truncated };
+      }
+      const result = yield* review.getDiffPreview(
+        {
+          cwd: source.cwd,
+          sourceKind: "working-tree",
+          ...(file
+            ? { file: { ...file, sourceKind: "working-tree" as const } }
+            : input.path
+              ? { metadataOnly: true }
+              : {}),
+        },
+        allowed,
+      );
+      const patch = result.sources.find((item) => item.kind === "working-tree");
+      if (!patch) return;
+      return {
+        diff: patch.diff,
+        files: patch.files ?? [],
+        truncated: patch.truncated || !!result.incomplete || !!patch.patchesDeferred,
+      };
+    });
+    const patch = yield* preview();
+    if (!patch) return { kind: "unavailable", reason: "no-repository" };
+    if (!input.path) return { kind: "diff", ...patch };
+    // A large comparison can omit a whole file. Only forward paths and
+    // rename pairs confirmed by Git for this comparison.
+    const file = patch.files.find((item) => item.path === input.path);
+    const single = file && (yield* preview(file));
+    if (!single || single.files.length !== 1 || single.files[0]?.path !== input.path)
+      return { kind: "unavailable", reason: "changed" };
+    return { kind: "diff", ...single };
+  });
+
+  return (
+    input: ThreadReadResourceInput,
+    authorize: Effect.Effect<void, EnvironmentAuthorizationError>,
+  ) =>
+    Effect.gen(function* () {
+      yield* authorize;
+      const before = yield* access(input.threadId);
+      const result = yield* read(input, before.cwd, before.roots);
+      const after = yield* access(input.threadId);
+      yield* authorize;
+      if (before.instance !== after.instance || before.revision !== after.revision)
+        return yield* denied();
+      if (Buffer.byteLength(JSON.stringify(result)) > 2 * 1024 * 1024)
+        return { kind: "unavailable", reason: "too-large" } as const;
+      return result;
+    }).pipe(Effect.mapError(denied));
+});

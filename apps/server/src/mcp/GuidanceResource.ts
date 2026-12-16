@@ -6,7 +6,12 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { McpServer } from "effect/ai";
-import { available, privateThread } from "../orchestration-v2/LocalGuidance.ts";
+import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
+import {
+  availableDriver,
+  privateConversation,
+  privateThread,
+} from "../orchestration-v2/LocalGuidance.ts";
 import { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
 import { ProviderInstanceRegistry } from "../provider/ProviderInstanceRegistry.ts";
 import { McpInvocationContext } from "./McpInvocationContext.ts";
@@ -18,8 +23,12 @@ const turns = new WeakMap<
   {
     runId: ProviderAdapterV2TurnInput["runId"];
     attemptId: ProviderAdapterV2TurnInput["attemptId"];
+    driver: string;
     owner: string | null;
-    readSkill: (id: string) => string | undefined;
+    remote: boolean;
+    readSkill: NonNullable<
+      ProviderAdapterV2TurnInput["runtimePolicy"]["localGuidance"]
+    >["readSkill"];
   }
 >();
 
@@ -33,7 +42,9 @@ export function bindGuidanceTurn(
     turns.set(session, {
       runId: input.runId,
       attemptId: input.attemptId,
+      driver: input.providerThread.driver,
       owner: input.appThread.ownerSubject ?? null,
+      remote: guidance.remote === true,
       readSkill: guidance.readSkill,
     });
   } else {
@@ -43,6 +54,7 @@ export function bindGuidanceTurn(
 
 export const layer = Layer.effectDiscard(
   Effect.gen(function* () {
+    const environmentId = yield* (yield* ServerEnvironment).getEnvironmentId;
     const sessions = yield* McpProviderSessions;
     const projections = yield* ProjectionStoreV2;
     const providers = yield* ProviderInstanceRegistry;
@@ -69,14 +81,17 @@ export const layer = Layer.effectDiscard(
           )
             return yield* denied;
           const turn = turns.get(session);
-          if (!turn || !(yield* available(providers, caller.providerInstanceId)))
+          if (
+            !turn ||
+            (yield* availableDriver(providers, caller.providerInstanceId)) !== turn.driver
+          )
             return yield* denied;
           const { thread, runs } = yield* projections
             .getThreadRecords(caller.threadId, ["runs"], { runIds: [turn.runId] })
             .pipe(Effect.mapError(() => "Skill unavailable."));
           const run = runs[0];
           if (
-            !privateThread(thread) ||
+            !(turn.remote ? privateConversation(thread) : privateThread(thread, environmentId)) ||
             (thread.ownerSubject ?? null) !== turn.owner ||
             run?.id !== turn.runId ||
             run.status !== "running" ||
@@ -84,7 +99,11 @@ export const layer = Layer.effectDiscard(
             run.providerInstanceId !== caller.providerInstanceId
           )
             return yield* denied;
-          return turn.readSkill(id) ?? (yield* denied);
+          const result = turn.readSkill(id);
+          if (result === undefined) return yield* denied;
+          return typeof result === "string"
+            ? result
+            : yield* result.pipe(Effect.mapError(() => "Skill unavailable."));
         }),
     });
   }),

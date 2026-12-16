@@ -81,6 +81,7 @@ import {
   IsoDateTime,
   NonNegativeInt,
   ProjectId,
+  RunId,
   ThreadId,
   TrimmedNonEmptyString,
   TurnItemId,
@@ -231,6 +232,8 @@ import {
   ConversationChangesResult,
   ConversationRangeDiffInput,
   ConversationRangeDiffResult,
+  ThreadReadResourceInput,
+  ThreadReadResourceResult,
   ReviewBranchCommitsInput,
   ReviewBranchCommitsResult,
   ReviewDiffFileContentsInput,
@@ -411,6 +414,7 @@ import {
   PreviewSessionSnapshot,
 } from "./preview.ts";
 import {
+  PreviewAutomationConnectionId,
   PreviewAutomationError,
   PreviewAutomationResponse,
   PreviewAutomationStreamEvent,
@@ -633,6 +637,7 @@ export const WS_METHODS = {
   reviewGetDiffFileContents: "review.getDiffFileContents",
   reviewGetConversationChanges: "review.getConversationChanges",
   reviewGetConversationRangeDiff: "review.getConversationRangeDiff",
+  threadReadResource: "thread.readResource",
 
   terminalOpen: "terminal.open",
   terminalAttach: "terminal.attach",
@@ -651,6 +656,10 @@ export const WS_METHODS = {
   previewReportProfiles: "preview.reportProfiles",
   previewReportStatus: "preview.reportStatus",
   subscribeBrowserTabs: "preview.subscribeBrowserTabs",
+  browserTabCheckpoint: "preview.browserTabCheckpoint",
+  subscribeBrowserDevServer: "preview.subscribeBrowserDevServer",
+  writeBrowserDevServer: "preview.writeBrowserDevServer",
+  closeBrowserDevServer: "preview.closeBrowserDevServer",
   respondBrowserTab: "preview.respondBrowserTab",
   previewStopLocalServer: "preview.stopLocalServer",
 
@@ -2192,6 +2201,12 @@ const WsReviewGetConversationRangeDiffRpc = Rpc.make(WS_METHODS.reviewGetConvers
   error: Schema.Union([ConversationChangesError, EnvironmentAuthorizationError]),
 });
 
+const WsThreadReadResourceRpc = Rpc.make(WS_METHODS.threadReadResource, {
+  payload: ThreadReadResourceInput,
+  success: ThreadReadResourceResult,
+  error: EnvironmentAuthorizationError,
+});
+
 const WsTerminalOpenRpc = Rpc.make(WS_METHODS.terminalOpen, {
   payload: TerminalOpenInput,
   success: TerminalSessionSnapshot,
@@ -2276,17 +2291,57 @@ const WsPreviewReportStatusRpc = Rpc.make(WS_METHODS.previewReportStatus, {
   error: Schema.Union([PreviewError, EnvironmentAuthorizationError]),
 });
 
+export const BrowserTabScope = Schema.Struct({
+  threadId: ThreadId,
+  runId: RunId,
+  access: Schema.Literals(["watch", "control"]),
+});
+export type BrowserTabScope = typeof BrowserTabScope.Type;
+
 const WsSubscribeBrowserTabsRpc = Rpc.make(WS_METHODS.subscribeBrowserTabs, {
-  payload: Schema.Struct({ proof: Schema.String }),
+  payload: Schema.Struct({ proof: Schema.String, scope: Schema.optionalKey(BrowserTabScope) }),
   success: PreviewAutomationStreamEvent,
   error: EnvironmentAuthorizationError,
   stream: true,
+});
+
+const WsBrowserTabCheckpointRpc = Rpc.make(WS_METHODS.browserTabCheckpoint, {
+  payload: Schema.Struct({ proof: Schema.String, connectionId: PreviewAutomationConnectionId }),
+  success: Schema.Int,
+  error: EnvironmentAuthorizationError,
+});
+
+const BrowserDevServerTarget = Schema.Struct({
+  threadId: ThreadId,
+  requestId: TrimmedNonEmptyString,
+});
+const BrowserDevServerStream = BrowserDevServerTarget.mapFields((fields) => ({
+  ...fields,
+  streamId: Schema.String.check(Schema.isUUID(4)),
+}));
+const WsSubscribeBrowserDevServerRpc = Rpc.make(WS_METHODS.subscribeBrowserDevServer, {
+  payload: BrowserDevServerStream,
+  success: Schema.Uint8ArrayFromBase64,
+  error: EnvironmentAuthorizationError,
+  stream: true,
+});
+const WsWriteBrowserDevServerRpc = Rpc.make(WS_METHODS.writeBrowserDevServer, {
+  payload: BrowserDevServerStream.mapFields((fields) => ({
+    ...fields,
+    data: Schema.Uint8ArrayFromBase64.check(Schema.isMaxLength(65536)),
+  })),
+  error: EnvironmentAuthorizationError,
+});
+const WsCloseBrowserDevServerRpc = Rpc.make(WS_METHODS.closeBrowserDevServer, {
+  payload: BrowserDevServerTarget,
+  error: EnvironmentAuthorizationError,
 });
 
 const WsRespondBrowserTabRpc = Rpc.make(WS_METHODS.respondBrowserTab, {
   payload: PreviewAutomationResponse.mapFields(({ clientId: _, ...fields }) => ({
     ...fields,
     proof: Schema.String,
+    scope: Schema.optionalKey(BrowserTabScope),
   })),
   error: Schema.Union([PreviewAutomationError, EnvironmentAuthorizationError]),
 });
@@ -3078,6 +3133,10 @@ export const WsSessionRpcGroup = RpcGroup.make(
   WsPreviewReportProfilesRpc,
   WsPreviewReportStatusRpc,
   WsSubscribeBrowserTabsRpc,
+  WsBrowserTabCheckpointRpc,
+  WsSubscribeBrowserDevServerRpc,
+  WsWriteBrowserDevServerRpc,
+  WsCloseBrowserDevServerRpc,
   WsRespondBrowserTabRpc,
   WsSubscribePreviewEventsRpc,
   WsSubscribeHtmlPreviewThemeRpc,
@@ -3144,6 +3203,7 @@ export const WsSeszatRpcGroup = RpcGroup.make(
   WsEditorOpenFileRpc,
   WsReviewGetConversationChangesRpc,
   WsReviewGetConversationRangeDiffRpc,
+  WsThreadReadResourceRpc,
 ).middleware(RpcScopeAuthorization);
 
 /**

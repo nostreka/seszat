@@ -34,6 +34,7 @@ import * as ThreadManagement from "./ThreadManagementService.ts";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import { importedMessageEvents } from "./importedHistory.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as ThreadSearch from "./ThreadSearch.ts";
@@ -309,6 +310,24 @@ it.layer(layerTest)("ThreadSearch", (it) => {
       );
       assert.lengthOf((yield* search.search({ query: "needle", limit: 1 }, null)).matches, 1);
       assert.deepEqual((yield* search.search({ query: "ne%le" }, null)).matches, []);
+    }),
+  );
+
+  // Find used to reject a settled conversation with no project even when global search found it.
+  it.effect("finds a passage in a settled thread without a project", () =>
+    Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = ThreadId.make("thread:personal");
+      yield* projections.apply(thread(threadId, null, { settledAt: at(2) }));
+      const events = importedMessageEvents({
+        prefix: "history",
+        threadId,
+        index: 0,
+        message: { role: "user", text: "A saved passage", createdAt: DateTime.formatIso(at(1)) },
+      });
+      yield* Effect.forEach(events, projections.apply, { discard: true });
+      const result = yield* projections.searchThread({ threadId, query: "passage" });
+      assert.equal(result.match?.entryId, `${threadId}:000000`);
     }),
   );
 

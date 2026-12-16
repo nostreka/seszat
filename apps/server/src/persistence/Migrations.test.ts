@@ -50,6 +50,32 @@ describe("runMigrations", () => {
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 
+  // Adding a driver must preserve both the existing Codex library and retired private histories.
+  it.effect("keeps pre-upgrade guidance and session revisions on Codex", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* runMigrations({ toMigrationInclusive: 3 });
+      const entries = JSON.stringify([
+        { kind: "instruction", name: "Units", purpose: "", instructions: "Use EUR" },
+      ]);
+      yield* sql`INSERT INTO local_guidance VALUES ('', 'office', 'current', ${entries})`;
+      yield* sql`INSERT INTO codex_guidance_sessions VALUES ('retired', 'previous')`;
+      yield* runMigrations();
+      assert.deepStrictEqual(yield* sql`SELECT * FROM local_guidance`, [
+        {
+          owner: "",
+          driver: "codex",
+          instance_id: "office",
+          revision: "current",
+          entries_json: entries,
+        },
+      ]);
+      assert.deepStrictEqual(yield* sql`SELECT * FROM guidance_sessions`, [
+        { native_id: "retired", revision: "previous" },
+      ]);
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
   it.effect("refuses a database of another application or format without writing to it", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;

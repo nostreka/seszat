@@ -173,6 +173,7 @@ import * as PeerClientPairing from "./peer/PeerClientPairing.ts";
 import * as PeerLinks from "./peer/PeerLinks.ts";
 import * as PortScanner from "./preview/PortScanner.ts";
 import * as PreviewManager from "./preview/Manager.ts";
+import { PreviewTunnel } from "./preview/PreviewTunnel.ts";
 import * as ProcessDiagnostics from "./diagnostics/ProcessDiagnostics.ts";
 import * as ProcessResourceMonitor from "./diagnostics/ProcessResourceMonitor.ts";
 import * as ProjectCloneTracker from "./project/ProjectCloneTracker.ts";
@@ -239,6 +240,7 @@ import * as EventStore from "./orchestration-v2/EventStore.ts";
 import * as ThreadManagement from "./orchestration-v2/ThreadManagementService.ts";
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import * as ProjectionStore from "./orchestration-v2/ProjectionStore.ts";
+import { RuntimePolicyV2 } from "./orchestration-v2/RuntimePolicy.ts";
 import * as EventSink from "./orchestration-v2/EventSink.ts";
 import * as ThreadCommandExecutor from "./orchestration-v2/ThreadCommandExecutor.ts";
 import * as IdAllocator from "@seszat/provider-core/server/IdAllocator";
@@ -1796,6 +1798,7 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
   Layer.mock(ConversationLocations.ConversationLocationService)({}),
   Layer.mock(SourceRestores.SourceLocationRestoreService)({}),
   Layer.mock(ConversationChanges.ConversationChangesService)({}),
+  Layer.mock(RuntimePolicyV2)({}),
   Layer.mock(SourceRestoreQueue.SourceLocationRestoreQueue)({}),
   Layer.mock(ModelRouting.ModelRoutingService)({}),
   Layer.mock(EditorSession.EditorSessionService)({}),
@@ -1920,6 +1923,7 @@ it.live.each([
       const services = Layer.mergeAll(
         layerUnusedConfigRpcServices,
         Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({}),
+        Layer.mock(PreviewTunnel)({}),
         Layer.mock(ServerBrowser.ServerBrowser)({
           profileReporter: Effect.succeed(() => Effect.void),
         }),

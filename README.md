@@ -4,7 +4,7 @@
 
 Seszat is an **unofficial fork of [T3 Code](https://github.com/pingdotgg/t3code)**, based on [v0.1.16](https://github.com/pingdotgg/t3code/tree/v0.1.16). It is developed independently by Nostreka. T3 Tools, Inc. is not affiliated with Seszat and does not maintain or endorse it.
 
-> **Seszat 1.2.8** · [Install from GitHub Releases](#install-from-github-releases) or [build from source](#build-from-source).
+> **Seszat 1.2.9** · [Install from GitHub Releases](#install-from-github-releases) or [build from source](#build-from-source).
 
 ## Why we forked T3 Code
 
@@ -48,17 +48,17 @@ If you want a ready-to-use app for working with agents today, we recommend [T3 C
 
 ## Install from GitHub Releases
 
-Use Node.js 24.13.1 or later. Each [GitHub Release](https://github.com/nostreka/seszat/releases) includes `@seszat/server` (with the `seszat` CLI), `@seszat/sdk`, `@seszat/contracts`, the source archive `seszat-1.2.8-source.tar.gz`, and `SHA256SUMS`. Install the three `.tgz` packages together. The packages are not published on npm.
+Use Node.js 24.13.1 or later. Each [GitHub Release](https://github.com/nostreka/seszat/releases) includes `@seszat/server` (with the `seszat` CLI), `@seszat/sdk`, `@seszat/contracts`, the source archive `seszat-1.2.9-source.tar.gz`, and `SHA256SUMS`. Install the three `.tgz` packages together. The packages are not published on npm.
 
 With a current, authenticated GitHub CLI and `sha256sum`, download the release into a new directory. Verify GitHub's signed build provenance for the checksum file and check the archives before installing.
 
 ```sh
 mkdir seszat-client && cd seszat-client &&
-  gh release download v1.2.8 --repo nostreka/seszat --pattern '*.tgz' --pattern '*-source.tar.gz' --pattern SHA256SUMS &&
+  gh release download v1.2.9 --repo nostreka/seszat --pattern '*.tgz' --pattern '*-source.tar.gz' --pattern SHA256SUMS &&
   gh attestation verify SHA256SUMS --repo nostreka/seszat \
-    --signer-workflow nostreka/seszat/.github/workflows/ci.yml --source-ref refs/tags/v1.2.8 &&
+    --signer-workflow nostreka/seszat/.github/workflows/ci.yml --source-ref refs/tags/v1.2.9 &&
   sha256sum --check SHA256SUMS &&
-  npm install ./seszat-server-1.2.8.tgz ./seszat-sdk-1.2.8.tgz ./seszat-contracts-1.2.8.tgz
+  npm install ./seszat-server-1.2.9.tgz ./seszat-sdk-1.2.9.tgz ./seszat-contracts-1.2.9.tgz
 ```
 
 ## Build from source
@@ -138,17 +138,27 @@ Search covers accessible history, including archived conversations. A title hit 
 
 For a location panel, pass `acceptLocationChanges: true` to `connection.subscribeThread(threadId, options)`. An authorized subscriber receives `{ kind: "locations-changed", threadId }` when it subscribes, reconnects or the stored selection changes. Refresh the location list on this hint. It has no sequence number and leaves the replay cursor unchanged. The list reports the last recorded repository and branch when available. Use VCS status for a visible checkout’s current branch.
 
-## Personal guidance for Codex
+## Private turn context for applications
 
-`client.rpc("guidance.get", { instanceId })` reads the signed-in person’s local instructions and skills. Choose a provider from `(await client.getConfig()).providers` with `driver === "codex"`, `enabled`, `installed` and `availability !== "unavailable"`.
+An application can register with `turnContext: "application"`. The server calls its handler with `name: "seszat_turn_context"`, the current thread, run and user message IDs, and the selected `driver` and `instanceId` in `arguments`. Return a string for the model. The callback runs when the turn starts, including after a queue wait. The server keeps this text and the application tools’ arguments and results out of the conversation projection. The model still receives them and can quote them. Existing messages keep their original content.
 
-Use `client.rpc("guidance.edit", { instanceId, action: "save", kind: "skill", name, purpose, instructions })` to create or replace an entry. Use `kind: "instruction"` for an always-on instruction. A name can have up to 160 characters, a purpose up to 320 and Markdown instructions up to 4,000. Only skills require a purpose. Each person can save up to 40 entries and 12,000 characters in total per kind on each instance, counting names, purposes and instructions. To remove an entry, send `action: "remove"` with its instance, kind and name. Both calls return `{ entries, preview }`.
+If an earlier version stored private data in a custom message context record, start the host with `SESZAT_PRIVATE_CONTEXT_KIND` set to that record’s `kind`. The host returns `payload: null` for that kind to all conversation clients, even while the application is offline. This preserves the stored records, message text, attachments and other context kinds. It does not redact replies or historical tool results.
 
-The host keeps entries in its local database outside settings sync. Private turns started by the owner receive instructions and skill descriptions. Codex can request a procedure from Seszat over MCP during that turn. Edits take effect on the next turn. Application, shared and delegated threads receive no personal guidance.
+A work operator can register with `turnContext: "work"` and no tools or installation key on a dedicated SDK connection. The server binds launches on that connection to that registration. Check the original job, sender, Space and recipient on each callback. Return an array of instructions (`kind`, `name`, `instructions`) and skill descriptions (`kind`, `id`, `name`, `purpose`). Return an empty array for an unselected instance. A later `seszat_read_skill` request includes `entryId` and returns Markdown. Reject the callback on a lost grant or unavailable required content. A disconnected registration cannot answer a pending turn.
 
-Codex retains context and tool results in its own local history. Seszat keeps the same native thread while guidance and access stay unchanged. Before a turn would reuse private history with different guidance, a different instance or different access, Seszat starts a fresh native thread and transfers visible conversation text within the provider’s context budget. Previous files remain in the Seszat conversation. Attach them again if the new session needs their contents. The current message and its attachments are sent once.
+## Personal guidance for Codex and Claude Code
 
-Deleting an entry does not erase old Codex history or text the model already quoted in a reply. Seszat keeps each private Codex session ID and its revision in the local database so that direct and project imports cannot reopen it, even after deletion. Seszat excludes private resource reads from conversation items and skips prompt suggestions on turns with private guidance.
+`client.rpc("guidance.get", { threadId, instanceId })` reads the signed-in person’s local instructions and skills. Choose an enabled, installed provider from `(await client.getConfig()).providers` with `driver` set to `codex` or `claudeAgent`. Exclude application-only and unavailable instances. A host advertising `environment.capabilities.scopedGuidance` requires an existing private thread for both calls. Standalone hosts without a space policy also accept the original calls without `threadId`.
+
+Use `client.rpc("guidance.edit", { threadId, instanceId, action: "save", kind: "skill", name, purpose, instructions })` to create or replace an entry. Use `kind: "instruction"` for an always-on instruction. A name can have up to 160 characters, a purpose up to 320 and Markdown instructions up to 4,000. Only skills require a purpose. Each person can save up to 40 entries and 12,000 characters in total per kind on each instance, counting names, purposes and instructions. To remove an entry, send `action: "remove"` with its instance, kind and name. Both calls return `{ entries, preview }`.
+
+The host keeps entries in its local database outside settings sync. Private turns started by the owner receive instructions and skill descriptions. The agent can request a procedure from Seszat over MCP during that turn. Edits take effect on the next turn. Application, shared and delegated threads receive no personal guidance.
+
+To restrict guidance to a local personal space, start the host with `SESZAT_PERSONAL_THREADS_DB` pointing to the embedding application's SQLite database. Expose eligible threads through `seszat_personal_threads(environment_id, thread_id)` and issue the `local-home-owner` bearer subject only for the local home owner. This mode checks the live membership on editor requests, at turn start and on each skill read. A missing database, view or membership denies access. A client can additionally set `context.excludePersonalGuidance` to `true` to withhold guidance on a send.
+
+Both providers retain context and tool results in local history. Seszat keeps the same native thread while guidance and access stay unchanged. Before a turn would reuse private history with different guidance, a different instance or different access, Seszat starts a fresh native thread and transfers visible conversation text within the provider’s context budget. Previous files remain in the Seszat conversation. Attach them again if the new session needs their contents. The current message and its attachments are sent once.
+
+Deleting an entry does not erase native history or text the model already quoted in a reply. Seszat keeps each private session ID and its revision in the local database so that direct and project imports cannot reopen it, even after deletion. Seszat excludes private resource reads from conversation items and skips prompt suggestions on turns with private guidance.
 
 These calls require a full owner session or an admitted account. A trusted local client without an account can use a bearer session issued with `--subject local-owner --scope orchestration:read --scope orchestration:operate`. Reserve this subject for the owner’s client. Ordinary conversation grants do not authorize guidance.
 

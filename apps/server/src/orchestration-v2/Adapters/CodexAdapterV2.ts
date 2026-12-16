@@ -967,7 +967,7 @@ function codexRuntimeModeTurnDefaults(runtimeMode: RuntimeMode): {
   }
 }
 
-const codexTurnPermissions = Effect.fnUntraced(function* (
+export const codexTurnPermissions = Effect.fnUntraced(function* (
   runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
 ) {
   const runtimeModeDefaults = codexRuntimeModeTurnDefaults(runtimePolicy.runtimeMode);
@@ -1966,6 +1966,7 @@ function codexApplicationThreadParams(input: {
 }
 
 const codexApplicationTurnParams = Effect.fnUntraced(function* (input: {
+  readonly privateContext: string | undefined;
   readonly nativeThreadId: string;
   readonly codexInput: ReadonlyArray<CodexSchema.V2TurnStartParams__UserInput>;
   readonly modelSelection: ModelSelection;
@@ -1977,6 +1978,9 @@ const codexApplicationTurnParams = Effect.fnUntraced(function* (input: {
   return yield* decodeCodexTurnStartParams({
     threadId: input.nativeThreadId,
     input: input.codexInput,
+    ...(input.privateContext
+      ? { additionalContext: codexGuidanceContext(input.privateContext) }
+      : {}),
     model: input.modelSelection.model,
     ...(effort === undefined ? {} : { effort }),
     environments: [],
@@ -5485,6 +5489,14 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               nativeItemId: item.id,
             });
             const { ordinal, startedAt } = yield* resolveItemPosition(context, item.id);
+            // An application with private context may read or edit it through any of its tools.
+            // Keep tool status visible without persisting arguments, titles or returned content.
+            if (
+              context.input.runtimePolicy.applicationAgent?.turnContext &&
+              item.type === "dynamicToolCall"
+            ) {
+              item = { ...item, arguments: {}, contentItems: null };
+            }
             const projection = yield* projectCodexDynamicToolItem(item).pipe(
               Effect.provideService(Digest.Digest, digest),
             );
@@ -9323,6 +9335,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 );
               }
               const turnStartParams = yield* codexApplicationTurnParams({
+                privateContext: turnInput.runtimePolicy.localGuidance?.preview,
                 nativeThreadId: threadId,
                 codexInput,
                 modelSelection: turnInput.modelSelection,

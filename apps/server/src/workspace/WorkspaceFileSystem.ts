@@ -149,6 +149,8 @@ export class WorkspaceFileSystem extends Context.Service<
 
     readonly readFile: (
       input: ProjectReadFileInput,
+      /** Canonical roots imposed by a provider sandbox. Never taken from an RPC payload. */
+      within?: readonly string[],
     ) => Effect.Effect<
       ProjectReadFileResult,
       WorkspaceFileSystemError | WorkspacePaths.WorkspacePathOutsideRootError
@@ -430,7 +432,7 @@ export const make = Effect.gen(function* () {
 
   const readFile: WorkspaceFileSystem["Service"]["readFile"] = Effect.fn(
     "WorkspaceFileSystem.readFile",
-  )(function* (input) {
+  )(function* (input, within) {
     const target = yield* resolveReadTarget(input);
     const absentResult = {
       relativePath: target.relativePath,
@@ -442,7 +444,10 @@ export const make = Effect.gen(function* () {
     };
     const realTargetPath = target.realTargetPath;
     if (realTargetPath === null) return absentResult;
-    if (yield* isServerInternalPath(realTargetPath)) {
+    if (
+      (within && !within.some((root) => isInsideRealRoot(root, realTargetPath))) ||
+      (yield* isServerInternalPath(realTargetPath))
+    ) {
       return yield* new WorkspacePaths.WorkspacePathOutsideRootError({
         workspaceRoot: input.cwd,
         relativePath: input.relativePath,
@@ -470,7 +475,9 @@ export const make = Effect.gen(function* () {
         try: () =>
           NodeFSP.open(
             realTargetPath,
-            NodeFS.constants.O_RDONLY | (NodeFS.constants.O_NONBLOCK ?? 0),
+            NodeFS.constants.O_RDONLY |
+              (NodeFS.constants.O_NONBLOCK ?? 0) |
+              (NodeFS.constants.O_NOFOLLOW ?? 0),
           ),
         catch: (cause) =>
           new WorkspaceFileSystemOperationError({
@@ -511,6 +518,20 @@ export const make = Effect.gen(function* () {
             });
           }
 
+          if (within) {
+            // A parent directory may have changed between realpath and open.
+            const sameFile = yield* Effect.promise(async () => {
+              const current = await realpathWithFallback(realTargetPath).catch(() => null);
+              if (current !== realTargetPath) return false;
+              const named = await NodeFSP.stat(current).catch(() => null);
+              return named?.dev === stat.dev && named.ino === stat.ino;
+            });
+            if (!sameFile)
+              return yield* new WorkspacePaths.WorkspacePathOutsideRootError({
+                workspaceRoot: input.cwd,
+                relativePath: input.relativePath,
+              });
+          }
           const bytesToRead = Math.min(stat.size, PROJECT_READ_FILE_MAX_BYTES);
           const buffer = Buffer.alloc(bytesToRead);
           let offset = 0;

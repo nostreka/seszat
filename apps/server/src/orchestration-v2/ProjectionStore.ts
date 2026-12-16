@@ -1014,6 +1014,12 @@ export interface ProjectionStoreV2Shape {
     Pick<ProjectionProviderControlContext, "run" | "providerThread" | "providerTurn">,
     ProjectionStoreV2Error
   >;
+  readonly getThreadReadContext: (threadId: ThreadId) => Effect.Effect<
+    Pick<ProjectionProviderControlContext, "run" | "attempt"> & {
+      readonly thread: OrchestrationV2AppThread;
+    },
+    ProjectionStoreV2Error
+  >;
   readonly getThreadProviderContext: (
     threadId: ThreadId,
     targetInstanceId?: ProviderInstanceId,
@@ -7628,6 +7634,28 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         )
         .pipe(Effect.mapError(controlReadError(threadId)));
 
+    // A turn waiting for the person still has the permissions it started with.
+    // Read the thread and the same active run as the conversation view in one snapshot.
+    const getThreadReadContext: ProjectionStoreV2Shape["getThreadReadContext"] = (threadId) =>
+      sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const thread = yield* getThread(threadId);
+            const [row] = yield* sql<PayloadRow & { readonly attempt: string | null }>`
+              SELECT r.payload_json, a.payload_json AS attempt FROM orchestration_v2_projection_runs r
+              LEFT JOIN orchestration_v2_projection_run_attempts a ON a.run_id = r.run_id
+                AND a.attempt_id = json_extract(r.payload_json, '$.activeAttemptId')
+              WHERE r.thread_id = ${threadId} AND r.status IN ('preparing','starting','running','waiting')
+              ORDER BY r.ordinal DESC LIMIT 1`;
+            return {
+              thread,
+              run: row ? yield* decodeRunPayload(row.payload_json) : undefined,
+              attempt: row?.attempt ? yield* decodeRunAttemptPayload(row.attempt) : undefined,
+            };
+          }),
+        )
+        .pipe(Effect.mapError(controlReadError(threadId)));
+
     const getRunningTurnContext: ProjectionStoreV2Shape["getRunningTurnContext"] = (threadId) =>
       sql
         .withTransaction(
@@ -12373,6 +12401,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       getInheritedBackgroundTurnItems: readOnReader(getInheritedBackgroundTurnItems),
       getRuntimeRecoveryProjection: readOnReader(getRuntimeRecoveryProjection),
       getRunningTurnContext: readOnReader(getRunningTurnContext),
+      getThreadReadContext: readOnReader(getThreadReadContext),
       getThreadProviderContext: readOnReader(getThreadProviderContext),
       getRuntimeResponseContext: readOnReader(getRuntimeResponseContext),
       getCheckpointContext: readOnReader(getCheckpointContext),

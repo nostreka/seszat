@@ -254,6 +254,55 @@ export const ConversationRangeDiffResult = Schema.Struct({
 });
 export type ConversationRangeDiffResult = typeof ConversationRangeDiffResult.Type;
 
+// The operator names the conversation. Only the server chooses the checkout and Git refs.
+export const ThreadReadResourceInput = Schema.Union([
+  Schema.Struct({
+    threadId: ThreadId,
+    kind: Schema.Literal("file"),
+    path: Schema.NonEmptyString.check(Schema.isMaxLength(4096)),
+  }),
+  Schema.Struct({ threadId: ThreadId, kind: Schema.Literal("changes") }),
+  Schema.Struct({
+    threadId: ThreadId,
+    kind: Schema.Literal("diff"),
+    locationId: Schema.NullOr(LocationId),
+    rangeId: Schema.NullOr(TrimmedNonEmptyString),
+    path: Schema.optionalKey(Schema.NonEmptyString.check(Schema.isMaxLength(4096))),
+  }),
+]);
+export type ThreadReadResourceInput = typeof ThreadReadResourceInput.Type;
+
+export const ThreadReadResourceResult = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("file"),
+    path: Schema.String,
+    contents: Schema.String,
+    truncated: Schema.Boolean,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("changes"),
+    sources: Schema.Array(
+      Schema.Struct({
+        locationId: Schema.NullOr(LocationId),
+        rangeId: Schema.NullOr(TrimmedNonEmptyString),
+        cwd: Schema.String,
+        title: Schema.String,
+      }),
+    ),
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("diff"),
+    diff: Schema.String,
+    truncated: Schema.Boolean,
+    files: Schema.Array(ReviewDiffFileStat),
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("unavailable"),
+    reason: Schema.Literals(["missing", "binary", "too-large", "no-repository", "changed"]),
+  }),
+]);
+export type ThreadReadResourceResult = typeof ThreadReadResourceResult.Type;
+
 export class ConversationChangesError extends Schema.TaggedError<ConversationChangesError>()(
   "ConversationChangesError",
   { message: Schema.String },

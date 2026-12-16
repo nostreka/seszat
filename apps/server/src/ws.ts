@@ -3,6 +3,7 @@ import { normalizeProjectPathForComparison } from "@seszat/shared/path";
 import { ConversationLocationService } from "./conversationLocations/ConversationLocationService.ts";
 import { SourceLocationRestoreService } from "./sourceRecording/SourceLocationRestoreService.ts";
 import { ConversationChangesService } from "./review/ConversationChangesService.ts";
+import { makeThreadReader } from "./review/ThreadResources.ts";
 import { SourceLocationRestoreQueue } from "./sourceRecording/SourceLocationRestoreQueue.ts";
 import { ModelRoutingService } from "./orchestration-v2/ModelRoutingService.ts";
 import { SettingsSyncError } from "@seszat/contracts";
@@ -22,7 +23,20 @@ import * as NodeHttpServerRequest from "@effect/platform-node/NodeHttpServerRequ
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as AgentMcpServers from "./mcp/AgentMcpServers.ts";
 import * as OwnerMcpServers from "./mcp/OwnerMcpServers.ts";
+import {
+  type BrowserApproval,
+  browserOperations,
+  browserTabSession,
+  makeBrowserVerifier,
+} from "./mcp/BrowserTabs.ts";
 import { PreviewAutomationBroker } from "./mcp/PreviewAutomationBroker.ts";
+import { browserDevServers } from "./mcp/BrowserDevServers.ts";
+import { PreviewTunnel } from "./preview/PreviewTunnel.ts";
+import {
+  makeThreadReadVerifier,
+  threadReadAuthorization,
+  type ThreadReadProof,
+} from "./auth/ThreadRead.ts";
 import { isLiveCallerShell } from "./mcp/threadAccess.ts";
 import { listAgentTools } from "./mcp/resolveAgentTools.ts";
 import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
@@ -305,6 +319,7 @@ import * as DefectReporter from "./observability/DefectReporter.ts";
 import * as EventLoopMonitor from "./observability/EventLoopMonitor.ts";
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
+import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import { requiredScopeForDeviceList, rpcAuthorizationError } from "./auth/RpcAuthorization.ts";
 import * as RpcAuthorization from "./auth/RpcAuthorization.ts";
 import { RpcInstrumentation, rpcInstrumentationLayer } from "./observability/RpcInstrumentation.ts";
@@ -1989,7 +2004,14 @@ export const layerWsRpc = (
   settingsClient: ServerSettings.SettingsClient,
   /** Set for a socket from this machine or over Tailscale: its uploads may pass the usual cap. */
   directFileAttachments?: ExecutionEnvironmentCapabilities["fileAttachments"],
-  localBrowser?: PreviewAutomationBroker["Service"],
+  browserBroker?: PreviewAutomationBroker["Service"],
+  loopback = false,
+  browserApproval?: BrowserApproval,
+  threadReadProof?: ThreadReadProof,
+  previewTunnel?: {
+    readonly service: PreviewTunnel["Service"];
+    readonly servedPort: number | undefined;
+  },
 ) =>
   Layer.effectContext(
     Effect.gen(function* () {
@@ -2044,6 +2066,7 @@ export const layerWsRpc = (
       const conversationLocations = yield* ConversationLocationService;
       const sourceRestores = yield* SourceLocationRestoreService;
       const conversationChanges = yield* ConversationChangesService;
+      const readThreadResource = yield* makeThreadReader;
       const sourceRestoreQueue = yield* SourceLocationRestoreQueue;
       const commandOutputHub = yield* CommandOutputHub.CommandOutputHub;
       const threadViewers = yield* ThreadViewers.ThreadViewers;
@@ -2115,19 +2138,38 @@ export const layerWsRpc = (
       const portDiscovery = yield* PortScanner.PortDiscovery;
       const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
       const providerInstances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
-      const requireGuidanceOwner = Effect.fnUntraced(function* (instanceId: ProviderInstanceId) {
-        if (guidanceOwner === undefined) {
-          return yield* new EnvironmentAuthorizationError({
-            message: "Personal guidance requires a user session.",
-            requiredScope: AuthOrchestrationOperateScope,
-          });
+      const requireGuidanceOwner = Effect.fnUntraced(function* (
+        instanceId: ProviderInstanceId,
+        threadId: ThreadId | undefined,
+      ) {
+        const denied = new EnvironmentAuthorizationError({
+          message: "Personal guidance is unavailable for this conversation.",
+          requiredScope: AuthOrchestrationOperateScope,
+        });
+        if (
+          guidanceOwner === undefined ||
+          (threadId === undefined && LocalGuidance.requiresThread)
+        ) {
+          return yield* denied;
         }
-        if (!(yield* LocalGuidance.available(providerInstances, instanceId))) {
+        if (threadId !== undefined) {
+          const { thread } = yield* threadManagement
+            .getThreadRecords(threadId, [])
+            .pipe(Effect.mapError(() => denied));
+          if (
+            (thread.ownerSubject ?? null) !== guidanceOwner ||
+            !LocalGuidance.privateThread(thread, yield* serverEnvironment.getEnvironmentId)
+          ) {
+            return yield* denied;
+          }
+        }
+        const driver = yield* LocalGuidance.availableDriver(providerInstances, instanceId);
+        if (!driver) {
           return yield* new GuidanceError({
-            message: "Choose an enabled, installed Codex instance.",
+            message: "Choose an enabled, installed Codex or Claude Code instance.",
           });
         }
-        return guidanceOwner;
+        return { owner: guidanceOwner, driver };
       });
       const acpRegistryCatalog = yield* AcpRegistrySupport.AcpRegistryCatalog;
       const acpRegistryRuntimeCoordinator =
@@ -2643,6 +2685,29 @@ export const layerWsRpc = (
         },
       );
 
+      const { selfSubject, environmentOwnerSubject } =
+        threadReadProof || (browserApproval && browserBroker)
+          ? yield* threadPeople.describe(person)
+          : { selfSubject: null, environmentOwnerSubject: null };
+      const authorizeThreadRead = threadReadAuthorization(
+        currentSession,
+        threadReadProof?.(yield* serverEnvironment.getEnvironmentId, selfSubject) === true,
+        selfSubject,
+        environmentOwnerSubject,
+        (id) => sessions.getActiveById(id),
+        (id) => threadManagement.getThreadShell(id),
+      );
+      const browserSession =
+        browserApproval &&
+        browserBroker &&
+        browserTabSession(
+          browserBroker,
+          currentSession,
+          { selfSubject, environmentOwnerSubject },
+          yield* serverEnvironment.getEnvironmentId,
+          threadManagement.getThreadShell,
+          browserApproval,
+        );
       // Paired clients can hold the same scopes. Only the local launcher can prove this session.
       const browserFor = (
         proof: string,
@@ -2650,7 +2715,9 @@ export const layerWsRpc = (
         const secret = config.desktopReadinessSecret;
         if (
           config.browserTabs &&
-          localBrowser &&
+          loopback &&
+          !browserApproval &&
+          browserBroker &&
           person === null &&
           secret &&
           /^[0-9a-f]{64}$/.test(proof)
@@ -2659,7 +2726,7 @@ export const layerWsRpc = (
             .update(`browser:${currentSessionId}`)
             .digest();
           if (NodeCrypto.timingSafeEqual(Buffer.from(proof, "hex"), expected)) {
-            return Effect.succeed(localBrowser);
+            return Effect.succeed(browserBroker);
           }
         }
         return Effect.fail(
@@ -2673,6 +2740,12 @@ export const layerWsRpc = (
       const browserClientId = NodeCrypto.createHash("sha256")
         .update(currentSessionId)
         .digest("hex");
+      const devServers = browserDevServers(
+        person === null || (selfSubject !== null && selfSubject === environmentOwnerSubject)
+          ? previewTunnel?.service
+          : undefined,
+        previewTunnel?.servedPort,
+      );
 
       const sessionHandlers = ServerWsRpcGroups.session.of({
         [ORCHESTRATION_V2_WS_METHODS.registerApplicationAgent]: applications.register,
@@ -2709,8 +2782,8 @@ export const layerWsRpc = (
                   : {}),
               }).pipe(
                 Effect.andThen(
-                  command.type === "thread.create" &&
-                    command.importedNativeThread?.ref.driver === "codex"
+                  // A client-supplied driver must not bypass a private history marker.
+                  command.type === "thread.create" && command.importedNativeThread !== undefined
                     ? LocalGuidance.bindNative(
                         sql,
                         command.importedNativeThread.ref.nativeId,
@@ -3094,6 +3167,10 @@ export const layerWsRpc = (
                     ),
                     Effect.provide(intakeContext),
                     Effect.provideService(LocalGuidance.GuidanceOwner, guidanceOwner),
+                    Effect.provideService(
+                      ApplicationAgents.WorkContext,
+                      applications.workBinding(),
+                    ),
                   ),
                 )
                 .pipe(
@@ -3287,50 +3364,62 @@ export const layerWsRpc = (
         [WS_METHODS.previewClearProfile]: (input) => serverBrowser.clearProfile(input.profileId),
         [WS_METHODS.previewReportProfiles]: (input) => reportProfiles(input),
         [WS_METHODS.previewReportStatus]: (input) => previewManager.reportStatus(input),
-        [WS_METHODS.subscribeBrowserTabs]: ({ proof }) =>
+        [WS_METHODS.subscribeBrowserTabs]: ({ proof, scope }) =>
           Stream.unwrap(
             Effect.gen(function* () {
+              if (scope) {
+                if (browserSession) return devServers.track(browserSession.subscribe(proof, scope));
+                return yield* rpcAuthorizationError(AuthOrchestrationOperateScope);
+              }
               const broker = yield* browserFor(proof);
-              return yield* broker.connect(
-                {
-                  clientId: browserClientId,
-                  environmentId: yield* serverEnvironment.getEnvironmentId,
-                  supportedOperations: [
-                    "status",
-                    "open",
-                    "navigate",
-                    "snapshot",
-                    "click",
-                    "type",
-                    "press",
-                    "scroll",
-                    "select",
-                    "close",
-                  ],
-                },
-                {
-                  authorize: ({ thread, client, capabilities }) =>
-                    threadManagement.getThreadShell(thread.threadId).pipe(
-                      Effect.map(
-                        (shell) =>
-                          client === undefined &&
-                          capabilities.has("preview") &&
-                          shell !== null &&
-                          shell.ownerSubject == null &&
-                          shell.linkOrigin === undefined &&
-                          shell.deletedAt === null &&
-                          isLiveCallerShell(shell, thread.providerInstanceId),
+              return devServers.track(
+                yield* broker.connect(
+                  {
+                    clientId: browserClientId,
+                    environmentId: yield* serverEnvironment.getEnvironmentId,
+                    supportedOperations: browserOperations,
+                  },
+                  {
+                    authorize: ({ thread, client, capabilities }) =>
+                      threadManagement.getThreadShell(thread.threadId).pipe(
+                        Effect.map(
+                          (shell) =>
+                            client === undefined &&
+                            capabilities.has("preview") &&
+                            shell !== null &&
+                            shell.ownerSubject == null &&
+                            shell.linkOrigin === undefined &&
+                            shell.deletedAt === null &&
+                            isLiveCallerShell(shell, thread.providerInstanceId),
+                        ),
+                        Effect.orElseSucceed(() => false),
                       ),
-                      Effect.orElseSucceed(() => false),
-                    ),
-                },
+                  },
+                ),
               );
             }),
           ),
-        [WS_METHODS.respondBrowserTab]: ({ proof, ...response }) =>
-          browserFor(proof).pipe(
-            Effect.flatMap((broker) => broker.respond({ ...response, clientId: browserClientId })),
-          ),
+        [WS_METHODS.subscribeBrowserDevServer]: devServers.subscribe,
+        [WS_METHODS.writeBrowserDevServer]: devServers.write,
+        [WS_METHODS.closeBrowserDevServer]: devServers.close,
+        [WS_METHODS.browserTabCheckpoint]: ({ proof, connectionId }) =>
+          Effect.gen(function* () {
+            const broker = yield* browserFor(proof);
+            const next = yield* broker.checkpoint(browserClientId, connectionId);
+            if (next === undefined)
+              return yield* rpcAuthorizationError(AuthOrchestrationOperateScope);
+            return next;
+          }),
+        [WS_METHODS.respondBrowserTab]: ({ proof, scope, ...response }) =>
+          scope
+            ? browserSession
+              ? browserSession.respond(proof, scope, response)
+              : Effect.fail(rpcAuthorizationError(AuthOrchestrationOperateScope))
+            : browserFor(proof).pipe(
+                Effect.flatMap((broker) =>
+                  broker.respond({ ...response, clientId: browserClientId }),
+                ),
+              ),
         [WS_METHODS.subscribePreviewEvents]: (_input) => previewManager.events,
         [WS_METHODS.subscribeHtmlPreviewTheme]: ({ threadId, theme }) =>
           threadViewers.watchPreviewTheme(threadId, theme),
@@ -4807,13 +4896,15 @@ export const layerWsRpc = (
       });
       const seszatHandlers = ServerWsRpcGroups.seszat.of({
         [WS_METHODS.peopleGet]: () => threadPeople.describe(person),
-        [WS_METHODS.guidanceGet]: ({ instanceId }) =>
-          requireGuidanceOwner(instanceId).pipe(
-            Effect.flatMap((owner) => LocalGuidance.read(sql, owner, instanceId)),
+        [WS_METHODS.guidanceGet]: ({ instanceId, threadId }) =>
+          requireGuidanceOwner(instanceId, threadId).pipe(
+            Effect.flatMap(({ owner, driver }) =>
+              LocalGuidance.read(sql, owner, instanceId, driver),
+            ),
           ),
         [WS_METHODS.guidanceEdit]: (input) =>
-          requireGuidanceOwner(input.instanceId).pipe(
-            Effect.flatMap((owner) => LocalGuidance.edit(sql, owner, input)),
+          requireGuidanceOwner(input.instanceId, input.threadId).pipe(
+            Effect.flatMap(({ owner, driver }) => LocalGuidance.edit(sql, owner, input, driver)),
           ),
         // Inline handlers share the RPC instrumentation span.
         [WS_METHODS.providerGetThreadLastAccount]: Effect.fnUntraced(function* (input) {
@@ -4871,6 +4962,8 @@ export const layerWsRpc = (
         [WS_METHODS.conversationLocationsChange]: (input) => conversationLocations.request(input),
         [WS_METHODS.conversationLocationsRetry]: (input) => conversationLocations.retry(input),
         [WS_METHODS.reviewGetConversationChanges]: (input) => conversationChanges.read(input),
+        [WS_METHODS.threadReadResource]: (input) =>
+          readThreadResource(input, authorizeThreadRead(input.threadId)),
         [WS_METHODS.reviewGetConversationRangeDiff]: (input) =>
           conversationChanges.rangeDiff(input),
       });
@@ -4895,6 +4988,14 @@ export const layer = Layer.unwrap(
   Effect.gen(function* () {
     const serverBrowser = yield* ServerBrowser.ServerBrowser;
     const browserBroker = yield* PreviewAutomationBroker;
+    const secrets = yield* ServerSecretStore.ServerSecretStore;
+    const verifyBrowser = makeBrowserVerifier(
+      yield* secrets.getOrCreateRandom("browser-operator", 32),
+    );
+    const previewTunnel = yield* PreviewTunnel;
+    const verifyThreadRead = makeThreadReadVerifier(
+      yield* secrets.getOrCreateRandom("thread-read-operator", 32),
+    );
     const providerMaintenanceRunner = yield* ProviderMaintenanceRunner.ProviderMaintenanceRunner;
     const pullRequests = yield* PullRequestService.PullRequestService;
     const peers = yield* PeerConnections.PeerConnections;
@@ -4993,7 +5094,20 @@ export const layer = Layer.unwrap(
                     ...(isTailscalePeerRequest(request) ? { tailscalePeer: true as const } : {}),
                   }
                 : undefined,
-              isLoopbackPeerRequest(request) ? browserBroker : undefined,
+              browserBroker,
+              isLoopbackPeerRequest(request),
+              verifyBrowser(
+                request.headers["x-seszat-browser"],
+                url.value.searchParams.getAll("wsTicket"),
+              ),
+              verifyThreadRead(
+                request.headers["x-seszat-thread-read"],
+                url.value.searchParams.getAll("wsTicket"),
+              ),
+              {
+                service: previewTunnel,
+                servedPort: NodeHttpServerRequest.toIncomingMessage(request).socket.localPort,
+              },
             ).pipe(
               Layer.provideMerge(RpcSerialization.layerJson),
               // Handler-context reporters see only request defects, not server-wide defects.
@@ -5080,4 +5194,4 @@ export const layer = Layer.unwrap(
       ),
     );
   }),
-);
+).pipe(Layer.provide(ServerSecretStore.layer));

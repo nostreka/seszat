@@ -36,6 +36,8 @@ export class ConversationChangesService extends Context.Service<
   {
     readonly read: (
       input: ConversationChangesInput,
+      /** An operator may only inspect this thread's local repositories, without querying remotes. */
+      allowLocal?: (cwd: string) => Effect.Effect<boolean>,
     ) => Effect.Effect<ConversationChangesResult, ConversationChangesError>;
     readonly rangeDiff: (
       input: ConversationRangeDiffInput,
@@ -320,13 +322,20 @@ export const layer = Layer.effect(
 
     const read: ConversationChangesService["Service"]["read"] = Effect.fn(
       "ConversationChangesService.read",
-    )(function* (input) {
+    )(function* (input, allowLocal) {
       const limits = new Set<string>();
       const now = DateTime.formatIso(yield* DateTime.now);
-      const members = yield* participants(input.threadId);
+      const members: Participant[] = allowLocal
+        ? [{ threadId: input.threadId, origin: "conversation", shell: undefined }]
+        : yield* participants(input.threadId);
       const evidences: Array<LocationEvidence> = [];
       for (const member of members) {
         for (const stored of yield* recording.list(member.threadId)) {
+          if (
+            allowLocal &&
+            (stored.location.kind !== "git-worktree" || !(yield* allowLocal(stored.location.cwd)))
+          )
+            continue;
           if (evidences.some((item) => item.stored.location.id === stored.location.id)) continue;
           evidences.push(yield* evidence(member, stored));
         }
