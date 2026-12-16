@@ -29,6 +29,11 @@ import {
   makeBrowserVerifier,
 } from "./mcp/BrowserTabs.ts";
 import { PreviewAutomationBroker } from "./mcp/PreviewAutomationBroker.ts";
+import {
+  makeThreadReadVerifier,
+  threadReadAuthorization,
+  type ThreadReadProof,
+} from "./auth/ThreadRead.ts";
 import { isLiveCallerShell } from "./mcp/threadAccess.ts";
 import { listAgentTools } from "./mcp/resolveAgentTools.ts";
 import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
@@ -1999,6 +2004,7 @@ export const layerWsRpc = (
   browserBroker?: PreviewAutomationBroker["Service"],
   loopback = false,
   browserApproval?: BrowserApproval,
+  threadReadProof?: ThreadReadProof,
 ) =>
   Layer.effectContext(
     Effect.gen(function* () {
@@ -2671,13 +2677,22 @@ export const layerWsRpc = (
         },
       );
 
+      const { selfSubject, environmentOwnerSubject } = yield* threadPeople.describe(person);
+      const authorizeThreadRead = threadReadAuthorization(
+        currentSession,
+        threadReadProof?.(yield* serverEnvironment.getEnvironmentId, selfSubject) === true,
+        selfSubject,
+        environmentOwnerSubject,
+        sessions.getActiveById,
+        threadManagement.getThreadShell,
+      );
       const browserSession =
         browserApproval &&
         browserBroker &&
         browserTabSession(
           browserBroker,
           currentSession,
-          yield* threadPeople.describe(person),
+          { selfSubject, environmentOwnerSubject },
           yield* serverEnvironment.getEnvironmentId,
           threadManagement.getThreadShell,
           browserApproval,
@@ -4945,6 +4960,9 @@ export const layer = Layer.unwrap(
     const verifyBrowser = makeBrowserVerifier(
       yield* secrets.getOrCreateRandom("browser-operator", 32),
     );
+    const verifyThreadRead = makeThreadReadVerifier(
+      yield* secrets.getOrCreateRandom("thread-read-operator", 32),
+    );
     const providerMaintenanceRunner = yield* ProviderMaintenanceRunner.ProviderMaintenanceRunner;
     const pullRequests = yield* PullRequestService.PullRequestService;
     const peers = yield* PeerConnections.PeerConnections;
@@ -5047,6 +5065,10 @@ export const layer = Layer.unwrap(
               isLoopbackPeerRequest(request),
               verifyBrowser(
                 request.headers["x-seszat-browser"],
+                url.value.searchParams.getAll("wsTicket"),
+              ),
+              verifyThreadRead(
+                request.headers["x-seszat-thread-read"],
                 url.value.searchParams.getAll("wsTicket"),
               ),
             ).pipe(
