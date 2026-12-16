@@ -85,6 +85,8 @@ export type PreviewAutomationLoadError = typeof PreviewAutomationLoadError.Type;
 
 export const PreviewAutomationStatus = Schema.Struct({
   available: Schema.Boolean,
+  browser: Schema.optional(TrimmedNonEmptyString),
+  browserAccess: Schema.optional(Schema.Literals(["watch", "control"])),
   visible: Schema.Boolean.annotate({ description: VISIBLE_DESCRIPTION }),
   /** Set when `visible` is false for an open tab, so an agent can tell the user where to find it. */
   notVisibleReason: Schema.optional(Schema.String),
@@ -740,6 +742,9 @@ export class PreviewAutomationNoAvailableHostError extends Schema.TaggedError<Pr
   "PreviewAutomationNoAvailableHostError",
   {
     ...PreviewAutomationScopeErrorFields,
+    browserReason: Schema.optional(
+      Schema.Literals(["disconnected", "unsupported", "unauthorized"]),
+    ),
     clientId: Schema.optional(TrimmedNonEmptyString),
     connectionId: Schema.optional(PreviewAutomationConnectionId),
     requestId: Schema.optional(TrimmedNonEmptyString),
@@ -749,6 +754,12 @@ export class PreviewAutomationNoAvailableHostError extends Schema.TaggedError<Pr
   },
 ) {
   override get message(): string {
+    if (this.browserReason === "disconnected")
+      return "The selected browser disconnected. Authorize it again to continue.";
+    if (this.browserReason === "unsupported")
+      return `The selected browser does not allow ${this.operation} with its current access.`;
+    if (this.browserReason === "unauthorized")
+      return "The selected browser is no longer authorized for this run.";
     return `No preview automation host is available for ${this.operation} in environment ${this.environmentId}. The server-owned browser may be starting or reconnecting. Retry preview_status, then call preview_open if no tab is available. If it remains unavailable, report the browser connection failure.`;
   }
 }

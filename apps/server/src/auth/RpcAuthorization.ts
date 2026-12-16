@@ -523,6 +523,11 @@ const personAccess = (method: string, payload: unknown): "sees" | "owns" | undef
       ? "sees"
       : undefined;
   }
+  if (method === WS_METHODS.subscribeBrowserTabs || method === WS_METHODS.respondBrowserTab) {
+    return typeof payload === "object" && payload !== null && "scope" in payload
+      ? "owns"
+      : undefined;
+  }
   if (!PERSON_ACTS.has(method)) return undefined;
   if (method === ORCHESTRATION_V2_WS_METHODS.launchThread) {
     const launch = payload as OrchestrationV2ThreadLaunchInput;
@@ -602,7 +607,15 @@ export const layer = (scopes: ReadonlyArray<AuthEnvironmentScope>, person?: Pers
           newThreadId = command.targetThreadId;
         }
       }
-      const { sees, owns } = yield* person.checkAccess(payload, newThreadId);
+      const target =
+        (rpc._tag === WS_METHODS.subscribeBrowserTabs ||
+          rpc._tag === WS_METHODS.respondBrowserTab) &&
+        typeof payload === "object" &&
+        payload !== null &&
+        "scope" in payload
+          ? payload.scope
+          : payload;
+      const { sees, owns } = yield* person.checkAccess(target, newThreadId);
       if (!sees) return yield* threadHiddenError();
       if (access === "owns" && !owns) return yield* threadOwnerOnlyError();
       return yield* effect;

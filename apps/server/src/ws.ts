@@ -22,6 +22,7 @@ import * as NodeHttpServerRequest from "@effect/platform-node/NodeHttpServerRequ
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as AgentMcpServers from "./mcp/AgentMcpServers.ts";
 import * as OwnerMcpServers from "./mcp/OwnerMcpServers.ts";
+import { type BrowserChannel, browserOperations, browserTabSession } from "./mcp/BrowserTabs.ts";
 import { PreviewAutomationBroker } from "./mcp/PreviewAutomationBroker.ts";
 import { isLiveCallerShell } from "./mcp/threadAccess.ts";
 import { listAgentTools } from "./mcp/resolveAgentTools.ts";
@@ -1989,7 +1990,9 @@ export const layerWsRpc = (
   settingsClient: ServerSettings.SettingsClient,
   /** Set for a socket from this machine or over Tailscale: its uploads may pass the usual cap. */
   directFileAttachments?: ExecutionEnvironmentCapabilities["fileAttachments"],
-  localBrowser?: PreviewAutomationBroker["Service"],
+  browserBroker?: PreviewAutomationBroker["Service"],
+  loopback = false,
+  browserChannel?: BrowserChannel,
 ) =>
   Layer.effectContext(
     Effect.gen(function* () {
@@ -2662,6 +2665,16 @@ export const layerWsRpc = (
         },
       );
 
+      const browserSession =
+        browserBroker &&
+        browserTabSession(
+          browserBroker,
+          currentSession,
+          person,
+          yield* serverEnvironment.getEnvironmentId,
+          threadManagement.getThreadShell,
+          browserChannel,
+        );
       // Paired clients can hold the same scopes. Only the local launcher can prove this session.
       const browserFor = (
         proof: string,
@@ -2669,7 +2682,9 @@ export const layerWsRpc = (
         const secret = config.desktopReadinessSecret;
         if (
           config.browserTabs &&
-          localBrowser &&
+          loopback &&
+          !browserChannel &&
+          browserBroker &&
           person === null &&
           secret &&
           /^[0-9a-f]{64}$/.test(proof)
@@ -2678,7 +2693,7 @@ export const layerWsRpc = (
             .update(`browser:${currentSessionId}`)
             .digest();
           if (NodeCrypto.timingSafeEqual(Buffer.from(proof, "hex"), expected)) {
-            return Effect.succeed(localBrowser);
+            return Effect.succeed(browserBroker);
           }
         }
         return Effect.fail(
@@ -3306,26 +3321,16 @@ export const layerWsRpc = (
         [WS_METHODS.previewClearProfile]: (input) => serverBrowser.clearProfile(input.profileId),
         [WS_METHODS.previewReportProfiles]: (input) => reportProfiles(input),
         [WS_METHODS.previewReportStatus]: (input) => previewManager.reportStatus(input),
-        [WS_METHODS.subscribeBrowserTabs]: ({ proof }) =>
+        [WS_METHODS.subscribeBrowserTabs]: ({ proof, scope }) =>
           Stream.unwrap(
             Effect.gen(function* () {
+              if (scope && browserSession) return browserSession.subscribe(proof, scope);
               const broker = yield* browserFor(proof);
               return yield* broker.connect(
                 {
                   clientId: browserClientId,
                   environmentId: yield* serverEnvironment.getEnvironmentId,
-                  supportedOperations: [
-                    "status",
-                    "open",
-                    "navigate",
-                    "snapshot",
-                    "click",
-                    "type",
-                    "press",
-                    "scroll",
-                    "select",
-                    "close",
-                  ],
+                  supportedOperations: browserOperations,
                 },
                 {
                   authorize: ({ thread, client, capabilities }) =>
@@ -3346,10 +3351,14 @@ export const layerWsRpc = (
               );
             }),
           ),
-        [WS_METHODS.respondBrowserTab]: ({ proof, ...response }) =>
-          browserFor(proof).pipe(
-            Effect.flatMap((broker) => broker.respond({ ...response, clientId: browserClientId })),
-          ),
+        [WS_METHODS.respondBrowserTab]: ({ proof, scope, ...response }) =>
+          scope && browserSession
+            ? browserSession.respond(proof, scope, response)
+            : browserFor(proof).pipe(
+                Effect.flatMap((broker) =>
+                  broker.respond({ ...response, clientId: browserClientId }),
+                ),
+              ),
         [WS_METHODS.subscribePreviewEvents]: (_input) => previewManager.events,
         [WS_METHODS.subscribeHtmlPreviewTheme]: ({ threadId, theme }) =>
           threadViewers.watchPreviewTheme(threadId, theme),
@@ -5014,7 +5023,8 @@ export const layer = Layer.unwrap(
                     ...(isTailscalePeerRequest(request) ? { tailscalePeer: true as const } : {}),
                   }
                 : undefined,
-              isLoopbackPeerRequest(request) ? browserBroker : undefined,
+              browserBroker,
+              isLoopbackPeerRequest(request),
             ).pipe(
               Layer.provideMerge(RpcSerialization.layerJson),
               // Handler-context reporters see only request defects, not server-wide defects.

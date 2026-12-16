@@ -41,6 +41,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SynchronizedRef from "effect/SynchronizedRef";
 
+import { makeBrowserApprovals } from "./BrowserTabs.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 
 const HOST_RESPONSE_GRACE_MS = 1_000;
@@ -59,6 +60,7 @@ export interface PreviewAutomationInvokeInput {
 
 export interface PreviewAutomationConnectOptions {
   readonly preferred?: boolean;
+  readonly threadId?: PreviewAutomationRequest["threadId"];
   readonly authorize?: (
     scope: McpInvocationContext.McpThreadInvocationScope,
   ) => Effect.Effect<boolean>;
@@ -67,6 +69,10 @@ export interface PreviewAutomationConnectOptions {
 export class PreviewAutomationBroker extends Context.Service<
   PreviewAutomationBroker,
   {
+    readonly approveBrowser: ReturnType<typeof makeBrowserApprovals>["approveBrowser"];
+    readonly consumeBrowserApproval: ReturnType<
+      typeof makeBrowserApprovals
+    >["consumeBrowserApproval"];
     readonly connect: (
       host: PreviewAutomationHost,
       options?: PreviewAutomationConnectOptions,
@@ -82,6 +88,7 @@ export class PreviewAutomationBroker extends Context.Service<
 >()("@seszat/server/mcp/PreviewAutomationBroker") {}
 
 interface ClientConnection {
+  readonly threadId: PreviewAutomationConnectOptions["threadId"];
   readonly authorize: PreviewAutomationConnectOptions["authorize"];
   readonly clientId: string;
   readonly connectionId: string;
@@ -126,7 +133,8 @@ interface PreviewAutomationRequestErrorContext {
 
 interface BrokerState {
   readonly clients: ReadonlyMap<string, ClientConnection>;
-  readonly assignments: ReadonlyMap<string, HostAssignment>;
+  // A disconnected explicit route cannot silently send the next action to a default browser.
+  readonly assignments: ReadonlyMap<string, HostAssignment | null>;
   readonly pending: ReadonlyMap<string, PendingRequest>;
   readonly requestSequence: number;
   readonly focusSequence: number;
@@ -143,7 +151,9 @@ const removeConnectionFromState = (
   const disconnected: PendingRequest[] = [];
   if (current.clients.get(clientId)?.queue === queue) clients.delete(clientId);
   for (const [assignmentKey, assignment] of assignments) {
-    if (assignment.queue === queue) assignments.delete(assignmentKey);
+    if (assignment?.queue !== queue) continue;
+    if (current.clients.get(clientId)?.threadId !== undefined) assignments.set(assignmentKey, null);
+    else assignments.delete(assignmentKey);
   }
   for (const [requestId, entry] of pending) {
     if (entry.queue !== queue) continue;
@@ -438,6 +448,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
       focused: false,
       preferred: options?.preferred ?? false,
       authorize: options?.authorize,
+      threadId: options?.threadId,
       liveTabs: [],
       focusOrder: 0,
       queue,
@@ -535,9 +546,11 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
     input: Parameters<PreviewAutomationBroker["Service"]["invoke"]>[0],
   ): Effect.fn.Return<A, PreviewAutomationError> {
     const deferred = yield* Deferred.make<unknown, PreviewAutomationError>();
+    let browserReason: PreviewAutomationNoAvailableHostError["browserReason"];
     const route = yield* SynchronizedRef.modify(state, (current) => {
       const assignments = new Map(
         Array.from(current.assignments).filter(([, assignment]) => {
+          if (assignment === null) return true;
           const connection = current.clients.get(assignment.clientId);
           return (
             connection?.connectionId === assignment.connectionId &&
@@ -547,7 +560,13 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
       );
       const assignmentKey = hostAssignmentKey(input.scope);
       const assigned = assignments.get(assignmentKey);
-      const assignedConnection = assigned ? current.clients.get(assigned.clientId) : undefined;
+      const selected = Array.from(current.clients.values()).find(
+        (host) =>
+          host.environmentId === input.scope.environmentId &&
+          host.threadId === input.scope.thread.threadId,
+      );
+      const assignedConnection =
+        selected ?? (assigned ? current.clients.get(assigned.clientId) : undefined);
       const hasLiveAssignment = assignedConnection?.environmentId === input.scope.environmentId;
       const supportsRequest = (host: ClientConnection) =>
         (input.pageGuard === undefined || host.clientId === SERVER_BROWSER_AUTOMATION_CLIENT_ID) &&
@@ -563,12 +582,14 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
       const connection =
         hasLiveAssignment && supportsRequest(assignedConnection)
           ? assignedConnection
-          : hasLiveAssignment
+          : hasLiveAssignment || assigned === null
             ? undefined
             : Array.from(current.clients.values())
                 .filter(
                   (host) =>
-                    host.environmentId === input.scope.environmentId && supportsRequest(host),
+                    host.threadId === undefined &&
+                    host.environmentId === input.scope.environmentId &&
+                    supportsRequest(host),
                 )
                 .sort(
                   (left, right) =>
@@ -581,14 +602,15 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
                     right.focusOrder - left.focusOrder,
                 )[0];
       if (!connection) {
-        if (!hasLiveAssignment) assignments.delete(assignmentKey);
+        if (selected && assigned?.queue !== selected.queue) assignments.set(assignmentKey, null);
+        browserReason = selected ? "unsupported" : assigned === null ? "disconnected" : undefined;
         return [undefined, { ...current, assignments }] as const;
       }
       // First open may install Chromium for ten minutes; keep it alive without replaying effects.
       const timeoutMs =
         input.timeoutMs ?? (input.operation === "open" && connection.preferred ? 660_000 : 15_000);
       const canReuseAssignedTab =
-        assigned !== undefined &&
+        assigned != null &&
         assigned.connectionId === connection.connectionId &&
         assigned.queue === connection.queue;
       assignments.set(assignmentKey, {
@@ -627,6 +649,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
     });
     if (!route) {
       return yield* new PreviewAutomationNoAvailableHostError({
+        browserReason,
         operation: input.operation,
         environmentId: input.scope.environmentId,
         threadId: input.scope.thread.threadId,
@@ -645,7 +668,10 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
     });
     const awaitResponse = Effect.fn("PreviewAutomationBroker.awaitResponse")(function* () {
       if (connection.authorize && !(yield* connection.authorize(input.scope))) {
-        return yield* new PreviewAutomationNoAvailableHostError(requestContext);
+        return yield* new PreviewAutomationNoAvailableHostError({
+          ...requestContext,
+          ...(connection.threadId !== undefined && { browserReason: "unauthorized" as const }),
+        });
       }
       const offered = yield* SynchronizedRef.modifyEffect(state, (current) => {
         // Serialize generation checks and offers with queue closure; routes can outlive eviction.
@@ -751,7 +777,13 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
     return result;
   });
 
-  return PreviewAutomationBroker.of({ connect, focusHost, respond, invoke });
+  return PreviewAutomationBroker.of({
+    ...makeBrowserApprovals(),
+    connect,
+    focusHost,
+    respond,
+    invoke,
+  });
 }).pipe(Effect.withSpan("PreviewAutomationBroker.make"));
 
 export const layer = Layer.effect(PreviewAutomationBroker, make);
