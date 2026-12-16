@@ -213,6 +213,7 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   shellOlderSettled: Schema.optionalKey(Schema.Boolean),
   threadReactions: Schema.optionalKey(Schema.Boolean),
   threadModelRouting: Schema.optionalKey(Schema.Boolean),
+  claudeGuidance: Schema.optionalKey(Schema.Boolean),
   browserTabs: Schema.optionalKey(Schema.Boolean),
   scopedThreadSearch: Schema.optionalKey(Schema.Boolean),
   ephemeralGeneration: Schema.optionalKey(Schema.Boolean),

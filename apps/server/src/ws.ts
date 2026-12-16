@@ -2122,12 +2122,13 @@ export const layerWsRpc = (
             requiredScope: AuthOrchestrationOperateScope,
           });
         }
-        if (!(yield* LocalGuidance.available(providerInstances, instanceId))) {
+        const driver = yield* LocalGuidance.availableDriver(providerInstances, instanceId);
+        if (!driver) {
           return yield* new GuidanceError({
-            message: "Choose an enabled, installed Codex instance.",
+            message: "Choose an enabled, installed Codex or Claude Code instance.",
           });
         }
-        return guidanceOwner;
+        return { owner: guidanceOwner, driver };
       });
       const acpRegistryCatalog = yield* AcpRegistrySupport.AcpRegistryCatalog;
       const acpRegistryRuntimeCoordinator =
@@ -2710,7 +2711,8 @@ export const layerWsRpc = (
               }).pipe(
                 Effect.andThen(
                   command.type === "thread.create" &&
-                    command.importedNativeThread?.ref.driver === "codex"
+                    command.importedNativeThread !== undefined &&
+                    LocalGuidance.supportsDriver(command.importedNativeThread.ref.driver)
                     ? LocalGuidance.bindNative(
                         sql,
                         command.importedNativeThread.ref.nativeId,
@@ -4809,11 +4811,13 @@ export const layerWsRpc = (
         [WS_METHODS.peopleGet]: () => threadPeople.describe(person),
         [WS_METHODS.guidanceGet]: ({ instanceId }) =>
           requireGuidanceOwner(instanceId).pipe(
-            Effect.flatMap((owner) => LocalGuidance.read(sql, owner, instanceId)),
+            Effect.flatMap(({ owner, driver }) =>
+              LocalGuidance.read(sql, owner, instanceId, driver),
+            ),
           ),
         [WS_METHODS.guidanceEdit]: (input) =>
           requireGuidanceOwner(input.instanceId).pipe(
-            Effect.flatMap((owner) => LocalGuidance.edit(sql, owner, input)),
+            Effect.flatMap(({ owner, driver }) => LocalGuidance.edit(sql, owner, input, driver)),
           ),
         // Inline handlers share the RPC instrumentation span.
         [WS_METHODS.providerGetThreadLastAccount]: Effect.fnUntraced(function* (input) {

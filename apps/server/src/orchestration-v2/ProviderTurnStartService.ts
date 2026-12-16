@@ -1536,11 +1536,11 @@ export const layer: Layer.Layer<
         return;
       }
       const baseRuntimePolicy = resolvedPolicy.success;
-      // Codex retains additionalContext and resource results in native history. Never resume
+      // Codex and Claude retain personal context and resource results in native history. Never resume
       // or fork a private history across a change of content, owner, instance or access.
       const guidanceRevision = baseRuntimePolicy.localGuidance?.revision;
       const acceptsHistory = (source: OrchestrationV2ProviderThread) =>
-        source.driver !== "codex" || source.nativeThreadRef?.nativeId == null
+        !LocalGuidance.supportsDriver(source.driver) || source.nativeThreadRef?.nativeId == null
           ? Effect.succeed(true)
           : LocalGuidance.nativeRevision(sql, source.nativeThreadRef.nativeId).pipe(
               Effect.map((revision) => revision === guidanceRevision),
@@ -2930,7 +2930,7 @@ export const layer: Layer.Layer<
       const loadedProviderThread = yield* loadProviderThread;
       if (loadedProviderThread === undefined) return;
       if (
-        session.driver === "codex" &&
+        LocalGuidance.supportsDriver(session.driver) &&
         !application &&
         (loadedProviderThread.nativeThreadRef?.nativeId !==
           providerThread.nativeThreadRef?.nativeId ||
@@ -3448,7 +3448,7 @@ export const layer: Layer.Layer<
           )
             return undefined;
           const freshContext = handoffContextForThread(replacement);
-          if (session.driver === "codex") {
+          if (LocalGuidance.supportsDriver(session.driver)) {
             yield* LocalGuidance.bindNative(
               sql,
               replacement.nativeThreadRef.nativeId,

@@ -10136,6 +10136,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const reactionItemIds = projection.thread.pendingReactions;
     const ownerGuidance =
       (yield* GuidanceOwner) === (projection.thread.ownerSubject ?? null) &&
+      !command.context?.excludePersonalGuidance &&
       command.createdBy === "user" &&
       !automaticWake &&
       command.guestMessageId === undefined &&

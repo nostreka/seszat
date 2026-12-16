@@ -281,6 +281,7 @@ export const make = Effect.gen(function* () {
       shellOlderSettled: true,
       threadReactions: true,
       threadModelRouting: true,
+      claudeGuidance: true,
       ...(serverConfig.browserTabs ? { browserTabs: true } : {}),
       scopedThreadSearch: true,
       ephemeralGeneration: true,

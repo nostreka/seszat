@@ -189,11 +189,13 @@ export const layer: Layer.Layer<
         const localGuidance =
           input.ownerGuidance &&
           LocalGuidance.privateThread(input.thread) &&
+          provider !== undefined &&
           LocalGuidance.supported(provider)
             ? yield* LocalGuidance.forTurn(
                 sql,
                 input.thread.ownerSubject ?? null,
                 input.modelSelection.instanceId,
+                provider.driver,
               )
             : undefined;
         return ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({

@@ -50,22 +50,26 @@ export const privateThread = (thread: OrchestrationV2AppThread) =>
   thread.deletedAt === null &&
   thread.archivedAt === null;
 
-export const supported = (provider: ServerProvider | undefined) =>
-  provider?.driver === "codex" &&
+export const supportsDriver = (driver: string | undefined) =>
+  driver === "codex" || driver === "claudeAgent";
+
+export const supported = (provider: ServerProvider) =>
+  supportsDriver(provider.driver) &&
   !provider.applicationOnly &&
   provider.enabled &&
   provider.installed &&
   provider.availability !== "unavailable";
 
-export const available = Effect.fnUntraced(function* (
+export const availableDriver = Effect.fnUntraced(function* (
   providers: ProviderInstanceRegistry["Service"],
   instanceId: ProviderInstanceId,
 ) {
   const instance = yield* providers.getInstance(instanceId);
-  return instance !== undefined && supported(yield* instance.snapshot.getSnapshot);
+  const provider = instance && (yield* instance.snapshot.getSnapshot);
+  return provider && supported(provider) ? provider.driver : undefined;
 });
 
-function render(entries: readonly GuidanceEntry[], skillIds?: readonly string[]) {
+function render(driver: string, entries: readonly GuidanceEntry[], skillIds?: readonly string[]) {
   if (entries.length === 0) return "";
   const lines = ["Personal guidance for this turn replaces earlier personal guidance."];
   for (const entry of entries) {
@@ -73,8 +77,9 @@ function render(entries: readonly GuidanceEntry[], skillIds?: readonly string[])
   }
   const skills = entries.filter((entry) => entry.kind === "skill");
   if (skills.length) {
+    const tool = driver === "claudeAgent" ? "ReadMcpResourceTool" : "read_mcp_resource";
     lines.push(
-      `For a matching skill, call read_mcp_resource with server "${T3_MCP_SERVER_NAME}" and the listed URI to read its Markdown steps.`,
+      `For a matching skill, call ${tool} with server "${T3_MCP_SERVER_NAME}" and the listed URI to read its Markdown steps.`,
       skills
         .map(
           ({ name, purpose }, index) =>
@@ -96,17 +101,29 @@ function sessionKey(id: string) {
     : id;
 }
 
+// Filter a scanner batch before its files contribute project names, dates or session counts.
+export const privateSessions = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  ids: readonly string[],
+) {
+  const rows = yield* sql<{ native_id: string }>`
+    SELECT native_id FROM guidance_sessions WHERE native_id IN ${sql.in(ids.map(sessionKey))}
+  `.pipe(Effect.mapError(storageError));
+  const keys = new Set(rows.map((row) => row.native_id));
+  return (id: string) => keys.has(sessionKey(id));
+});
+
 export const nativeRevision = Effect.fn("LocalGuidance.nativeRevision")(function* (
   sql: SqlClient.SqlClient,
   nativeId: string,
 ) {
   const [row] = yield* sql<{ revision: string }>`
-    SELECT revision FROM codex_guidance_sessions WHERE native_id = ${sessionKey(nativeId)}
+    SELECT revision FROM guidance_sessions WHERE native_id = ${sessionKey(nativeId)}
   `.pipe(Effect.mapError(storageError));
   return row?.revision;
 });
 
-// Before delivering anything, verify the ID Codex actually returned. A previously marked
+// Before delivering anything, verify the ID the provider actually returned. A previously marked
 // session cannot be reassigned to another revision or used without authorization.
 export const bindNative = Effect.fn("LocalGuidance.bindNative")(function* (
   sql: SqlClient.SqlClient,
@@ -115,11 +132,11 @@ export const bindNative = Effect.fn("LocalGuidance.bindNative")(function* (
 ) {
   if (!nativeId) return yield* storageError();
   if (revision !== undefined) {
-    yield* sql`INSERT INTO codex_guidance_sessions (native_id, revision) VALUES (${sessionKey(nativeId)}, ${revision})
+    yield* sql`INSERT INTO guidance_sessions (native_id, revision) VALUES (${sessionKey(nativeId)}, ${revision})
       ON CONFLICT(native_id) DO NOTHING`.pipe(Effect.mapError(storageError));
   }
   if ((yield* nativeRevision(sql, nativeId)) !== revision) {
-    return yield* new GuidanceError({ message: "Cannot reuse a private Codex history." });
+    return yield* new GuidanceError({ message: "Cannot reuse a private provider history." });
   }
 });
 
@@ -131,11 +148,12 @@ const readEntries = Effect.fn("LocalGuidance.readEntries")(function* (
   sql: SqlClient.SqlClient,
   person: string | null,
   instanceId: ProviderInstanceId,
+  driver: string,
 ) {
   // An admitted account always has a non-empty subject. Empty identifies the local owner.
   const [row] = yield* sql<{ revision: string; entries_json: string }>`
     SELECT revision, entries_json FROM local_guidance
-    WHERE owner = ${person ?? ""} AND instance_id = ${instanceId}
+    WHERE owner = ${person ?? ""} AND driver = ${driver} AND instance_id = ${instanceId}
   `.pipe(Effect.mapError(storageError));
   if (!row) return undefined;
   const entries = yield* decodeEntries(row.entries_json).pipe(Effect.mapError(storageError));
@@ -146,27 +164,29 @@ export const read = Effect.fn("LocalGuidance.read")(function* (
   sql: SqlClient.SqlClient,
   person: string | null,
   instanceId: ProviderInstanceId,
+  driver: string,
 ) {
-  const entries = (yield* readEntries(sql, person, instanceId))?.entries ?? [];
-  return { entries, preview: render(entries) };
+  const entries = (yield* readEntries(sql, person, instanceId, driver))?.entries ?? [];
+  return { entries, preview: render(driver, entries) };
 });
 
 export const forTurn = Effect.fn("LocalGuidance.forTurn")(function* (
   sql: SqlClient.SqlClient,
   owner: string | null,
   instanceId: ProviderInstanceId,
+  driver: string,
 ) {
-  const saved = yield* readEntries(sql, owner, instanceId);
+  const saved = yield* readEntries(sql, owner, instanceId, driver);
   if (!saved) return undefined;
   const { entries, revision } = saved;
-  // Stable URIs let Codex deduplicate unchanged context. A URI grants no access on its own.
+  // Stable URIs let providers reuse unchanged context. A URI grants no access on its own.
   const skills = new Map<string, string>();
   for (const entry of entries) {
     if (entry.kind === "skill") skills.set(`${revision}-${skills.size + 1}`, entry.instructions);
   }
   return {
     revision,
-    preview: render(entries, [...skills.keys()]),
+    preview: render(driver, entries, [...skills.keys()]),
     readSkill: (id: string) => skills.get(id),
   };
 });
@@ -175,9 +195,10 @@ export const edit = Effect.fn("LocalGuidance.edit")(function* (
   sql: SqlClient.SqlClient,
   person: string | null,
   { action, instanceId, kind, name, purpose = "", instructions }: GuidanceEdit,
+  driver: string,
 ) {
   const update = Effect.gen(function* () {
-    const current = yield* read(sql, person, instanceId);
+    const current = yield* read(sql, person, instanceId, driver);
     const entries = current.entries.filter((entry) => entry.kind !== kind || entry.name !== name);
     if (action === "save") {
       if (!instructions || (kind === "skill" && !purpose)) {
@@ -210,13 +231,13 @@ export const edit = Effect.fn("LocalGuidance.edit")(function* (
       entries.sort((a, b) => a.kind.localeCompare(b.kind) || a.name.localeCompare(b.name));
     } else if (current.entries.length === entries.length) return current;
     if (entries.length === 0) {
-      yield* sql`DELETE FROM local_guidance WHERE owner = ${person ?? ""} AND instance_id = ${instanceId}`;
+      yield* sql`DELETE FROM local_guidance WHERE owner = ${person ?? ""} AND driver = ${driver} AND instance_id = ${instanceId}`;
     } else {
-      yield* sql`INSERT INTO local_guidance (owner, instance_id, revision, entries_json)
-        VALUES (${person ?? ""}, ${instanceId}, ${crypto.randomUUID()}, ${JSON.stringify(entries)})
-        ON CONFLICT(owner, instance_id) DO UPDATE SET revision = excluded.revision, entries_json = excluded.entries_json`;
+      yield* sql`INSERT INTO local_guidance (owner, driver, instance_id, revision, entries_json)
+        VALUES (${person ?? ""}, ${driver}, ${instanceId}, ${crypto.randomUUID()}, ${JSON.stringify(entries)})
+        ON CONFLICT(owner, driver, instance_id) DO UPDATE SET revision = excluded.revision, entries_json = excluded.entries_json`;
     }
-    return { entries, preview: render(entries) };
+    return { entries, preview: render(driver, entries) };
   });
   return yield* sql
     .withTransaction(update)
