@@ -12,7 +12,7 @@ import { parse as parseYamlDocument } from "yaml";
 
 import { expandHomePath } from "@seszat/provider-core/server/pathExpansion";
 
-import { claudeAccountConfigPath, readClaudeOauthAccount } from "../claudeResetCredits.ts";
+import { readClaudeAccountIds } from "./ClaudeAccount.ts";
 import { parseGitfileTarget } from "../../project/worktreeContainer.ts";
 import { quoteColonPlainScalars } from "./skillFrontmatter.ts";
 
@@ -478,15 +478,12 @@ const resolveSyncedPluginBucket = Effect.fn("resolveSyncedPluginBucket")(functio
   configDirPath: string,
   environment: NodeJS.ProcessEnv,
 ) {
-  const accountConfigPath = yield* claudeAccountConfigPath(
-    config.homePath.trim() || environment.CLAUDE_CONFIG_DIR?.trim() ? configDirPath : undefined,
-  );
-  const account = yield* readClaudeOauthAccount(accountConfigPath);
+  const account = yield* readClaudeAccountIds(config, configDirPath, environment);
   const organizationId = environment.CLAUDE_CODE_ORGANIZATION_UUID ?? account?.organizationUuid;
   // A stored claude.ai login names its own account; an injected token uses the env account.
   const environmentAccountId = environment.CLAUDE_CODE_ACCOUNT_UUID;
   const accountId =
-    account !== undefined && !environment.CLAUDE_CODE_OAUTH_TOKEN
+    account !== undefined && !Object.hasOwn(environment, "CLAUDE_CODE_OAUTH_TOKEN")
       ? typeof account.accountUuid === "string"
         ? account.accountUuid
         : undefined
