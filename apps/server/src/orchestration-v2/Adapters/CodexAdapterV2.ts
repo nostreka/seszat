@@ -1908,9 +1908,9 @@ const CODEX_APPLICATION_THREAD_CONFIG = {
   "features.skill_mcp_dependency_install": false,
   "cloud.skills.enabled": false,
   "skills.include_instructions": false,
-  "tools.experimental_request_user_input.enabled": false,
+  // Prefer hosted search. Responses Lite always uses web.run, which includes recent messages.
+  "features.standalone_web_search": false,
   "tools.update_plan.enabled": false,
-  web_search: "disabled",
   notify: [],
   "history.persistence": "none",
 } as const;
@@ -1925,7 +1925,7 @@ function codexIsolatesApplicationAgents(version: ReturnType<typeof parseSemver>)
   );
 }
 
-function codexApplicationThreadParams(input: {
+export function codexApplicationThreadParams(input: {
   readonly agent: ApplicationAgent;
   readonly model: string;
   readonly reasoningEffort: string | undefined;
@@ -1956,6 +1956,9 @@ function codexApplicationThreadParams(input: {
     })),
     config: {
       ...CODEX_APPLICATION_THREAD_CONFIG,
+      web_search: input.agent.webSearch ? "live" : "disabled",
+      "tools.experimental_request_user_input.enabled": input.agent.requestUserInput ?? false,
+      "features.default_mode_request_user_input": input.agent.requestUserInput ?? false,
       ...(input.reasoningEffort === undefined
         ? {}
         : { model_reasoning_effort: input.reasoningEffort }),

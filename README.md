@@ -28,6 +28,11 @@ A single host stores history in SQLite and can run on its own. Seszat sends no p
 
 Application agents require a clean Codex profile. Keep the official model catalog and instructions. If Codex reports instruction files, the host refuses the application turn.
 
+Two optional fields on `client.applicationAgents.register` enable native Codex tools. Both default to `false`.
+
+- `webSearch: true` allows live public searches and opening public URLs through the provider. Codex may send recent conversation text to the provider’s search endpoint as context. Instruct your agent to keep private details out of public queries and URLs. Seszat cannot filter them before the provider runs them.
+- `requestUserInput: true` permits choice questions in default mode. Match a pending `user_input` runtime request’s `id` to the `requestId` of a `user_input_request` turn item. Pass the selected label to `client.threads.respondToRequest(threadId, { requestId, answers: { [question.id]: option.label } })`.
+
 To reserve a profile, add a separate instance under `providerInstances` in the host's local settings. Point it at an existing, independently signed-in Codex home. Keep the ordinary instance and its settings unchanged.
 
 ```json
