@@ -28,6 +28,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { ServerConfig } from "../config.ts";
+import { parseRemoteNames, parseRemoteRefWithRemoteNames } from "../git/remoteRefs.ts";
 import { ManagedProjectFolders } from "../project/ManagedProjectFolders.ts";
 import { EffectOutboxV2 } from "../orchestration-v2/EffectOutbox.ts";
 import { ProviderAdapterRegistryV2 } from "../orchestration-v2/ProviderAdapterRegistry.ts";
@@ -160,6 +161,29 @@ export const layer = Layer.effect(
     const git = yield* GitVcsDriver;
     const repositories = yield* RepositoryIdentityResolver;
     const delegatedState = makeDelegatedWorkspacePreparationStore({ config, fs, path });
+    // A base the repository has locally (branch, tag or commit) is used as Git reads it, so a
+    // parent's unpushed branch works. Only an omitted base, `<remote>/<branch>` or a name the
+    // repository lacks starts from the fetched remote branch.
+    const baseRemoteName = Effect.fn("ConversationLocationService.baseRemoteName")(function* (
+      cwd: string,
+      baseRef: string | undefined,
+    ) {
+      if (baseRef === undefined) return yield* git.resolvePrimaryRemoteName(cwd);
+      const remotes = yield* git.execute({
+        operation: "ConversationLocationService.baseRemoteName",
+        cwd,
+        args: ["remote"],
+      });
+      const remoteRef = parseRemoteRefWithRemoteNames(baseRef, parseRemoteNames(remotes.stdout));
+      if (remoteRef !== null) return remoteRef.remoteName;
+      const local = yield* git.execute({
+        operation: "ConversationLocationService.baseRemoteName",
+        cwd,
+        args: ["rev-parse", "--verify", "--quiet", "--end-of-options", `${baseRef}^{commit}`],
+        allowNonZeroExit: true,
+      });
+      return local.exitCode === 0 ? undefined : yield* git.resolvePrimaryRemoteName(cwd);
+    });
     const waiters = new Map<
       CommandId,
       { readonly deferred: Deferred.Deferred<void>; count: number }
@@ -518,7 +542,7 @@ export const layer = Layer.effect(
                 const pinnedTargetRef = operation.preparation?.targetRef;
                 const remoteName =
                   pinnedTargetRef === undefined
-                    ? yield* git.resolvePrimaryRemoteName(sourceLocation.cwd)
+                    ? yield* baseRemoteName(sourceLocation.cwd, change.baseRef)
                     : undefined;
                 const baseRef =
                   pinnedTargetRef ??
@@ -533,6 +557,7 @@ export const layer = Layer.effect(
                   repositoryRoot: sourceLocation.cwd,
                   baseRef,
                   remoteName,
+                  ...(remoteName === undefined ? { startFromOrigin: false } : {}),
                   pinnedTargetRef,
                   ...(change.branch === undefined ? {} : { branch: change.branch }),
                   ...(operation.preparation?.baseCommit
@@ -804,7 +829,9 @@ export const layer = Layer.effect(
           "Ordinary folders have no Git worktrees; delegate them as a shared location instead.",
         );
       const remoteName =
-        saved !== null ? saved.remoteName : yield* git.resolvePrimaryRemoteName(sourceLocation.cwd);
+        saved !== null
+          ? saved.remoteName
+          : ((yield* baseRemoteName(sourceLocation.cwd, input.baseRef)) ?? null);
       const baseRef =
         saved !== null
           ? saved.baseRef
@@ -844,7 +871,9 @@ export const layer = Layer.effect(
           type: "worktree",
           repositoryRoot: state.repositoryRoot,
           baseRef: state.baseRef,
-          ...(state.remoteName === null ? {} : { remoteName: state.remoteName }),
+          ...(state.remoteName === null
+            ? { startFromOrigin: false }
+            : { remoteName: state.remoteName }),
           ...(state.branch !== null
             ? { branch: state.branch }
             : input.branch === undefined

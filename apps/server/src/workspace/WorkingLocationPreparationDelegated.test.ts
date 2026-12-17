@@ -55,7 +55,23 @@ const makeTestLayer = (
   }) => Effect.Effect<ProjectSetupScriptRunnerResult, ProjectSetupScriptExecutionError>,
 ) => {
   const git = GitVcsDriver.layer;
-  const workflow = Layer.mock(GitWorkflow.GitWorkflowService)({});
+  const workflow = Layer.effect(
+    GitWorkflow.GitWorkflowService,
+    Effect.gen(function* () {
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      return GitWorkflow.GitWorkflowService.of({
+        hasCommit: ({ cwd, refName }) =>
+          driver
+            .execute({
+              operation: "test.hasCommit",
+              cwd,
+              args: ["rev-parse", "--verify", `${refName}^{commit}`],
+              allowNonZeroExit: true,
+            })
+            .pipe(Effect.map((result) => result.exitCode === 0)),
+      } as GitWorkflow.GitWorkflowService["Service"]);
+    }),
+  ).pipe(Layer.provide(git));
   const env = Layer.succeed(ServerEnvironmentIdentity, {
     getEnvironmentId: Effect.succeed(EnvironmentId.make("env:delegated-prep-test")),
   });
@@ -173,7 +189,7 @@ const setupSourceRepoAndAttachment = Effect.fn(
 // A crash on either side of worktree creation must not reselect the base or run setup twice.
 for (const existing of [false, true]) {
   it.effect(
-    `resumes a pinned ${existing ? "tracked" : "remote-only"} base ${existing ? "after" : "before"} checkout`,
+    `resumes a pinned ${existing ? "local" : "remote-only"} base ${existing ? "after" : "before"} checkout`,
     () => {
       let setups = 0;
       const layer = makeTestLayer(() => {
@@ -215,10 +231,11 @@ for (const existing of [false, true]) {
           assert.equal(first._tag, "Failure");
           assert.equal(stop.mock.calls.length, 1);
           assert.equal(setups, 0);
-          const target = existing ? "upstream/release" : "origin/main";
+          // A local base is read as-is even when it tracks a remote branch; a name the
+          // repository lacks starts from the fetched remote branch.
+          const target = existing ? "stable" : "origin/main";
           yield* run("commit", "--allow-empty", "-m", "moved");
-          yield* run("update-ref", `refs/remotes/${target}`, "HEAD");
-          if (existing) yield* run("branch", "--unset-upstream");
+          if (!existing) yield* run("update-ref", `refs/remotes/${target}`, "HEAD");
           const resumed = yield* service.prepareDelegatedWorkspace(input);
           const baseline = yield* store.baseline(resumed.baselineId!);
           assert.include(baseline, {
@@ -231,13 +248,52 @@ for (const existing of [false, true]) {
             (yield* service.prepareDelegatedWorkspace(input)).baselineId,
             resumed.baselineId,
           );
-          assert.equal(fetch.mock.calls.length, 1);
+          assert.equal(fetch.mock.calls.length, existing ? 0 : 1);
           assert.equal(setups, 1);
         }),
       ).pipe(Effect.provide(layer));
     },
   );
 }
+
+// Catches delegated preparation fetching a parent's unpushed base from the remote, which
+// failed every stacked delegation with "couldn't find remote ref".
+it.effect("prepares a delegated worktree from the parent's unpushed branch", () => {
+  const layer = makeTestLayer(() => Effect.succeed({ status: "no-script" as const }));
+  return Effect.scoped(
+    Effect.gen(function* () {
+      const service = yield* ConversationLocationService;
+      const git = yield* GitVcsDriver.GitVcsDriver;
+      const store = yield* SourceLocationStore;
+      const parentThreadId = ThreadId.make("thread:stacked");
+      const { repo, sourceLocation } = yield* setupSourceRepoAndAttachment(
+        parentThreadId,
+        "stacked",
+      );
+      const run = (...args: string[]) =>
+        git
+          .execute({ cwd: repo, operation: "test.git", args })
+          .pipe(Effect.map((r) => r.stdout.trim()));
+      yield* run("switch", "-c", "parent/stack");
+      yield* run("commit", "--allow-empty", "-m", "parent work");
+      const head = yield* run("rev-parse", "HEAD");
+      const fetch = vi.spyOn(git, "fetchRemoteTrackingBranch");
+      const prepared = yield* service.prepareDelegatedWorkspace({
+        operationId: CommandId.make("delegate-workspace:node:stacked"),
+        parentThreadId,
+        sourceLocationId: sourceLocation.id,
+        baseRef: "parent/stack",
+        branch: "child/stack",
+      });
+      assert.include(yield* store.baseline(prepared.baselineId!), {
+        targetRef: "parent/stack",
+        baseCommit: head,
+      });
+      assert.equal(prepared.branch, "child/stack");
+      assert.equal(fetch.mock.calls.length, 0);
+    }),
+  ).pipe(Effect.provide(layer));
+});
 
 // Catches retries either repeating already-confirmed setup scripts or wrongly skipping setup
 // that failed or was never confirmed completed.

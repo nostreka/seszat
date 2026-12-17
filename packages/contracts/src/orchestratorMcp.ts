@@ -211,7 +211,7 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
     }),
   ).annotate({
     description:
-      "Give this new child its own prepared worktree of one attached repository instead of sharing the parent's. Cannot be combined with locationIds.",
+      "Give this new child its own prepared worktree of one attached repository instead of sharing the parent's. `baseRef` is read like Git: a local branch, tag or commit is used as-is (stacked, unpushed work); `origin/<branch>` is fetched first; omit it for the fetched default branch. Cannot be combined with locationIds.",
   }),
   task: OrchestratorMcpPrompt.annotate({
     description: "Self-contained task for one delegated child agent/subagent.",
