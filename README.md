@@ -4,7 +4,7 @@
 
 Seszat is an **unofficial fork of [T3 Code](https://github.com/pingdotgg/t3code)**, based on [v0.1.16](https://github.com/pingdotgg/t3code/tree/v0.1.16). It is developed independently by Nostreka. T3 Tools, Inc. is not affiliated with Seszat and does not maintain or endorse it.
 
-> **Seszat 1.2.12** · [Install from GitHub Releases](#install-from-github-releases) or [build from source](#build-from-source).
+> **Seszat 1.2.13** · [Install from GitHub Releases](#install-from-github-releases) or [build from source](#build-from-source).
 
 ## Why we forked T3 Code
 
