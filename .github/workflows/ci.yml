@@ -60,6 +60,26 @@ jobs:
           fi
           printf 'reuse=%s\nrun_id=%s\n' "$reuse" "$run_id" >> "$GITHUB_OUTPUT"
 
+  test:
+    needs: [lookup]
+    if: always() && github.event_name != 'workflow_dispatch' && (needs.lookup.result == 'skipped' || (needs.lookup.result == 'success' && needs.lookup.outputs.reuse != 'true'))
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec vp test run --maxWorkers=2 --shard=${{ matrix.shard }}/3
+
   check:
     needs: [lookup]
     if: always() && github.event_name != 'workflow_dispatch' && (needs.lookup.result == 'skipped' || (needs.lookup.result == 'success' && needs.lookup.outputs.reuse != 'true'))
@@ -80,7 +100,6 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm run typecheck
-      - run: pnpm exec vp test run --maxWorkers=4
       - run: pnpm run build
       - run: pnpm run pack
       - name: Archive the tested source
@@ -100,8 +119,8 @@ jobs:
           retention-days: 14
 
   release:
-    needs: [lookup, check]
-    if: always() && github.repository == 'nostreka/seszat' && github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted && needs.lookup.result == 'success' && (needs.lookup.outputs.reuse == 'true' || needs.check.result == 'success')
+    needs: [lookup, test, check]
+    if: always() && github.repository == 'nostreka/seszat' && github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted && needs.lookup.result == 'success' && (needs.lookup.outputs.reuse == 'true' || (needs.test.result == 'success' && needs.check.result == 'success'))
     runs-on: ubuntu-latest
     permissions:
       contents: write
