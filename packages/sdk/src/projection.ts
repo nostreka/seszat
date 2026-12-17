@@ -574,6 +574,13 @@ export function applyShellStreamItem(
 ): ShellStreamState {
   switch (item.kind) {
     case "snapshot":
+      if (item.resolvedRepositoryIdentityRoots !== undefined) {
+        if (state.snapshot === null) return state;
+        const snapshot = mergeShellSnapshotProjects(state.snapshot, item.snapshot, {
+          resolvedRepositoryIdentityRoots: item.resolvedRepositoryIdentityRoots,
+        });
+        return snapshot === state.snapshot ? state : { ...state, snapshot };
+      }
       return {
         snapshot: item.snapshot,
         sequence: item.snapshot.snapshotSequence,
