@@ -54,17 +54,17 @@ If you want a ready-to-use app for working with agents today, we recommend [T3 C
 
 ## Install from GitHub Releases
 
-Use Node.js 24.13.1 or later. Each [GitHub Release](https://github.com/nostreka/seszat/releases) includes `@seszat/server` (with the `seszat` CLI), `@seszat/sdk`, `@seszat/contracts`, the source archive `seszat-1.2.12-source.tar.gz`, and `SHA256SUMS`. Install the three `.tgz` packages together. The packages are not published on npm.
+Use Node.js 24.13.1 or later. Each [GitHub Release](https://github.com/nostreka/seszat/releases) includes `@seszat/server` (with the `seszat` CLI), `@seszat/sdk`, `@seszat/contracts`, the source archive `seszat-1.2.13-source.tar.gz`, and `SHA256SUMS`. Install the three `.tgz` packages together. The packages are not published on npm.
 
 With a current, authenticated GitHub CLI and `sha256sum`, download the release into a new directory. Verify GitHub's signed build provenance for the checksum file and check the archives before installing.
 
 ```sh
 mkdir seszat-client && cd seszat-client &&
-  gh release download v1.2.12 --repo nostreka/seszat --pattern '*.tgz' --pattern '*-source.tar.gz' --pattern SHA256SUMS &&
+  gh release download v1.2.13 --repo nostreka/seszat --pattern '*.tgz' --pattern '*-source.tar.gz' --pattern SHA256SUMS &&
   gh attestation verify SHA256SUMS --repo nostreka/seszat \
-    --signer-workflow nostreka/seszat/.github/workflows/ci.yml --source-ref refs/tags/v1.2.12 &&
+    --signer-workflow nostreka/seszat/.github/workflows/ci.yml &&
   sha256sum --check SHA256SUMS &&
-  npm install ./seszat-server-1.2.12.tgz ./seszat-sdk-1.2.12.tgz ./seszat-contracts-1.2.12.tgz
+  npm install ./seszat-server-1.2.13.tgz ./seszat-sdk-1.2.13.tgz ./seszat-contracts-1.2.13.tgz
 ```
 
 ## Build from source
