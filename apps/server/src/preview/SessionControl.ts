@@ -27,6 +27,8 @@ const privateAgent = Symbol("private agent");
 /** Reserves control immediately, but drains running work before the new owner can act. */
 export class SessionControl {
   readonly agentId: string | null;
+  /** Owning conversation root agent id for shared server tabs; null keeps single-id matching. */
+  readonly rootAgentId: string | null;
   private readonly onGenerationChange: () => void;
   private tail: Promise<unknown> = Promise.resolve();
   private latestHuman: {
@@ -39,10 +41,16 @@ export class SessionControl {
   private epoch = 0;
   private privacyEpoch = 0;
   private privateControl = false;
+  private humanHold = false;
   private readonly lifetime = new AbortController();
 
-  constructor(agentId: string | null, onGenerationChange: () => void = () => {}) {
+  constructor(
+    agentId: string | null,
+    onGenerationChange: () => void = () => {},
+    rootAgentId: string | null = null,
+  ) {
     this.agentId = agentId;
+    this.rootAgentId = rootAgentId;
     this.onGenerationChange = onGenerationChange;
   }
 
@@ -56,6 +64,10 @@ export class SessionControl {
 
   get isPrivate() {
     return this.privateControl;
+  }
+
+  get isHumanHeld() {
+    return this.humanHold;
   }
 
   get isPrivateAgent() {
@@ -126,8 +138,14 @@ export class SessionControl {
     });
   }
 
+  agentMayRead(agentId: string) {
+    return this.agentId === null
+      ? this.rootAgentId === null || this.rootAgentId === agentId
+      : this.agentId === agentId || (this.rootAgentId !== null && this.rootAgentId === agentId);
+  }
+
   agentMayAct(agentId: string) {
-    return this.agentId === null || this.agentId === agentId;
+    return this.agentMayRead(agentId);
   }
 
   private assertAgentCanAct(agentId: string) {
@@ -138,11 +156,22 @@ export class SessionControl {
       });
     if (!this.agentCanActNow(agentId))
       throw new BrowserControlInterrupted({
-        message: this.isPrivateAgent
-          ? "This tab is under private control."
-          : "A human controls this tab.",
+        message:
+          this.isPrivateAgent || this.privateControl
+            ? "This tab is under private control."
+            : "A human controls this tab.",
         reason: "humanControl",
       });
+  }
+
+  async observeAsAgent<A>(agentId: string, run: () => Promise<A>) {
+    this.assertOpen();
+    if (!this.agentMayRead(agentId))
+      throw new BrowserControlInterrupted({
+        message: "This tab belongs to another agent.",
+        reason: "agentMismatch",
+      });
+    return this.observe(run);
   }
 
   async agent<A>(agentId: string, run: () => Promise<A>, deadlineMs?: number) {
@@ -180,7 +209,9 @@ export class SessionControl {
   }
 
   agentCanActNow(agentId: string) {
-    return this.agentMayAct(agentId) && this.owner === null && !this.privateControl;
+    return (
+      this.agentMayAct(agentId) && this.owner === null && !this.privateControl && !this.humanHold
+    );
   }
 
   async observe<A>(run: () => Promise<A>) {
@@ -244,6 +275,7 @@ export class SessionControl {
   private enterPrivacy() {
     this.privacyEpoch++;
     this.privateControl = true;
+    this.humanHold = false;
   }
 
   async take(viewerId: string, privateControl = false) {
@@ -268,16 +300,22 @@ export class SessionControl {
   }
 
   async disconnect(viewerId: string, afterDrain: () => Promise<void> = async () => {}) {
-    if (!this.signal.aborted && this.owner === viewerId) await this.relinquish(afterDrain, false);
+    if (!this.signal.aborted && this.owner === viewerId) {
+      if (this.agentId !== null && !this.privateControl) this.humanHold = true;
+      await this.relinquish(afterDrain, false);
+    }
   }
 
-  private relinquish(afterDrain: () => Promise<void>, endPrivacy: boolean) {
+  private relinquish(afterDrain: () => Promise<void>, endHold: boolean) {
     this.changeOwner(null);
     const generation = this.epoch;
     return this.enqueue(async () => {
       await Promise.all(this.handoff);
       await afterDrain();
-      if (endPrivacy && this.epoch === generation) this.privateControl = false;
+      if (endHold && this.epoch === generation) {
+        this.privateControl = false;
+        this.humanHold = false;
+      }
     });
   }
 

@@ -77,7 +77,7 @@ const EnvironmentPortTarget = BrowserNavigationTarget.members[1];
 const PreviewOpenTool = browserTool(
   Tool.make("preview_open", {
     description:
-      "Open a tab under this thread. Native agent tabs share an isolated session. For an HTTP dev server on the agent host, pass `target:{kind:'environment-port',port}` and keep the server on loopback. Use `url` for a website. `open=false` keeps it in the background. Reuses your current tab unless `tabId` or `reuseExistingTab=false` says otherwise. Parallel subagents in one session must each use `reuseExistingTab=false`, then their own returned `tabId`.",
+      "Open a shared server tab under this conversation root in an isolated context (pass `profileId:'shared'` for an approved personal desktop tab). For an HTTP dev server on the agent host, pass `target:{kind:'environment-port',port}` and keep the server on loopback. Use `url` for a website. Omit `open` for a normal non-intrusive reveal, `open=false` to keep it hidden (stays hidden on reuse), or `open=true` to request attention. Reuses your current tab unless `tabId` or `reuseExistingTab=false` says otherwise. Parallel calls in one session must each use `reuseExistingTab=false`, then their own returned `tabId`.",
     parameters: PreviewAutomationOpenInput.mapFields(
       (fields) => ({ ...fields, target: Schema.optional(EnvironmentPortTarget) }),
       { unsafePreserveChecks: true },

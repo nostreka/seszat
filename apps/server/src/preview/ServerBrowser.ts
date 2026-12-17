@@ -91,7 +91,9 @@ import { PENDING_ATTACHMENT_THREAD_SEGMENT } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
 import { resolveRootCliCommand } from "../cli/invocation.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import { authorizeOwnerBrowser } from "../mcp/BrowserTabs.ts";
 import * as PreviewAutomationBroker from "../mcp/PreviewAutomationBroker.ts";
+import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
 import * as DesktopBrowserChannel from "./DesktopBrowserChannel.ts";
 import * as PreviewAgentActivity from "./PreviewAgentActivity.ts";
 import * as PreviewManager from "./Manager.ts";
@@ -101,6 +103,7 @@ import * as PreviewBrowserHost from "./PreviewBrowserHost.ts";
 import { presentAsChrome, ServerBrowserContexts } from "./ServerBrowserContexts.ts";
 import { BrowserControlInterrupted, SessionControl } from "./SessionControl.ts";
 import { installPdfDocumentNavigation, isPdfAssetUrl } from "./PdfDocumentNavigation.ts";
+import { sharedServerBrowserAgentId } from "./SharedThreadScope.ts";
 
 const SERVER_HOST_CLIENT_ID = SERVER_BROWSER_AUTOMATION_CLIENT_ID;
 // Each client's report is capped, but the saved catalog is their union, so it has no cap.
@@ -164,6 +167,25 @@ const awaitViewer = async (tab: ServerTab, timeoutMs: number) => {
     }),
   ]);
   clearTimeout(timer);
+};
+
+// A draft needs a locator, never page text, input values, or attributes.
+// Only send the element's sibling positions back from the untrusted document.
+const ELEMENT_AT_POINT_SCRIPT = `(x, y) => {
+  let node = document.elementFromPoint(x, y);
+  const path = [];
+  while (node && node !== document.documentElement && path.length < 48) {
+    let index = 1;
+    for (let prev = node.previousElementSibling; prev; prev = prev.previousElementSibling) index++;
+    path.unshift(index);
+    node = node.parentElement;
+  }
+  return node === document.documentElement ? path : null;
+}`;
+
+const pageOrigin = (page: Page) => {
+  const url = URL.parse(page.url());
+  return url?.protocol === "https:" || url?.protocol === "http:" ? url.origin : undefined;
 };
 
 const EDITABLE_AT_POINT_SCRIPT = `(x, y) => {
@@ -327,6 +349,7 @@ export type ServerBrowserViewerOutput =
       readonly _tag: "control";
       readonly canOperate: boolean;
       readonly controller: "agent" | "you" | "another-viewer" | "unclaimed";
+      readonly private: boolean;
       readonly generation: number;
       readonly dialog: {
         readonly type: string;
@@ -341,6 +364,17 @@ export type ServerBrowserViewerOutput =
       readonly editable: boolean;
     }
   | { readonly _tag: "clipboard"; readonly text: string }
+  | {
+      readonly _tag: "element";
+      readonly x: number;
+      readonly y: number;
+      readonly selector: string | null;
+      readonly width: number;
+      readonly height: number;
+      readonly origin: string | null;
+      readonly generation: number;
+      readonly errors: number;
+    }
   | {
       readonly _tag: "pointer";
       readonly phase: "move" | "click";
@@ -536,6 +570,8 @@ interface ServerTab {
   readonly onFileChooser: (chooser: FileChooser) => void;
 
   readonly isolatedContext: boolean;
+  /** Preserves explicit `open: false` across reuses until a caller passes `open: true`. */
+  hidden: boolean;
 
   readonly desktop: { readonly close: () => Promise<void> } | null;
   readonly profileId: string | undefined;
@@ -588,6 +624,7 @@ interface ServerTab {
   abortedNavigation: {
     readonly url: string;
     readonly generation: number;
+    readonly private: boolean;
     readonly timer: ReturnType<typeof setTimeout>;
   } | null;
 
@@ -603,6 +640,7 @@ interface ServerDownload {
   readonly sizeBytes: number;
   readonly url: string;
   readonly completedAt: string;
+  readonly private?: boolean;
 }
 
 /** Ordinary control allows observations. Private control fences all page operations. */
@@ -790,7 +828,7 @@ const CLIPBOARD_SCRIPT = `(() => {
 
 type BrowserRuntimeOptions = Pick<
   ServerConfig.ServerConfig["Service"],
-  "baseDir" | "stateDir" | "attachmentsDir" | "browserTabs"
+  "baseDir" | "stateDir" | "attachmentsDir"
 > & {
   readonly environmentId: EnvironmentId;
   readonly proxyServer?: string;
@@ -800,6 +838,7 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
   const host = { platform: yield* HostProcess.Platform, arch: yield* HostProcess.Architecture };
   const manager = yield* PreviewManager.PreviewManager;
   const broker = yield* PreviewAutomationBroker.PreviewAutomationBroker;
+  const threads = yield* ThreadManagementService;
   const previewBrowser = yield* PreviewBrowser.PreviewBrowser;
   const desktopChannel = yield* DesktopBrowserChannel.DesktopBrowserChannel;
   const agentTurns = yield* (yield* PreviewAgentActivity.PreviewAgentActivity).changes;
@@ -818,7 +857,7 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
   const tabs = new Map<string, ServerTab>();
   const pendingTabs = new Map<
     string,
-    { readonly agentId: string | null; promise?: Promise<ServerTab> }
+    { readonly threadId: string; readonly agentId: string | null; promise?: Promise<ServerTab> }
   >();
 
   const closedPendingTabs = new Set<string>();
@@ -903,7 +942,11 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
       closedPendingTabs.delete(key);
     });
     // Reserved before the dead page leaves, so a lookup in between waits for its replacement.
-    pendingTabs.set(key, { agentId: tab.control.agentId, promise: reopening });
+    pendingTabs.set(key, {
+      threadId: tab.threadId,
+      agentId: tab.control.agentId,
+      promise: reopening,
+    });
     await reopening.catch(constVoid);
   };
 
@@ -937,9 +980,12 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
             ? "you"
             : tab.control.controller !== null
               ? "another-viewer"
-              : tab.control.agentId !== null
-                ? "agent"
-                : "unclaimed",
+              : tab.control.isPrivate || tab.control.isHumanHeld
+                ? "unclaimed"
+                : tab.control.agentId !== null
+                  ? "agent"
+                  : "unclaimed",
+        private: tab.control.isPrivate && tab.control.controller === viewer.id,
         generation: tab.control.generation,
         dialog:
           !tab.control.isPrivate || tab.control.controller === viewer.id ? dialogStatus(tab) : null,
@@ -1446,8 +1492,10 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
     const cdp = await context.newCDPSession(page);
     page.setDefaultTimeout(NAVIGATION_TIMEOUT_MS);
     page.setDefaultNavigationTimeout(NAVIGATION_TIMEOUT_MS);
-    const control = new SessionControl(snapshot.automationOwner ?? null, () =>
-      ServerBrowserPage.invalidateRefs(page),
+    const control = new SessionControl(
+      snapshot.automationOwner ?? null,
+      () => ServerBrowserPage.invalidateRefs(page),
+      sharedServerBrowserAgentId(config.environmentId, ThreadId.make(snapshot.threadId)),
     );
     let pendingFileChooserOffer = Promise.resolve();
     const tab: ServerTab = {
@@ -1475,6 +1523,7 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
           .catch(constVoid);
       },
       isolatedContext,
+      hidden: snapshot.reveal === false,
       desktop: desktop === null ? null : { close: desktop.close },
       profileId: snapshot.profileId,
       openerTabId: adopted?.openerTabId,
@@ -1657,16 +1706,24 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
         }
         const url = request.url();
         const navigationGeneration = tab.navigationGeneration;
+        const hidden = privateRequests.has(request) || tab.control.isPrivate;
         clearAbortedNavigation(tab);
         tab.abortedNavigation = {
           url,
           generation: navigationGeneration,
+          private: hidden,
           timer: setTimeout(() => {
             if (tab.abortedNavigation?.generation !== navigationGeneration) return;
             tab.abortedNavigation = null;
-            if (!tab.closing) settleAbortedNavigation(tab, navigationGeneration, url, undefined);
+            if (tab.closing) return;
+            if (hidden) settleStoppedNavigation(tab, navigationGeneration);
+            else settleAbortedNavigation(tab, navigationGeneration, url, undefined);
           }, ABORTED_NAVIGATION_DOWNLOAD_WAIT_MS),
         };
+        return;
+      }
+      if (privateRequests.has(request)) {
+        settleStoppedNavigation(tab, generation);
         return;
       }
       tab.loading = false;
@@ -1815,6 +1872,12 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
     const path = NodePath.join(downloadDir(tab), id);
     const navigation =
       download.url() === tab.abortedNavigation?.url ? tab.abortedNavigation.generation : null;
+    // A transfer can finish after sign-in ends or another viewer takes control.
+    const privateDownload =
+      tab.control.isPrivate || (navigation !== null && tab.abortedNavigation?.private === true);
+    const privacy = tab.control.privacyGeneration;
+    const controllerId = tab.control.controller;
+    const hidden = () => privateDownload || privacy !== tab.control.privacyGeneration;
     if (navigation !== null) clearAbortedNavigation(tab);
     let offered: { readonly id: string; readonly fileName: string } | undefined;
     try {
@@ -1837,16 +1900,20 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
         sizeBytes: size,
         url: ServerBrowserPage.withoutDataPayload(download.url()).slice(0, 2048),
         completedAt: new Date().toISOString(),
+        ...(hidden() ? { private: true } : {}),
       };
       tab.downloads.push(saved);
       for (const evicted of tab.downloads.splice(0, tab.downloads.length - DOWNLOAD_LIMIT)) {
         await NodeFSP.rm(evicted.path, { force: true }).catch(constVoid);
       }
-      offered = { id, fileName: saved.fileName };
-      const shownInTab =
-        navigation === tab.navigationGeneration && tab.page.url() === "about:blank";
-      if (shownInTab) return;
-      const controller = [...tab.viewers].find((viewer) => viewer.id === tab.control.controller);
+      if (hidden()) {
+        if (!tab.control.isPrivate || privacy !== tab.control.privacyGeneration) return;
+      } else {
+        offered = { id, fileName: saved.fileName };
+        if (navigation === tab.navigationGeneration && tab.page.url() === "about:blank") return;
+      }
+      if (controllerId !== tab.control.controller) return;
+      const controller = [...tab.viewers].find((viewer) => viewer.id === controllerId);
       controller?.push({
         _tag: "download",
         id,
@@ -1858,7 +1925,8 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
       runFork(Effect.logWarning("server preview download failed", { cause }));
     } finally {
       if (navigation !== null && !tab.closing) {
-        settleAbortedNavigation(tab, navigation, download.url(), offered);
+        if (hidden()) settleStoppedNavigation(tab, navigation);
+        else settleAbortedNavigation(tab, navigation, download.url(), offered);
       }
       // saveAs copies the artifact; cached profile contexts otherwise retain the original.
       await download.delete().catch(constVoid);
@@ -2126,7 +2194,11 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
         pendingTabs.delete(key);
         closedPendingTabs.delete(key);
       });
-    pendingTabs.set(key, { agentId: snapshot.automationOwner ?? null, promise: opening });
+    pendingTabs.set(key, {
+      threadId: snapshot.threadId,
+      agentId: snapshot.automationOwner ?? null,
+      promise: opening,
+    });
     return opening;
   };
 
@@ -2178,17 +2250,19 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
   const openingReservations = () =>
     [...pendingTabs.entries()].filter(([key]) => !tabs.has(key)).map(([, pending]) => pending);
   const serverAtTabLimit = () => tabs.size + openingReservations().length >= SERVER_TAB_LIMIT;
-  const agentAtTabLimit = (agentSessionId: string) =>
-    [...tabs.values()].filter((tab) => tab.control.agentId === agentSessionId).length +
-      openingReservations().filter((pending) => pending.agentId === agentSessionId).length >=
+  const threadAtTabLimit = (threadId: string) =>
+    [...tabs.values()].filter((tab) => tab.threadId === threadId && tab.control.agentId !== null)
+      .length +
+      openingReservations().filter(
+        (pending) => pending.threadId === threadId && pending.agentId !== null,
+      ).length >=
     AGENT_TAB_LIMIT;
-  const atTabLimit = (agentSessionId: string) =>
-    serverAtTabLimit() || agentAtTabLimit(agentSessionId);
+  const atTabLimit = (threadId: string) => serverAtTabLimit() || threadAtTabLimit(threadId);
 
-  const assertTabCapacity = (agentSessionId: string) => {
-    if (atTabLimit(agentSessionId))
+  const assertTabCapacity = (threadId: string) => {
+    if (atTabLimit(threadId))
       throw new BrowserControlInterrupted({
-        message: `Too many server browser tabs are open (${AGENT_TAB_LIMIT} per agent session, ${SERVER_TAB_LIMIT} per server). Close one with t3_preview_close or reuse one from preview_status tabs.`,
+        message: `Too many server browser tabs are open (${AGENT_TAB_LIMIT} per thread, ${SERVER_TAB_LIMIT} per server). Close one with preview_close or t3_preview_close, or reuse one from preview_status tabs.`,
         reason: "tabLimit",
       });
   };
@@ -2198,23 +2272,33 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
     tab.viewers.size > 0 || (tab.desktop !== null && desktopChannel.isShown(tab));
 
   const reclaimingTabs = new Set<ServerTab>();
+  // Only unrevealed background-only agent tabs (`open: false`) are eligible for idle cleanup;
+  // shared/visible tabs, popups, and human-held/private/active tabs stay alive.
   const idleAgentTabs = () => {
     const cutoff = Date.now() - AGENT_TAB_IDLE_MS;
     return [...tabs.values()].filter(
       (tab) =>
         tab.control.agentId !== null &&
+        tab.hidden &&
+        tab.openerTabId === undefined &&
+        !tab.closing &&
+        tab.control.controller === null &&
         !tab.control.isPrivate &&
+        !tab.control.isHumanHeld &&
+        !tab.agentOperating &&
+        !tab.loading &&
+        !tab.dialog &&
+        !tab.fileChooser &&
+        !tab.recording &&
+        !tab.recordingStart &&
         !reclaimingTabs.has(tab) &&
         !isVisible(tab) &&
         tab.usedAt < cutoff,
     );
   };
 
-  // The desktop app renders every server tab, so idle desktop agent tabs would otherwise
-  // hold the server's budget forever. Hidden ones give up their slots, longest idle first,
-  // only when an agent needs one and has room for it.
-  const freeIdleAgentSlot = async (agentSessionId: string) => {
-    if (!serverAtTabLimit() || agentAtTabLimit(agentSessionId)) return;
+  const freeIdleAgentSlot = async (threadId: string) => {
+    if (!serverAtTabLimit() || threadAtTabLimit(threadId)) return;
     const longestIdle = idleAgentTabs().sort((left, right) => left.usedAt - right.usedAt)[0];
     if (longestIdle) {
       reclaimingTabs.add(longestIdle);
@@ -2235,7 +2319,7 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
     options: { readonly reclaimIdleSlot?: boolean } = {},
   ) {
     let key: string = NodeCrypto.randomUUID();
-    const reservation = { agentId: input.automationOwner ?? null };
+    const reservation = { threadId: input.threadId, agentId: input.automationOwner ?? null };
     return yield* Effect.acquireUseRelease(
       Effect.tryPromise({
         try: async () => {
@@ -2243,12 +2327,12 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
             while (
               options.reclaimIdleSlot &&
               serverAtTabLimit() &&
-              !agentAtTabLimit(input.automationOwner) &&
+              !threadAtTabLimit(input.threadId) &&
               idleAgentTabs().length > 0
             ) {
-              await freeIdleAgentSlot(input.automationOwner);
+              await freeIdleAgentSlot(input.threadId);
             }
-            assertTabCapacity(input.automationOwner);
+            assertTabCapacity(input.threadId);
           }
           pendingTabs.set(key, reservation);
         },
@@ -2286,17 +2370,28 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
     );
   }, Effect.uninterruptible);
 
-  // Desktop browsing bypasses streamed viewers and server input tracking,
-  // so these idle signals only apply to headless tabs.
   const closeIdleAgentTabs = () => {
     for (const tab of idleAgentTabs()) if (tab.desktop === null) dropTab(tab, true);
   };
 
+  const agentCanAccessTab = (tab: ServerTab, agentSessionId?: string) =>
+    agentSessionId === undefined || tab.control.agentMayRead(agentSessionId);
+
+  const ownedByCaller = (tab: ServerTab, agentSessionId?: string) =>
+    agentSessionId !== undefined &&
+    tab.control.agentId !== null &&
+    tab.control.agentMayAct(agentSessionId);
+
   const latestThreadTab = (threadId: string, agentSessionId?: string) => {
-    const threadTabs = [...tabs.values()].filter((tab) => tab.threadId === threadId);
+    const threadTabs = [...tabs.values()].filter(
+      (tab) => tab.threadId === threadId && agentCanAccessTab(tab, agentSessionId),
+    );
     return (
       threadTabs
         .filter((tab) => tab.control.agentId === agentSessionId)
+        .sort((left, right) => right.createdAt - left.createdAt)[0] ??
+      threadTabs
+        .filter((tab) => ownedByCaller(tab, agentSessionId))
         .sort((left, right) => right.createdAt - left.createdAt)[0] ??
       threadTabs.sort(
         (left, right) =>
@@ -2306,7 +2401,9 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
   };
 
   const tabOwner = (tab: ServerTab) =>
-    tab.control.controller !== null
+    tab.control.controller !== null ||
+    tab.control.isHumanHeld ||
+    (tab.control.isPrivate && !tab.control.isPrivateAgent)
       ? ("human" as const)
       : tab.control.agentId !== null
         ? ("agent" as const)
@@ -2442,7 +2539,8 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
   };
 
   const resolveOpenProfile = (requested: string | undefined): string | undefined => {
-    if (requested === undefined) return reportedProfiles?.defaultProfileId;
+    // An agent must explicitly choose a persistent profile, even if a viewer reported a default.
+    if (requested === undefined) return undefined;
     const profiles = reportedProfiles?.profiles ?? BUILT_IN_BROWSER_PROFILES;
     const wanted = requested.toLowerCase();
     const match =
@@ -2541,7 +2639,7 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
       ...(loadError ? { loadError } : {}),
       control: {
         owner: tabOwner(tab),
-        ownedByCaller: tab.control.agentId === agentSessionId,
+        ownedByCaller: ownedByCaller(tab, agentSessionId),
         generation: tab.control.generation,
       },
       dialog: dialogStatus(tab),
@@ -2551,24 +2649,29 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
       viewportSetting: tab.setting,
       ...(viewport ? { viewport } : {}),
       tabs: [...tabs.values()]
-        .filter((candidate) => candidate.threadId === tab.threadId)
+        .filter(
+          (candidate) =>
+            candidate.threadId === tab.threadId && agentCanAccessTab(candidate, agentSessionId),
+        )
         .map((candidate) => ({
           tabId: candidate.tabId,
           url: candidate.control.isPrivate ? null : statusUrlOf(candidate),
           ...(candidate.openerTabId === undefined ? {} : { openerTabId: candidate.openerTabId }),
           owner: tabOwner(candidate),
-          ownedByCaller: candidate.control.agentId === agentSessionId,
+          ownedByCaller: ownedByCaller(candidate, agentSessionId),
           visible: isVisible(candidate),
           ...(candidate.profileId === undefined ? {} : { profileId: candidate.profileId }),
         })),
       ...profileStatus(),
-      downloads: tab.downloads.map(({ fileName, path, sizeBytes, url, completedAt }) => ({
-        fileName,
-        path,
-        sizeBytes,
-        url,
-        completedAt,
-      })),
+      downloads: tab.downloads
+        .filter((download) => !download.private)
+        .map(({ fileName, path, sizeBytes, url, completedAt }) => ({
+          fileName,
+          path,
+          sizeBytes,
+          url,
+          completedAt,
+        })),
     };
   };
 
@@ -2775,7 +2878,7 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
         threadId: input.threadId,
         tabId: input.tabId,
       });
-    if (tab.control.agentId !== input.agentId)
+    if (!tab.control.agentMayAct(input.agentId))
       throw new BrowserControlInterrupted({
         message: "This tab belongs to another agent.",
         reason: "agentMismatch",
@@ -3098,10 +3201,19 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
       throw new BrowserControlInterrupted({
         message: "The agent session is missing. Reconnect the provider.",
       });
-    const owned = [...tabs.values()].filter(
+    const directOwned = [...tabs.values()].filter(
       (tab) => tab.threadId === request.threadId && tab.control.agentId === request.agentSessionId,
     );
-    if (!request.tabIdExplicit && owned.length > 1)
+    const actableOwned = [...tabs.values()].filter(
+      (tab) =>
+        tab.threadId === request.threadId &&
+        tab.control.agentId !== null &&
+        tab.control.agentMayAct(request.agentSessionId!),
+    );
+    if (
+      !request.tabIdExplicit &&
+      (directOwned.length > 1 || (directOwned.length === 0 && actableOwned.length > 1))
+    )
       throw new BrowserControlInterrupted({
         message:
           "Multiple tabs belong to this agent session. Pass a tabId from preview_open or preview_status tabs.",
@@ -3119,10 +3231,9 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
         message: "No server preview tab is open for this thread. Call preview_open first.",
       });
     }
-    if (!READ_OPERATIONS.has(request.operation) && !tab.control.agentMayAct(request.agentSessionId))
+    if (!tab.control.agentMayRead(request.agentSessionId))
       throw new BrowserControlInterrupted({
-        message:
-          "This tab belongs to another agent session. You can read it, but open your own tab to act.",
+        message: "This tab belongs to another agent.",
         reason: "agentMismatch",
       });
     return tab;
@@ -3146,6 +3257,10 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
     const input = request.input;
     switch (request.operation) {
       case "status": {
+        if (!request.agentSessionId)
+          throw new BrowserControlInterrupted({
+            message: "The agent session is missing. Reconnect the provider.",
+          });
         const tab =
           request.tabId === undefined
             ? latestThreadTab(request.threadId, request.agentSessionId)
@@ -3154,7 +3269,7 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
           requirePage(tab, request.pageGuard);
           return statusWithTitle(tab, request.agentSessionId);
         };
-        return tab ? tab.control.observe(status) : status();
+        return tab ? tab.control.observeAsAgent(request.agentSessionId, status) : status();
       }
       case "open": {
         if (!request.agentSessionId)
@@ -3162,16 +3277,14 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
             message: "The agent session is missing. Reconnect the provider.",
           });
         const open = input as PreviewAutomationOpenInput;
+        const reveal = open.open ?? open.show;
         const url = open.url === undefined ? undefined : normalizePreviewUrl(open.url);
         const reuse = open.reuseExistingTab ?? true;
-        if (
-          reuse &&
-          !request.tabIdExplicit &&
-          [...tabs.values()].filter(
-            (tab) =>
-              tab.threadId === request.threadId && tab.control.agentId === request.agentSessionId,
-          ).length > 1
-        )
+        const directOwned = [...tabs.values()].filter(
+          (tab) =>
+            tab.threadId === request.threadId && tab.control.agentId === request.agentSessionId,
+        );
+        if (reuse && !request.tabIdExplicit && directOwned.length > 1)
           throw new BrowserControlInterrupted({
             message: "Multiple tabs are open. Pass tabId or reuseExistingTab=false.",
             reason: "tabRequired",
@@ -3186,7 +3299,9 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
                   }),
                 ),
               )
-            : undefined;
+            : reuse && request.tabId === undefined && directOwned.length === 1
+              ? directOwned[0]
+              : undefined;
         if (reuse && request.tabIdExplicit && !found) {
           const { sessions } = await runPromise(
             manager.list({ threadId: ThreadId.make(request.threadId) }),
@@ -3201,15 +3316,24 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
               : "The requested server preview tab does not exist.",
           });
         }
-        // Reusing another session's tab requires explicit tabId; reading it grants no implicit takeover.
+        // A published page stays in the user's catalog. Background work must never
+        // navigate it or make it eligible for idle cleanup.
+        const needsBackgroundTab =
+          reveal === false && found && (!found.hidden || found.openerTabId !== undefined);
+        if (needsBackgroundTab && request.tabIdExplicit)
+          throw new BrowserControlInterrupted({
+            message: "This tab is already shared. Use reuseExistingTab=false for a background tab.",
+            reason: "tabRequired",
+          });
         const existing =
-          found && (request.tabIdExplicit || found.control.agentId === request.agentSessionId)
+          found &&
+          !needsBackgroundTab &&
+          (request.tabIdExplicit || found.control.agentId === request.agentSessionId)
             ? found
             : undefined;
         const navigationTimeout = Math.min(request.timeoutMs, NAVIGATION_TIMEOUT_MS);
         if (!existing) requirePage(undefined, request.pageGuard);
         const profileId = existing ? undefined : resolveOpenProfile(open.profileId);
-        if (!existing) closeIdleAgentTabs();
         const tab =
           existing ??
           (await runPromise(
@@ -3225,12 +3349,6 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
               { reclaimIdleSlot: true },
             ),
           ));
-        if (existing?.dialog)
-          throw new BrowserControlInterrupted({
-            message:
-              "A browser dialog is pending. Read preview_status and use preview_dialog first.",
-            reason: "dialogPending",
-          });
         return tab.control.agent(
           request.agentSessionId,
           async () => {
@@ -3265,9 +3383,10 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
                   throw cause;
                 });
             }
-            const reveal = open.open ?? open.show;
+            const shouldReveal = reveal ?? (!existing || !tab.hidden);
             let shown: Promise<void> | undefined;
-            if (reveal !== false) {
+            if (shouldReveal) {
+              tab.hidden = false;
               await runPromise(
                 manager.requestReveal({
                   threadId: tab.threadId,
@@ -3295,13 +3414,24 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
         );
       }
       case "recordingStop": {
+        if (!request.agentSessionId)
+          throw new BrowserControlInterrupted({
+            message: "The agent session is missing. Reconnect the provider.",
+          });
+        const directOwned = [...tabs.values()].filter(
+          (candidate) =>
+            candidate.threadId === request.threadId &&
+            candidate.control.agentId === request.agentSessionId,
+        );
+        const actableOwned = [...tabs.values()].filter(
+          (candidate) =>
+            candidate.threadId === request.threadId &&
+            candidate.control.agentId !== null &&
+            candidate.control.agentMayAct(request.agentSessionId!),
+        );
         if (
           !request.tabIdExplicit &&
-          [...tabs.values()].filter(
-            (candidate) =>
-              candidate.threadId === request.threadId &&
-              candidate.control.agentId === request.agentSessionId,
-          ).length > 1
+          (directOwned.length > 1 || (directOwned.length === 0 && actableOwned.length > 1))
         )
           throw new BrowserControlInterrupted({
             message:
@@ -3311,7 +3441,7 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
         const recordings = [...tabs.values()].filter(
           (candidate) =>
             candidate.threadId === request.threadId &&
-            candidate.control.agentMayAct(request.agentSessionId ?? "") &&
+            candidate.control.agentMayAct(request.agentSessionId!) &&
             (candidate.recording || candidate.recordingStart),
         );
         const targetTabId =
@@ -3327,7 +3457,7 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
         }
         // A stop cannot act twice (a retry finds no recording);
         // dropping a late one would leave capture running.
-        return tab.control.agent(request.agentSessionId ?? "", () => {
+        return tab.control.agent(request.agentSessionId, () => {
           requirePage(tab, request.pageGuard);
           return stopRecording(tab);
         });
@@ -3336,16 +3466,18 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
     const tab = await requireTab(request);
     // Closing must unblock an action waiting on a dialog, without queueing behind it.
     if (request.operation === "close") {
+      if (tab.control.controller !== null || tab.control.isPrivate || tab.control.isHumanHeld)
+        throw new BrowserControlInterrupted({
+          message: tab.control.isPrivate
+            ? "This tab is under private control."
+            : "A human controls this tab.",
+          reason: "humanControl",
+        });
       requirePage(tab, request.pageGuard);
       if (tab.control.agentId === null)
         throw new BrowserControlInterrupted({
           message: "This tab has no agent owner. Ask the user to close it in the browser panel.",
           reason: "unclaimedTab",
-        });
-      if (tab.control.controller !== null || tab.control.isPrivate)
-        throw new BrowserControlInterrupted({
-          message: "A human controls this tab.",
-          reason: "humanControl",
         });
       await runPromise(manager.close({ threadId: tab.threadId, tabId: tab.tabId }));
       dropTab(tab, false);
@@ -3353,12 +3485,14 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
     }
     // Resolve dialogs outside the queue, with ownership checked, to unblock waiting clicks.
     if (request.operation === "dialog") {
-      requirePage(tab, request.pageGuard);
-      if (tab.control.controller !== null || tab.control.isPrivate)
+      if (tab.control.controller !== null || tab.control.isPrivate || tab.control.isHumanHeld)
         throw new BrowserControlInterrupted({
-          message: "A human controls this tab.",
+          message: tab.control.isPrivate
+            ? "This tab is under private control."
+            : "A human controls this tab.",
           reason: "humanControl",
         });
+      requirePage(tab, request.pageGuard);
       const response = input as PreviewAutomationDialogInput;
       if (tab.dialog?.type === "auth" && response.accept)
         throw new BrowserControlInterrupted({
@@ -3371,12 +3505,8 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
     }
     const agentSessionId = request.agentSessionId!;
 
-    if (
-      READ_OPERATIONS.has(request.operation) &&
-      tab.control.agentId !== agentSessionId &&
-      !tab.control.agentCanActNow(agentSessionId)
-    ) {
-      return tab.control.observe(async () => {
+    if (READ_OPERATIONS.has(request.operation) && !tab.control.agentCanActNow(agentSessionId)) {
+      return tab.control.observeAsAgent(agentSessionId, async () => {
         requirePage(tab, request.pageGuard);
         if (tab.dialog)
           throw new BrowserControlInterrupted({
@@ -3930,6 +4060,40 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
         releaseSelectHandle(viewer, session, offer.objectId);
         return;
       }
+      case "describeElement": {
+        if (tab.control.isPrivate || tab.dialog) return;
+        const x = num(message.x);
+        const y = num(message.y);
+        const { generation } = tab.control;
+        const { navigationGeneration } = tab;
+        const url = tab.page.url();
+        const size = await layoutSize(tab);
+        if (!size) return;
+        const result = await session.send("Runtime.evaluate", {
+          expression: `(${ELEMENT_AT_POINT_SCRIPT})(${x}, ${y})`,
+          returnByValue: true,
+          timeout: 1000,
+        });
+        if (
+          tab.control.isPrivate ||
+          tab.control.controller !== viewer.id ||
+          tab.control.generation !== generation ||
+          tab.navigationGeneration !== navigationGeneration ||
+          url !== tab.page.url()
+        ) return;
+        const path: unknown = result.result.value;
+        const selector =
+          Array.isArray(path) && path.length <= 48 && path.every((i) => Number.isSafeInteger(i) && i > 0)
+            ? [":root", ...path.map((i) => `:nth-child(${i})`)].join(" > ")
+            : null;
+        viewer.push({
+          _tag: "element",
+          x, y, selector, ...size, generation,
+          origin: pageOrigin(tab.page) ?? null,
+          errors: tab.consoleEntries.filter((entry) => entry.level === "error").length,
+        });
+        return;
+      }
       case "probe": {
         const x = num(message.x);
         const y = num(message.y);
@@ -3983,10 +4147,6 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
     const viewerId = NodeCrypto.randomUUID();
     const canSeePage = () =>
       !revoked && (!tab.control.isPrivate || tab.control.controller === viewerId);
-    const pageOrigin = () => {
-      const url = URL.parse(tab.page.url());
-      return url?.protocol === "https:" || url?.protocol === "http:" ? url.origin : undefined;
-    };
     const startScreencast = (scale: number) => {
       screencastScale = scale;
       screencastParams = screencastParams.then(async () => {
@@ -4076,6 +4236,7 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
     };
     yield* Effect.acquireRelease(
       Effect.sync(() => {
+        tab.hidden = false;
         tab.viewers.add(viewer);
         tab.viewerAttached?.resolve();
         tab.viewerAttached = null;
@@ -4104,7 +4265,7 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
     const pushStill = async () => {
       if (!canSeePage()) return;
       const generation = tab.control.generation;
-      const origin = pageOrigin();
+      const origin = pageOrigin(tab.page);
       const data = await withCaptureLock(tab, async () => {
         let timer: ReturnType<typeof setTimeout> | undefined;
         try {
@@ -4118,7 +4279,7 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
           clearTimeout(timer);
         }
       }).catch(() => null);
-      if (data && generation === tab.control.generation && origin === pageOrigin())
+      if (data && generation === tab.control.generation && origin === pageOrigin(tab.page))
         viewer.push({ _tag: "frame", data: Buffer.from(data, "base64"), origin, ack: Effect.void });
     };
     let settleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -4168,7 +4329,7 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
       viewer.push({
         _tag: "frame",
         data: Buffer.from(frame.data, "base64"),
-        origin: pageOrigin(),
+        origin: pageOrigin(tab.page),
         ack: Effect.promise(() =>
           ackTurn().then(() => {
             framesInFlight -= 1;
@@ -4219,6 +4380,7 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
               if (message.type === "takeControl") {
                 const privateTake = message.private === true;
                 if (privateTake && (tab.desktop || tab.recording || tab.recordingStart)) {
+                  broadcastControl(tab);
                   if (strict) throw new Error("This tab cannot enter private control.");
                   return;
                 }
@@ -4229,13 +4391,14 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
                 }
                 broadcastControl(tab);
                 await taking;
-                if (!couldSee) {
+                if (!couldSee && canSeePage()) {
                   await startScreencast(1);
                   void pushStill();
                 }
                 pushFileChooser(tab);
               } else if (message.type === "releaseControl") {
                 const wasPrivate = tab.control.isPrivate;
+                const wasHumanHeld = tab.control.isHumanHeld;
                 const releasing = tab.control.release(viewer.id, async () => {
                   await releaseViewerInput(viewer, session);
                   // The released viewer's size no longer applies to a hidden desktop tab.
@@ -4247,6 +4410,8 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
                   for (const other of tab.viewers) if (other !== viewer) other.reconnect();
                   broadcastControl(tab);
                   void reportLoaded(tab);
+                } else if (wasHumanHeld && !tab.control.isHumanHeld) {
+                  broadcastControl(tab);
                 }
               } else if (
                 message.type === "dialog" &&
@@ -4367,7 +4532,7 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
         environmentId,
         supportedOperations: [...PREVIEW_AUTOMATION_SERVER_OPERATIONS],
       },
-      { preferred: true },
+      { preferred: true, authorize: authorizeOwnerBrowser(threads.getThreadShell) },
     )
     .pipe(
       Effect.flatMap((events) =>
@@ -4385,15 +4550,14 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
         ),
       ),
     );
-  // A local desktop owns browser actions even while disconnected. Never switch to Chromium.
-  if (!config.browserTabs) {
-    yield* hostSession.pipe(
-      Effect.exit,
-      Effect.andThen(Effect.sleep(HOST_RECONNECT_DELAY)),
-      Effect.forever,
-      Effect.forkScoped,
-    );
-  }
+  // Shared server tabs run on the server without needing a local desktop grant.
+  // Approved desktop personal tabs connect alongside it and route per-tab in the broker.
+  yield* hostSession.pipe(
+    Effect.exit,
+    Effect.andThen(Effect.sleep(HOST_RECONNECT_DELAY)),
+    Effect.forever,
+    Effect.forkScoped,
+  );
   yield* Effect.addFinalizer(() =>
     Effect.promise(async () => {
       await contexts.close();

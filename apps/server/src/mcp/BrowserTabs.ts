@@ -12,7 +12,10 @@ import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
 import type { AuthenticatedSession } from "../auth/EnvironmentAuth.ts";
 import type { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
-import type { PreviewAutomationBroker } from "./PreviewAutomationBroker.ts";
+import type {
+  PreviewAutomationBroker,
+  PreviewAutomationConnectOptions,
+} from "./PreviewAutomationBroker.ts";
 import { isLiveCallerShell } from "./threadAccess.ts";
 
 interface BrowserClaim extends BrowserTabScope {
@@ -87,6 +90,27 @@ export const browserOperations = [
   "close",
 ] as const;
 
+// Both unscoped browsers can reach the environment owner's persistent profiles.
+// A scoped browser instead verifies its own user's grant for every request.
+export const authorizeOwnerBrowser =
+  (
+    getThread: ThreadManagementService["Service"]["getThreadShell"],
+  ): NonNullable<PreviewAutomationConnectOptions["authorize"]> =>
+  ({ thread, client, capabilities }) =>
+    getThread(thread.threadId).pipe(
+      Effect.map(
+        (shell) =>
+          client === undefined &&
+          capabilities.has("preview") &&
+          shell !== null &&
+          shell.ownerSubject == null &&
+          shell.linkOrigin === undefined &&
+          shell.deletedAt === null &&
+          isLiveCallerShell(shell, thread.providerInstanceId),
+      ),
+      Effect.orElseSucceed(() => false),
+    );
+
 // One instance per authenticated RPC socket. A reconnect can't answer or replay a prior stream.
 export function browserTabSession(
   broker: PreviewAutomationBroker["Service"],
@@ -144,6 +168,7 @@ export function browserTabSession(
             },
             {
               threadId: scope.threadId,
+              isScopeActive: () => current(scope).pipe(Effect.map((shell) => shell !== null)),
               authorize: ({ thread, client, capabilities }) =>
                 current(scope).pipe(
                   Effect.map(

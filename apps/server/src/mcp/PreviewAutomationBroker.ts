@@ -42,11 +42,16 @@ import * as Stream from "effect/Stream";
 import * as SynchronizedRef from "effect/SynchronizedRef";
 
 import * as McpInvocationContext from "./McpInvocationContext.ts";
+import { sharedServerBrowserAgentId } from "../preview/SharedThreadScope.ts";
 
 const HOST_RESPONSE_GRACE_MS = 1_000;
+const STATUS_MERGE_TIMEOUT_MS = 1_500;
+const MAX_STALE_ROUTES = 512;
 
 export interface PreviewAutomationInvokeInput {
   readonly scope: McpInvocationContext.McpThreadInvocationScope;
+  /** Verified canonical root thread for server-owned shared tabs; defaults to caller thread. */
+  readonly sharedThreadId?: PreviewAutomationRequest["threadId"];
   readonly operation: PreviewAutomationOperation;
   readonly input: unknown;
   readonly pageGuard?: PreviewAutomationRequest["pageGuard"];
@@ -60,6 +65,7 @@ export interface PreviewAutomationInvokeInput {
 export interface PreviewAutomationConnectOptions {
   readonly preferred?: boolean;
   readonly threadId?: PreviewAutomationRequest["threadId"];
+  readonly isScopeActive?: () => Effect.Effect<boolean>;
   readonly authorize?: (
     scope: McpInvocationContext.McpThreadInvocationScope,
   ) => Effect.Effect<boolean>;
@@ -88,6 +94,7 @@ export class PreviewAutomationBroker extends Context.Service<
 
 interface ClientConnection {
   readonly threadId: PreviewAutomationConnectOptions["threadId"];
+  readonly isScopeActive: PreviewAutomationConnectOptions["isScopeActive"];
   readonly authorize: PreviewAutomationConnectOptions["authorize"];
   readonly clientId: string;
   readonly connectionId: string;
@@ -100,6 +107,18 @@ interface ClientConnection {
   readonly queue: Queue.Queue<PreviewAutomationStreamEvent, Cause.Done>;
 }
 
+interface ThreadHostEntry {
+  readonly clientId: string;
+  readonly isScopeActive: PreviewAutomationConnectOptions["isScopeActive"];
+}
+
+/** Per-tab route pinned to the connection that owns it; stale desktop routes fail closed. */
+interface TabRoute {
+  readonly clientId: string;
+  readonly connectionId: string;
+  readonly queue: ClientConnection["queue"];
+}
+
 interface PendingRequest {
   readonly queue: ClientConnection["queue"];
   readonly deferred: Deferred.Deferred<unknown, PreviewAutomationError>;
@@ -107,10 +126,7 @@ interface PendingRequest {
 }
 
 /** A lease belongs to this exact connectionId/queue; replacing the host invalidates it. */
-interface HostAssignment {
-  readonly clientId: ClientConnection["clientId"];
-  readonly connectionId: ClientConnection["connectionId"];
-  readonly queue: ClientConnection["queue"];
+interface HostAssignment extends TabRoute {
   readonly tabId?: PreviewTabId;
   readonly tabSequence?: number;
 }
@@ -133,12 +149,17 @@ interface PreviewAutomationRequestErrorContext {
 interface BrokerState {
   readonly clients: ReadonlyMap<string, ClientConnection>;
   // An explicit choice belongs to the thread even before its first tool call.
-  readonly threadHosts: ReadonlyMap<string, string>;
+  readonly threadHosts: ReadonlyMap<string, ThreadHostEntry>;
+  // Server tabs key by canonical root thread; desktop tabs key by exact caller thread.
+  readonly tabRoutes: ReadonlyMap<string, TabRoute>;
   readonly assignments: ReadonlyMap<string, HostAssignment>;
   readonly pending: ReadonlyMap<string, PendingRequest>;
   readonly requestSequence: number;
   readonly focusSequence: number;
 }
+
+const isServerClient = (clientId: string): boolean =>
+  clientId === SERVER_BROWSER_AUTOMATION_CLIENT_ID;
 
 const removeConnectionFromState = (
   current: BrokerState,
@@ -146,12 +167,23 @@ const removeConnectionFromState = (
   queue: ClientConnection["queue"],
 ): { readonly state: BrokerState; readonly disconnected: ReadonlyArray<PendingRequest> } => {
   const clients = new Map(current.clients);
+  const tabRoutes = new Map(current.tabRoutes);
   const assignments = new Map(current.assignments);
   const pending = new Map(current.pending);
   const disconnected: PendingRequest[] = [];
   if (current.clients.get(clientId)?.queue === queue) clients.delete(clientId);
-  for (const [assignmentKey, assignment] of assignments) {
-    if (assignment.queue === queue) assignments.delete(assignmentKey);
+  if (isServerClient(clientId)) {
+    for (const [routeKey, route] of tabRoutes) {
+      if (route.queue === queue) tabRoutes.delete(routeKey);
+    }
+    for (const [assignmentKey, assignment] of assignments) {
+      if (assignment.queue === queue) assignments.delete(assignmentKey);
+    }
+  } else {
+    // Keep disconnected desktop routes and assignments (bounded) so neither explicit tabId
+    // nor implicit mutations can silently fall back onto a server tab after disconnect/expiry.
+    pruneStaleDesktopRoutes(clients, tabRoutes);
+    pruneStaleDesktopRoutes(clients, assignments);
   }
   for (const [requestId, entry] of pending) {
     if (entry.queue !== queue) continue;
@@ -159,9 +191,22 @@ const removeConnectionFromState = (
     disconnected.push(entry);
   }
   return {
-    state: { ...current, clients, assignments, pending },
+    state: { ...current, clients, tabRoutes, assignments, pending },
     disconnected,
   };
+};
+
+const pruneStaleDesktopRoutes = (
+  clients: ReadonlyMap<string, ClientConnection>,
+  routes: Map<string, TabRoute>,
+) => {
+  const stale: string[] = [];
+  for (const [key, route] of routes) {
+    if (isServerClient(route.clientId)) continue;
+    const live = clients.get(route.clientId);
+    if (live?.queue !== route.queue || live.connectionId !== route.connectionId) stale.push(key);
+  }
+  for (const key of stale.slice(0, -MAX_STALE_ROUTES)) routes.delete(key);
 };
 
 const selectorDiagnosticsFromInput = (
@@ -180,6 +225,21 @@ const selectorDiagnosticsFromInput = (
 const threadKey = (environmentId: string, threadId: string) =>
   JSON.stringify([environmentId, threadId]);
 
+const tabRouteKey = (environmentId: string, threadId: string, tabId: string) =>
+  JSON.stringify([environmentId, threadId, tabId]);
+
+const isDesktopOpen = (input: unknown): boolean =>
+  typeof input === "object" &&
+  input !== null &&
+  "profileId" in input &&
+  (input.profileId === "shared" || input.profileId === "agent");
+
+const isReuseDisabled = (input: unknown): boolean =>
+  typeof input === "object" &&
+  input !== null &&
+  "reuseExistingTab" in input &&
+  input.reuseExistingTab === false;
+
 /** Codex/OpenCode share sessions across threads; include thread id to isolate tabs and ownership. */
 export const hostAssignmentKey = (scope: McpInvocationContext.McpThreadInvocationScope): string =>
   `${scope.environmentId}\u0000${scope.thread.providerSessionId}\u0000${scope.thread.threadId}`;
@@ -191,6 +251,91 @@ const readResultTabId = (result: unknown): PreviewTabId | null | undefined => {
   if (typeof result !== "object" || result === null || !("tabId" in result)) return undefined;
   const tabId = result.tabId;
   return tabId === null || isPreviewTabId(tabId) ? tabId : undefined;
+};
+
+const readResultTabIds = (result: unknown): ReadonlyArray<PreviewTabId> => {
+  if (typeof result !== "object" || result === null) return [];
+  const found = new Set<PreviewTabId>();
+  const primary = readResultTabId(result);
+  if (primary !== undefined && primary !== null) found.add(primary);
+  if ("tabs" in result && Array.isArray(result.tabs)) {
+    for (const entry of result.tabs) {
+      if (
+        typeof entry === "object" &&
+        entry !== null &&
+        "tabId" in entry &&
+        isPreviewTabId(entry.tabId)
+      ) {
+        found.add(entry.tabId);
+      }
+    }
+  }
+  return [...found];
+};
+
+type StatusRecord = Record<string, unknown> & {
+  readonly available: boolean;
+  readonly tabId: PreviewTabId | null;
+  readonly tabs?: ReadonlyArray<Record<string, unknown>>;
+};
+
+const isStatusRecord = (value: unknown): value is StatusRecord =>
+  typeof value === "object" &&
+  value !== null &&
+  "available" in value &&
+  typeof value.available === "boolean" &&
+  "tabId" in value &&
+  (value.tabId === null || isPreviewTabId(value.tabId));
+
+const statusTabEntries = (status: StatusRecord): ReadonlyArray<Record<string, unknown>> => {
+  if (Array.isArray(status.tabs)) {
+    return status.tabs.filter(
+      (entry): entry is Record<string, unknown> =>
+        typeof entry === "object" &&
+        entry !== null &&
+        "tabId" in entry &&
+        isPreviewTabId(entry.tabId),
+    );
+  }
+  if (status.tabId !== null) {
+    return [
+      {
+        tabId: status.tabId,
+        url: "url" in status && typeof status.url === "string" ? status.url : null,
+        ...("visible" in status && typeof status.visible === "boolean"
+          ? { visible: status.visible }
+          : {}),
+      },
+    ];
+  }
+  return [];
+};
+
+const mergeStatusResults = (primary: StatusRecord, secondary: StatusRecord): StatusRecord => {
+  const mergedTabs: Array<Record<string, unknown>> = [];
+  const seen = new Set<string>();
+  for (const entry of [...statusTabEntries(primary), ...statusTabEntries(secondary)]) {
+    const id = entry.tabId as string;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    mergedTabs.push(entry);
+  }
+  if (primary.tabId === null && secondary.tabId !== null) {
+    return {
+      ...secondary,
+      ...(primary.profiles !== undefined && secondary.profiles === undefined
+        ? { profiles: primary.profiles }
+        : {}),
+      ...(primary.defaultProfileId !== undefined && secondary.defaultProfileId === undefined
+        ? { defaultProfileId: primary.defaultProfileId }
+        : {}),
+      tabs: mergedTabs,
+    };
+  }
+  return {
+    ...primary,
+    tabs: mergedTabs,
+  };
 };
 
 const supportsOperation = (
@@ -391,6 +536,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
   const state = yield* SynchronizedRef.make<BrokerState>({
     clients: new Map(),
     threadHosts: new Map(),
+    tabRoutes: new Map(),
     assignments: new Map(),
     pending: new Map(),
     requestSequence: 0,
@@ -449,6 +595,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
       supportedOperations: new Set(host.supportedOperations ?? PREVIEW_AUTOMATION_V1_OPERATIONS),
       focused: false,
       preferred: options?.preferred ?? false,
+      isScopeActive: options?.isScopeActive,
       authorize: options?.authorize,
       threadId: options?.threadId,
       liveTabs: [],
@@ -469,7 +616,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
           ? removed.state.threadHosts
           : new Map(removed.state.threadHosts).set(
               threadKey(host.environmentId, connection.threadId),
-              clientId,
+              { clientId, isScopeActive: connection.isScopeActive },
             );
       return [
         {
@@ -559,83 +706,487 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
     }
   });
 
+  const recordTabRoutes = (
+    environmentId: string,
+    threadId: string,
+    connection: ClientConnection,
+    tabIds: ReadonlyArray<PreviewTabId>,
+  ) =>
+    tabIds.length === 0
+      ? Effect.void
+      : SynchronizedRef.update(state, (current) => {
+          if (current.clients.get(connection.clientId)?.queue !== connection.queue) return current;
+          const targetIsServer = isServerClient(connection.clientId);
+          const tabRoutes = new Map(current.tabRoutes);
+          let changed = false;
+          for (const tabId of tabIds) {
+            const key = tabRouteKey(environmentId, threadId, tabId);
+            const existing = tabRoutes.get(key);
+            if (existing && isServerClient(existing.clientId) !== targetIsServer) {
+              const live = current.clients.get(existing.clientId);
+              if (
+                live &&
+                live.connectionId === existing.connectionId &&
+                live.queue === existing.queue
+              ) {
+                continue;
+              }
+            }
+            tabRoutes.set(key, {
+              clientId: connection.clientId,
+              connectionId: connection.connectionId,
+              queue: connection.queue,
+            });
+            changed = true;
+          }
+          if (!changed) return current;
+          if (!targetIsServer) pruneStaleDesktopRoutes(current.clients, tabRoutes);
+          return { ...current, tabRoutes };
+        });
+
+  const clearTabRoute = (
+    environmentId: string,
+    threadId: string,
+    tabId: PreviewTabId,
+    clientId: string,
+  ) =>
+    SynchronizedRef.update(state, (current) => {
+      const key = tabRouteKey(environmentId, threadId, tabId);
+      const existing = current.tabRoutes.get(key);
+      if (!existing || existing.clientId !== clientId) return current;
+      const tabRoutes = new Map(current.tabRoutes);
+      tabRoutes.delete(key);
+      return { ...current, tabRoutes };
+    });
+
+  const dispatchToConnection = Effect.fn("PreviewAutomationBroker.dispatchToConnection")(function* <
+    A = unknown,
+  >(args: {
+    readonly scope: McpInvocationContext.McpThreadInvocationScope;
+    readonly sharedThreadId: PreviewAutomationRequest["threadId"];
+    readonly connection: ClientConnection;
+    readonly operation: PreviewAutomationOperation;
+    readonly input: unknown;
+    readonly pageGuard: PreviewAutomationRequest["pageGuard"];
+    readonly tabId: PreviewTabId | undefined;
+    readonly tabIdExplicit: boolean;
+    readonly timeoutMs: number;
+    readonly updateCurrentTab: boolean | undefined;
+    readonly unauthorizedReason: boolean;
+    readonly onTargetTab?: (tabId: PreviewTabId | undefined) => void;
+    readonly requestId?: string;
+    readonly requestSequence?: number;
+    readonly requestContext?: PreviewAutomationRequestErrorContext;
+    readonly deferred?: Deferred.Deferred<unknown, PreviewAutomationError>;
+  }): Effect.fn.Return<A, PreviewAutomationError> {
+    const callerThreadId = args.scope.thread.threadId;
+    const targetIsServer = isServerClient(args.connection.clientId);
+    const effectiveThreadId = targetIsServer ? args.sharedThreadId : callerThreadId;
+    const effectiveAgentSessionId = targetIsServer
+      ? sharedServerBrowserAgentId(args.scope.environmentId, callerThreadId)
+      : hostAssignmentKey(args.scope);
+    const deferred = args.deferred ?? (yield* Deferred.make<unknown, PreviewAutomationError>());
+    let requestId = args.requestId;
+    let requestSequence = args.requestSequence;
+    let requestContext = args.requestContext;
+    if (requestId === undefined || requestSequence === undefined || requestContext === undefined) {
+      const registered = yield* SynchronizedRef.modify(state, (current) => {
+        if (current.clients.get(args.connection.clientId)?.queue !== args.connection.queue) {
+          return [undefined, current] as const;
+        }
+        const seq = current.requestSequence;
+        const id = `preview-${seq}`;
+        const context: PreviewAutomationRequestErrorContext = {
+          operation: args.operation,
+          environmentId: args.scope.environmentId,
+          threadId: callerThreadId,
+          providerSessionId: args.scope.thread.providerSessionId,
+          providerInstanceId: args.scope.thread.providerInstanceId,
+          clientId: args.connection.clientId,
+          connectionId: args.connection.connectionId,
+          requestId: id,
+          ...(args.tabId === undefined ? {} : { tabId: args.tabId }),
+          timeoutMs: args.timeoutMs,
+          ...selectorDiagnosticsFromInput(args.input),
+        };
+        const pending = new Map(current.pending);
+        pending.set(id, { queue: args.connection.queue, deferred, context });
+        return [
+          { requestId: id, requestSequence: seq, requestContext: context },
+          { ...current, pending, requestSequence: seq + 1 },
+        ] as const;
+      });
+      if (!registered) {
+        return yield* new PreviewAutomationNoAvailableHostError({
+          browserReason: "disconnected",
+          operation: args.operation,
+          environmentId: args.scope.environmentId,
+          threadId: callerThreadId,
+          providerSessionId: args.scope.thread.providerSessionId,
+          providerInstanceId: args.scope.thread.providerInstanceId,
+        });
+      }
+      requestId = registered.requestId;
+      requestSequence = registered.requestSequence;
+      requestContext = registered.requestContext;
+    }
+    const { timeoutMs } = requestContext;
+    args.onTargetTab?.(requestContext.tabId);
+    const finalRequestId = requestId;
+    const finalRequestSequence = requestSequence;
+    const finalRequestContext = requestContext;
+    const removePending = SynchronizedRef.update(state, (next) => {
+      if (!next.pending.has(finalRequestId)) return next;
+      const pending = new Map(next.pending);
+      pending.delete(finalRequestId);
+      return { ...next, pending };
+    });
+    const awaitResponse = Effect.fn("PreviewAutomationBroker.awaitResponse")(function* () {
+      if (args.connection.authorize && !(yield* args.connection.authorize(args.scope))) {
+        return yield* new PreviewAutomationNoAvailableHostError({
+          ...finalRequestContext,
+          ...(args.unauthorizedReason ? { browserReason: "unauthorized" as const } : {}),
+        });
+      }
+      const offered = yield* SynchronizedRef.modifyEffect(state, (current) => {
+        // Serialize generation checks and offers with queue closure; routes can outlive eviction.
+        if (
+          current.clients.get(args.connection.clientId)?.queue !== args.connection.queue ||
+          !current.pending.has(finalRequestId)
+        ) {
+          return Effect.succeed([false, current] as const);
+        }
+        return Queue.offer(args.connection.queue, {
+          type: "request",
+          connectionId: args.connection.connectionId,
+          request: {
+            requestId: finalRequestId,
+            ...(!targetIsServer &&
+              args.connection.authorize &&
+              args.connection.threadId === undefined && { sequence: finalRequestSequence }),
+            threadId: effectiveThreadId,
+            tabId: finalRequestContext.tabId,
+            tabIdExplicit: args.tabIdExplicit,
+            agentSessionId: effectiveAgentSessionId,
+            operation: args.operation,
+            input: args.input,
+            ...(args.pageGuard === undefined ? {} : { pageGuard: args.pageGuard }),
+            timeoutMs,
+          },
+        }).pipe(Effect.map((offered) => [offered, current] as const));
+      });
+      if (!offered) {
+        const completion = yield* Deferred.poll(deferred);
+        if (Option.isSome(completion)) {
+          return (yield* completion.value) as A;
+        }
+        return yield* new PreviewAutomationRequestQueueClosedError(finalRequestContext);
+      }
+      // The browser timer starts on delivery; allow its timeout response before evicting the host.
+      const responseTimeoutMs =
+        args.updateCurrentTab === false ? timeoutMs : timeoutMs + HOST_RESPONSE_GRACE_MS;
+      const result = yield* Deferred.await(deferred).pipe(Effect.timeoutOption(responseTimeoutMs));
+      return yield* Option.match(result, {
+        // The enclosing operation owns the span for this inline handler.
+        onNone: Effect.fnUntraced(function* () {
+          // Never replay possibly applied actions; slow metadata reads must not evict the host.
+          // The in-process server browser is shared by every thread and cannot hang its stream.
+          if (
+            args.updateCurrentTab !== false &&
+            args.connection.clientId !== SERVER_BROWSER_AUTOMATION_CLIENT_ID
+          ) {
+            yield* disconnect(args.connection.clientId, args.connection.queue, true);
+          }
+          return yield* new PreviewAutomationTimeoutError(finalRequestContext);
+        }),
+        onSome: (value) => Effect.succeed(value as A),
+      });
+    });
+    const assignmentKey = hostAssignmentKey(args.scope);
+    const rememberCurrentTab = (tabId: PreviewTabId | null, replacing?: PreviewTabId) =>
+      SynchronizedRef.update(state, (current) => {
+        const assignment = current.assignments.get(assignmentKey);
+        if (
+          !assignment ||
+          assignment.connectionId !== args.connection.connectionId ||
+          assignment.queue !== args.connection.queue ||
+          (assignment.tabSequence ?? -1) > finalRequestSequence ||
+          (replacing !== undefined && assignment.tabId !== replacing)
+        ) {
+          return current;
+        }
+        const { tabId: _tabId, ...withoutTabId } = assignment;
+        const assignments = new Map(current.assignments);
+        assignments.set(assignmentKey, {
+          ...withoutTabId,
+          ...(tabId === null ? {} : { tabId }),
+          tabSequence: finalRequestSequence,
+        });
+        return { ...current, assignments };
+      });
+    const result = yield* awaitResponse().pipe(
+      Effect.ensuring(removePending),
+      Effect.catchTags({
+        PreviewAutomationTabNotFoundError: (error) => {
+          if (args.tabIdExplicit || error.tabId === undefined) return Effect.fail(error);
+          // The tab came from the assignment, so neither name it nor keep targeting it.
+          const { tabId: _tabId, ...fields } = error;
+          const implicitError = new PreviewAutomationTabNotFoundError({
+            ...fields,
+            cause: error.cause,
+          });
+          return args.updateCurrentTab === false
+            ? Effect.fail(implicitError)
+            : rememberCurrentTab(null, error.tabId).pipe(
+                Effect.andThen(Effect.fail(implicitError)),
+              );
+        },
+      }),
+    );
+    if (args.operation === "close") {
+      if (finalRequestContext.tabId !== undefined) {
+        yield* clearTabRoute(
+          args.scope.environmentId,
+          effectiveThreadId,
+          finalRequestContext.tabId,
+          args.connection.clientId,
+        );
+        if (args.updateCurrentTab !== false) {
+          yield* rememberCurrentTab(null, finalRequestContext.tabId);
+        }
+      }
+      return result;
+    }
+    const discoveredTabIds = readResultTabIds(result);
+    if (discoveredTabIds.length > 0) {
+      yield* recordTabRoutes(
+        args.scope.environmentId,
+        effectiveThreadId,
+        args.connection,
+        discoveredTabIds,
+      );
+    }
+    if (args.updateCurrentTab === false) return result;
+    const responseTabId = readResultTabId(result);
+    const resultTabId =
+      responseTabId === undefined ? (args.tabIdExplicit ? args.tabId : undefined) : responseTabId;
+    if (resultTabId !== undefined) yield* rememberCurrentTab(resultTabId);
+    return result;
+  });
+
   const invoke = Effect.fn("PreviewAutomationBroker.invoke")(function* <A = unknown>(
     input: Parameters<PreviewAutomationBroker["Service"]["invoke"]>[0],
   ): Effect.fn.Return<A, PreviewAutomationError> {
+    const callerThreadId = input.scope.thread.threadId;
+    const sharedThreadId = input.sharedThreadId ?? callerThreadId;
+    const threadHostKey = threadKey(input.scope.environmentId, callerThreadId);
+    const currentThreadHost = (yield* SynchronizedRef.get(state)).threadHosts.get(threadHostKey);
+    if (currentThreadHost?.isScopeActive) {
+      const stillActive = yield* currentThreadHost.isScopeActive();
+      if (!stillActive) {
+        yield* SynchronizedRef.update(state, (current) => {
+          if (current.threadHosts.get(threadHostKey) !== currentThreadHost) return current;
+          const threadHosts = new Map(current.threadHosts);
+          threadHosts.delete(threadHostKey);
+          return { ...current, threadHosts };
+        });
+      }
+    }
+
     const deferred = yield* Deferred.make<unknown, PreviewAutomationError>();
     let browserReason: PreviewAutomationNoAvailableHostError["browserReason"];
+    const wantsDesktop = input.operation === "open" && isDesktopOpen(input.input);
+    const reuseDisabled = input.operation === "open" && isReuseDisabled(input.input);
     const route = yield* SynchronizedRef.modify(state, (current) => {
       const assignmentKey = hostAssignmentKey(input.scope);
       const assigned = current.assignments.get(assignmentKey);
-      const selectedId = current.threadHosts.get(
-        threadKey(input.scope.environmentId, input.scope.thread.threadId),
-      );
-      const selected = selectedId === undefined ? undefined : current.clients.get(selectedId);
-      if (
-        selectedId !== undefined &&
-        (selected?.threadId !== input.scope.thread.threadId ||
-          selected.environmentId !== input.scope.environmentId)
-      ) {
-        browserReason = "disconnected";
-        return [undefined, current] as const;
-      }
-      const assignedConnection =
-        selected ?? (assigned ? current.clients.get(assigned.clientId) : undefined);
-      const hasLiveAssignment = assignedConnection?.environmentId === input.scope.environmentId;
+      const selectedEntry = current.threadHosts.get(threadHostKey);
+      const selected =
+        selectedEntry === undefined ? undefined : current.clients.get(selectedEntry.clientId);
+      const selectedLive =
+        selected !== undefined &&
+        selected.threadId === callerThreadId &&
+        selected.environmentId === input.scope.environmentId;
+      const serverCandidate = current.clients.get(SERVER_BROWSER_AUTOMATION_CLIENT_ID);
+      const serverConnection =
+        serverCandidate?.environmentId === input.scope.environmentId ? serverCandidate : undefined;
       const supportsRequest = (host: ClientConnection) =>
         (input.pageGuard === undefined || host.clientId === SERVER_BROWSER_AUTOMATION_CLIENT_ID) &&
         supportsOperation(host, input.operation);
-      // Pin interactions to one desktop runtime so cookie/DOM state cannot jump between hosts.
-      const ownsTargetTab = (host: ClientConnection, visibleOnly = false) =>
-        host.liveTabs.some(
+      const ownsTargetTab = (host: ClientConnection, visibleOnly = false) => {
+        const expectedThreadId = isServerClient(host.clientId) ? sharedThreadId : callerThreadId;
+        return host.liveTabs.some(
           (tab) =>
-            tab.threadId === input.scope.thread.threadId &&
+            tab.threadId === expectedThreadId &&
             (!visibleOnly || tab.visible === true) &&
             (input.tabId === undefined || tab.tabId === input.tabId),
         );
-      const connection =
-        hasLiveAssignment && supportsRequest(assignedConnection)
-          ? assignedConnection
-          : hasLiveAssignment
-            ? undefined
-            : Array.from(current.clients.values())
-                .filter(
-                  (host) =>
-                    host.threadId === undefined &&
-                    host.environmentId === input.scope.environmentId &&
-                    supportsRequest(host),
-                )
-                .sort(
-                  (left, right) =>
-                    Number(input.tabId !== undefined && ownsTargetTab(right)) -
-                      Number(input.tabId !== undefined && ownsTargetTab(left)) ||
-                    Number(right.preferred) - Number(left.preferred) ||
-                    Number(ownsTargetTab(right, true)) - Number(ownsTargetTab(left, true)) ||
-                    Number(ownsTargetTab(right)) - Number(ownsTargetTab(left)) ||
-                    Number(right.focused) - Number(left.focused) ||
-                    right.focusOrder - left.focusOrder,
-                )[0];
-      if (!connection) {
-        browserReason = selected ? "unsupported" : undefined;
+      };
+      const sortHosts = (hosts: ReadonlyArray<ClientConnection>) =>
+        [...hosts].sort(
+          (left, right) =>
+            Number(input.tabId !== undefined && ownsTargetTab(right)) -
+              Number(input.tabId !== undefined && ownsTargetTab(left)) ||
+            Number(right.preferred) - Number(left.preferred) ||
+            Number(ownsTargetTab(right, true)) - Number(ownsTargetTab(left, true)) ||
+            Number(ownsTargetTab(right)) - Number(ownsTargetTab(left)) ||
+            Number(right.focused) - Number(left.focused) ||
+            right.focusOrder - left.focusOrder,
+        );
+      const envHosts = Array.from(current.clients.values()).filter(
+        (host) => host.threadId === undefined && host.environmentId === input.scope.environmentId,
+      );
+      const desktopEnvHost = sortHosts(
+        envHosts.filter((host) => !isServerClient(host.clientId)),
+      )[0];
+      const defaultEnvHost = sortHosts(envHosts.filter(supportsRequest))[0];
+      const assignedConnection = assigned ? current.clients.get(assigned.clientId) : undefined;
+      const hasLiveAssignment =
+        assigned !== undefined &&
+        assignedConnection !== undefined &&
+        assignedConnection.environmentId === input.scope.environmentId &&
+        assignedConnection.connectionId === assigned.connectionId &&
+        assignedConnection.queue === assigned.queue;
+      const assignedIsServer = hasLiveAssignment && isServerClient(assignedConnection.clientId);
+      const secondaryDesktop = selectedLive ? selected : desktopEnvHost;
+      const reject = (reason: PreviewAutomationNoAvailableHostError["browserReason"]) => {
+        browserReason = reason;
         return [undefined, current] as const;
+      };
+
+      let connection: ClientConnection | undefined;
+      let explicitTabRoute = false;
+      let allowAssignedTab = false;
+
+      if (input.tabId !== undefined) {
+        const desktopRoute = current.tabRoutes.get(
+          tabRouteKey(input.scope.environmentId, callerThreadId, input.tabId),
+        );
+        const serverRoute = current.tabRoutes.get(
+          tabRouteKey(input.scope.environmentId, sharedThreadId, input.tabId),
+        );
+        const serverLiveOwnsTab =
+          serverConnection !== undefined &&
+          serverConnection.liveTabs.some(
+            (tab) => tab.threadId === sharedThreadId && tab.tabId === input.tabId,
+          );
+        if (desktopRoute && !isServerClient(desktopRoute.clientId)) {
+          explicitTabRoute = true;
+          const host = current.clients.get(desktopRoute.clientId);
+          if (
+            !host ||
+            host.connectionId !== desktopRoute.connectionId ||
+            host.queue !== desktopRoute.queue ||
+            host.environmentId !== input.scope.environmentId
+          ) {
+            return reject("disconnected");
+          }
+          if (!supportsRequest(host)) return reject("unsupported");
+          connection = host;
+        } else if ((serverRoute && isServerClient(serverRoute.clientId)) || serverLiveOwnsTab) {
+          explicitTabRoute = true;
+          if (!serverConnection) return reject("disconnected");
+          if (!supportsRequest(serverConnection)) return reject("unsupported");
+          connection = serverConnection;
+        } else if (selectedEntry !== undefined) {
+          if (!selectedLive) return reject("disconnected");
+          if (!supportsRequest(selected)) return reject("unsupported");
+          connection = selected;
+        } else {
+          const liveOwner = sortHosts(envHosts.filter((host) => ownsTargetTab(host)))[0];
+          if (liveOwner) {
+            if (!supportsRequest(liveOwner)) return reject("unsupported");
+            connection = liveOwner;
+          } else {
+            connection = defaultEnvHost;
+          }
+        }
+      } else if (wantsDesktop) {
+        if (selectedEntry !== undefined) {
+          if (!selectedLive) return reject("disconnected");
+          if (!supportsRequest(selected)) return reject("unsupported");
+          connection = selected;
+        } else if (desktopEnvHost !== undefined) {
+          if (!supportsRequest(desktopEnvHost)) return reject("unsupported");
+          connection = desktopEnvHost;
+        } else {
+          return reject("disconnected");
+        }
+      } else if (
+        input.operation === "open" &&
+        serverConnection &&
+        supportsRequest(serverConnection)
+      ) {
+        // Routine preview_open defaults to the server browser, even alongside a scoped personal tab.
+        connection = serverConnection;
+        allowAssignedTab = !reuseDisabled;
+      } else if (assignedIsServer && supportsRequest(assignedConnection)) {
+        // Follow-up calls without tabId stay on the server tab this session just opened/used.
+        connection = assignedConnection;
+        allowAssignedTab = true;
+      } else if (selectedEntry !== undefined) {
+        if (!selectedLive) return reject("disconnected");
+        if (!supportsRequest(selected)) return reject("unsupported");
+        connection = selected;
+        allowAssignedTab = true;
+      } else if (input.operation === "open") {
+        if (reuseDisabled) {
+          connection = defaultEnvHost;
+        } else if (hasLiveAssignment && supportsRequest(assignedConnection)) {
+          connection = assignedConnection;
+          allowAssignedTab = true;
+        } else if (!hasLiveAssignment) {
+          connection = defaultEnvHost;
+        }
+      } else if (
+        input.operation === "status" &&
+        serverConnection &&
+        supportsRequest(serverConnection)
+      ) {
+        connection = serverConnection;
+        allowAssignedTab = true;
+      } else if (hasLiveAssignment) {
+        if (!supportsRequest(assignedConnection)) {
+          return reject(!isServerClient(assignedConnection.clientId) ? "unsupported" : undefined);
+        }
+        connection = assignedConnection;
+        allowAssignedTab = true;
+      } else if (
+        assigned !== undefined &&
+        !isServerClient(assigned.clientId) &&
+        input.operation !== "status"
+      ) {
+        return reject("disconnected");
+      } else {
+        connection = defaultEnvHost;
+        allowAssignedTab = true;
+      }
+
+      if (connection && wantsDesktop && isServerClient(connection.clientId))
+        return reject("unsupported");
+      if (!connection) {
+        return reject(selected ? "unsupported" : undefined);
       }
       // First open may install Chromium for ten minutes; keep it alive without replaying effects.
       const timeoutMs =
         input.timeoutMs ?? (input.operation === "open" && connection.preferred ? 660_000 : 15_000);
       const canReuseAssignedTab =
+        allowAssignedTab &&
         assigned != null &&
         assigned.connectionId === connection.connectionId &&
         assigned.queue === connection.queue;
       const assignments = new Map(current.assignments);
-      assignments.set(assignmentKey, {
-        clientId: connection.clientId,
-        connectionId: connection.connectionId,
-        queue: connection.queue,
-        ...(canReuseAssignedTab && assigned.tabId !== undefined ? { tabId: assigned.tabId } : {}),
-        ...(canReuseAssignedTab && assigned.tabSequence !== undefined
-          ? { tabSequence: assigned.tabSequence }
-          : {}),
-      });
+      if (input.updateCurrentTab !== false) {
+        assignments.set(assignmentKey, {
+          clientId: connection.clientId,
+          connectionId: connection.connectionId,
+          queue: connection.queue,
+          ...(canReuseAssignedTab && assigned.tabId !== undefined ? { tabId: assigned.tabId } : {}),
+          ...(canReuseAssignedTab && assigned.tabSequence !== undefined
+            ? { tabSequence: assigned.tabSequence }
+            : {}),
+        });
+      }
 
       const requestSequence = current.requestSequence;
       const requestId = `preview-${requestSequence}`;
@@ -644,7 +1195,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
       const context: PreviewAutomationRequestErrorContext = {
         operation: input.operation,
         environmentId: input.scope.environmentId,
-        threadId: input.scope.thread.threadId,
+        threadId: callerThreadId,
         providerSessionId: input.scope.thread.providerSessionId,
         providerInstanceId: input.scope.thread.providerInstanceId,
         clientId: connection.clientId,
@@ -656,8 +1207,27 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
       };
       const pending = new Map(current.pending);
       pending.set(requestId, { queue: connection.queue, deferred, context });
+      const secondaryStatusHost =
+        input.operation === "status" &&
+        input.tabId === undefined &&
+        input.updateCurrentTab !== false
+          ? isServerClient(connection.clientId)
+            ? secondaryDesktop && supportsOperation(secondaryDesktop, "status")
+              ? secondaryDesktop
+              : undefined
+            : serverConnection && supportsOperation(serverConnection, "status")
+              ? serverConnection
+              : undefined
+          : undefined;
       return [
-        { connection, requestId, requestContext: context, requestSequence },
+        {
+          connection,
+          requestId,
+          requestContext: context,
+          requestSequence,
+          explicitTabRoute,
+          secondaryStatusHost,
+        },
         { ...current, assignments, pending, requestSequence: current.requestSequence + 1 },
       ] as const;
     });
@@ -666,131 +1236,65 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
         browserReason,
         operation: input.operation,
         environmentId: input.scope.environmentId,
-        threadId: input.scope.thread.threadId,
+        threadId: callerThreadId,
         providerSessionId: input.scope.thread.providerSessionId,
         providerInstanceId: input.scope.thread.providerInstanceId,
       });
     }
-    const { connection, requestId, requestContext, requestSequence } = route;
-    const { timeoutMs } = requestContext;
-    input.onTargetTab?.(requestContext.tabId);
-    const removePending = SynchronizedRef.update(state, (next) => {
-      if (!next.pending.has(requestId)) return next;
-      const pending = new Map(next.pending);
-      pending.delete(requestId);
-      return { ...next, pending };
+    const primary = yield* dispatchToConnection<A>({
+      scope: input.scope,
+      sharedThreadId,
+      connection: route.connection,
+      operation: input.operation,
+      input: input.input,
+      pageGuard: input.pageGuard,
+      tabId: route.requestContext.tabId,
+      tabIdExplicit: input.tabId !== undefined,
+      timeoutMs: route.requestContext.timeoutMs,
+      updateCurrentTab: input.updateCurrentTab,
+      unauthorizedReason:
+        route.connection.threadId !== undefined || wantsDesktop || route.explicitTabRoute,
+      ...(input.onTargetTab === undefined ? {} : { onTargetTab: input.onTargetTab }),
+      requestId: route.requestId,
+      requestSequence: route.requestSequence,
+      requestContext: route.requestContext,
+      deferred,
     });
-    const awaitResponse = Effect.fn("PreviewAutomationBroker.awaitResponse")(function* () {
-      if (connection.authorize && !(yield* connection.authorize(input.scope))) {
-        return yield* new PreviewAutomationNoAvailableHostError({
-          ...requestContext,
-          ...(connection.threadId !== undefined && { browserReason: "unauthorized" as const }),
-        });
-      }
-      const offered = yield* SynchronizedRef.modifyEffect(state, (current) => {
-        // Serialize generation checks and offers with queue closure; routes can outlive eviction.
-        if (
-          current.clients.get(connection.clientId)?.queue !== connection.queue ||
-          !current.pending.has(requestId)
-        ) {
-          return Effect.succeed([false, current] as const);
-        }
-        return Queue.offer(connection.queue, {
-          type: "request",
-          connectionId: connection.connectionId,
-          request: {
-            requestId,
-            ...(connection.authorize &&
-              connection.threadId === undefined && { sequence: requestSequence }),
-            threadId: input.scope.thread.threadId,
-            tabId: requestContext.tabId,
-            tabIdExplicit: input.tabId !== undefined,
-            agentSessionId: hostAssignmentKey(input.scope),
-            operation: input.operation,
-            input: input.input,
-            ...(input.pageGuard === undefined ? {} : { pageGuard: input.pageGuard }),
-            timeoutMs,
-          },
-        }).pipe(Effect.map((offered) => [offered, current] as const));
-      });
-      if (!offered) {
-        const completion = yield* Deferred.poll(deferred);
-        if (Option.isSome(completion)) {
-          return (yield* completion.value) as A;
-        }
-        return yield* new PreviewAutomationRequestQueueClosedError(requestContext);
-      }
-      // The browser timer starts on delivery; allow its timeout response before evicting the host.
-      const responseTimeoutMs =
-        input.updateCurrentTab === false ? timeoutMs : timeoutMs + HOST_RESPONSE_GRACE_MS;
-      const result = yield* Deferred.await(deferred).pipe(Effect.timeoutOption(responseTimeoutMs));
-      return yield* Option.match(result, {
-        // The enclosing operation owns the span for this inline handler.
-        onNone: Effect.fnUntraced(function* () {
-          // Never replay possibly applied actions; slow metadata reads must not evict the host.
-          // The in-process server browser is shared by every thread and cannot hang its stream.
-          if (
-            input.updateCurrentTab !== false &&
-            connection.clientId !== SERVER_BROWSER_AUTOMATION_CLIENT_ID
-          ) {
-            yield* disconnect(connection.clientId, connection.queue, true);
-          }
-          return yield* new PreviewAutomationTimeoutError(requestContext);
-        }),
-        onSome: (value) => Effect.succeed(value as A),
-      });
-    });
-    const assignmentKey = hostAssignmentKey(input.scope);
-    const rememberCurrentTab = (tabId: PreviewTabId | null, replacing?: PreviewTabId) =>
-      SynchronizedRef.update(state, (current) => {
-        const assignment = current.assignments.get(assignmentKey);
-        if (
-          !assignment ||
-          assignment.connectionId !== connection.connectionId ||
-          assignment.queue !== connection.queue ||
-          (assignment.tabSequence ?? -1) > requestSequence ||
-          (replacing !== undefined && assignment.tabId !== replacing)
-        ) {
+    if (!route.secondaryStatusHost || !isStatusRecord(primary)) return primary;
+    const secondary = yield* dispatchToConnection<unknown>({
+      scope: input.scope,
+      sharedThreadId,
+      connection: route.secondaryStatusHost,
+      operation: "status",
+      input: input.input,
+      pageGuard: input.pageGuard,
+      tabId: undefined,
+      tabIdExplicit: false,
+      timeoutMs: Math.min(route.requestContext.timeoutMs, STATUS_MERGE_TIMEOUT_MS),
+      updateCurrentTab: false,
+      unauthorizedReason: false,
+    }).pipe(Effect.orElseSucceed(() => null));
+    if (!isStatusRecord(secondary)) return primary;
+    if (primary.tabId === null && secondary.tabId !== null) {
+      const assignmentKey = hostAssignmentKey(input.scope);
+      const secondaryHost = route.secondaryStatusHost;
+      const secondaryTabId = secondary.tabId;
+      yield* SynchronizedRef.update(state, (current) => {
+        if (current.clients.get(secondaryHost.clientId)?.queue !== secondaryHost.queue) {
           return current;
         }
-        const { tabId: _tabId, ...withoutTabId } = assignment;
         const assignments = new Map(current.assignments);
         assignments.set(assignmentKey, {
-          ...withoutTabId,
-          ...(tabId === null ? {} : { tabId }),
-          tabSequence: requestSequence,
+          clientId: secondaryHost.clientId,
+          connectionId: secondaryHost.connectionId,
+          queue: secondaryHost.queue,
+          tabId: secondaryTabId,
+          tabSequence: route.requestSequence,
         });
         return { ...current, assignments };
       });
-    const result = yield* awaitResponse().pipe(
-      Effect.ensuring(removePending),
-      Effect.catchTags({
-        PreviewAutomationTabNotFoundError: (error) => {
-          if (input.tabId !== undefined || error.tabId === undefined) return Effect.fail(error);
-          // The tab came from the assignment, so neither name it nor keep targeting it.
-          const { tabId: _tabId, ...fields } = error;
-          const implicitError = new PreviewAutomationTabNotFoundError({
-            ...fields,
-            cause: error.cause,
-          });
-          return input.updateCurrentTab === false
-            ? Effect.fail(implicitError)
-            : rememberCurrentTab(null, error.tabId).pipe(
-                Effect.andThen(Effect.fail(implicitError)),
-              );
-        },
-      }),
-    );
-    if (input.updateCurrentTab === false) return result;
-    if (input.operation === "close") {
-      // A closed tab never becomes current; closing the current one leaves none.
-      if (requestContext.tabId !== undefined) yield* rememberCurrentTab(null, requestContext.tabId);
-      return result;
     }
-    const responseTabId = readResultTabId(result);
-    const resultTabId = responseTabId === undefined ? input.tabId : responseTabId;
-    if (resultTabId !== undefined) yield* rememberCurrentTab(resultTabId);
-    return result;
+    return mergeStatusResults(primary, secondary) as A;
   });
 
   return PreviewAutomationBroker.of({

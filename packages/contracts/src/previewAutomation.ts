@@ -18,7 +18,7 @@ const BoundedUrl = Schema.String.check(Schema.isTrimmed())
   .check(Schema.isMaxLength(2048));
 const URL_GUIDANCE = "Absolute http(s) URL, or a bare host (https; http for loopback).";
 const PROFILE_GUIDANCE =
-  "Use a profile from preview_status. On a trusted native browser the default is isolated. To request a personal tab there, pass shared with a URL and wait for consent. Never retry a declined request.";
+  "Omit for an isolated server tab. Choose a saved server profile from preview_status only when requested. For a trusted desktop browser use agent for its isolated container or shared with a URL to request a personal tab. Never retry a declined request.";
 const OptionalTimeoutMs = Schema.optional(
   Schema.Int.check(Schema.isGreaterThan(0)).check(Schema.isLessThanOrEqualTo(60_000)),
 ).annotate({ description: "Default 15000." });
@@ -168,7 +168,8 @@ export const PreviewAutomationOpenInput = Schema.Struct({
   }),
   open: Schema.optional(
     Schema.Boolean.annotate({
-      description: "Show the preview to the user. Default true. False for background only.",
+      description:
+        "Omit for normal non-intrusive reveal, false for background only (stays hidden on reuse), or true to request attention.",
     }),
   ),
   show: Schema.optional(

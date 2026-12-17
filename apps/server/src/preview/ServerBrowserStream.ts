@@ -4,6 +4,7 @@ import {
   AuthPreviewOperateScope,
   PREVIEW_STREAM_HOST_SETUP_CLOSE_CODE,
   PreviewStreamHostSetup,
+  ThreadId,
 } from "@seszat/contracts";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
@@ -28,9 +29,11 @@ import {
 } from "../auth/http.ts";
 import * as SessionStore from "../auth/SessionStore.ts";
 import { assetResponseHeaders } from "../http.ts";
+import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as PreviewBrowserHost from "./PreviewBrowserHost.ts";
 import { makePreviewFrameWindow } from "./PreviewFrameWindow.ts";
 import * as ServerBrowser from "./ServerBrowser.ts";
+import { resolveSharedPreviewThreadId } from "./SharedThreadScope.ts";
 import { requestUrl } from "../requestUrl.ts";
 
 const PREVIEW_STREAM_ROUTE_PREFIX = "/api/preview-stream";
@@ -59,17 +62,28 @@ const parseMessage = (chunk: Uint8Array | string): unknown => {
   }
 };
 
+const resolveStreamThreadId = (
+  threads: Option.Option<ThreadManagementService.ThreadManagementService["Service"]>,
+  threadId: string,
+) =>
+  Option.isNone(threads) || threadId.length === 0
+    ? Effect.succeed(threadId)
+    : resolveSharedPreviewThreadId(ThreadId.make(threadId), threads.value.getThreadShell);
+
 // Request middleware owns tracing, including long-lived WebSocket sessions.
-const makeHandler = Effect.fnUntraced(function* (browser: ServerBrowser.ServerBrowser["Service"]) {
+const makeHandler = Effect.fnUntraced(function* (
+  browser: ServerBrowser.ServerBrowser["Service"],
+  threads: Option.Option<ThreadManagementService.ThreadManagementService["Service"]>,
+) {
   const request = yield* HttpServerRequest.HttpServerRequest;
   const url = requestUrl(request);
   if (Option.isNone(url)) return HttpServerResponse.text("Bad Request", { status: 400 });
   if (url.value.pathname === `${PREVIEW_STREAM_ROUTE_PREFIX}/download`) {
-    return yield* serveDownload(browser, url.value.searchParams);
+    return yield* serveDownload(browser, threads, url.value.searchParams);
   }
   if (url.value.pathname === `${PREVIEW_STREAM_ROUTE_PREFIX}/upload`) {
     return request.method === "POST"
-      ? yield* receiveUpload(browser, url.value.searchParams)
+      ? yield* receiveUpload(browser, threads, url.value.searchParams)
       : HttpServerResponse.text("Method Not Allowed", { status: 405 });
   }
   if (
@@ -91,16 +105,25 @@ const makeHandler = Effect.fnUntraced(function* (browser: ServerBrowser.ServerBr
   const sessions = yield* SessionStore.SessionStore;
   const stream = Effect.scoped(
     Effect.gen(function* () {
+      const attachInput = {
+        tabId,
+        canOperate,
+        maxWidth: intParam(params, "maxWidth", 1280, 7680),
+        maxHeight: intParam(params, "maxHeight", 800, 4320),
+        quality: intParam(params, "quality", DEFAULT_QUALITY, 100),
+      };
       const attached = yield* browser
-        .attachViewer({
-          threadId,
-          tabId,
-          canOperate,
-          maxWidth: intParam(params, "maxWidth", 1280, 7680),
-          maxHeight: intParam(params, "maxHeight", 800, 4320),
-          quality: intParam(params, "quality", DEFAULT_QUALITY, 100),
-        })
+        .attachViewer({ threadId, ...attachInput })
         .pipe(
+          Effect.catchTag("ServerBrowserTabNotFoundError", (error) =>
+            resolveStreamThreadId(threads, threadId).pipe(
+              Effect.flatMap((sharedThreadId) =>
+                sharedThreadId === threadId
+                  ? Effect.fail(error)
+                  : browser.attachViewer({ threadId: sharedThreadId, ...attachInput }),
+              ),
+            ),
+          ),
           Effect.map((viewer) => ({ _tag: "attached" as const, viewer })),
           Effect.catchTags({
             ServerBrowserTabNotFoundError: () => Effect.succeed({ _tag: "gone" as const }),
@@ -141,6 +164,7 @@ const makeHandler = Effect.fnUntraced(function* (browser: ServerBrowser.ServerBr
       // as fast carries several unacked frames.
       const window = makePreviewFrameWindow();
       let pending: Frame | null = null;
+      let lastSentOrigin: string | null | undefined = undefined;
       // Chromium's ack for each unacked frame, or null once it has been released.
       const held: Array<Effect.Effect<void> | null> = [];
       const disconnectSlowViewer = Effect.sync(() => transport.destroy()).pipe(
@@ -169,8 +193,18 @@ const makeHandler = Effect.fnUntraced(function* (browser: ServerBrowser.ServerBr
         // capture at the frames Chromium leaves unacked per round trip.
         const release = window.fast();
         held.push(release ? null : frame.ack);
-        // One write, so no other frame can come between the empty message and its image.
-        yield* writeAll(probing ? [LATENCY_PROBE, frame.data] : [frame.data]);
+        const origin = frame.origin ?? null;
+        const originChanged = lastSentOrigin !== origin;
+        if (originChanged) lastSentOrigin = origin;
+        const messages: [Uint8Array | string, ...(Uint8Array | string)[]] = probing
+          ? originChanged
+            ? [LATENCY_PROBE, JSON.stringify({ type: "origin", origin }), frame.data]
+            : [LATENCY_PROBE, frame.data]
+          : originChanged
+            ? [JSON.stringify({ type: "origin", origin }), frame.data]
+            : [frame.data];
+        // One write, so no other frame can come between the probe/origin and its image.
+        yield* writeAll(messages);
         if (release) yield* Effect.forkScoped(frame.ack);
       });
       const sendOutput = Effect.zip(Queue.take(viewer.output), Clock.currentTimeMillis).pipe(
@@ -187,9 +221,14 @@ const makeHandler = Effect.fnUntraced(function* (browser: ServerBrowser.ServerBr
                 sending ? sendFrame(output, now) : Effect.void,
               );
             }
+            case "control": {
+              lastSentOrigin = undefined;
+              const { _tag: type, ...data } = output;
+              return write(JSON.stringify({ type, ...data }));
+            }
             case "viewport":
-            case "control":
             case "clipboard":
+            case "element":
             case "download":
             case "fileChooser":
             case "fileChooserClosed":
@@ -278,14 +317,20 @@ const closeReason = (setup: PreviewStreamHostSetup) => {
 // The request span already covers this download route.
 const serveDownload = Effect.fnUntraced(function* (
   browser: ServerBrowser.ServerBrowser["Service"],
+  threads: Option.Option<ThreadManagementService.ThreadManagementService["Service"]>,
   params: URLSearchParams,
 ) {
   yield* requireEnvironmentOwner(yield* authenticateMediaRequest(AuthOrchestrationReadScope));
-  const download = yield* browser.openDownload({
-    threadId: params.get("threadId") ?? "",
-    tabId: params.get("tabId") ?? "",
-    downloadId: params.get("id") ?? "",
-  });
+  const threadId = params.get("threadId") ?? "";
+  const tabId = params.get("tabId") ?? "";
+  const downloadId = params.get("id") ?? "";
+  let download = yield* browser.openDownload({ threadId, tabId, downloadId });
+  if (Option.isNone(download)) {
+    const sharedThreadId = yield* resolveStreamThreadId(threads, threadId);
+    if (sharedThreadId !== threadId) {
+      download = yield* browser.openDownload({ threadId: sharedThreadId, tabId, downloadId });
+    }
+  }
   if (Option.isNone(download)) return HttpServerResponse.text("Not Found", { status: 404 });
   return yield* HttpServerResponse.file(download.value.path, {
     headers: assetResponseHeaders(download.value.path, {
@@ -300,8 +345,12 @@ const UPLOAD_MAX_FILES = 20;
 
 // The request span already covers this upload route.
 const receiveUpload = Effect.fnUntraced(
-  function* (browser: ServerBrowser.ServerBrowser["Service"], params: URLSearchParams) {
-    yield* authenticateMediaRequest(AuthPreviewOperateScope);
+  function* (
+    browser: ServerBrowser.ServerBrowser["Service"],
+    threads: Option.Option<ThreadManagementService.ThreadManagementService["Service"]>,
+    params: URLSearchParams,
+  ) {
+    yield* requireEnvironmentOwner(yield* authenticateMediaRequest(AuthPreviewOperateScope));
     const request = yield* HttpServerRequest.HttpServerRequest;
     const fs = yield* FileSystem.FileSystem;
     const parts = yield* request.multipart.pipe(
@@ -328,26 +377,36 @@ const receiveUpload = Effect.fnUntraced(
           })),
         ),
     );
-    const answered = yield* browser.answerFileChooser({
-      threadId: params.get("threadId") ?? "",
-      tabId: params.get("tabId") ?? "",
-      chooserId: params.get("chooser") ?? "",
-      files,
-    });
+    const threadId = params.get("threadId") ?? "";
+    const tabId = params.get("tabId") ?? "";
+    const chooserId = params.get("chooser") ?? "";
+    let answered = yield* browser.answerFileChooser({ threadId, tabId, chooserId, files });
+    if (!answered) {
+      const sharedThreadId = yield* resolveStreamThreadId(threads, threadId);
+      if (sharedThreadId !== threadId) {
+        answered = yield* browser.answerFileChooser({
+          threadId: sharedThreadId,
+          tabId,
+          chooserId,
+          files,
+        });
+      }
+    }
     return answered
       ? HttpServerResponse.empty({ status: 204 })
       : HttpServerResponse.text("The page's file picker is no longer open.", { status: 409 });
   },
-  (effect, _browser, _params) => effect.pipe(Effect.scoped),
+  (effect, _browser, _threads, _params) => effect.pipe(Effect.scoped),
 );
 
 export const routeLayer = HttpRouter.use((router) =>
   Effect.gen(function* () {
     const browser = yield* ServerBrowser.ServerBrowser;
+    const threads = yield* Effect.serviceOption(ThreadManagementService.ThreadManagementService);
     const platform = yield* Effect.context<
       HttpPlatform.HttpPlatform | FileSystem.FileSystem | Path.Path
     >();
-    const handler = makeHandler(browser).pipe(Effect.provideContext(platform));
+    const handler = makeHandler(browser, threads).pipe(Effect.provideContext(platform));
     yield* router.add("GET", `${PREVIEW_STREAM_ROUTE_PREFIX}/*`, handler);
     yield* router.add("POST", `${PREVIEW_STREAM_ROUTE_PREFIX}/upload`, handler);
   }),
