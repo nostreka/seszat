@@ -3,14 +3,18 @@ import {
   EnvironmentAuthorizationError,
   isDelegatedAppThread,
   isRuntimeModeAbove,
+  ThreadImageMime,
   type ConversationChangeLocation,
   type ReviewDiffFileStat,
   type ThreadId,
   type ThreadReadResourceInput,
   type ThreadReadResourceResult,
 } from "@seszat/contracts";
-import { Effect, FileSystem, Path } from "effect";
+import { imageMimeTypeFromBytes } from "@seszat/shared/image";
+import { readImageDimensions } from "@seszat/shared/imageDimensions";
+import { Effect, FileSystem, Path, Schema } from "effect";
 import { makeIsServerInternalPath } from "../auth/serverInternalPaths.ts";
+import { ServerConfig } from "../config.ts";
 import { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
 import { RuntimePolicyV2 } from "../orchestration-v2/RuntimePolicy.ts";
 import { ProviderInstanceRegistry } from "../provider/ProviderInstanceRegistry.ts";
@@ -37,6 +41,7 @@ export const makeThreadReader = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const internal = yield* makeIsServerInternalPath;
+  const { browserArtifactsDir } = yield* ServerConfig;
 
   const access = Effect.fnUntraced(function* (threadId: ThreadId) {
     const { thread, run, attempt } = yield* projections.getThreadReadContext(threadId);
@@ -105,7 +110,7 @@ export const makeThreadReader = Effect.gen(function* () {
     cwd: string,
     roots?: readonly string[],
   ): Effect.fn.Return<ThreadReadResourceResult, unknown> {
-    if (input.kind === "file") {
+    if (input.kind === "file" || input.kind === "image") {
       // Resolve links such as ../notes.md on the host. The actual target is
       // checked against the agent's roots after resolving symbolic links.
       const relativePath =
@@ -114,6 +119,34 @@ export const makeThreadReader = Effect.gen(function* () {
         input.path.split("/").includes("..")
           ? cwd + path.sep + input.path
           : input.path;
+      if (input.kind === "image") {
+        let within = roots;
+        if (input.inline) {
+          // Only browser captures can load before a click. A symlink cannot expand the scope.
+          if (
+            path.dirname(relativePath) !== browserArtifactsDir ||
+            !/^browser-screenshot-[\w.-]+\.png$/.test(path.basename(relativePath))
+          )
+            return yield* denied();
+          const dir = yield* fs.realPath(browserArtifactsDir);
+          if (roots && !roots.some((root) => isWithinRoot(path, dir, root))) return yield* denied();
+          within = [dir];
+        }
+        const file = yield* files.readBytes({ cwd, relativePath }, within).pipe(Effect.result);
+        if (file._tag === "Failure" || file.success.exists === false)
+          return { kind: "unavailable", reason: "missing" };
+        const { bytes, truncated } = file.success;
+        if (truncated) return { kind: "unavailable", reason: "too-large" };
+        const mime = imageMimeTypeFromBytes(bytes);
+        if (!Schema.is(ThreadImageMime)(mime) || !readImageDimensions(bytes))
+          return { kind: "unavailable", reason: "binary" };
+        return {
+          kind: "image",
+          path: file.success.relativePath,
+          mime,
+          base64: bytes.toString("base64"),
+        };
+      }
       const file = yield* files.readFile({ cwd, relativePath }, roots).pipe(Effect.result);
       if (file._tag === "Failure")
         return {

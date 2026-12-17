@@ -155,6 +155,13 @@ export class WorkspaceFileSystem extends Context.Service<
       ProjectReadFileResult,
       WorkspaceFileSystemError | WorkspacePaths.WorkspacePathOutsideRootError
     >;
+    readonly readBytes: (
+      input: ProjectReadFileInput,
+      within?: readonly string[],
+    ) => Effect.Effect<
+      { relativePath: string; bytes: Buffer; truncated: boolean; exists?: boolean },
+      WorkspaceFileSystemError | WorkspacePaths.WorkspacePathOutsideRootError
+    >;
     /** Writes inside a known workspace only. */
     readonly writeFile: (
       input: ProjectWriteFileInput,
@@ -430,13 +437,15 @@ export const make = Effect.gen(function* () {
     };
   });
 
-  const readFile: WorkspaceFileSystem["Service"]["readFile"] = Effect.fn(
-    "WorkspaceFileSystem.readFile",
-  )(function* (input, within) {
+  const readBytes = Effect.fn("WorkspaceFileSystem.readBytes")(function* (
+    input: ProjectReadFileInput,
+    within?: readonly string[],
+  ) {
     const target = yield* resolveReadTarget(input);
     const absentResult = {
       relativePath: target.relativePath,
-      contents: "",
+      resolvedPath: input.relativePath,
+      bytes: Buffer.alloc(0),
       readOnlyReason: null,
       byteLength: 0,
       truncated: false,
@@ -551,31 +560,15 @@ export const make = Effect.gen(function* () {
             if (bytesRead <= 0) break;
             offset += bytesRead;
           }
-          const fileBytes = buffer.subarray(0, offset);
           const truncated = stat.size > PROJECT_READ_FILE_MAX_BYTES;
-          const binaryFileError = () =>
-            new WorkspaceBinaryFileError({
-              workspaceRoot: input.cwd,
-              relativePath: input.relativePath,
-              resolvedPath: realTargetPath,
-            });
-          if (fileBytes.includes(0)) return yield* binaryFileError();
-          // Fatal decoding rejects invalid UTF-8, since U+FFFD contents would corrupt the file on save.
-          // Streaming decode drops a character the byte limit split, instead of rejecting it.
-          const contents = yield* Effect.try({
-            try: () =>
-              new TextDecoder("utf-8", { fatal: true }).decode(fileBytes, { stream: truncated }),
-            catch: binaryFileError,
-          });
           return {
             relativePath: target.relativePath,
-            contents,
+            resolvedPath: realTargetPath,
+            bytes: buffer.subarray(0, offset),
             readOnlyReason,
             byteLength: truncated ? stat.size : offset,
             truncated,
             ...(target.outsideRoot ? { readOnly: true } : {}),
-            // A truncated read is not the file, so it cannot authorize a save.
-            ...(truncated ? {} : { contentToken: contentTokenFor(contents) }),
           };
         }),
       (handle) =>
@@ -609,6 +602,30 @@ export const make = Effect.gen(function* () {
           ),
       }),
     );
+  });
+
+  const readFile: WorkspaceFileSystem["Service"]["readFile"] = Effect.fn(
+    "WorkspaceFileSystem.readFile",
+  )(function* (input, within) {
+    const { bytes, resolvedPath, ...file } = yield* readBytes(input, within);
+    if ("exists" in file) return { ...file, contents: "" };
+    const binaryFileError = () =>
+      new WorkspaceBinaryFileError({
+        workspaceRoot: input.cwd,
+        relativePath: input.relativePath,
+        resolvedPath,
+      });
+    if (bytes.includes(0)) return yield* binaryFileError();
+    // Streaming drops a partial character at the size limit. Invalid UTF-8 would corrupt a save.
+    const contents = yield* Effect.try({
+      try: () => new TextDecoder("utf-8", { fatal: true }).decode(bytes, { stream: file.truncated }),
+      catch: binaryFileError,
+    });
+    return {
+      ...file,
+      contents,
+      ...(file.truncated ? {} : { contentToken: contentTokenFor(contents) }),
+    };
   });
 
   // Resolve existing ancestors and reject dangling links so creation cannot follow symlinks outside root.
@@ -783,7 +800,7 @@ export const make = Effect.gen(function* () {
     };
   });
 
-  return WorkspaceFileSystem.of({ getMetadata, readFile, writeFile });
+  return WorkspaceFileSystem.of({ getMetadata, readFile, readBytes, writeFile });
 });
 
 export const layer = Layer.effect(WorkspaceFileSystem, make);

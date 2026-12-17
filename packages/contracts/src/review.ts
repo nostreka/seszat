@@ -9,6 +9,7 @@ import {
   ThreadId,
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
+import { PROVIDER_SEND_TURN_SUPPORTED_IMAGE_MIME_TYPES } from "./chatAttachment.ts";
 import { RepositoryIdentity } from "./environment.ts";
 import { GitCommandError } from "./git.ts";
 import { SourceRecordingHealth } from "./sourceLocations.ts";
@@ -261,6 +262,12 @@ export const ThreadReadResourceInput = Schema.Union([
     kind: Schema.Literal("file"),
     path: Schema.NonEmptyString.check(Schema.isMaxLength(4096)),
   }),
+  Schema.Struct({
+    threadId: ThreadId,
+    kind: Schema.Literal("image"),
+    path: Schema.NonEmptyString.check(Schema.isMaxLength(4096)),
+    inline: Schema.Boolean,
+  }),
   Schema.Struct({ threadId: ThreadId, kind: Schema.Literal("changes") }),
   Schema.Struct({
     threadId: ThreadId,
@@ -272,7 +279,14 @@ export const ThreadReadResourceInput = Schema.Union([
 ]);
 export type ThreadReadResourceInput = typeof ThreadReadResourceInput.Type;
 
+export const ThreadImageMime = Schema.Literals(PROVIDER_SEND_TURN_SUPPORTED_IMAGE_MIME_TYPES);
 export const ThreadReadResourceResult = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("image"),
+    path: Schema.String,
+    mime: ThreadImageMime,
+    base64: Schema.String,
+  }),
   Schema.Struct({
     kind: Schema.Literal("file"),
     path: Schema.String,
