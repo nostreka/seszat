@@ -12,7 +12,7 @@ import {
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as FileSystem from "effect/FileSystem";
 import * as Schema from "effect/Schema";
-import { Tool, Toolkit } from "effect/ai";
+import { McpSchema, Tool, Toolkit } from "effect/ai";
 import * as ServerSecretStore from "../../../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../../../config.ts";
 import * as DocumentText from "../../../provider/DocumentText.ts";
@@ -34,7 +34,7 @@ const shared = {
 const AttachmentUploadTool = Tool.make("t3_attachment_prepare_upload", {
   ...shared,
   description:
-    "Get an upload URL. POST the file's exact bytes to `uploadUrl` (else this server's `relativeUrl`), then send via `t3_thread_send_attachments` with the returned `attachmentId`.",
+    "Get an upload URL. POST the file's exact bytes to `uploadUrl` (else this server's `relativeUrl`), then publish in your thread via `t3_attachment_publish` or send via `t3_thread_send_attachments` with the returned `attachmentId`.",
   parameters: Schema.Struct({ upload: AgentAttachmentCreateUploadUrlInput }),
   success: Schema.Struct({
     ...AttachmentCreateUploadUrlResult.fields,
@@ -69,7 +69,36 @@ const AttachmentSendTool = Tool.make("t3_thread_send_attachments", {
 })
   .annotate(Tool.Destructive, true)
   .annotate(Tool.OpenWorld, true);
+const PublishTool = Tool.make("t3_attachment_publish", {
+  ...shared,
+  dependencies: [...shared.dependencies, DocumentText.DocumentText],
+  description:
+    "Publish a file in your current conversation without starting another turn. Pass your completed upload's metadata and its attachmentId as id.",
+  parameters: Schema.Struct({ attachment: McpAttachmentInput }),
+  success: Schema.Struct({
+    publishedFile: Schema.Struct({
+      id: Schema.String,
+      name: Schema.String,
+      mimeType: Schema.String,
+      sizeBytes: Schema.Int,
+    }),
+  }),
+}).annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
+const DownloadTool = Tool.make("t3_attachment_download", {
+  ...shared,
+  description:
+    "Get a short-lived URL for one attachment of a message in this thread. Use its zero-based index. Keep the URL private.",
+  parameters: Schema.Struct({
+    messageId: MessageId,
+    index: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  }),
+  success: Schema.Struct({ name: Schema.String, downloadUrl: Schema.String }),
+}).annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
 export const AttachmentToolkit = Toolkit.make(
+  PublishTool,
+  DownloadTool,
   AttachmentUploadTool,
   AttachmentDiscardTool,
   AttachmentSendTool,

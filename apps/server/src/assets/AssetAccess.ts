@@ -999,31 +999,48 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
       Math.ceil(expiresAt / HTML_ATTACHMENT_TOKEN_BUCKET_MS) * HTML_ATTACHMENT_TOKEN_BUCKET_MS;
     claims = { ...claims, expiresAt };
   }
-  const encodedPayload = base64UrlEncode(encodeAssetClaims(claims));
-  const signer = yield* AssetSigner.AssetSigner;
-  const signature = yield* signer
-    .sign(encodedPayload)
-    .pipe(
-      Effect.mapError((cause) => new AssetSigningKeyLoadError({ resource: input.resource, cause })),
-    );
-  const token = `${encodedPayload}.${signature}`;
-  const mcpAppDocumentProof =
-    claims.kind === "attachment" && claims.mcpAppDocumentId !== undefined
-      ? yield* signer
-          .sign(`mcp-app-document:${encodedPayload}`)
-          .pipe(
-            Effect.mapError(
-              (cause) => new AssetSigningKeyLoadError({ resource: input.resource, cause }),
-            ),
-          )
-      : undefined;
+  const { relativeUrl, mcpAppDocumentProof } = yield* signAsset(input.resource, claims, fileName);
   return {
-    relativeUrl: `${ASSET_ROUTE_PREFIX}/${token}/${encodeURIComponent(fileName)}`,
+    relativeUrl,
     expiresAt,
     ...(sourcePath !== undefined ? { sourcePath } : {}),
     ...(imageDimensions !== null ? { imageDimensions } : {}),
     ...(fileRevision !== undefined ? { fileRevision } : {}),
     ...(mcpAppDocumentProof !== undefined ? { mcpAppDocumentProof } : {}),
+  };
+});
+
+export const attachmentDownload = Effect.fn("AssetAccess.attachmentDownload")(function* (
+  attachmentId: string,
+) {
+  const expiresAt = (yield* Clock.currentTimeMillis) + 5 * 60_000;
+  return yield* signAsset(
+    { _tag: "attachment", attachmentId },
+    { version: 1, kind: "attachment", attachmentId, download: true, expiresAt },
+    attachmentId,
+  );
+});
+
+const signAsset = Effect.fn("AssetAccess.signAsset")(function* (
+  resource: AssetResource,
+  claims: AssetClaims,
+  fileName: string,
+) {
+  const encodedPayload = base64UrlEncode(encodeAssetClaims(claims));
+  const signer = yield* AssetSigner.AssetSigner;
+  const signature = yield* signer
+    .sign(encodedPayload)
+    .pipe(Effect.mapError((cause) => new AssetSigningKeyLoadError({ resource, cause })));
+  const token = `${encodedPayload}.${signature}`;
+  const mcpAppDocumentProof =
+    claims.kind === "attachment" && claims.mcpAppDocumentId !== undefined
+      ? yield* signer
+          .sign(`mcp-app-document:${encodedPayload}`)
+          .pipe(Effect.mapError((cause) => new AssetSigningKeyLoadError({ resource, cause })))
+      : undefined;
+  return {
+    relativeUrl: `${ASSET_ROUTE_PREFIX}/${token}/${encodeURIComponent(fileName)}`,
+    mcpAppDocumentProof,
   };
 });
 
