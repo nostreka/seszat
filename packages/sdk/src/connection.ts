@@ -21,6 +21,7 @@ import * as Queue from "effect/Queue";
 import * as Random from "effect/Random";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
@@ -76,6 +77,7 @@ const DEFAULT_STABLE_AFTER_MS = 30_000;
 const DEFAULT_SESSION_LOSS_DELAY_MS = 250;
 const STREAM_FAILURE_RETRY_DELAY = Duration.seconds(1);
 const MAX_STREAM_RETRY_DELAY_MS = 30_000;
+const TEXT_DELTA_MISMATCH_LIMIT = 2;
 
 export type ConnectionPhase =
   | "disconnected"
@@ -886,59 +888,81 @@ export const makeDirectConnection = Effect.fn("SeszatSdk.makeDirectConnection")(
     );
 
   const subscribeThread: DirectConnection["subscribeThread"] = (threadId, threadOptions = {}) =>
-    Stream.unwrap(
-      Effect.gen(function* () {
-        const threadStateRef = yield* Ref.make<ThreadStreamState>({
-          ...initialThreadStreamState,
-          sequence: threadOptions.afterSequence ?? 0,
+    Stream.suspend(() => {
+      let state: ThreadStreamState = {
+        ...initialThreadStreamState,
+        sequence: threadOptions.afterSequence ?? 0,
+      };
+      let needsSnapshot = false;
+      let mismatches = 0;
+
+      const makeInput = (): Effect.Effect<OrchestrationV2SubscribeThreadInput> =>
+        Effect.gen(function* () {
+          // A server that keeps sending broken deltas after opt-out must not spin.
+          if (needsSnapshot && mismatches > TEXT_DELTA_MISMATCH_LIMIT) {
+            yield* Effect.sleep(
+              subscriptionRetryDelay(
+                STREAM_FAILURE_RETRY_DELAY,
+                mismatches - TEXT_DELTA_MISMATCH_LIMIT - 1,
+              ),
+            );
+          }
+          const afterSequence =
+            needsSnapshot ||
+            (state.projection === null && threadOptions.afterSequence === undefined)
+              ? undefined
+              : state.sequence;
+          return {
+            threadId,
+            requestCompletionMarker: true,
+            ...(afterSequence === undefined ? {} : { afterSequence }),
+            ...(threadOptions.acceptLocationChanges === true
+              ? { acceptLocationChanges: true }
+              : {}),
+            ...(needsSnapshot || threadOptions.acceptBoundedSnapshot === true
+              ? { acceptBoundedSnapshot: true }
+              : {}),
+            ...(threadOptions.acceptDeferredWork === true ? { acceptDeferredWork: true } : {}),
+            ...(threadOptions.acceptCompactTurnItems === true
+              ? { acceptCompactTurnItems: true }
+              : {}),
+            ...(threadOptions.acceptDedupedBodies === true ? { acceptDedupedBodies: true } : {}),
+            ...(threadOptions.acceptCompactIds === true ? { acceptCompactIds: true } : {}),
+            ...(threadOptions.acceptTextDeltas === true && mismatches < TEXT_DELTA_MISMATCH_LIMIT
+              ? { acceptTextDeltas: true }
+              : {}),
+            ...(threadOptions.acceptPrunedOffWindowMessages === true
+              ? { acceptPrunedOffWindowMessages: true }
+              : {}),
+          };
         });
 
-        const makeInput = (): Effect.Effect<OrchestrationV2SubscribeThreadInput> =>
-          Ref.get(threadStateRef).pipe(
-            Effect.map((current) => {
-              const afterSequence =
-                current.projection === null && threadOptions.afterSequence === undefined
-                  ? undefined
-                  : current.sequence;
-              return {
-                threadId,
-                requestCompletionMarker: true,
-                ...(afterSequence === undefined ? {} : { afterSequence }),
-                ...(threadOptions.acceptLocationChanges === true
-                  ? { acceptLocationChanges: true }
-                  : {}),
-                ...(threadOptions.acceptBoundedSnapshot === true
-                  ? { acceptBoundedSnapshot: true }
-                  : {}),
-                ...(threadOptions.acceptDeferredWork === true ? { acceptDeferredWork: true } : {}),
-                ...(threadOptions.acceptCompactTurnItems === true
-                  ? { acceptCompactTurnItems: true }
-                  : {}),
-                ...(threadOptions.acceptDedupedBodies === true
-                  ? { acceptDedupedBodies: true }
-                  : {}),
-                ...(threadOptions.acceptCompactIds === true ? { acceptCompactIds: true } : {}),
-                ...(threadOptions.acceptTextDeltas === true ? { acceptTextDeltas: true } : {}),
-                ...(threadOptions.acceptPrunedOffWindowMessages === true
-                  ? { acceptPrunedOffWindowMessages: true }
-                  : {}),
-              };
-            }),
-          );
-
-        return subscribeDynamic(ORCHESTRATION_V2_WS_METHODS.subscribeThread, makeInput).pipe(
-          Stream.mapEffect((item) =>
-            Ref.updateAndGet(threadStateRef, (current) =>
-              applyThreadStreamItem(current, item),
-            ).pipe(
-              Effect.map(
-                (nextState) => ({ item, state: nextState }) satisfies ResyncingThreadUpdate,
-              ),
-            ),
-          ),
-        );
-      }),
-    );
+      return subscribeDynamic(ORCHESTRATION_V2_WS_METHODS.subscribeThread, makeInput).pipe(
+        Stream.mapEffect((item) =>
+          Effect.sync(() => {
+            if (item.kind === "snapshot") needsSnapshot = false;
+            if (needsSnapshot && item.kind !== "locations-changed") return null;
+            state = applyThreadStreamItem(state, item);
+            // Only an unapplied new delta is a mismatch. Coalescing can skip sequences.
+            if (item.kind === "text-delta" && item.sequence > state.sequence) {
+              if (state.projection === null && threadOptions.afterSequence !== undefined) {
+                // A cursor-only consumer applies raw items against its own projection.
+                state = { ...state, sequence: item.sequence };
+              } else {
+                mismatches++;
+                needsSnapshot = true;
+                state = { ...state, synchronized: false };
+              }
+            }
+            return { item, state };
+          }),
+        ),
+        Stream.filter((update) => update !== null),
+        // Close the old RPC before restarting so even the rest of this chunk is discarded.
+        Stream.takeUntil(({ item }) => needsSnapshot && item.kind === "text-delta"),
+        Stream.repeat(Schedule.while(Schedule.forever, () => needsSnapshot)),
+      );
+    });
 
   const probe = currentSession.pipe(Effect.flatMap((active) => active.probe));
 

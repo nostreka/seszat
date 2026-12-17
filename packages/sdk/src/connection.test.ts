@@ -1,9 +1,11 @@
 import {
   EventId,
+  MessageId,
   ORCHESTRATION_V2_WS_METHODS,
   OrchestrationV2ShellHttpSnapshot,
   OrchestrationV2ShellStreamItem,
   OrchestrationV2ThreadStreamItem,
+  ProjectId,
   ThreadId,
   WS_METHODS,
 } from "@seszat/contracts";
@@ -19,6 +21,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import { makeDirectConnection } from "./connection.ts";
 import { layerHttpClient } from "./http.ts";
+import { applyShellStreamItem, initialShellStreamState } from "./projection.ts";
 import { splitSocketFrame } from "./socketFrameParts.ts";
 import {
   adjustTestClockOnceSleeping,
@@ -32,6 +35,7 @@ import {
   rpcChunkFrame,
   rpcExitSuccessFrame,
   TEST_ENVIRONMENT_ID,
+  TEST_TIMESTAMP,
 } from "./testkit.ts";
 
 const encodeShellItem = Schema.encodeSync(OrchestrationV2ShellStreamItem);
@@ -46,6 +50,159 @@ function jsonResponse(body: unknown, status = 200): Response {
 }
 
 describe("DirectConnection transport, reconnect, and resync", () => {
+  it("merges repository metadata without losing shell rows or skipping an earlier edit", () => {
+    const project = {
+      id: ProjectId.make("a"),
+      title: "A",
+      workspaceRoot: "/a",
+      defaultModelSelection: null,
+      scripts: [],
+      createdAt: "2026-12-01T12:00:00.000Z",
+      updatedAt: "2026-12-01T12:00:00.000Z",
+    };
+    const first = makeThreadShell({ id: ThreadId.make("first") });
+    const second = makeThreadShell({ id: ThreadId.make("second") });
+    const snapshot = makeShellSnapshot({
+      snapshotSequence: 10,
+      projects: [project, { ...project, id: ProjectId.make("b"), workspaceRoot: "/b" }],
+      threads: [first, second],
+    });
+    const initial = applyShellStreamItem(initialShellStreamState, { kind: "snapshot", snapshot });
+    const repositoryIdentity = {
+      canonicalKey: "example.com/a",
+      locator: {
+        source: "git-remote" as const,
+        remoteName: "origin",
+        remoteUrl: "https://example.com/a",
+      },
+    };
+    const metadata = {
+      kind: "snapshot" as const,
+      resolvedRepositoryIdentityRoots: ["/a"],
+      snapshot: makeShellSnapshot({
+        snapshotSequence: 12,
+        projects: [{ ...project, title: "Stale", repositoryIdentity }],
+      }),
+    };
+    expect(applyShellStreamItem(initialShellStreamState, metadata)).toBe(initialShellStreamState);
+    const enriched = applyShellStreamItem(initial, metadata);
+    expect(enriched.sequence).toBe(10);
+    expect(enriched.snapshot?.projects).toEqual([
+      { ...project, repositoryIdentity },
+      snapshot.projects[1],
+    ]);
+    const edited = applyShellStreamItem(enriched, {
+      kind: "thread.patched",
+      sequence: 11,
+      location: "active",
+      threadId: first.id,
+      patch: { title: "Edited" },
+    });
+    expect(edited.sequence).toBe(11);
+    expect(edited.snapshot?.threads).toEqual([{ ...first, title: "Edited" }, second]);
+  });
+
+  it.effect("discards a broken delta batch and requests full updates after a second mismatch", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const threadId = ThreadId.make("stream-repair");
+        const message = makeMessage({ id: "m", threadId, role: "assistant", text: "A" });
+        const snapshot = (snapshotSequence: number, text: string, streaming = true) =>
+          encodeThreadItem({
+            kind: "snapshot",
+            snapshotSequence,
+            projection: makeThreadProjection({
+              threadId,
+              messages: [{ ...message, text, streaming }],
+            }),
+          });
+        const delta = (sequence: number, offset: number, id = message.id) =>
+          encodeThreadItem({
+            kind: "text-delta",
+            sequence,
+            target: "message",
+            id,
+            offset,
+            chunk: "B",
+            occurredAt: TEST_TIMESTAMP,
+          });
+        const sync = encodeThreadItem({ kind: "synchronized" });
+        const batches = [
+          [
+            snapshot(1, "A"),
+            delta(4, 1),
+            delta(4, 1),
+            sync,
+            delta(6, 3),
+            snapshot(99, "stale"),
+            sync,
+          ],
+          [snapshot(7, "ABC"), delta(8, 3, MessageId.make("missing")), sync],
+          [snapshot(9, "ABCD", false), sync],
+          [delta(11, 4), sync],
+        ];
+        const requests: unknown[] = [];
+        const host = yield* createSyntheticWsHost((socket, req) => {
+          if (req.tag === WS_METHODS.subscribeServerConfig) {
+            socket.serverMessage(
+              rpcChunkFrame(req.id, [encodeServerConfigEvent(makeServerConfigSnapshotEvent())]),
+            );
+          }
+          if (req.tag !== ORCHESTRATION_V2_WS_METHODS.subscribeThread) return;
+          requests.push(req.payload);
+          socket.serverMessage(rpcChunkFrame(req.id, batches[requests.length - 1]!));
+        });
+        const connection = yield* makeDirectConnection({
+          httpBaseUrl: "http://127.0.0.1:3773",
+          auth: { type: "none" },
+          verifyDescriptor: false,
+        }).pipe(
+          Effect.provide(layerHttpClient(async () => new Response(null, { status: 404 }))),
+          Effect.provideService(Socket.WebSocketConstructor, host.constructor),
+        );
+        yield* connection.connect;
+        const updates = yield* connection
+          .subscribeThread(threadId, { acceptTextDeltas: true, acceptCompactTurnItems: true })
+          .pipe(
+            Stream.takeUntil(({ state }) => state.synchronized && state.sequence >= 9),
+            Stream.runCollect,
+          );
+        const base = { threadId, requestCompletionMarker: true, acceptCompactTurnItems: true };
+        expect(requests).toEqual([
+          { ...base, acceptTextDeltas: true },
+          { ...base, acceptBoundedSnapshot: true, acceptTextDeltas: true },
+          { ...base, acceptBoundedSnapshot: true },
+        ]);
+        expect(updates.map(({ state }) => [state.sequence, state.synchronized])).toEqual([
+          [1, false],
+          [4, false],
+          [4, false],
+          [4, true],
+          [4, false],
+          [7, false],
+          [7, false],
+          [9, false],
+          [9, true],
+        ]);
+        expect(updates[3]?.state.projection?.messages[0]?.text).toBe("AB");
+        expect(updates.at(-1)?.state.projection?.messages[0]).toMatchObject({
+          text: "ABCD",
+          streaming: false,
+        });
+        const raw = yield* connection
+          .subscribeThread(threadId, { afterSequence: 9, acceptTextDeltas: true })
+          .pipe(Stream.take(2), Stream.runCollect);
+        expect(raw.map(({ item }) => item.kind)).toEqual(["text-delta", "synchronized"]);
+        expect(raw.at(-1)?.state).toMatchObject({
+          projection: null,
+          sequence: 11,
+          synchronized: true,
+        });
+        expect(requests[3]).toMatchObject({ afterSequence: 9, acceptTextDeltas: true });
+      }),
+    ),
+  );
+
   it.effect(
     "reassembles split frames, reconnects with fresh wsTicket, and resyncs shell & thread",
     () =>
