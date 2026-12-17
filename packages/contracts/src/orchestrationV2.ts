@@ -103,6 +103,10 @@ const ApplicationName = TrimmedNonEmptyString.check(Schema.isPattern(/^[a-zA-Z0-
 export const ApplicationAgent = Schema.Struct({
   /** Private callback on this registration, never a tool in the model catalog. */
   turnContext: Schema.optional(Schema.Literals(["application", "work"])),
+  /** Allow live public web lookups through the provider. Off by default. */
+  webSearch: Schema.optional(Schema.Boolean),
+  /** Allow the provider to ask questions through the thread's runtime requests. */
+  requestUserInput: Schema.optional(Schema.Boolean),
   agentId: ApplicationName,
   instructions: TrimmedNonEmptyString,
   skills: Schema.optional(

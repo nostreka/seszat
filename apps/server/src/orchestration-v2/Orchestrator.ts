@@ -14503,6 +14503,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ? ("cancelled" as const)
           : ("completed" as const);
       const replies: string[] = [];
+      let canSteerAnswer = false;
       if (
         runtimeRequest.responseCapability.type === "message" &&
         resolvedNodeStatus !== "cancelled"
@@ -14518,6 +14519,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           .getThread(command.threadId)
           .pipe(mapDispatchError(command));
         yield* refuseMovedThread(command, thread.handoff);
+        // Application follow-ups always need a fresh turn, even when Codex supports steering.
+        canSteerAnswer = thread.applicationAgent === undefined;
         const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
         if (
           !resolveProjectProviderInstanceEnabled(
@@ -14775,7 +14778,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         } = yield* projectionStore
           .getRunningTurnContext(command.threadId)
           .pipe(mapDispatchError(command));
-        if (activeRun && activeProviderTurn && activeProviderThread?.providerSessionId) {
+        if (
+          canSteerAnswer &&
+          activeRun &&
+          activeProviderTurn &&
+          activeProviderThread?.providerSessionId
+        ) {
           const activeSession = yield* providerSessions
             .get(activeProviderThread.providerSessionId)
             .pipe(
