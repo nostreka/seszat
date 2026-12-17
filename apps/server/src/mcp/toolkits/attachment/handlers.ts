@@ -1,5 +1,10 @@
 import { type ChatAttachment, MessageId, OrchestratorMcpFailure } from "@seszat/contracts";
 import * as Effect from "effect/Effect";
+import { attachmentDownload } from "../../../assets/AssetAccess.ts";
+import {
+  parseThreadSegmentFromAttachmentId,
+  toSafeThreadAttachmentSegment,
+} from "../../../attachmentStore.ts";
 import * as AssetSigner from "../../../assets/AssetSigner.ts";
 import * as PendingUploadOwners from "../../../assets/PendingUploadOwners.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
@@ -14,6 +19,7 @@ import {
   dispatchFailure,
   newCommandId,
   readThread,
+  readThreadMutationCaller,
   unavailable,
 } from "../../threadAccess.ts";
 import { AttachmentToolkit } from "./tools.ts";
@@ -82,6 +88,50 @@ export const layer = McpToolAccess.toLayer(
             return {};
           }),
         { linkedCallers: "allowed" },
+      ),
+      t3_attachment_publish: McpToolAccess.actsAsCaller(({ attachment }) =>
+        Effect.gen(function* () {
+          const scope = yield* McpInvocationContext.McpInvocationContext;
+          const { thread } = yield* McpInvocationContext.requireThreadScope(scope, "publish");
+          if (
+            !Claims.attachmentIsPendingUpload(attachment) ||
+            !uploadOwners.owns(attachment.id, McpInvocationContext.pendingUploadOwner(scope))
+          ) {
+            return yield* new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message: "Publish only a pending upload prepared in this thread.",
+            });
+          }
+          const { attachments } = yield* Claims.claimPendingAttachments({
+            threadId: thread.threadId,
+            attachments: [attachment],
+          }).pipe(Effect.mapError(unavailable));
+          yield* uploadOwners.forget(attachment.id);
+          return { publishedFile: attachments[0]! };
+        }),
+      ),
+      t3_attachment_download: McpToolAccess.readsAsCaller(({ messageId, index }) =>
+        Effect.gen(function* () {
+          const { caller, scope, threads } = yield* readThreadMutationCaller("download");
+          const messages = yield* threads
+            .getMessagesById(caller.id, [messageId])
+            .pipe(Effect.mapError(unavailable));
+          const message = messages.get(messageId);
+          const file = message?.attachments[index];
+          if (
+            !scope.origin ||
+            message?.threadId !== caller.id ||
+            !file ||
+            parseThreadSegmentFromAttachmentId(file.id) !== toSafeThreadAttachmentSegment(caller.id)
+          ) {
+            return yield* unavailable();
+          }
+          const { relativeUrl } = yield* attachmentDownload(file.id).pipe(
+            Effect.provideService(AssetSigner.AssetSigner, assetSigner),
+            Effect.mapError(unavailable),
+          );
+          return { name: file.name, downloadUrl: scope.origin + relativeUrl };
+        }),
       ),
       t3_thread_send_attachments: McpToolAccess.writesThreads(
         (input) => [input.threadId],

@@ -474,6 +474,10 @@ const OWN_USER_TOOLS: ReadonlySet<string> = new Set([
   "create_threads",
   "request_secret",
   "send_to_user",
+  "t3_attachment_prepare_upload",
+  "t3_attachment_discard",
+  "t3_attachment_publish",
+  "t3_attachment_download",
   "t3_background_wait",
   // Its handler keeps their new threads in Scratch.
   "t3_thread_launch",

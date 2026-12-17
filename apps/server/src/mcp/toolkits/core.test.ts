@@ -23,6 +23,8 @@ import {
 import * as McpProviderSessions from "@seszat/provider-core/server/McpProviderSessions";
 import * as ThreadViewers from "../../orchestration-v2/ThreadViewers.ts";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import { threadHtmlRenderAttachmentIds } from "../../attachmentStore.ts";
 import * as TestClock from "effect/testing/TestClock";
 import * as Layer from "effect/Layer";
 import * as HandoffTestkit from "../../peer/handoff/ThreadHandoff.testkit.ts";
@@ -1167,7 +1169,7 @@ it.effect("discovers workflow stop targets and requires orchestration capability
   );
 });
 
-it.effect("only the caller that prepared a pending upload can discard it", () =>
+it.effect("only the caller that prepared a pending upload can publish or discard it", () =>
   Effect.gen(function* () {
     const server = yield* McpServer.McpServer;
     const call = (
@@ -1193,6 +1195,34 @@ it.effect("only the caller that prepared a pending upload can discard it", () =>
       thread: { ...scope.thread!, threadId: ThreadId.make("other-thread") },
     };
 
+    // A worker running as a different Linux user can publish its own bytes, never another thread's upload.
+    const worker: McpInvocationContext.McpInvocationScope = {
+      ...scope,
+      capabilities: new Set(["orchestration", "own-user"]),
+    };
+    const metadata = {
+      type: "file",
+      name: "result.docx",
+      mimeType: "application/octet-stream",
+      sizeBytes: 4,
+    };
+    const upload = yield* call("seszat_attachment_prepare_upload", { upload: metadata }, worker);
+    const { attachmentId: id } = upload.structuredContent as { attachmentId: string };
+    const { attachmentsDir } = yield* ServerConfig.ServerConfig;
+    const fs = yield* FileSystem.FileSystem;
+    yield* fs.makeDirectory(attachmentsDir, { recursive: true });
+    yield* fs.writeFileString(`${attachmentsDir}/${id}.docx`, "body");
+    const toolName = "seszat_attachment_publish";
+    const args = { attachment: { ...metadata, id } };
+    expect(declaredFailure(yield* call(toolName, args, otherThread))).toMatchObject({
+      code: "invalid_request",
+    });
+    const publication = yield* call(toolName, args, worker);
+    const [claimed] = threadHtmlRenderAttachmentIds(threadId, [
+      { toolName, output: publication.structuredContent },
+    ]);
+    expect(claimed).toMatch(/^mcp-core-thread-.*-docx$/);
+    expect(yield* fs.readFileString(`${attachmentsDir}/${claimed}.docx`)).toBe("body");
     const refused = yield* call("seszat_attachment_discard", { attachmentId }, otherThread);
     expect(declaredFailure(refused)).toMatchObject({ code: "invalid_request" });
 
@@ -1215,8 +1245,8 @@ it.effect("only the caller that prepared a pending upload can discard it", () =>
         Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
         Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
         Layer.provide(AssetSigner.layer.pipe(Layer.provideMerge(ServerSecretStore.layer))),
-        Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-attachment-" })),
-        Layer.provide(
+        Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-attachment-" })),
+        Layer.provideMerge(
           DocumentText.layer.pipe(
             Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
           ),

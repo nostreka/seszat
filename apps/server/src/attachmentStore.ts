@@ -8,6 +8,7 @@ import {
   htmlRenderFromToolItem,
   mcpAppFromToolItem,
   previewRecordingIdFromToolItem,
+  publishedFileFromToolItem,
 } from "@seszat/shared/toolOutput";
 
 import {
@@ -137,6 +138,7 @@ export function threadHtmlRenderAttachmentIds(
   if (segment === null) return [];
   return Array.from(items).flatMap((item) => {
     const attachmentId =
+      publishedFileFromToolItem(item)?.id ??
       htmlRenderFromToolItem(item)?.attachmentId ??
       mcpAppFromToolItem(item)?.attachmentId ??
       previewRecordingIdFromToolItem(item);

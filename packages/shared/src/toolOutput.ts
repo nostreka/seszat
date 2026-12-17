@@ -52,6 +52,7 @@ interface CompactToolOutput {
   scheduledTaskId?: string;
   status?: "rolled_back";
   htmlRender?: HtmlRenderReference;
+  publishedFile?: { id: string; name: string; mimeType: string; sizeBytes: number };
   [MCP_APP_OUTPUT_KEY]?: McpAppReference;
   thread?: { threadId: string; title?: string; link?: string };
   threads?: Array<{ threadId?: string; status?: "rolled_back" }>;
@@ -192,6 +193,23 @@ export function compactDynamicToolOutput(
     ) {
       output.sentMessage = data.sentMessage;
     }
+    if (Predicate.isObject(data.publishedFile)) {
+      const file = data.publishedFile;
+      const id = boundedId(file.id),
+        name = boundedId(file.name),
+        mimeType = boundedId(file.mimeType);
+      const sizeBytes = file.sizeBytes;
+      if (
+        id &&
+        name &&
+        mimeType &&
+        typeof sizeBytes === "number" &&
+        Number.isSafeInteger(sizeBytes) &&
+        sizeBytes > 0
+      ) {
+        output.publishedFile = { id, name, mimeType, sizeBytes };
+      }
+    }
     const htmlRender = readHtmlRenderReference(data.htmlRender);
     if (htmlRender !== undefined) output.htmlRender = htmlRender;
     const mcpApp = readMcpAppReference(data[MCP_APP_OUTPUT_KEY]);
@@ -260,6 +278,21 @@ export function compactDynamicToolOutput(
 
 // OpenCode 2 Code Mode reports a script's nested Seszat tool calls as one item with the script's result.
 const OPENCODE_CODE_MODE_TOOL_NAME = "execute";
+
+export function publishedFileFromToolItem(item: {
+  readonly toolName: string | null | undefined;
+  readonly output?: unknown;
+}) {
+  const tool = resolveT3McpToolId(item.toolName);
+  if (
+    tool !== "t3_attachment_publish" &&
+    tool !== "seszat_attachment_publish" &&
+    item.toolName !== OPENCODE_CODE_MODE_TOOL_NAME
+  )
+    return undefined;
+  const output = compactDynamicToolOutput(item.output);
+  return output?.isError ? undefined : output?.publishedFile;
+}
 
 export function htmlRenderFromToolItem(item: {
   readonly toolName: string | null | undefined;
