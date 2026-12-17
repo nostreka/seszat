@@ -25,6 +25,7 @@ import * as AgentMcpServers from "./mcp/AgentMcpServers.ts";
 import * as OwnerMcpServers from "./mcp/OwnerMcpServers.ts";
 import {
   type BrowserApproval,
+  authorizeOwnerBrowser,
   browserOperations,
   browserTabSession,
   makeBrowserVerifier,
@@ -37,7 +38,6 @@ import {
   threadReadAuthorization,
   type ThreadReadProof,
 } from "./auth/ThreadRead.ts";
-import { isLiveCallerShell } from "./mcp/threadAccess.ts";
 import { listAgentTools } from "./mcp/resolveAgentTools.ts";
 import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
 import { ProjectionStoreV2 } from "./orchestration-v2/ProjectionStore.ts";
@@ -275,6 +275,7 @@ import { makePrepareTerminalLaunch } from "./workspace/restoreMissingWorktree.ts
 import { terminalOutputStream, withOutputWindow } from "./terminal/OutputProtocol.ts";
 import { withSocketHeartbeat } from "./socketHeartbeat.ts";
 import * as ServerBrowser from "./preview/ServerBrowser.ts";
+import { resolveSharedPreviewThreadId } from "./preview/SharedThreadScope.ts";
 import * as DeviceService from "./device/DeviceService.ts";
 import { remoteSshDeviceHosts } from "./device/localSshDeviceHost.ts";
 import * as PreviewManager from "./preview/Manager.ts";
@@ -3353,17 +3354,89 @@ export const layerWsRpc = (
               (unsubscribe) => Effect.sync(unsubscribe),
             ),
           ),
-        [WS_METHODS.previewOpen]: (input) => previewManager.open(input),
-        [WS_METHODS.previewResize]: (input) => previewManager.resize(input),
-        [WS_METHODS.previewAdjust]: (input) => previewManager.adjust(input),
+        [WS_METHODS.previewOpen]: (input) =>
+          input.runtime === "server"
+            ? resolveSharedPreviewThreadId(input.threadId, threadManagement.getThreadShell).pipe(
+                Effect.flatMap((threadId) => previewManager.open({ ...input, threadId })),
+              )
+            : previewManager.open(input),
+        [WS_METHODS.previewResize]: (input) =>
+          previewManager.resize(input).pipe(
+            Effect.catchTag("PreviewSessionLookupError", (error) =>
+              resolveSharedPreviewThreadId(input.threadId, threadManagement.getThreadShell).pipe(
+                Effect.flatMap((threadId) =>
+                  threadId === input.threadId
+                    ? Effect.fail(error)
+                    : previewManager.resize({ ...input, threadId }),
+                ),
+              ),
+            ),
+          ),
+        [WS_METHODS.previewAdjust]: (input) =>
+          previewManager.adjust(input).pipe(
+            Effect.catchTag("PreviewSessionLookupError", (error) =>
+              resolveSharedPreviewThreadId(input.threadId, threadManagement.getThreadShell).pipe(
+                Effect.flatMap((threadId) =>
+                  threadId === input.threadId
+                    ? Effect.fail(error)
+                    : previewManager.adjust({ ...input, threadId }),
+                ),
+              ),
+            ),
+          ),
         [WS_METHODS.previewClose]: (input) =>
-          previewManager
-            .close(input)
-            .pipe(Effect.annotateLogs({ authSessionId: currentSessionId })),
-        [WS_METHODS.previewList]: (input) => previewManager.list(input),
+          Effect.gen(function* () {
+            // Bulk close stays on the exact thread so closing a child never wipes root tabs.
+            if (input.tabId === undefined) {
+              return yield* previewManager.close(input);
+            }
+            const direct = yield* previewManager.list({ threadId: input.threadId });
+            if (direct.sessions.some((session) => session.tabId === input.tabId)) {
+              return yield* previewManager.close(input);
+            }
+            const sharedThreadId = yield* resolveSharedPreviewThreadId(
+              input.threadId,
+              threadManagement.getThreadShell,
+            );
+            return yield* previewManager.close(
+              sharedThreadId === input.threadId ? input : { ...input, threadId: sharedThreadId },
+            );
+          }).pipe(Effect.annotateLogs({ authSessionId: currentSessionId })),
+        [WS_METHODS.previewList]: (input) =>
+          input.threadId === undefined
+            ? previewManager.list(input)
+            : Effect.gen(function* () {
+                const requestedThreadId = input.threadId!;
+                const sharedThreadId = yield* resolveSharedPreviewThreadId(
+                  requestedThreadId,
+                  threadManagement.getThreadShell,
+                );
+                if (sharedThreadId === requestedThreadId) {
+                  return yield* previewManager.list(input);
+                }
+                const all = yield* previewManager.list({});
+                return {
+                  ...all,
+                  sessions: all.sessions.filter(
+                    (session) =>
+                      session.threadId === sharedThreadId || session.threadId === requestedThreadId,
+                  ),
+                };
+              }),
         [WS_METHODS.previewClearProfile]: (input) => serverBrowser.clearProfile(input.profileId),
         [WS_METHODS.previewReportProfiles]: (input) => reportProfiles(input),
-        [WS_METHODS.previewReportStatus]: (input) => previewManager.reportStatus(input),
+        [WS_METHODS.previewReportStatus]: (input) =>
+          previewManager.reportStatus(input).pipe(
+            Effect.catchTag("PreviewSessionLookupError", (error) =>
+              resolveSharedPreviewThreadId(input.threadId, threadManagement.getThreadShell).pipe(
+                Effect.flatMap((threadId) =>
+                  threadId === input.threadId
+                    ? Effect.fail(error)
+                    : previewManager.reportStatus({ ...input, threadId }),
+                ),
+              ),
+            ),
+          ),
         [WS_METHODS.subscribeBrowserTabs]: ({ proof, scope }) =>
           Stream.unwrap(
             Effect.gen(function* () {
@@ -3379,22 +3452,7 @@ export const layerWsRpc = (
                     environmentId: yield* serverEnvironment.getEnvironmentId,
                     supportedOperations: browserOperations,
                   },
-                  {
-                    authorize: ({ thread, client, capabilities }) =>
-                      threadManagement.getThreadShell(thread.threadId).pipe(
-                        Effect.map(
-                          (shell) =>
-                            client === undefined &&
-                            capabilities.has("preview") &&
-                            shell !== null &&
-                            shell.ownerSubject == null &&
-                            shell.linkOrigin === undefined &&
-                            shell.deletedAt === null &&
-                            isLiveCallerShell(shell, thread.providerInstanceId),
-                        ),
-                        Effect.orElseSucceed(() => false),
-                      ),
-                  },
+                  { authorize: authorizeOwnerBrowser(threadManagement.getThreadShell) },
                 ),
               );
             }),

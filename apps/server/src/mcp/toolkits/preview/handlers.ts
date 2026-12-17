@@ -31,6 +31,8 @@ import {
 } from "../../../attachmentStore.ts";
 import { resolveAttachmentRelativePath } from "../../../attachmentPaths.ts";
 import * as ServerConfig from "../../../config.ts";
+import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
+import { resolveSharedPreviewThreadId } from "../../../preview/SharedThreadScope.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as PreviewAutomationBroker from "../../PreviewAutomationBroker.ts";
@@ -58,16 +60,25 @@ const invoke = Effect.fn("PreviewToolkit.invoke")(function* <A>(
 ): Effect.fn.Return<
   { result: A; toolIcon?: ToolActivityIcon },
   import("@seszat/contracts").PreviewAutomationError,
-  McpInvocationContext.McpInvocationContext | PreviewAutomationBroker.PreviewAutomationBroker
+  | McpInvocationContext.McpInvocationContext
+  | ThreadManagementService.ThreadManagementService
+  | PreviewAutomationBroker.PreviewAutomationBroker
 > {
   const scope = yield* McpInvocationContext.requireThreadMcpCapability("preview");
+  const threads = yield* ThreadManagementService.ThreadManagementService;
   const broker = yield* PreviewAutomationBroker.PreviewAutomationBroker;
+  const sharedThreadId = yield* resolveSharedPreviewThreadId(
+    scope.thread.threadId,
+    threads.getThreadShell,
+    { requireUnarchived: true },
+  );
   let targetTabId = tabId;
   const result = yield* broker.invoke<A>({
     onTargetTab: (resolvedTabId) => {
       targetTabId = resolvedTabId;
     },
     scope,
+    sharedThreadId,
     operation,
     input,
     ...(timeoutMs === undefined ? {} : { timeoutMs }),
@@ -81,6 +92,7 @@ const invoke = Effect.fn("PreviewToolkit.invoke")(function* <A>(
   const page = yield* broker
     .invoke<PreviewAutomationStatus>({
       scope,
+      sharedThreadId,
       operation: "status",
       input: {},
       timeoutMs: 500,

@@ -22,6 +22,7 @@ We built Seszat to give developers that foundation as a standalone service. Weâ€
 - **Choose the model for a conversation.** Pass `modelSelection` to keep the specified model and its options. Omit it to let the host choose automatically.
 - **Give a conversation its own tools.** Register an agent with `client.applicationAgents.register` and pass `applicationAgentId` to `client.threads.create`. Use the registrationâ€™s `bind` method for an existing thread.
 - **Delegate across machines.** An agent can hand a task to another agent on the same host or a paired host, follow up with the same agent, and collect the result. The receiving host chooses a model under its own routing rules.
+- **Share a browser tab across clients.** By default, `preview_open` runs an isolated browser on the server. Use `preview.list` and `subscribePreviewEvents` to find tabs, including those opened by local subagents. Connect to `/api/preview-stream/ws` to watch or take control. Private control hides the page from agents and other viewers. Disconnecting keeps the agent paused until you explicitly release control.
 
 A single host stores history in SQLite and can run on its own. Seszat sends no product telemetry. Model providers and tools you authorize may still send data to their own services.
 

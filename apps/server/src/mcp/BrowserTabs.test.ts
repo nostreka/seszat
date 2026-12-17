@@ -6,12 +6,14 @@ import {
   AuthPersonClientScopes,
   AuthSessionId,
   EnvironmentId,
+  PreviewTabId,
   RunId,
+  SERVER_BROWSER_AUTOMATION_CLIENT_ID,
   ThreadId,
   WsRpcGroup,
 } from "@seszat/contracts";
 import { Deferred, Effect, Fiber, Stream } from "effect";
-import { browserTabSession, makeBrowserVerifier } from "./BrowserTabs.ts";
+import { authorizeOwnerBrowser, browserTabSession, makeBrowserVerifier } from "./BrowserTabs.ts";
 import { liveThreadShell } from "./McpToolAccess.testkit.ts";
 import { make } from "./PreviewAutomationBroker.ts";
 
@@ -88,7 +90,7 @@ it.effect("pins the approved run to a one-use browser even with a preferred serv
           client: undefined,
           issuedAt: 1,
           requestNamespace: "test",
-          capabilities: new Set(["preview"]),
+          capabilities: new Set(["preview"] as const),
         },
         operation,
         input: {},
@@ -179,7 +181,7 @@ it.effect(
           client: undefined,
           issuedAt: 1,
           requestNamespace: "test",
-          capabilities: new Set(["preview"]),
+          capabilities: new Set(["preview"] as const),
         },
         operation: "open",
         input: {},
@@ -260,3 +262,424 @@ it("binds one browser to the verified operator opening and the actual session ti
   expect(check()).toBe(true);
   expect(check()).toBe(false);
 });
+
+// Catches routine preview_open falling onto a local desktop browser, explicit desktop tabIds crossing over after disconnect, or subagents inheriting parent desktop tab routes.
+it.effect(
+  "routes server tabs and local desktop personal tabs per-tab without leaking grants or crossing over",
+  () =>
+    Effect.gen(function* () {
+      const broker = yield* make;
+      const environmentId = EnvironmentId.make("host");
+      const rootId = ThreadId.make("root");
+      const childId = ThreadId.make("child");
+      const serverTabId = PreviewTabId.make("srv-1");
+      const desktopTabId = PreviewTabId.make("desk-1");
+
+      const serverRequests: Array<{
+        operation: string;
+        threadId: string;
+        agentSessionId?: string;
+      }> = [];
+      const desktopRequests: Array<{ operation: string; threadId: string; tabId?: string }> = [];
+
+      let ownerSubject: string | undefined;
+      const serverReady = yield* Deferred.make<void>();
+      const serverEvents = yield* broker.connect(
+        { clientId: SERVER_BROWSER_AUTOMATION_CLIENT_ID, environmentId },
+        {
+          preferred: true,
+          authorize: authorizeOwnerBrowser((id) =>
+            Effect.succeed({ ...liveThreadShell(id), ...(ownerSubject ? { ownerSubject } : {}) }),
+          ),
+        },
+      );
+      yield* serverEvents.pipe(
+        Stream.runForEach((event) => {
+          if (event.type === "connected") return Deferred.succeed(serverReady, undefined);
+          serverRequests.push({
+            operation: event.request.operation,
+            threadId: event.request.threadId,
+            ...(event.request.agentSessionId
+              ? { agentSessionId: event.request.agentSessionId }
+              : {}),
+          });
+          const result =
+            event.request.operation === "open" || event.request.operation === "status"
+              ? {
+                  available: true,
+                  tabId: serverTabId,
+                  tabs: [{ tabId: serverTabId, url: "http://localhost:3000" }],
+                }
+              : { host: "server", tabId: event.request.tabId };
+          return broker.respond({
+            clientId: SERVER_BROWSER_AUTOMATION_CLIENT_ID,
+            connectionId: event.connectionId,
+            requestId: event.request.requestId,
+            ok: true,
+            result,
+          });
+        }),
+        Effect.forkScoped,
+      );
+      yield* Deferred.await(serverReady);
+
+      const desktopReady = yield* Deferred.make<void>();
+      const desktopEvents = yield* broker.connect(
+        { clientId: "local-desktop", environmentId },
+        {
+          authorize: ({ thread }) => Effect.succeed(thread.threadId === rootId),
+        },
+      );
+      const desktopFiber = yield* desktopEvents.pipe(
+        Stream.runForEach((event) => {
+          if (event.type === "connected") return Deferred.succeed(desktopReady, undefined);
+          desktopRequests.push({
+            operation: event.request.operation,
+            threadId: event.request.threadId,
+            ...(event.request.tabId ? { tabId: event.request.tabId } : {}),
+          });
+          const result =
+            event.request.operation === "status" || event.request.operation === "open"
+              ? {
+                  available: true,
+                  tabId: desktopTabId,
+                  tabs: [{ tabId: desktopTabId, url: "https://personal.example" }],
+                }
+              : { host: "desktop", tabId: event.request.tabId };
+          return broker.respond({
+            clientId: "local-desktop",
+            connectionId: event.connectionId,
+            requestId: event.request.requestId,
+            ok: true,
+            result,
+          });
+        }),
+        Effect.forkScoped,
+      );
+      yield* Deferred.await(desktopReady);
+
+      const scopeFor = (threadId: ThreadId) => ({
+        environmentId,
+        thread: {
+          threadId,
+          providerSessionId: `ps-${threadId}`,
+          providerInstanceId: liveThreadShell(threadId).providerInstanceId,
+        },
+        client: undefined,
+        issuedAt: 1,
+        requestNamespace: "test",
+        capabilities: new Set(["preview"] as const),
+      });
+
+      // Routine preview_open defaults to ServerBrowser; profileId: "shared" routes to desktop.
+      const openedServer = yield* broker.invoke<{ tabId: PreviewTabId }>({
+        scope: scopeFor(rootId),
+        sharedThreadId: rootId,
+        operation: "open",
+        input: { url: "http://localhost:3000" },
+      });
+      expect(openedServer.tabId).toBe(serverTabId);
+      const openedPersonal = yield* broker.invoke<{ tabId: PreviewTabId }>({
+        scope: scopeFor(rootId),
+        sharedThreadId: rootId,
+        operation: "open",
+        input: { profileId: "shared" },
+      });
+      expect(openedPersonal.tabId).toBe(desktopTabId);
+
+      expect(
+        yield* broker.invoke({
+          scope: scopeFor(rootId),
+          operation: "open",
+          input: { profileId: "agent" },
+        }),
+      ).toMatchObject({ tabId: desktopTabId });
+
+      // preview_status merges server + authorized desktop tabs without needing liveTabs.
+      const merged = yield* broker.invoke<{ tabs: Array<{ tabId: PreviewTabId }> }>({
+        scope: scopeFor(rootId),
+        sharedThreadId: rootId,
+        operation: "status",
+        input: {},
+      });
+      expect(merged.tabs.map((tab) => tab.tabId)).toEqual([serverTabId, desktopTabId]);
+
+      // Explicit tabIds route strictly to their owning host.
+      expect(
+        yield* broker.invoke({
+          scope: scopeFor(rootId),
+          sharedThreadId: rootId,
+          operation: "snapshot",
+          input: {},
+          tabId: desktopTabId,
+        }),
+      ).toEqual({ host: "desktop", tabId: desktopTabId });
+      expect(
+        yield* broker.invoke({
+          scope: scopeFor(rootId),
+          sharedThreadId: rootId,
+          operation: "snapshot",
+          input: {},
+          tabId: serverTabId,
+        }),
+      ).toEqual({ host: "server", tabId: serverTabId });
+
+      // Subagent gets canonical root threadId + distinct agentSessionId on server, and never inherits parent's desktop route or grant.
+      const childOpen = yield* broker.invoke<{ tabId: PreviewTabId }>({
+        scope: scopeFor(childId),
+        sharedThreadId: rootId,
+        operation: "open",
+        input: { url: "http://localhost:3000" },
+      });
+      expect(childOpen.tabId).toBe(serverTabId);
+      const lastServerReq = serverRequests.at(-1)!;
+      expect(lastServerReq.threadId).toBe(rootId);
+      expect(lastServerReq.agentSessionId).not.toBe(serverRequests[0]!.agentSessionId);
+      const desktopBeforeChild = desktopRequests.length;
+      expect(
+        yield* Effect.flip(
+          broker.invoke({
+            scope: scopeFor(childId),
+            sharedThreadId: rootId,
+            operation: "open",
+            input: { profileId: "shared" },
+          }),
+        ),
+      ).toMatchObject({ browserReason: "unauthorized" });
+      expect(desktopRequests.length).toBe(desktopBeforeChild);
+
+      // Disconnecting desktop must NOT silently cross explicit desktop tabId OR an implicit
+      // (no tabId) mutation after a desktop-bound call over to ServerBrowser.
+      expect(
+        yield* broker.invoke({
+          scope: scopeFor(rootId),
+          sharedThreadId: rootId,
+          operation: "snapshot",
+          input: {},
+          tabId: desktopTabId,
+        }),
+      ).toEqual({ host: "desktop", tabId: desktopTabId });
+      yield* Fiber.interrupt(desktopFiber);
+      expect(
+        yield* Effect.flip(
+          broker.invoke({
+            scope: scopeFor(rootId),
+            operation: "open",
+            input: { profileId: "shared" },
+          }),
+        ),
+      ).toMatchObject({ browserReason: "disconnected" });
+      expect(
+        yield* Effect.flip(
+          broker.invoke({
+            scope: scopeFor(rootId),
+            sharedThreadId: rootId,
+            operation: "snapshot",
+            input: {},
+            tabId: desktopTabId,
+          }),
+        ),
+      ).toMatchObject({
+        _tag: "PreviewAutomationNoAvailableHostError",
+        browserReason: "disconnected",
+      });
+      expect(
+        yield* Effect.flip(
+          broker.invoke({
+            scope: scopeFor(rootId),
+            sharedThreadId: rootId,
+            operation: "click",
+            input: { x: 1, y: 1 },
+          }),
+        ),
+      ).toMatchObject({
+        _tag: "PreviewAutomationNoAvailableHostError",
+        browserReason: "disconnected",
+      });
+      // Re-check the live owner even for a previously routed server tab.
+      ownerSubject = "another-user";
+      expect(
+        yield* Effect.flip(
+          broker.invoke({
+            scope: scopeFor(rootId),
+            operation: "snapshot",
+            tabId: serverTabId,
+            input: {},
+          }),
+        ),
+      ).toMatchObject({ browserReason: "unauthorized" });
+    }).pipe(Effect.provide(NodeCrypto.layer)),
+);
+
+// Catches routine preview_open failing during a scoped personal-tab watch session or a finished scoped run leaving later turns stuck disconnected.
+it.effect(
+  "defaults preview_open to ServerBrowser alongside a scoped personal tab and recovers after the run ends",
+  () =>
+    Effect.gen(function* () {
+      const broker = yield* make;
+      const environmentId = EnvironmentId.make("host");
+      const threadId = ThreadId.make("one");
+      const sessionId = AuthSessionId.make("client");
+      const person = "alice";
+      let currentShell = { ...liveThreadShell(threadId), ownerSubject: person };
+      const scope = { threadId, runId: RunId.make("run:mcp-test"), access: "watch" as const };
+      const proof = randomBytes(32).toString("hex");
+      const browserId = createHash("sha256").update(proof).digest("hex");
+      const key = randomBytes(32);
+      const verify = makeBrowserVerifier(key);
+      const session = browserTabSession(
+        broker,
+        {
+          sessionId,
+          method: "bearer-access-token",
+          subject: "oidc:alice",
+          scopes: AuthPersonClientScopes,
+        },
+        { selfSubject: person, environmentOwnerSubject: "owner" },
+        environmentId,
+        () => Effect.succeed(currentShell),
+        verify(approval(key, browserId, "watch"), ["ticket"]),
+      );
+
+      const serverTabId = PreviewTabId.make("srv-dev");
+      const personalTabId = PreviewTabId.make("personal-1");
+
+      const serverReady = yield* Deferred.make<void>();
+      const serverEvents = yield* broker.connect(
+        { clientId: SERVER_BROWSER_AUTOMATION_CLIENT_ID, environmentId },
+        { preferred: true },
+      );
+      yield* serverEvents.pipe(
+        Stream.runForEach((event) =>
+          event.type === "connected"
+            ? Deferred.succeed(serverReady, undefined).pipe(Effect.asVoid)
+            : broker.respond({
+                clientId: SERVER_BROWSER_AUTOMATION_CLIENT_ID,
+                connectionId: event.connectionId,
+                requestId: event.request.requestId,
+                ok: true,
+                result:
+                  event.request.operation === "open" || event.request.operation === "status"
+                    ? {
+                        available: true,
+                        tabId: serverTabId,
+                        tabs: [{ tabId: serverTabId, url: "http://localhost:5173" }],
+                      }
+                    : { host: "server", op: event.request.operation, tabId: event.request.tabId },
+              }),
+        ),
+        Effect.forkScoped,
+      );
+      yield* Deferred.await(serverReady);
+
+      const scopedReady = yield* Deferred.make<void>();
+      const scopedFiber = yield* session.subscribe(proof, scope).pipe(
+        Stream.runForEach((event) =>
+          event.type === "connected"
+            ? Deferred.succeed(scopedReady, undefined).pipe(Effect.asVoid)
+            : session.respond(proof, scope, {
+                connectionId: event.connectionId,
+                requestId: event.request.requestId,
+                ok: true,
+                result:
+                  event.request.operation === "status"
+                    ? {
+                        available: true,
+                        tabId: personalTabId,
+                        tabs: [{ tabId: personalTabId, url: "https://mail.example" }],
+                      }
+                    : { host: "watch", tabId: event.request.tabId },
+              }),
+        ),
+        Effect.forkScoped,
+      );
+      yield* Deferred.await(scopedReady);
+
+      const invokeScope = {
+        environmentId,
+        thread: {
+          threadId,
+          providerSessionId: "ps",
+          providerInstanceId: currentShell.providerInstanceId,
+        },
+        client: undefined,
+        issuedAt: 1,
+        requestNamespace: "test",
+        capabilities: new Set(["preview"] as const),
+      };
+
+      // Status merges scoped personal tab + server tab, recording per-tab routes.
+      const status = yield* broker.invoke<{ tabs: Array<{ tabId: PreviewTabId }> }>({
+        scope: invokeScope,
+        sharedThreadId: threadId,
+        operation: "status",
+        input: {},
+      });
+      expect(status.tabs.map((tab) => tab.tabId)).toEqual([personalTabId, serverTabId]);
+
+      // Routine preview_open defaults to ServerBrowser even while scoped watch is active, and follow-up calls without tabId stay on it.
+      const opened = yield* broker.invoke<{ tabId: PreviewTabId }>({
+        scope: invokeScope,
+        sharedThreadId: threadId,
+        operation: "open",
+        input: {},
+      });
+      expect(opened.tabId).toBe(serverTabId);
+      expect(
+        yield* broker.invoke({
+          scope: invokeScope,
+          sharedThreadId: threadId,
+          operation: "navigate",
+          input: { target: { kind: "environment-port", port: 5173 } },
+          tabId: serverTabId,
+        }),
+      ).toEqual({ host: "server", op: "navigate", tabId: serverTabId });
+      expect(
+        yield* broker.invoke({
+          scope: invokeScope,
+          sharedThreadId: threadId,
+          operation: "click",
+          input: { x: 1, y: 1 },
+        }),
+      ).toEqual({ host: "server", op: "click", tabId: serverTabId });
+      // Explicit personal tabId still targets the scoped watch browser.
+      expect(
+        yield* broker.invoke({
+          scope: invokeScope,
+          sharedThreadId: threadId,
+          operation: "snapshot",
+          input: {},
+          tabId: personalTabId,
+        }),
+      ).toEqual({ host: "watch", tabId: personalTabId });
+
+      // After the scoped run ends and disconnects, an implicit (no tabId) mutation from the
+      // previously desktop-assigned session must still fail disconnected (not land on a server tab),
+      // while preview_status / preview_open recovers onto ServerBrowser.
+      yield* Fiber.interrupt(scopedFiber);
+      currentShell = { ...currentShell, activeRunId: RunId.make("run:next-turn") };
+      expect(
+        yield* Effect.flip(
+          broker.invoke({
+            scope: invokeScope,
+            sharedThreadId: threadId,
+            operation: "click",
+            input: { x: 1, y: 1 },
+          }),
+        ),
+      ).toMatchObject({
+        _tag: "PreviewAutomationNoAvailableHostError",
+        browserReason: "disconnected",
+      });
+      const nextTurnStatus = yield* broker.invoke<{ tabId: PreviewTabId }>({
+        scope: {
+          ...invokeScope,
+          thread: { ...invokeScope.thread, providerSessionId: "ps-2" },
+        },
+        sharedThreadId: threadId,
+        operation: "status",
+        input: {},
+      });
+      expect(nextTurnStatus.tabId).toBe(serverTabId);
+    }).pipe(Effect.provide(NodeCrypto.layer)),
+);
