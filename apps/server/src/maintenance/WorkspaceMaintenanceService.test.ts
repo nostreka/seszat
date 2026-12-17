@@ -1,3 +1,6 @@
+import { execFileSync } from "node:child_process";
+
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import { ThreadId } from "@seszat/contracts";
@@ -11,7 +14,7 @@ import * as ServerConfig from "../config.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { SourceRecordingService } from "../sourceRecording/SourceRecordingService.ts";
-import { GitVcsDriver } from "../vcs/GitVcsDriver.ts";
+import { GitVcsDriver, layer as GitVcsDriverLayer } from "../vcs/GitVcsDriver.ts";
 import * as WorkspaceMaintenanceService from "./WorkspaceMaintenanceService.ts";
 
 it.effect(
@@ -139,4 +142,133 @@ it.effect(
         expect(retained.reason).toContain("t-other-sub");
       }),
     ).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, SqlitePersistence.layerMemory))),
+);
+
+it.effect("managed sweep keeps personal files, unreachable commits and retained checkpoints", () =>
+  // Catches: background cleanup deleting an ignored .env, an unreachable detached commit,
+  // a retained thread's checkpoint ref, a live attachment or personal and recent scratch data.
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const sql = yield* SqlClient.SqlClient;
+      const root = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "ws-maint-managed-" }),
+      );
+      const git = (cwd: string, ...args: Array<string>) =>
+        execFileSync(
+          "git",
+          ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...args],
+          {
+            cwd,
+            encoding: "utf8",
+          },
+        );
+      const repo = path.join(root, "repo");
+      const wt = (name: string) => path.join(root, "worktrees", "repo", name);
+      yield* fs.makeDirectory(repo, { recursive: true });
+      git(repo, "init", "-q", "-b", "main");
+      yield* fs.writeFileString(path.join(repo, ".gitignore"), ".env\nnode_modules/\n");
+      git(repo, "add", ".");
+      git(repo, "commit", "-qm", "init");
+      git(repo, "worktree", "add", "-q", "-b", "feat/env", wt("env"));
+      yield* fs.writeFileString(path.join(wt("env"), ".env"), "KEEP=personal\n");
+      git(repo, "worktree", "add", "-q", "--detach", wt("detached"));
+      git(wt("detached"), "commit", "-q", "--allow-empty", "-m", "only here");
+      git(repo, "worktree", "add", "-q", "-b", "feat/idle", wt("idle"));
+      for (const name of ["old", "new"]) {
+        git(repo, "worktree", "add", "-q", "-b", `feat/${name}`, wt(name));
+        git(wt(name), "commit", "-q", "--allow-empty", "-m", name);
+      }
+      const checkpointRef = "refs/t3/orchestration-v2/checkpoints/t-old/1";
+      git(repo, "update-ref", checkpointRef, "feat/old");
+      const scratch = (name: string) => path.join(root, "scratch", name);
+      for (const name of ["user", "child", "unowned"]) {
+        yield* fs.makeDirectory(path.join(scratch(name), "node_modules"), { recursive: true });
+        yield* fs.writeFileString(
+          path.join(scratch(name), "node_modules", ".modules.yaml"),
+          "{}\n",
+        );
+        yield* fs.writeFileString(path.join(scratch(name), "notes.txt"), "personal\n");
+      }
+
+      // Every file on disk is four days old from the sweep's point of view.
+      const nowMs = Date.now() + 4 * 86_400_000;
+      const ago = (hours: number) => new Date(nowMs - hours * 3_600_000).toISOString();
+      const thread = (id: string, payload: object, at: string, deletedAt: string | null = null) =>
+        sql`INSERT INTO orchestration_v2_projection_threads
+          (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, deleted_at, payload_json)
+          VALUES (${id}, NULL, ${id}, 'codex', 'full-access', 'default', ${at}, ${at}, ${deletedAt}, ${JSON.stringify(payload)})`;
+      yield* thread("t-env", { workspaceRoot: wt("env"), branch: "feat/env" }, ago(200), ago(120));
+      yield* thread("t-det", { workspaceRoot: wt("detached") }, ago(200), ago(120));
+      yield* thread("t-old", { workspaceRoot: wt("old"), branch: "feat/old" }, ago(72));
+      yield* thread("t-new", { workspaceRoot: wt("new"), branch: "feat/new" }, ago(48));
+      yield* thread("t-live", { workspaceRoot: path.join(root, "elsewhere") }, ago(240));
+      yield* sql`INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+        VALUES ('r-live', 't-live', 1, 'codex', 'running', ${ago(240)}, '{}')`;
+      yield* sql`INSERT INTO source_locations (location_id, environment_id, cwd, payload_json, health_json)
+        VALUES ('l-idle', 'local', ${wt("idle")}, '{}', '{}')`;
+      yield* sql`INSERT INTO conversation_location_attachments (attachment_id, thread_id, location_id, payload_json)
+        VALUES ('a-idle', 't-live', 'l-idle', ${JSON.stringify({ role: "working", attachedAt: ago(240) })})`;
+      yield* sql`INSERT INTO orchestration_v2_projection_checkpoints
+        (checkpoint_id, thread_id, scope_id, node_id, ordinal_within_scope, status, captured_at, payload_json)
+        VALUES ('c-old', 't-old', 's', 'n', 1, 'ready', ${ago(72)}, ${JSON.stringify({ ref: checkpointRef })})`;
+      yield* thread("t-user", { workspaceRoot: scratch("user"), settledAt: ago(72) }, ago(72));
+      yield* thread(
+        "t-child",
+        {
+          workspaceRoot: scratch("child"),
+          settledAt: ago(30),
+          lineage: { parentThreadId: "t-user" },
+        },
+        ago(30),
+      );
+
+      // 90% at both sweep starts, then 80% after nothing and 70% after the first removal.
+      const usage = [0.9, 0.9, 0.8, 0.7];
+      const service = yield* WorkspaceMaintenanceService.make({
+        homeDir: root,
+        nowMs: Effect.succeed(nowMs),
+        processCwds: Effect.succeed({ available: true, cwds: [], reason: null }),
+        disk: Effect.sync(() => ({ freeBytes: 0, totalBytes: 1, used: usage.shift() ?? 0.7 })),
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            GitVcsDriverLayer,
+            Layer.mock(SourceRecordingService)({ beforeRemove: () => Effect.void }),
+            Layer.mock(ProcessRunner.ProcessRunner)({}),
+          ).pipe(Layer.provideMerge(ServerConfig.ServerConfig.layerTest(root, root))),
+        ),
+      );
+
+      yield* service.run({ apply: true, managedOnly: true });
+      const report = yield* service.run({ apply: true, managedOnly: true });
+      const status = Object.fromEntries(
+        report.entries.map((entry) => [
+          path.relative(root, entry.path),
+          `${entry.status}: ${entry.reason}`,
+        ]),
+      );
+      expect(status).toEqual({
+        "worktrees/repo/detached": "protected: A detached HEAD must be preserved before cleanup.",
+        "worktrees/repo/env": "protected: The workspace still contains ignored files.",
+        "worktrees/repo/idle": "protected: An owning Seszat thread is active.",
+        "worktrees/repo/new": "retained: The workspace has not reached its inactivity threshold.",
+        "worktrees/repo/old":
+          "removed: Removed the expired registered worktree; its local branch was preserved.",
+      });
+      expect(git(repo, "rev-parse", "--verify", "-q", checkpointRef).trim()).toBe(
+        git(repo, "rev-parse", "feat/old").trim(),
+      );
+      expect(yield* fs.exists(path.join(wt("env"), ".env"))).toBe(true);
+      expect(yield* fs.exists(path.join(scratch("user"), "node_modules"))).toBe(false);
+      expect(yield* fs.exists(path.join(scratch("user"), "notes.txt"))).toBe(true);
+      expect(yield* fs.exists(path.join(scratch("child"), "node_modules"))).toBe(true);
+      expect(yield* fs.exists(path.join(scratch("unowned"), "node_modules"))).toBe(true);
+    }),
+  ).pipe(
+    Effect.provide(
+      Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, SqlitePersistence.layerMemory),
+    ),
+  ),
 );

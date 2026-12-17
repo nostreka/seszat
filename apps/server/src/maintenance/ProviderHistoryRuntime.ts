@@ -91,7 +91,11 @@ export const makeNativeHistoryInventory = Effect.gen(function* () {
     new NativeHistoryInventoryError({ reason, cause });
 
   const instances = Effect.fn("NativeHistoryInventory.instances")(
-    function* (baseDir: string, instanceIds?: ReadonlySet<ProviderInstanceId>) {
+    function* (
+      baseDir: string,
+      instanceIds?: ReadonlySet<ProviderInstanceId>,
+      managedOnly = false,
+    ) {
       const paths = yield* pathsFor(baseDir);
       // Missing or malformed configuration is not permission to use defaults.
       const settings = yield* fs
@@ -201,7 +205,24 @@ export const makeNativeHistoryInventory = Effect.gen(function* () {
           resolved.push({ ...common, homePath: "" });
         }
       }
-      return resolved;
+      if (!managedOnly) return resolved;
+      // A managed auth overlay may still point at an independent CLI history.
+      const root = yield* fs.realPath(paths.stateDir);
+      const managed: NativeHistoryInstance[] = [];
+      for (const instance of resolved) {
+        if (!instance.homePath) continue;
+        const homes = new Set([instance.homePath, ...(instance.activityPaths ?? [])]);
+        let local = true;
+        for (const home of homes) {
+          const physical = yield* fs.realPath(home).pipe(Effect.orElseSucceed(() => null));
+          if (!physical?.startsWith(root + path.sep)) {
+            local = false;
+            break;
+          }
+        }
+        if (local) managed.push(instance);
+      }
+      return managed;
     },
     Effect.mapError(failure("Unable to resolve configured native history homes.")),
   );

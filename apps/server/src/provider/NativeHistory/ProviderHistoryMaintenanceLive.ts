@@ -40,6 +40,7 @@ export interface NativeHistoryInventory {
   readonly instances: (
     baseDir: string,
     instanceIds?: ReadonlySet<ProviderInstanceId>,
+    managedOnly?: boolean,
   ) => Effect.Effect<ReadonlyArray<NativeHistoryInstance>, NativeHistoryInventoryError>;
   /** sessionId to threadId for every thread row that still exists, purge-pending included. */
   readonly retainedSessions: (
@@ -50,9 +51,7 @@ export interface NativeHistoryInventory {
     baseDir: string,
   ) => Effect.Effect<ReadonlySet<string>, NativeHistoryInventoryError>;
   /** Combined ownership read so sweeps open and scan SQLite once. */
-  readonly sessionOwnership?: (
-    baseDir: string,
-  ) => Effect.Effect<
+  readonly sessionOwnership?: (baseDir: string) => Effect.Effect<
     {
       readonly retainedSessions: ReadonlyMap<string, string>;
       readonly activeSessions: ReadonlySet<string>;
@@ -376,9 +375,10 @@ export const makeProviderHistoryMaintenance = (
                   activeSessions,
                 })),
               );
-        const looked = yield* Effect.all([inventory.instances(input.baseDir), readOwnership]).pipe(
-          Effect.result,
-        );
+        const looked = yield* Effect.all([
+          inventory.instances(input.baseDir, undefined, input.managedOnly),
+          readOwnership,
+        ]).pipe(Effect.result);
         if (looked._tag === "Failure") {
           return { ...emptyOutcome, reportErrors: [looked.failure.reason] };
         }

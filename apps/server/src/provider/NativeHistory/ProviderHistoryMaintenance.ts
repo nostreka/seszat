@@ -144,6 +144,8 @@ export interface ProviderHistoryMaintenanceShape {
     readonly apply: boolean;
     /** Seszat home, the directory holding `userdata` and `settings.json`. */
     readonly baseDir: string;
+    /** Automatic maintenance excludes shared provider homes and personal CLI sessions. */
+    readonly managedOnly?: boolean;
     /** Defaults to the approved 30-day window when omitted. */
     readonly maxInactiveMillis?: number;
   }) => Effect.Effect<NativeHistoryOutcome>;
