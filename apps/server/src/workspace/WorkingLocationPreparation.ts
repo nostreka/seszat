@@ -24,6 +24,7 @@ import {
 import { SourceRecordingService } from "../sourceRecording/SourceRecordingService.ts";
 import { GitVcsDriver, type CreateWorktreeProgress } from "../vcs/GitVcsDriver.ts";
 import { makeForgePathAccess } from "./ForgePathAccess.ts";
+import { worktreeDisk } from "./worktreeDisk.ts";
 
 export interface WorkingLocationPreparationInput {
   /** Durable caller command/attachment identity; reuse it after interruption. */
@@ -254,6 +255,15 @@ export const layer = Layer.effect(
             } else {
               if (yield* fs.exists(cwd))
                 return yield* fail(`Prepared worktree ${cwd} is missing its Git registration.`);
+              const disk = yield* worktreeDisk(path.dirname(cwd), path);
+              if (disk) {
+                const minimum = Math.min(15 * 1024 ** 3, disk.totalBytes * 0.15);
+                if (disk.freeBytes < minimum) {
+                  return yield* fail(
+                    `Preparing a worktree requires ${(minimum / 1024 ** 3).toFixed(1)} GiB free on this volume. Free some space and try again.`,
+                  );
+                }
+              }
               const localCommit =
                 source.pinnedCommit === undefined &&
                 source.remoteName === undefined &&

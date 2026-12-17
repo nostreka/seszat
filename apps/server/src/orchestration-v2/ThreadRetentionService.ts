@@ -12,6 +12,7 @@ import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { ServerConfig } from "../config.ts";
 import { CheckpointServiceV2 } from "./CheckpointService.ts";
 import { ProjectionStoreV2 } from "./ProjectionStore.ts";
 import { OrchestrationEffectRequestV2 } from "./EffectOutbox.ts";
@@ -77,6 +78,7 @@ const scheduledThreadReference = (sql: SqlClient.SqlClient, threadId: ThreadId) 
 
 export const make = Effect.fn("ThreadRetentionService.make")(function* <CleanupError = never>(
   beforePurge: (threadId: ThreadId) => Effect.Effect<void, CleanupError> = () => Effect.void,
+  maintenance: Effect.Effect<void> = Effect.void,
 ) {
   const sql = yield* SqlClient.SqlClient;
   const sources = yield* SourceRecordingService;
@@ -350,6 +352,7 @@ export const make = Effect.fn("ThreadRetentionService.make")(function* <CleanupE
     Effect.catch((cause) =>
       Effect.logWarning("Unable to reconcile expired thread retention", { cause }),
     ),
+    Effect.andThen(maintenance),
     Effect.repeat(Schedule.spaced(RETENTION_INTERVAL)),
     Effect.asVoid,
   );
@@ -369,7 +372,28 @@ export const layer = Layer.effect(
     const sql = yield* SqlClient.SqlClient;
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    return yield* make((threadId) =>
+    const config = yield* ServerConfig;
+    const maintenance = Effect.gen(function* () {
+      yield* workspaces.run({ apply: true, managedOnly: true }).pipe(
+        Effect.tap((report) =>
+          report.status === "failed"
+            ? Effect.logWarning("Some workspace cleanups failed")
+            : Effect.void,
+        ),
+        Effect.catch((error) =>
+          Effect.logWarning("Workspace maintenance failed", { operation: error.operation }),
+        ),
+      );
+      const result = yield* history.sweepInactive({
+        apply: true,
+        baseDir: config.baseDir,
+        managedOnly: true,
+      });
+      if (result.failures.length || result.reportErrors.length) {
+        yield* Effect.logWarning("Provider history maintenance was incomplete");
+      }
+    });
+    const beforePurge = (threadId: ThreadId) =>
       Effect.gen(function* () {
         const projection = yield* projections.getThreadProjection(threadId);
         const failedCleanup = yield* sql<{
@@ -534,7 +558,7 @@ export const layer = Layer.effect(
             unsupported: native.unsupported,
           });
         }
-      }),
-    );
+      });
+    return yield* make(beforePurge, maintenance);
   }),
 );

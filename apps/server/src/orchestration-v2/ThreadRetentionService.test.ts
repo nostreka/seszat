@@ -68,6 +68,9 @@ const projectionMaintenanceProvided = projectionMaintenanceLayer.pipe(
   Layer.provide(storesProvided),
 );
 const TestLayer = Layer.mergeAll(
+  ServerConfig.layerTest(process.cwd(), { prefix: "seszat-retention-" }).pipe(
+    Layer.provide(NodeServices.layer),
+  ),
   sourceRecordingTestLayer,
   storesProvided,
   eventSinkProvided,

@@ -4,7 +4,7 @@
 
 Seszat is an **unofficial fork of [T3 Code](https://github.com/pingdotgg/t3code)**, based on [v0.1.16](https://github.com/pingdotgg/t3code/tree/v0.1.16). It is developed independently by Nostreka. T3 Tools, Inc. is not affiliated with Seszat and does not maintain or endorse it.
 
-> **Seszat 1.2.9** · [Install from GitHub Releases](#install-from-github-releases) or [build from source](#build-from-source).
+> **Seszat 1.2.10** · [Install from GitHub Releases](#install-from-github-releases) or [build from source](#build-from-source).
 
 ## Why we forked T3 Code
 
@@ -48,17 +48,17 @@ If you want a ready-to-use app for working with agents today, we recommend [T3 C
 
 ## Install from GitHub Releases
 
-Use Node.js 24.13.1 or later. Each [GitHub Release](https://github.com/nostreka/seszat/releases) includes `@seszat/server` (with the `seszat` CLI), `@seszat/sdk`, `@seszat/contracts`, the source archive `seszat-1.2.9-source.tar.gz`, and `SHA256SUMS`. Install the three `.tgz` packages together. The packages are not published on npm.
+Use Node.js 24.13.1 or later. Each [GitHub Release](https://github.com/nostreka/seszat/releases) includes `@seszat/server` (with the `seszat` CLI), `@seszat/sdk`, `@seszat/contracts`, the source archive `seszat-1.2.10-source.tar.gz`, and `SHA256SUMS`. Install the three `.tgz` packages together. The packages are not published on npm.
 
 With a current, authenticated GitHub CLI and `sha256sum`, download the release into a new directory. Verify GitHub's signed build provenance for the checksum file and check the archives before installing.
 
 ```sh
 mkdir seszat-client && cd seszat-client &&
-  gh release download v1.2.9 --repo nostreka/seszat --pattern '*.tgz' --pattern '*-source.tar.gz' --pattern SHA256SUMS &&
+  gh release download v1.2.10 --repo nostreka/seszat --pattern '*.tgz' --pattern '*-source.tar.gz' --pattern SHA256SUMS &&
   gh attestation verify SHA256SUMS --repo nostreka/seszat \
-    --signer-workflow nostreka/seszat/.github/workflows/ci.yml --source-ref refs/tags/v1.2.9 &&
+    --signer-workflow nostreka/seszat/.github/workflows/ci.yml --source-ref refs/tags/v1.2.10 &&
   sha256sum --check SHA256SUMS &&
-  npm install ./seszat-server-1.2.9.tgz ./seszat-sdk-1.2.9.tgz ./seszat-contracts-1.2.9.tgz
+  npm install ./seszat-server-1.2.10.tgz ./seszat-sdk-1.2.10.tgz ./seszat-contracts-1.2.10.tgz
 ```
 
 ## Build from source
@@ -96,6 +96,8 @@ The server exposes its descriptor at `/.well-known/seszat/environment`. It has n
 Use `seszat thread show <thread-id>` to read a conversation and `seszat thread send <thread-id> 'Give me an example.' --wait` to continue it. With no `--project`, a new thread starts in its own scratch folder. Attach or detach locations later. A worktree needs a repository. Use `seszat thread start --help` for explicit model and workspace options.
 
 State defaults to `~/.seszat`. Select another installation with `SESZAT_HOME` or pass the same `--base-dir` to each command. Keep the data directory private. A scratch folder sets the working directory. Isolation depends on the operating system and provider configuration. Review the agent's runtime permissions before granting access to files or commands.
+
+Every six hours, the server checks idle worktrees and provider histories under its own home. It can remove expired clean worktrees while keeping branches, and reclaim old generated files in ignored build directories. Keep personal files outside build outputs and installed dependency directories. Under disk pressure the oldest idle worktrees go first. New checkouts need 15 GiB free or 15% of the volume, whichever is smaller.
 
 ## Connect a client
 

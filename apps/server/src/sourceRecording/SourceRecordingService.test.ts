@@ -146,8 +146,7 @@ const temporaryRoot = Effect.gen(function* () {
   return yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
 });
 
-// Catches a turn start that rewrites the recorder files of a sound location, or that leaves a
-// wrapper naming a removed interpreter unrepaired.
+// Catches unnecessary writes on turn start and stale wrappers blocking final capture after an upgrade.
 it.live("leaves a sound recorder untouched and repairs only its stale wrapper", () => {
   const harness = makeHarness();
   return Effect.gen(function* () {
@@ -195,6 +194,14 @@ it.live("leaves a sound recorder untouched and repairs only its stale wrapper", 
         .map((entry) => entry.split(":")[0]),
       [stale],
     );
+
+    yield* fs.writeFileString(stale, "#!/bin/sh\nexit 1\n");
+    yield* recording.beforeRemove({ path: cwd });
+    assert.strictEqual(yield* fs.readFileString(stale), wrapper);
+    yield* git(cwd, ["config", "core.hooksPath", ".other-hooks"]);
+    const bypass = yield* recording.beforeRemove({ path: cwd }).pipe(Effect.result);
+    assert.isTrue(Result.isFailure(bypass));
+    assert.strictEqual(yield* git(cwd, ["config", "core.hooksPath"]), ".other-hooks");
   }).pipe(Effect.scoped, Effect.provide(harness.layer));
 });
 

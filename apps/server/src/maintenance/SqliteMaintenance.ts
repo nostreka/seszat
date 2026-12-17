@@ -35,7 +35,9 @@ export async function reclaimSqliteSpace(input: {
     // A stale runtime-state file must not authorize VACUUM beside another owner.
     // lsof exit 1 with no output means no open files; every other failure preserves.
     try {
-      const open = await execute("lsof", ["-t", "--", input.dbPath], { timeout: 10_000 });
+      const open = await execute("lsof", ["-n", "-P", "-t", "--", input.dbPath], {
+        timeout: 10_000,
+      });
       if (open.stdout.trim())
         return report("protected", "The database is open in another process.");
     } catch (error) {
