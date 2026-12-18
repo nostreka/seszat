@@ -86,6 +86,8 @@ export const TEST_SERVER_CONFIG: ServerConfigType = {
   observability: {
     logsDirectoryPath: "/tmp/synthetic/logs",
     localTracingEnabled: false,
+    otlpTracesEnabled: false,
+    otlpMetricsEnabled: false,
   },
   settings: DEFAULT_SERVER_SETTINGS,
 };
