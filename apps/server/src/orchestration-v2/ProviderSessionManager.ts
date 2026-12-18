@@ -3698,11 +3698,7 @@ export const layerWithOptions = (
                 binding?.agentId !== input.runtimePolicy.applicationAgent?.agentId ||
                 (binding &&
                   input.providerSessionId !==
-                    ApplicationAgents.providerSessionId(
-                      thread,
-                      target.instanceId,
-                      input.runtimePolicy.applicationAgent,
-                    ))
+                    ApplicationAgents.providerSessionId(thread, target.instanceId))
               ) {
                 return yield* new ProviderSessionOpenError({
                   ...target,

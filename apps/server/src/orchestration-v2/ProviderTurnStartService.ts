@@ -1527,13 +1527,7 @@ export const layer: Layer.Layer<
         return;
       }
       const inheritedBackgroundTurnItems = inheritedBackgroundResult.success;
-      const providerSessionId = application
-        ? ApplicationAgents.providerSessionId(
-            projection.thread,
-            run.providerInstanceId,
-            application.manifestDigest,
-          )!
-        : providerThread.providerSessionId;
+      const providerSessionId = providerThread.providerSessionId;
       const runControls = makeRunControls({
         threadId: projection.thread.id,
         runId: run.id,

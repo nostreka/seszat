@@ -10042,7 +10042,6 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           ...(input.runtimePolicy.applicationAgent === undefined
             ? {}
             : {
-                canResumeAfterRestart: false,
                 idleTimeoutMs:
                   input.runtimePolicy.applicationAgent.idleTimeoutMs ??
                   ApplicationAgents.DEFAULT_APPLICATION_IDLE_TIMEOUT_MS,

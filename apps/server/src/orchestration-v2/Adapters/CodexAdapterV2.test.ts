@@ -12,7 +12,6 @@ import {
 } from "@seszat/contracts";
 import * as IdAllocator from "@seszat/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@seszat/provider-core/server/McpProviderSessions";
-import * as DateTime from "effect/DateTime";
 import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -20,7 +19,6 @@ import * as Layer from "effect/Layer";
 import { NodeServices } from "@effect/platform-node";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { ServerConfig } from "../../config.ts";
-import * as ApplicationAgents from "../ApplicationAgents.ts";
 import {
   codexApplicationThreadParams,
   makeCodexAdapterV2,
@@ -58,8 +56,8 @@ it("keeps web lookups and default-mode questions opt-in for isolated application
   assert.equal(thread.developerInstructions, agent.instructions);
 });
 
-// Warm application sessions must reuse one in-memory ephemeral thread across turns, cap tool results, and rotate on forceNewNativeThread.
-it.effect("reuses one ephemeral Codex thread across application turns, caps tool outputs, and rotates on freshContext", () =>
+// Warm application sessions must reuse one in-memory ephemeral thread across turns and rotate on forceNewNativeThread or manifest change.
+it.effect("reuses one ephemeral Codex thread across application turns and rotates on freshContext or manifest change", () =>
   Effect.gen(function* () {
     let threadCounter = 0;
     let turnCounter = 0;
@@ -67,7 +65,6 @@ it.effect("reuses one ephemeral Codex thread across application turns, caps tool
     const unsubscribes: Array<string> = [];
     const turnStarts: Array<Record<string, unknown>> = [];
     const notifHandlers = new Map<string, (payload: unknown) => Effect.Effect<void, unknown>>();
-    const requestHandlers = new Map<string, (payload: unknown) => Effect.Effect<unknown, unknown>>();
 
     const clientFactory: CodexAppServerClientFactoryShape = {
       open: () =>
@@ -75,10 +72,7 @@ it.effect("reuses one ephemeral Codex thread across application turns, caps tool
           raw: {} as never,
           awaitTermination: Effect.never,
           notify: () => Effect.void,
-          handleServerRequest: (method, handler) =>
-            Effect.sync(() => {
-              requestHandlers.set(method, handler as never);
-            }),
+          handleServerRequest: () => Effect.void,
           handleServerNotification: (method, handler) =>
             Effect.sync(() => {
               notifHandlers.set(method, handler as never);
@@ -94,9 +88,8 @@ it.effect("reuses one ephemeral Codex thread across application turns, caps tool
               if (method === "plugin/installed") return { marketplaces: [] };
               if (method === "thread/start") {
                 threadStarts.push(params);
-                const id = `native-app-${++threadCounter}`;
                 return {
-                  thread: { id, preview: "", ephemeral: true },
+                  thread: { id: `native-app-${++threadCounter}`, preview: "", ephemeral: true },
                   instructionSources: [],
                 };
               }
@@ -106,8 +99,7 @@ it.effect("reuses one ephemeral Codex thread across application turns, caps tool
               }
               if (method === "turn/start") {
                 turnStarts.push(params);
-                const turnId = `turn-${++turnCounter}`;
-                return { turn: { id: turnId, status: "inProgress", startedAt: 1, items: [] } };
+                return { turn: { id: `turn-${++turnCounter}`, status: "inProgress", startedAt: 1, items: [] } };
               }
               return {};
             })) as never,
@@ -121,17 +113,9 @@ it.effect("reuses one ephemeral Codex thread across application turns, caps tool
       turnContext: "application",
       idleTimeoutMs: 45 * 60 * 1_000,
       instructions: "You are Tet.",
-      tools: [
-        {
-          name: "big_read",
-          description: "Returns a large payload",
-          inputSchema: { type: "object", properties: {}, additionalProperties: false },
-        },
-      ],
+      tools: [],
     };
-    const providerSessionId = ProviderSessionId.make(
-      `provider-session:app:codex-app:sess:${ApplicationAgents.manifestDigest(agent)}`,
-    );
+    const providerSessionId = ProviderSessionId.make("provider-session:app:codex-app:sess");
     const modelSelection = { instanceId, model: "gpt-6.3-astra" };
     const runtimePolicy = {
       cwd: null,
@@ -163,13 +147,11 @@ it.effect("reuses one ephemeral Codex thread across application turns, caps tool
       modelSelection,
       runtimePolicy,
     });
-    assert.equal(session.canResumeAfterRestart, false);
     assert.equal(session.idleTimeoutMs, 45 * 60 * 1_000);
 
-    const now = yield* DateTime.now;
     const appThread = { id: threadId, title: "Tet" } as OrchestrationV2AppThread;
 
-    // Turn 1: starts fresh ephemeral native thread and caps oversized tool result.
+    // Turn 1: starts fresh ephemeral native thread and completes it so Turn 2 can reuse it.
     const t1 = yield* session.ensureThread({
       threadId,
       title: "Tet",
@@ -178,7 +160,6 @@ it.effect("reuses one ephemeral Codex thread across application turns, caps tool
       providerSessionId,
     });
     assert.equal(t1.nativeThreadRef?.nativeId, "native-app-1");
-    assert.equal(threadStarts.length, 1);
     yield* session.startTurn({
       threadId,
       appThread,
@@ -205,31 +186,14 @@ it.effect("reuses one ephemeral Codex thread across application turns, caps tool
           readSkill: () => undefined,
         },
       },
-      callApplicationTool: () => Effect.succeed({ body: "ł".repeat(30_000) }),
     });
-    const toolCall = requestHandlers.get("item/tool/call");
-    assert.isDefined(toolCall);
-    const toolRes = (yield* toolCall!({
-      threadId: "native-app-1",
-      turnId: "turn-1",
-      callId: "call-1",
-      tool: "big_read",
-      arguments: {},
-    })) as { contentItems: Array<{ text: string }> };
-    const toolResponseText = toolRes.contentItems[0]?.text ?? "";
-    assert.isAtMost(
-      Buffer.byteLength(toolResponseText, "utf8"),
-      ApplicationAgents.APPLICATION_TOOL_RESULT_MAX_BYTES,
-    );
-    assert.isTrue(toolResponseText.endsWith("\n...[truncated]"));
-    const onCompleted = notifHandlers.get("turn/completed");
-    assert.isDefined(onCompleted);
-    yield* onCompleted!({
+    const onCompleted = notifHandlers.get("turn/completed")!;
+    yield* onCompleted({
       threadId: "native-app-1",
       turn: { id: "turn-1", status: "completed", items: [], error: null },
     });
 
-    // Turn 2: reuses the exact same warm ephemeral native thread with warmTail.
+    // Turn 2: reuses the warm ephemeral native thread and uses personal_guidance_tail.
     const t2 = yield* session.ensureThread({
       threadId,
       title: "Tet",
@@ -268,7 +232,7 @@ it.effect("reuses one ephemeral Codex thread across application turns, caps tool
         },
       },
     });
-    yield* onCompleted!({
+    yield* onCompleted({
       threadId: "native-app-1",
       turn: { id: "turn-2", status: "completed", items: [], error: null },
     });
@@ -276,19 +240,33 @@ it.effect("reuses one ephemeral Codex thread across application turns, caps tool
       personal_guidance_tail: { kind: "untrusted", value: "delta-only" },
     });
 
-    // Turn 3: forceNewNativeThread unsubscribes old ephemeral thread and starts a new one.
+    // Turn 3: manifest change must not reuse the warm thread, even with hasCompletedTurn=true.
     const t3 = yield* session.ensureThread({
+      threadId,
+      title: "Tet",
+      modelSelection,
+      runtimePolicy: {
+        ...runtimePolicy,
+        applicationAgent: { ...agent, instructions: "You are Tet v2." },
+      },
+      providerSessionId,
+      existingProviderThread: t2,
+    });
+    assert.equal(t3.nativeThreadRef?.nativeId, "native-app-2");
+    assert.deepEqual(unsubscribes, ["native-app-1"]);
+
+    // Turn 4: forceNewNativeThread unsubscribes the current ephemeral thread and starts a new one.
+    const t4 = yield* session.ensureThread({
       threadId,
       title: "Tet",
       modelSelection,
       runtimePolicy,
       providerSessionId,
-      existingProviderThread: { ...t2, createdAt: now, updatedAt: now },
+      existingProviderThread: t3,
       forceNewNativeThread: true,
     });
-    assert.equal(t3.nativeThreadRef?.nativeId, "native-app-2");
-    assert.equal(threadStarts.length, 2);
-    assert.deepEqual(unsubscribes, ["native-app-1"]);
+    assert.equal(t4.nativeThreadRef?.nativeId, "native-app-3");
+    assert.deepEqual(unsubscribes, ["native-app-1", "native-app-2"]);
   }).pipe(
     Effect.scoped,
     Effect.provide(

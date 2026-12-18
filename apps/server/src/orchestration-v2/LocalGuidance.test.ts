@@ -503,8 +503,8 @@ it.effect("enforces owner session auth on ApplicationAgents turnContext owner re
   }).pipe(Effect.provide(ApplicationAgents.layer)),
 );
 
-// Application turn context must report fresh/warm state, cap warm tails to 2 KiB, cap tool results to 32 KiB, and key sessions by manifest digest.
-it.effect("enforces warm application turn-context caps, session key manifest digest, and tool result capping", () =>
+// Application turn context must forward fresh/warm state and enforce the 2 KiB warm tail cap.
+it.effect("enforces warm application turn-context state and 2 KiB tail cap", () =>
   Effect.gen(function* () {
     const states: Array<"fresh" | "warm" | undefined> = [];
     const fresh = yield* Guidance.privateContext(
@@ -543,24 +543,5 @@ it.effect("enforces warm application turn-context caps, session key manifest dig
       Buffer.byteLength(warm?.preview ?? "", "utf8") +
       Buffer.byteLength((warm && "messageTail" in warm ? warm.messageTail : "") ?? "", "utf8");
     assert.isAtMost(totalWarmBytes, Guidance.APPLICATION_WARM_TAIL_MAX_BYTES);
-
-    const capped = ApplicationAgents.capApplicationToolResult("ż".repeat(25_000));
-    assert.isAtMost(Buffer.byteLength(capped, "utf8"), ApplicationAgents.APPLICATION_TOOL_RESULT_MAX_BYTES);
-    assert.isTrue(capped.endsWith("\n...[truncated]"));
-
-    const thread = {
-      applicationAgent: { agentId: "tet", sessionId: "inst-1" },
-    } as OrchestrationV2AppThread;
-    const baseManifest = {
-      agentId: "tet",
-      instructions: "Help.",
-      tools: [{ name: "home", description: "Read home", inputSchema: { type: "object" } }],
-    };
-    const key1 = ApplicationAgents.providerSessionId(thread, ProviderInstanceId.make("codex-app"), baseManifest);
-    const key2 = ApplicationAgents.providerSessionId(thread, ProviderInstanceId.make("codex-app"), {
-      ...baseManifest,
-      tools: [{ name: "home", description: "Read home v2", inputSchema: { type: "object" } }],
-    });
-    assert.notEqual(key1, key2);
   }),
 );

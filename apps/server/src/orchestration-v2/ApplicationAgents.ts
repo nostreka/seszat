@@ -44,7 +44,7 @@ export function applicationBindingsEqual(
 }
 
 export const DEFAULT_APPLICATION_IDLE_TIMEOUT_MS = 60 * 60 * 1_000;
-export const APPLICATION_TOOL_RESULT_MAX_BYTES = 32 * 1024;
+export const APPLICATION_TOOL_RESULT_MAX_BYTES = 128 * 1024;
 
 function canonicalJson(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonicalJson);
@@ -98,25 +98,14 @@ export function capApplicationToolResult(
 }
 
 // A bound conversation must never reuse the operator's process, even on its first turn
-// after binding or when switching back to a previously used instance. Include the manifest
-// digest in the session key so a changed tool manifest opens a fresh provider session.
-export const providerSessionId = (
-  thread: OrchestrationV2AppThread,
-  instance: ProviderInstanceId,
-  manifestOrDigest?: ApplicationAgent | string,
-) =>
+// after binding or when switching back to a previously used instance.
+export const providerSessionId = (thread: OrchestrationV2AppThread, instance: ProviderInstanceId) =>
   thread.applicationAgent
     ? ProviderSessionId.make(
         "provider-session:app:" +
           encodeURIComponent(instance) +
           ":" +
-          thread.applicationAgent.sessionId +
-          (manifestOrDigest === undefined
-            ? ""
-            : ":" +
-              (typeof manifestOrDigest === "string"
-                ? manifestOrDigest
-                : manifestDigest(manifestOrDigest))),
+          thread.applicationAgent.sessionId,
       )
     : undefined;
 
@@ -133,7 +122,6 @@ interface Registration {
   readonly binding: ApplicationBinding;
   readonly ownerKey?: string;
   readonly manifest: ApplicationAgent;
-  readonly manifestDigest: string;
   readonly queue: Queue.Queue<ApplicationAgentEvent, Cause.Done>;
   readonly pending: Map<string, { runId: string; reply: Deferred.Deferred<Schema.Json, string> }>;
 }
@@ -294,7 +282,6 @@ const make = Effect.gen(function* () {
               binding: { agentId, sessionId: id },
               ...(ownerKey === undefined ? {} : { ownerKey }),
               manifest,
-              manifestDigest: manifestDigest(manifest),
               queue,
               pending: new Map(),
             };
@@ -444,7 +431,7 @@ const make = Effect.gen(function* () {
       for (const pending of entry.pending.values())
         if (pending.runId === run.id) yield* Deferred.fail(pending.reply, "The run ended.");
     });
-    return { manifest: entry.manifest, manifestDigest: entry.manifestDigest, call, cancel, context };
+    return { manifest: entry.manifest, call, cancel, context };
   };
 
   const forOwner = (
@@ -564,13 +551,7 @@ const make = Effect.gen(function* () {
   const hasOwnerLibrary = (ownerSubject: string | null | undefined) =>
     ownerRegistrations.has(ownerSubject ?? "");
 
-  const manifestDigestFor = (binding: ApplicationBinding | undefined) => {
-    if (binding === undefined) return undefined;
-    const entry = active.get(binding.sessionId);
-    return entry && entry.binding.agentId === binding.agentId ? entry.manifestDigest : undefined;
-  };
-
-  return { connection, forRun, forOwner, hasOwnerLibrary, manifestDigestFor };
+  return { connection, forRun, forOwner, hasOwnerLibrary };
 });
 
 export class ApplicationAgents extends Context.Service<
