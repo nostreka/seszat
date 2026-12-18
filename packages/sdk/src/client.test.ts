@@ -858,4 +858,67 @@ describe("Seszat SDK high-level client", () => {
         }),
       ),
   );
+
+  // Catches threads.create dropping generateTitle so SDK-created threads never trigger title generation.
+  it.effect("forwards generateTitle when creating a thread", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const launches: Array<Record<string, unknown>> = [];
+        const host = yield* createSyntheticWsHost((socket, req) => {
+          if (req.tag === WS_METHODS.subscribeServerConfig) {
+            socket.serverMessage(
+              rpcChunkFrame(req.id, [
+                encodeServerConfigEvent(makeServerConfigSnapshotEvent(TEST_SERVER_CONFIG)),
+              ]),
+            );
+            return;
+          }
+          if (req.tag === ORCHESTRATION_V2_WS_METHODS.launchThread) {
+            const payload = req.payload as Record<string, unknown>;
+            launches.push(payload);
+            const threadId = payload.threadId as ThreadId;
+            socket.serverMessage(
+              rpcExitSuccessFrame(
+                req.id,
+                encodeLaunch({
+                  threadId,
+                  resumed: false,
+                  sequence: launches.length,
+                  projection: makeThreadProjection({ threadId }),
+                }),
+              ),
+            );
+          }
+        });
+
+        const client = yield* makeSeszatEffectClient({
+          httpBaseUrl: "http://127.0.0.1:3773",
+          auth: { type: "none" },
+          verifyDescriptor: false,
+        }).pipe(
+          Effect.provide(layerHttpClient(async () => new Response("not found", { status: 404 }))),
+          Effect.provideService(Socket.WebSocketConstructor, host.constructor),
+          Effect.provideService(
+            SecureRandom.SecureRandom,
+            SecureRandom.make((size) => new Uint8Array(size).fill(4)),
+          ),
+        );
+
+        yield* client.connect;
+
+        yield* client.threads.create({
+          title: "Seed from prompt",
+          generateTitle: true,
+          initialMessage: { text: "Seed from prompt" },
+        });
+        yield* client.threads.create({
+          title: "Fixed title",
+          initialMessage: { text: "Hello" },
+        });
+
+        expect(launches[0]?.generateTitle).toBe(true);
+        expect(launches[1]?.generateTitle).toBeUndefined();
+      }),
+    ),
+  );
 });
