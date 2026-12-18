@@ -1,4 +1,5 @@
 import { T3_MCP_SERVER_NAME } from "@seszat/contracts/t3McpNaming";
+import * as ApplicationAgents from "../ApplicationAgents.ts";
 import { formatConversationContext } from "@seszat/shared/conversationContext";
 import { pipe } from "effect/Function";
 import { makeApplicationAttachmentReader } from "../../provider/userInputAttachments.ts";
@@ -1962,6 +1963,7 @@ export function codexApplicationThreadParams(input: {
 
 const codexApplicationTurnParams = Effect.fnUntraced(function* (input: {
   readonly privateContext: string | undefined;
+  readonly warmTail?: boolean;
   readonly nativeThreadId: string;
   readonly codexInput: ReadonlyArray<CodexSchema.V2TurnStartParams__UserInput>;
   readonly modelSelection: ModelSelection;
@@ -1970,12 +1972,20 @@ const codexApplicationTurnParams = Effect.fnUntraced(function* (input: {
   const selectedEffort = codexReasoningEffort(input.models, input.modelSelection);
   const effort =
     selectedEffort === undefined ? undefined : yield* decodeTurnReasoningEffort(selectedEffort);
+  const additionalContext = input.privateContext
+    ? input.warmTail === true
+      ? {
+          personal_guidance_tail: {
+            kind: "untrusted" as const,
+            value: input.privateContext,
+          },
+        }
+      : codexGuidanceContext(input.privateContext)
+    : undefined;
   return yield* decodeCodexTurnStartParams({
     threadId: input.nativeThreadId,
     input: input.codexInput,
-    ...(input.privateContext
-      ? { additionalContext: codexGuidanceContext(input.privateContext) }
-      : {}),
+    ...(additionalContext ? { additionalContext } : {}),
     model: input.modelSelection.model,
     ...(effort === undefined ? {} : { effort }),
     environments: [],
@@ -2904,8 +2914,16 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           new Map<ProviderThreadId, Extract<OrchestrationV2TurnItem, { type: "error" }>>(),
         );
         const activeTurns = yield* Ref.make(new Map<string, ActiveCodexTurnContext>());
+        interface LiveApplicationThread {
+          readonly appThreadId: ThreadId;
+          readonly agent: ApplicationAgent;
+          readonly manifestDigest: string;
+          readonly model: string;
+          readonly reasoningEffort: string | undefined;
+          hasCompletedTurn: boolean;
+        }
         // Native threads started isolated for an application agent, with the manifest Codex got.
-        const applicationThreads = new Map<string, ApplicationAgent>();
+        const applicationThreads = new Map<string, LiveApplicationThread>();
         // Resume, fork and steer carry Seszat's thread runtime, which an application agent must never get.
         const rejectApplicationThread = (
           nativeThreadId: string,
@@ -7775,9 +7793,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               text: string,
             ): CodexSchema.DynamicToolCallResponse => ({
               success,
-              contentItems: [{ type: "inputText", text }],
+              contentItems: [
+                { type: "inputText", text: ApplicationAgents.capApplicationToolResult(text) },
+              ],
             });
-            const agent = applicationThreads.get(payload.threadId);
+            const liveApp = applicationThreads.get(payload.threadId);
+            const agent = liveApp?.agent;
             const context =
               agent === undefined ? undefined : yield* awaitActiveTurn(payload.turnId);
             const call = context?.input.callApplicationTool;
@@ -8419,6 +8440,20 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 (goalsByNativeThread.get(nativeThreadId)?.status === "active" ||
                   (activation !== undefined && !activation.stopped));
               const executedModel = reportedTurnModel(nativeThreadId ?? "", input.nativeTurnId);
+              const liveApplication =
+                nativeThreadId == null ? undefined : applicationThreads.get(nativeThreadId);
+              if (liveApplication !== undefined && !input.continueRun) {
+                if (input.status === "completed") {
+                  liveApplication.hasCompletedTurn = true;
+                } else if (
+                  input.status === "failed" &&
+                  (!liveApplication.hasCompletedTurn ||
+                    input.failureErrorInfo === "invalid_encrypted_content")
+                ) {
+                  applicationThreads.delete(nativeThreadId!);
+                  yield* unsubscribeNativeThread(nativeThreadId!).pipe(Effect.ignore);
+                }
+              }
               const completedTurn: OrchestrationV2ProviderTurn = {
                 id: input.context.providerTurnId,
                 providerThreadId: input.context.providerThread.id,
@@ -9234,6 +9269,36 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             }
             if (applicationDirectory === undefined)
               return yield* toProtocolError("Application agents need a dedicated Codex session.");
+            const models = adapterOptions.models === undefined ? [] : yield* adapterOptions.models;
+            const reasoningEffort = codexReasoningEffort(models, threadInput.modelSelection);
+            const manifestDigest = ApplicationAgents.manifestDigest(agent);
+            const existingNativeId = threadInput.existingProviderThread?.nativeThreadRef?.nativeId;
+            const live =
+              threadInput.forceNewNativeThread !== true && existingNativeId != null
+                ? applicationThreads.get(existingNativeId)
+                : undefined;
+            if (
+              live !== undefined &&
+              live.hasCompletedTurn &&
+              live.appThreadId === threadInput.threadId &&
+              live.agent.agentId === agent.agentId &&
+              live.manifestDigest === manifestDigest &&
+              live.model === threadInput.modelSelection.model &&
+              live.reasoningEffort === reasoningEffort &&
+              threadInput.existingProviderThread !== undefined
+            ) {
+              return {
+                ...threadInput.existingProviderThread,
+                providerSessionId: input.providerSessionId,
+                status: "active" as const,
+              };
+            }
+            for (const [oldNativeId, oldLive] of applicationThreads) {
+              if (oldLive.appThreadId === threadInput.threadId) {
+                applicationThreads.delete(oldNativeId);
+                yield* unsubscribeNativeThread(oldNativeId).pipe(Effect.ignore);
+              }
+            }
             const cwd = applicationDirectory;
             const { config } = yield* client
               .request("config/read", { cwd, includeLayers: false })
@@ -9265,14 +9330,13 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 "Codex cannot isolate an application agent from a dotted MCP server or plugin name.",
               );
             }
-            const models = adapterOptions.models === undefined ? [] : yield* adapterOptions.models;
             const response = yield* client
               .request(
                 "thread/start",
                 codexApplicationThreadParams({
                   agent,
                   model: threadInput.modelSelection.model,
-                  reasoningEffort: codexReasoningEffort(models, threadInput.modelSelection),
+                  reasoningEffort,
                   cwd,
                   mcpServers,
                   pluginIds,
@@ -9289,7 +9353,14 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   : "Use a separate Codex home without AGENTS files for application agents.",
               );
             }
-            applicationThreads.set(response.thread.id, agent);
+            applicationThreads.set(response.thread.id, {
+              appThreadId: threadInput.threadId,
+              agent,
+              manifestDigest,
+              model: threadInput.modelSelection.model,
+              reasoningEffort,
+              hasCompletedTurn: false,
+            });
             appThreadByNativeThread.set(response.thread.id, threadInput.threadId);
             yield* reportStartupPhase();
             return providerThreadFromCodexThread({
@@ -9328,7 +9399,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             const applicationAgent = turnInput.runtimePolicy.applicationAgent;
             if (applicationAgent !== undefined) {
               if (
-                applicationThreads.get(threadId)?.agentId !== applicationAgent.agentId ||
+                applicationThreads.get(threadId)?.agent.agentId !== applicationAgent.agentId ||
                 turnInput.resume === true ||
                 turnInput.restartContinuationOfRunId !== undefined
               ) {
@@ -9338,6 +9409,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               }
               const turnStartParams = yield* codexApplicationTurnParams({
                 privateContext: turnInput.runtimePolicy.localGuidance?.preview,
+                ...(turnInput.runtimePolicy.localGuidance?.warmTail === true
+                  ? { warmTail: true }
+                  : {}),
                 nativeThreadId: threadId,
                 codexInput,
                 modelSelection: turnInput.modelSelection,
@@ -9965,6 +10039,13 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           normalizeThreadLoadModelSelection: normalizeCodexThreadLoadModelSelection,
           // Exec sessions, background terminals and subagents all live in the app-server process.
           backgroundTasksEndWithProcess: true,
+          ...(input.runtimePolicy.applicationAgent === undefined
+            ? {}
+            : {
+                idleTimeoutMs:
+                  input.runtimePolicy.applicationAgent.idleTimeoutMs ??
+                  ApplicationAgents.DEFAULT_APPLICATION_IDLE_TIMEOUT_MS,
+              }),
           // Idle release can beat delayed subagent resumes: Codex reports them completed between turns with no resume-expected signal.
           hasPendingBackgroundWork: Effect.gen(function* () {
             for (const items of (yield* Ref.get(runningCommandItemsByTurn)).values()) {
@@ -10477,8 +10558,11 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               // Another writer can take an unloaded thread, so its goal is no longer Seszat's to pause.
               restartLoads.delete(nativeThreadId);
               // Archive also unloads, inline and without thread/closed; resumeNativeThread
-              // unarchives it on the next turn.
-              if (unloadInput.archive === true) {
+              // unarchives it on the next turn. Ephemeral application threads stay in memory only.
+              if (applicationThreads.delete(nativeThreadId)) {
+                const closing = yield* unsubscribeNativeThread(nativeThreadId);
+                if (unloadInput.awaitClosed === true) yield* Deferred.await(closing);
+              } else if (unloadInput.archive === true) {
                 yield* client.request("thread/archive", { threadId: nativeThreadId });
                 loadedConfig.delete(nativeThreadId);
               } else {

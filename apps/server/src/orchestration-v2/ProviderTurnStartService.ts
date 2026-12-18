@@ -2089,14 +2089,7 @@ export const layer: Layer.Layer<
       const goalCommand = goalDriver && parseGoalCommand(providerMessage) !== null;
       // Part of the user text, so every way a turn starts carries it, after the user's own words.
       const userText = application
-        ? run.freshContext === true
-          ? messageText
-          : ApplicationAgents.withHistory(
-              messageText,
-              run,
-              projection.runs,
-              (yield* projectionStore.getThreadRecords(threadId, ["messages"])).messages,
-            )
+        ? messageText
         : run.outputSchema === undefined || goalCommand || isProviderCommand(providerMessage)
           ? messageText
           : `${messageText}\n\n${outputInstructions(run.outputSchema)}`;
@@ -2567,7 +2560,9 @@ export const layer: Layer.Layer<
               runtimePolicy: resolvedRuntimePolicy,
               providerSessionId,
               existingProviderThread: providerThread,
-              forceNewNativeThread: true,
+              ...(run.freshContext === true || brokenNativeThread
+                ? { forceNewNativeThread: true }
+                : {}),
             }),
           );
         }
@@ -3115,6 +3110,27 @@ export const layer: Layer.Layer<
       });
       const loadedProviderThread = yield* loadProviderThread;
       if (loadedProviderThread === undefined) return;
+      const applicationSessionState: "fresh" | "warm" | undefined = application
+        ? run.freshContext !== true &&
+          !brokenNativeThread &&
+          providerThread.nativeThreadRef?.nativeId != null &&
+          loadedProviderThread.nativeThreadRef?.nativeId ===
+            providerThread.nativeThreadRef.nativeId
+          ? "warm"
+          : "fresh"
+        : undefined;
+      const finalUserText =
+        application &&
+        application.manifest.turnContext !== "application" &&
+        applicationSessionState === "fresh" &&
+        run.freshContext !== true
+          ? ApplicationAgents.withHistory(
+              userText,
+              run,
+              projection.runs,
+              (yield* projectionStore.getThreadRecords(threadId, ["messages"])).messages,
+            )
+          : userText;
       if (
         LocalGuidance.supportsDriver(session.driver) &&
         !application &&
@@ -3197,6 +3213,7 @@ export const layer: Layer.Layer<
         ...(runningProviderThread.nativeThreadRef?.nativeId == null
           ? {}
           : { nativeThreadId: runningProviderThread.nativeThreadRef.nativeId }),
+        ...(applicationSessionState === undefined ? {} : { applicationSessionState }),
         status: "running",
         startedAt: now,
         startedModes: {
@@ -3732,6 +3749,7 @@ export const layer: Layer.Layer<
                 session.driver,
                 guidanceRevision ?? "application",
                 registered.context,
+                activeContextMode === "application" ? applicationSessionState : undefined,
               ).pipe(
                 Effect.mapError(
                   () =>
@@ -3744,12 +3762,26 @@ export const layer: Layer.Layer<
                       refusedBeforePrompt: true,
                     }),
                 ),
-                Effect.flatMap((localGuidance) =>
-                  deliverySession.startTurn({
+                Effect.flatMap((localGuidance) => {
+                  const messageTail =
+                    localGuidance !== undefined && "messageTail" in localGuidance
+                      ? localGuidance.messageTail
+                      : undefined;
+                  return deliverySession.startTurn({
                     ...input,
+                    ...(messageTail
+                      ? {
+                          message: {
+                            ...input.message,
+                            text: input.message.text
+                              ? `${input.message.text}\n\n${messageTail}`
+                              : messageTail,
+                          },
+                        }
+                      : {}),
                     runtimePolicy: { ...input.runtimePolicy, localGuidance },
-                  }),
-                ),
+                  });
+                }),
               )
           : deliverySession.startTurn;
       return runExecution.startRootRun({
@@ -3795,7 +3827,7 @@ export const layer: Layer.Layer<
         loadUnsettledWork: runControls.loadUnsettledWork,
         message: {
           messageId: message.id,
-          text: userText,
+          text: finalUserText,
           attachments: providerMessage.attachments,
           createdBy: message.createdBy,
           creationSource: message.creationSource,

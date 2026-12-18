@@ -1,3 +1,4 @@
+import * as NodeCrypto from "node:crypto";
 import * as Digest from "effect/crypto/Digest";
 import {
   ProviderSessionId,
@@ -40,6 +41,60 @@ export function applicationBindingsEqual(
 ): boolean {
   if (left === undefined || right === undefined) return left === right;
   return left.agentId === right.agentId && left.sessionId === right.sessionId;
+}
+
+export const DEFAULT_APPLICATION_IDLE_TIMEOUT_MS = 60 * 60 * 1_000;
+export const APPLICATION_TOOL_RESULT_MAX_BYTES = 128 * 1024;
+
+function canonicalJson(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalJson);
+  if (value !== null && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const entry = (value as Record<string, unknown>)[key];
+      if (entry !== undefined) out[key] = canonicalJson(entry);
+    }
+    return out;
+  }
+  return value;
+}
+
+export function manifestDigest(manifest: ApplicationAgent): string {
+  return NodeCrypto.createHash("sha256")
+    .update(
+      JSON.stringify(
+        canonicalJson({
+          agentId: manifest.agentId,
+          instructions: manifest.instructions,
+          skills: manifest.skills ?? [],
+          tools: manifest.tools,
+          webSearch: manifest.webSearch ?? false,
+          requestUserInput: manifest.requestUserInput ?? false,
+          turnContext: manifest.turnContext ?? null,
+          idleTimeoutMs: manifest.idleTimeoutMs ?? DEFAULT_APPLICATION_IDLE_TIMEOUT_MS,
+        }),
+      ),
+    )
+    .digest("hex")
+    .slice(0, 16);
+}
+
+export function capApplicationToolResult(
+  text: string,
+  maxBytes: number = APPLICATION_TOOL_RESULT_MAX_BYTES,
+): string {
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  const suffix = "\n...[truncated]";
+  const limit = Math.max(0, maxBytes - Buffer.byteLength(suffix, "utf8"));
+  let out = "";
+  let bytes = 0;
+  for (const char of text) {
+    const size = Buffer.byteLength(char, "utf8");
+    if (bytes + size > limit) break;
+    out += char;
+    bytes += size;
+  }
+  return out + suffix;
 }
 
 // A bound conversation must never reuse the operator's process, even on its first turn
@@ -354,6 +409,7 @@ const make = Effect.gen(function* () {
       driver: string,
       entryId?: string,
       path?: string,
+      sessionState?: "fresh" | "warm",
     ) {
       if (!entry.manifest.turnContext) return yield* Effect.fail("No private context source.");
       const value = yield* exchange({
@@ -364,6 +420,7 @@ const make = Effect.gen(function* () {
           instanceId: run.providerInstanceId,
           ...(entryId === undefined ? {} : { entryId }),
           ...(path === undefined ? {} : { path }),
+          ...(entryId === undefined && sessionState !== undefined ? { sessionState } : {}),
         },
       });
       if (active.get(binding.sessionId) !== entry || !(yield* current))

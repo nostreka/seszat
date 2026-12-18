@@ -502,3 +502,46 @@ it.effect("enforces owner session auth on ApplicationAgents turnContext owner re
     assert.isFalse(apps.hasOwnerLibrary(null));
   }).pipe(Effect.provide(ApplicationAgents.layer)),
 );
+
+// Application turn context must forward fresh/warm state and enforce the 2 KiB warm tail cap.
+it.effect("enforces warm application turn-context state and 2 KiB tail cap", () =>
+  Effect.gen(function* () {
+    const states: Array<"fresh" | "warm" | undefined> = [];
+    const fresh = yield* Guidance.privateContext(
+      "application",
+      "codex",
+      "rev-1",
+      (_driver, _entry, _path, state) => {
+        states.push(state);
+        return Effect.succeed({
+          context: "stable-prefix",
+          messageTail: "[Local time: 2026-12-18 16:00 CET]",
+        });
+      },
+      "fresh",
+    );
+    assert.equal(fresh?.preview, "stable-prefix");
+    assert.equal(fresh && "messageTail" in fresh ? fresh.messageTail : undefined, "[Local time: 2026-12-18 16:00 CET]");
+    assert.equal(fresh && "warmTail" in fresh ? fresh.warmTail : undefined, undefined);
+
+    const warm = yield* Guidance.privateContext(
+      "application",
+      "codex",
+      "rev-2",
+      (_driver, _entry, _path, state) => {
+        states.push(state);
+        return Effect.succeed({
+          context: "ą".repeat(2000),
+          messageTail: "[Local time: 2026-12-18 16:05 CET]",
+        });
+      },
+      "warm",
+    );
+    assert.deepEqual(states, ["fresh", "warm"]);
+    assert.equal(warm && "warmTail" in warm ? warm.warmTail : undefined, true);
+    const totalWarmBytes =
+      Buffer.byteLength(warm?.preview ?? "", "utf8") +
+      Buffer.byteLength((warm && "messageTail" in warm ? warm.messageTail : "") ?? "", "utf8");
+    assert.isAtMost(totalWarmBytes, Guidance.APPLICATION_WARM_TAIL_MAX_BYTES);
+  }),
+);

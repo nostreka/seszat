@@ -426,17 +426,64 @@ const sharedEntries = Schema.is(
   ).check(Schema.isMaxLength(80)),
 );
 
+export const APPLICATION_FRESH_CONTEXT_MAX_BYTES = 64_000;
+export const APPLICATION_WARM_TAIL_MAX_BYTES = 2_048;
+
 // Resolve only when the adapter is about to send this turn. A lost connection or a
 // changed grant must never fall back to a previous run's preview or procedure.
 export const privateContext = Effect.fnUntraced(function* (
   mode: "application" | "work",
   driver: string,
   revision: string,
-  request: (driver: string, entryId?: string, path?: string) => Effect.Effect<Schema.Json, string>,
+  request: (
+    driver: string,
+    entryId?: string,
+    path?: string,
+    sessionState?: "fresh" | "warm",
+  ) => Effect.Effect<Schema.Json, string>,
+  sessionState?: "fresh" | "warm",
 ) {
-  const result = yield* request(driver);
-  if (mode === "application" && typeof result === "string" && result.length <= 64000)
-    return { revision, preview: result, skills: [] as string[], readSkill: () => undefined };
+  const result = yield* request(driver, undefined, undefined, sessionState);
+  if (mode === "application") {
+    let context: string;
+    let messageTail = "";
+    if (typeof result === "string") {
+      context = result;
+    } else if (result !== null && typeof result === "object" && !Array.isArray(result)) {
+      const record = result as Record<string, unknown>;
+      if (
+        (record.context !== undefined && typeof record.context !== "string") ||
+        (record.messageTail !== undefined && typeof record.messageTail !== "string")
+      ) {
+        return yield* Effect.fail("Invalid turn context.");
+      }
+      context = typeof record.context === "string" ? record.context : "";
+      messageTail = typeof record.messageTail === "string" ? record.messageTail : "";
+    } else {
+      return yield* Effect.fail("Invalid turn context.");
+    }
+    if (sessionState === "warm") {
+      messageTail = truncateUtf8(messageTail, APPLICATION_WARM_TAIL_MAX_BYTES);
+      const remaining = Math.max(
+        0,
+        APPLICATION_WARM_TAIL_MAX_BYTES - Buffer.byteLength(messageTail, "utf8"),
+      );
+      context = truncateUtf8(context, remaining);
+    } else if (
+      Buffer.byteLength(context, "utf8") > APPLICATION_FRESH_CONTEXT_MAX_BYTES ||
+      Buffer.byteLength(messageTail, "utf8") > APPLICATION_WARM_TAIL_MAX_BYTES
+    ) {
+      return yield* Effect.fail("Invalid turn context.");
+    }
+    return {
+      revision,
+      preview: context,
+      ...(messageTail ? { messageTail } : {}),
+      ...(sessionState === "warm" ? { warmTail: true as const } : {}),
+      skills: [] as string[],
+      readSkill: () => undefined,
+    };
+  }
   if (mode !== "work" || !sharedEntries(result)) return yield* Effect.fail("Invalid turn context.");
   if (!result.length) return undefined;
   if (!supportsDriver(driver)) return yield* Effect.fail("Unsupported recipient.");

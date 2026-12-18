@@ -1257,8 +1257,10 @@ export interface SeszatClient {
      * To survive credential rotation, keep a private random 32-byte installationKey (hex)
      * for this application, person and host. Without it only this session can reconnect.
      * Authorize side effects in the handler using the supplied IDs and honor its abort signal.
-     * With turnContext set, handle seszat_turn_context privately for the routed driver and instanceId.
-     * Return application context as a string, or work entries and on-demand seszat_read_skill results.
+     * With turnContext set, handle seszat_turn_context privately for the routed driver, instanceId
+     * and sessionState ("fresh" | "warm"). Return a string or `{ context?, messageTail? }` for
+     * application context (warm tails are capped at 2 KiB), or work entries and on-demand
+     * seszat_read_skill results. Set `idleTimeoutMs` to configure the warm in-memory session lifetime.
      */
     readonly register: (
       agent: ApplicationAgent & { readonly installationKey?: string },
