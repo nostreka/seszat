@@ -124,6 +124,7 @@ export interface CreateThreadInput {
   readonly threadId?: ThreadId;
   readonly commandId?: CommandId;
   readonly title?: string;
+  readonly generateTitle?: boolean;
   /** Defaults to null (project-free conversation). */
   readonly projectId?: ProjectId | null;
   /** Pass the user's exact selection, including their default. Omit for automatic standard routing. */
@@ -481,6 +482,7 @@ export const makeSeszatEffectClient = Effect.fn("SeszatSdk.makeSeszatEffectClien
         : { applicationAgentId: input.applicationAgentId }),
       projectId: input.projectId ?? null,
       title: input.title?.trim() || "New thread",
+      ...(input.generateTitle === undefined ? {} : { generateTitle: input.generateTitle }),
       modelSelection,
       runtimeMode: input.runtimeMode ?? config.settings.defaultRuntimeMode,
       interactionMode: input.interactionMode ?? "default",
