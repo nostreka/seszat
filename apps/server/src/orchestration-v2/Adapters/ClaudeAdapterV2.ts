@@ -2852,13 +2852,9 @@ const subagentInstructions =
       },
     });
 
-function isGuidanceResource(input: unknown) {
-  const uri = field(input, "uri");
-  return typeof uri === "string" && uri.startsWith("seszat://guidance/");
-}
-
 // Keep the owner’s text at user authority, separate from slash commands and the visible prompt.
 function guidanceHooks(preview: string): NonNullable<ClaudeQueryOptions["hooks"]> {
+  const readSkillTool = qualifiedT3McpToolName("read_skill");
   return {
     UserPromptSubmit: [
       {
@@ -2879,13 +2875,19 @@ function guidanceHooks(preview: string): NonNullable<ClaudeQueryOptions["hooks"]
     ],
     PreToolUse: [
       {
-        matcher: "ReadMcpResource.*",
         hooks: [
           async (input) =>
             input.hook_event_name === "PreToolUse" &&
             input.agent_id &&
-            isGuidanceResource(input.tool_input)
-              ? { decision: "block", reason: "Skill unavailable." }
+            (input.tool_name === readSkillTool || input.tool_name === "read_skill")
+              ? {
+                  hookSpecificOutput: {
+                    hookEventName: "PreToolUse",
+                    permissionDecision: "deny" as const,
+                    permissionDecisionReason:
+                      "Personal and lent skills are unavailable inside Claude subagents.",
+                  },
+                }
               : {},
         ],
       },
@@ -3101,18 +3103,22 @@ export function makeClaudeQueryOptions(input: {
     },
     ...(deviceInstructions ||
     browserInstructions ||
+    input.ownerInstructions !== undefined ||
     input.onStop !== undefined ||
     input.guidancePreview !== undefined
       ? {
           hooks: {
             ...(input.guidancePreview === undefined ? {} : guidanceHooks(input.guidancePreview)),
-            ...(deviceInstructions || browserInstructions
+            ...(deviceInstructions || browserInstructions || input.ownerInstructions !== undefined
               ? {
                   SubagentStart: [
                     {
                       hooks: [
                         subagentInstructions(
                           [
+                            ...(input.ownerInstructions === undefined
+                              ? []
+                              : [input.ownerInstructions]),
                             ...(browserInstructions ? [CLAUDE_BROWSER_INSTRUCTIONS] : []),
                             ...(deviceInstructions
                               ? [T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH]
@@ -3254,6 +3260,7 @@ export const CLAUDE_READ_ONLY_T3_MCP_ALLOWED_TOOLS: ReadonlyArray<string> = [
   "html_read",
   "react_to_message",
   "send_to_user",
+  "read_skill",
   "t3_submit_output",
 ].map(qualifiedT3McpToolName);
 
@@ -4674,11 +4681,17 @@ export function claudeEffectiveQueryPolicyKey(
     readonly mcpServers?: ClaudeQueryOptions["mcpServers"];
     readonly sdkSettings?: ClaudeSdkSettings;
   },
-  // Folders are fixed when a query starts, so a changed list needs a new one.
+  // Folders and owner instructions are fixed when a query starts, so changes reopen via resume.
   workspace?: ProviderAdapter.ProviderAdapterV2RuntimePolicy["workspace"],
+  ownerInstructions?: string,
 ): string {
+  const ownerInstructionsDigest =
+    ownerInstructions === undefined
+      ? undefined
+      : NodeCrypto.createHash("sha256").update(ownerInstructions).digest("base64url");
   return JSON.stringify({
     workspace,
+    ...(ownerInstructionsDigest === undefined ? {} : { ownerInstructionsDigest }),
     runtimePolicy: claudeRuntimeQueryPolicyKey({
       ...queryPolicy,
       ...(mcpOverrides.allowedTools === undefined
@@ -13824,7 +13837,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
 
           const toolPresentations = claudeToolPresentationsFromAssistantMessage(message);
           for (const toolUse of claudeToolUseBlocksFromAssistantMessage(message)) {
-            if (toolUse.name.startsWith("ReadMcpResource") && isGuidanceResource(toolUse.input)) {
+            if (
+              context.input.runtimePolicy.localGuidance !== undefined &&
+              (toolUse.name === qualifiedT3McpToolName("read_skill") || toolUse.name === "read_skill")
+            ) {
               (context.privateResourceItems ??= new Set()).add(toolUse.id);
               continue;
             }
@@ -15350,6 +15366,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             queryPolicy,
             mcpOverrides,
             turnInput.runtimePolicy.workspace,
+            turnInput.runtimePolicy.ownerInstructions,
           );
           const queryPolicyKeyWithoutWorkspace = claudeEffectiveQueryPolicyKey(
             queryPolicy,
@@ -17328,7 +17345,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               existing.nativeThreadId === nativeThreadId &&
               !existing.stopping &&
               existing.queryPolicyKey ===
-                claudeEffectiveQueryPolicyKey(queryPolicy, mcpOverrides, runtimePolicy.workspace) &&
+                claudeEffectiveQueryPolicyKey(
+                  queryPolicy,
+                  mcpOverrides,
+                  runtimePolicy.workspace,
+                  runtimePolicy.ownerInstructions,
+                ) &&
               existing.selection.queryIdentity ===
                 compileClaudeModelSelection(
                   modelSelection,

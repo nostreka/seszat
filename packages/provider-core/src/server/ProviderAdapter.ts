@@ -78,16 +78,45 @@ export const ProviderAdapterV2RuntimePolicy = Schema.Struct({
    */
   maxRuntimeMode: Schema.optional(RuntimeMode),
   workspace: Schema.optional(ProviderAdapterV2RuntimeWorkspace),
-  /** The thread owner's personal instructions, which every session of the thread starts with. */
+  /** The thread owner's personal instructions (compiled standing rules + compact skill catalog). */
   ownerInstructions: Schema.optional(Schema.String),
-  /** Only the preview goes in turn/start. The host resolves a skill against that same turn. */
+  /** Turn-pinned runtime callbacks for the owner's unified Rules & Skills library. */
+  ownerLibrary: Schema.optional(
+    Schema.Struct({
+      revision: Schema.String,
+      /** Allowed skill names pinned for this turn's manifest. */
+      skills: Schema.Array(Schema.String),
+      readSkill: Schema.declare(
+        (value): value is (skill: string, path?: string) => Effect.Effect<string, string> =>
+          typeof value === "function",
+      ),
+      editGuidance: Schema.optional(
+        Schema.declare(
+          (
+            value,
+          ): value is (input: {
+            readonly action: "save" | "remove" | "list";
+            readonly kind?: "instruction" | "skill";
+            readonly name?: string;
+            readonly purpose?: string;
+            readonly instructions?: string;
+            readonly reason?: string;
+          }) => Effect.Effect<Schema.Json, string> => typeof value === "function",
+        ),
+      ),
+    }),
+  ),
+  /** Only the preview goes in turn/start (zero-cache lending & application context). */
   localGuidance: Schema.optional(
     Schema.Struct({
       revision: Schema.String,
       remote: Schema.optional(Schema.Literal(true)),
       preview: Schema.String,
+      skills: Schema.optional(Schema.Array(Schema.String)),
       readSkill: Schema.declare(
-        (value): value is (id: string) => string | undefined | Effect.Effect<string, string> =>
+        (
+          value,
+        ): value is (skill: string, path?: string) => string | undefined | Effect.Effect<string, string> =>
           typeof value === "function",
       ),
     }),

@@ -2055,10 +2055,12 @@ export const layerWsRpc = (
         person !== null &&
           (yield* threadPeople.describe(person)).people.some((entry) => entry.subject === person),
       );
-      const applications = (yield* ApplicationAgents.ApplicationAgents).connection(
+      const applicationAgents = yield* ApplicationAgents.ApplicationAgents;
+      const applications = applicationAgents.connection(
         currentSessionId,
         person,
         threadManagement.dispatch,
+        guidanceOwner,
       );
       const seenByPerson = <T extends Parameters<typeof threadVisibleTo>[0]>(
         threads: ReadonlyArray<T>,
@@ -4964,7 +4966,16 @@ export const layerWsRpc = (
           ),
         [WS_METHODS.guidanceEdit]: (input) =>
           requireGuidanceOwner(input.instanceId, input.threadId).pipe(
-            Effect.flatMap(({ owner, driver }) => LocalGuidance.edit(sql, owner, input, driver)),
+            Effect.flatMap(({ owner, driver }) =>
+              applicationAgents.hasOwnerLibrary(owner)
+                ? Effect.fail(
+                    new GuidanceError({
+                      message:
+                        "Per-instance guidance storage has been retired. Use the unified Rules & Skills library.",
+                    }),
+                  )
+                : LocalGuidance.edit(sql, owner, input, driver),
+            ),
           ),
         // Inline handlers share the RPC instrumentation span.
         [WS_METHODS.providerGetThreadLastAccount]: Effect.fnUntraced(function* (input) {

@@ -253,7 +253,12 @@ import {
 } from "./ProviderSwitchService.ts";
 import { isAutomaticCompletionRun, queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 import { isRuntimePolicyAboveCeilingError, RuntimePolicyV2 } from "./RuntimePolicy.ts";
-import { GuidanceOwner } from "./LocalGuidance.ts";
+import { ServerEnvironmentIdentity } from "../environment/ServerEnvironment.ts";
+import {
+  eligibleSenderThread,
+  GuidanceOwner,
+  messageExcludesOwnerLibrary,
+} from "./LocalGuidance.ts";
 import {
   endOrphanedNativeSubagent,
   endRunlessRootTurns,
@@ -2012,6 +2017,10 @@ const hasRunningDelegatedTasks = (subagents: ReadonlyArray<OrchestrationV2Subage
   );
 
 const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(function* () {
+  const environmentIdentity = yield* Effect.serviceOption(ServerEnvironmentIdentity);
+  const environmentId = Option.isSome(environmentIdentity)
+    ? yield* environmentIdentity.value.getEnvironmentId
+    : undefined;
   const scratch = yield* ManagedProjectFolders;
 
   const conversationLocations = yield* ConversationLocationStore;
@@ -9385,41 +9394,110 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
   });
 
+  const runMessageExcludesOwnerLibrary = (
+    sourceThreadId: ThreadId,
+    sourceRunId?: RunId,
+  ): Effect.Effect<boolean> =>
+    projectionStore
+      .getThreadRecords(sourceThreadId, ["runs"], {
+        ...(sourceRunId === undefined
+          ? {
+              runStatuses: ["preparing", "starting", "running", "waiting"],
+              includeLatestExecutedRun: true,
+            }
+          : { runIds: [sourceRunId] }),
+      })
+      .pipe(
+        Effect.flatMap(({ thread: sourceThread, runs }) => {
+          const targetRun =
+            sourceRunId !== undefined
+              ? runs[0]
+              : (runs.find(isActiveRun) ?? latestExecutedRun(runs));
+          if (targetRun?.userMessageId == null) return Effect.succeed(false);
+          return projectionStore
+            .getThreadRecords(sourceThreadId, ["messages"], {
+              messageIds: [targetRun.userMessageId],
+            })
+            .pipe(
+              Effect.map(({ messages }) => {
+                const trigger = messages[0];
+                return (
+                  trigger !== undefined && messageExcludesOwnerLibrary(sourceThread, trigger)
+                );
+              }),
+            );
+        }),
+        Effect.catchCause(() => Effect.succeed(true)),
+      );
+
   const dispatchMessage = Effect.fn("Orchestrator.dispatchMessage")(function* (
-    command: Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
+    rawCommand: Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
   ) {
-    yield* ensureWithinTurnInputLimit(command, command.text);
+    yield* ensureWithinTurnInputLimit(rawCommand, rawCommand.text);
     const keepRunIds = [
-      command.manualContinuationOfRunId,
-      command.restartContinuationOfRunId,
-      command.usageLimitContinuationOfRunId,
-      command.steerFollowUpOfRunId,
-      command.delegatedCompletion?.parentRunId,
-      ...(command.dispatchMode.type === "steer_active" ||
-      command.dispatchMode.type === "restart_active"
-        ? [command.dispatchMode.targetRunId]
+      rawCommand.manualContinuationOfRunId,
+      rawCommand.restartContinuationOfRunId,
+      rawCommand.usageLimitContinuationOfRunId,
+      rawCommand.steerFollowUpOfRunId,
+      rawCommand.delegatedCompletion?.parentRunId,
+      ...(rawCommand.dispatchMode.type === "steer_active" ||
+      rawCommand.dispatchMode.type === "restart_active"
+        ? [rawCommand.dispatchMode.targetRunId]
         : []),
     ].flatMap((runId) => (runId === undefined ? [] : [runId]));
     // Idle compaction's busy check looks for a delegated result's message under any old run.
     let projection = yield* getProjectionWithPendingEvents(
-      command.threadId,
+      rawCommand.threadId,
       events,
-      command.idleCompaction === undefined
+      rawCommand.idleCompaction === undefined
         ? {
             keepRunIds,
-            keepMessageId: command.messageId,
-            ...(command.createdBy === "user" &&
-            command.dispatchMode.type === "start_immediately" &&
-            (command.deliveryIntent === undefined || command.deliveryIntent === "auto") &&
-            command.notification === undefined &&
+            keepMessageId: rawCommand.messageId,
+            ...(rawCommand.createdBy === "user" &&
+            rawCommand.dispatchMode.type === "start_immediately" &&
+            (rawCommand.deliveryIntent === undefined || rawCommand.deliveryIntent === "auto") &&
+            rawCommand.notification === undefined &&
             keepRunIds.length === 0
               ? { omitOlderCompletedRuns: true }
               : {}),
           }
         : undefined,
     );
+    const senderExcluded =
+      rawCommand.context?.excludePersonalGuidance !== true &&
+      rawCommand.senderThreadId !== undefined &&
+      rawCommand.senderThreadId !== rawCommand.threadId
+        ? !(yield* eligibleSenderThread({
+            getThread: (id) =>
+              projectionStore
+                .getThread(id)
+                .pipe(Effect.catchCause(() => Effect.succeed(undefined))),
+            targetThread: projection.thread,
+            senderThreadId: rawCommand.senderThreadId,
+            environmentId,
+          })) || (yield* runMessageExcludesOwnerLibrary(rawCommand.senderThreadId))
+        : false;
+    const inheritedExcluded =
+      senderExcluded ||
+      (rawCommand.context?.excludePersonalGuidance !== true &&
+        rawCommand.delegatedCompletion?.parentRunId !== undefined &&
+        (yield* runMessageExcludesOwnerLibrary(
+          rawCommand.threadId,
+          rawCommand.delegatedCompletion.parentRunId,
+        )));
+    const command = inheritedExcluded
+      ? {
+          ...rawCommand,
+          context: {
+            version: 1 as const,
+            records: [],
+            ...rawCommand.context,
+            excludePersonalGuidance: true as const,
+          },
+        }
+      : rawCommand;
     yield* refuseClosedDelegatedTaskMessage(command, projection).pipe(mapDispatchError(command));
     if (
       command.modelSelection !== undefined &&
@@ -12756,6 +12834,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         payload: taskTurnItem,
       });
 
+      const parentExcluded = yield* runMessageExcludesOwnerLibrary(
+        command.parentThreadId,
+        parentRun.id,
+      );
       const childMessageCommand = {
         type: "message.dispatch",
         createdBy: command.createdBy,
@@ -12766,6 +12848,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         messageId: childMessageId,
         text: command.task,
         attachments: [],
+        ...(parentExcluded
+          ? { context: { version: 1 as const, records: [], excludePersonalGuidance: true as const } }
+          : {}),
         modelSelection: command.modelSelection,
         dispatchMode:
           command.workspaceStrategy === undefined
