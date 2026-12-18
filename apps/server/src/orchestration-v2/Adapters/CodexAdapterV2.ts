@@ -143,6 +143,7 @@ import { expandHomePath } from "@seszat/provider-core/server/pathExpansion";
 import {
   buildCodexAdditionalContext,
   codexGuidanceContext,
+  codexOwnerInstructionsContext,
 } from "../../provider/CodexDeveloperInstructions.ts";
 import { bindGuidanceTurn } from "../../mcp/GuidanceResource.ts";
 import {
@@ -652,23 +653,13 @@ export interface CodexDynamicToolProjection extends McpToolPresentation {
   readonly status: OrchestrationV2TurnItem["status"];
 }
 
-// A resource read is private turn context. Never project its arguments or Markdown as tool output.
+// Private skill reads carry turn-scoped content; redact them from protocol logs and remote lending items.
 function isGuidanceRead(item: unknown) {
-  if (
-    typeof item !== "object" ||
-    item === null ||
-    !("tool" in item) ||
-    item.tool !== "read_mcp_resource" ||
-    !("arguments" in item)
-  )
-    return false;
-  const args = item.arguments;
   return (
-    typeof args === "object" &&
-    args !== null &&
-    "uri" in args &&
-    typeof args.uri === "string" &&
-    args.uri.startsWith("seszat://guidance/")
+    typeof item === "object" &&
+    item !== null &&
+    "tool" in item &&
+    item.tool === "read_skill"
   );
 }
 
@@ -1107,11 +1098,12 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
       workspaceInstructions === ""
         ? undefined
         : { t3_code_workspace: { kind: "application" as const, value: workspaceInstructions } };
-    const ownerInstructions = input.runtimePolicy.ownerInstructions;
+    const ownerContextEntries = codexOwnerInstructionsContext(
+      input.runtimePolicy.ownerInstructions,
+      input.runtimePolicy.ownerLibrary !== undefined ? { dynamic: true } : undefined,
+    );
     const ownerContext =
-      ownerInstructions === undefined
-        ? undefined
-        : { owner_instructions: { kind: "application" as const, value: ownerInstructions } };
+      Object.keys(ownerContextEntries).length > 0 ? ownerContextEntries : undefined;
     const guidance = input.runtimePolicy.localGuidance;
     const additionalContext =
       t3Context === undefined &&
@@ -6753,7 +6745,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             if (context === undefined) {
               return;
             }
-            if (isGuidanceRead(payload.item)) {
+            if (
+              context.input.runtimePolicy.localGuidance !== undefined &&
+              isGuidanceRead(payload.item)
+            ) {
               (context.privateResourceItems ??= new Set()).add(payload.item.id);
               return;
             }
@@ -6944,7 +6939,11 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               return;
             }
             const { context, settled } = resolved;
-            if (isGuidanceRead(payload.item) || context.privateResourceItems?.has(payload.item.id))
+            if (
+              (context.input.runtimePolicy.localGuidance !== undefined &&
+                isGuidanceRead(payload.item)) ||
+              context.privateResourceItems?.has(payload.item.id)
+            )
               return;
 
             if (payload.item.type === "reasoning") {

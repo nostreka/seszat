@@ -49,7 +49,8 @@ import * as PullRequestWatchService from "../pullRequest/PullRequestWatchService
 import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
 import * as McpClientInput from "./McpClientInput.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
-import * as GuidanceResource from "./GuidanceResource.ts";
+import { GuidanceToolkit } from "./toolkits/guidance/tools.ts";
+import * as GuidanceHandlers from "./toolkits/guidance/handlers.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
 import * as McpToolExposure from "./McpToolExposure.ts";
 import * as ToolFailures from "./ToolFailures.ts";
@@ -1466,6 +1467,7 @@ export const layerTools = Layer.mergeAll(
   layerDeviceToolkit,
   layerHtmlToolkit,
   layerMessageToolkit,
+  toolkitRegistration(GuidanceToolkit, GuidanceHandlers.layer),
 );
 
 const enabledWhenFallbackClient = {
@@ -1745,7 +1747,6 @@ export const layer = <E, R>(extra: Layer.Layer<never, E, R>) =>
       layerTools,
       layerToolSearch,
       layerMilestoneEvents,
-      GuidanceResource.layer,
       extra,
     ).pipe(Layer.provide(ToolFailures.layer)),
   );

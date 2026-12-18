@@ -25,6 +25,7 @@ import {
   type OrchestrationV2ThreadShell,
   type ProjectId,
   type ProviderApprovalDecision,
+  type ProviderInstanceId,
   type ProviderInteractionMode,
   type ProviderUserInputAnswers,
   type ReactionEmoji,
@@ -1186,7 +1187,67 @@ export interface ApplicationAgentRegistration {
   readonly close: () => Promise<void>;
 }
 
+export interface OwnerLibrarySkillSummary {
+  readonly name: string;
+  readonly purpose: string;
+  readonly invocation?: "auto" | "explicit";
+}
+
+export interface OwnerLibrarySnapshot {
+  readonly revision: string;
+  readonly rules: string;
+  readonly skills: ReadonlyArray<OwnerLibrarySkillSummary>;
+}
+
+export interface OwnerLibraryEditRequest {
+  readonly action: "save" | "remove" | "list";
+  readonly kind?: "instruction" | "skill";
+  readonly name?: string;
+  readonly purpose?: string;
+  readonly instructions?: string;
+  readonly reason?: string;
+  readonly threadId: ThreadId;
+  readonly runId: string;
+  readonly userMessageId: string;
+  readonly userMessageText: string;
+}
+
+export interface OwnerLibraryHandlers {
+  readonly snapshot: (input: {
+    readonly driver: string;
+    readonly instanceId: ProviderInstanceId;
+    readonly threadId: ThreadId;
+    readonly isSubagent: boolean;
+    readonly signal: AbortSignal;
+  }) => Promise<OwnerLibrarySnapshot | null> | OwnerLibrarySnapshot | null;
+  readonly readSkill: (input: {
+    readonly revision: string;
+    readonly skill: string;
+    readonly path?: string;
+    readonly driver: string;
+    readonly instanceId: ProviderInstanceId;
+    readonly threadId: ThreadId;
+    readonly isSubagent: boolean;
+    readonly signal: AbortSignal;
+  }) => Promise<string> | string;
+  readonly editGuidance?: (
+    input: OwnerLibraryEditRequest & { readonly signal: AbortSignal },
+  ) => Promise<Schema.Json> | Schema.Json;
+}
+
+export interface OwnerLibraryRegistration {
+  readonly close: () => Promise<void>;
+}
+
 export interface SeszatClient {
+  readonly ownerLibrary: {
+    /**
+     * Registers the authenticated owner's unified Rules & Skills library for this host.
+     * Supplies compiled worker rules + skill catalog snapshots, on-demand `read_skill` file reads
+     * against a turn-pinned revision, and symmetric `edit_guidance` handling.
+     */
+    readonly register: (handlers: OwnerLibraryHandlers) => Promise<OwnerLibraryRegistration>;
+  };
   readonly applicationAgents: {
     /**
      * Requires orchestration:read and orchestration:operate. Wait for the server acknowledgement
@@ -1658,7 +1719,62 @@ export function createSeszatClient(options: SeszatClientOptions): SeszatClient {
   wsUrl.search = "";
   wsUrl.hash = "";
 
+  const registerOwnerLibrary: SeszatClient["ownerLibrary"]["register"] = async (handlers) => {
+    const registration = await register(
+      {
+        agentId: "seszat-owner-library",
+        instructions: "Owner Rules & Skills",
+        tools: [],
+        turnContext: "owner",
+      },
+      async (call) => {
+        const args = call.arguments as Record<string, unknown>;
+        if (call.name === "seszat_owner_snapshot") {
+          const snapshot = await handlers.snapshot({
+            driver: String(args.driver ?? ""),
+            instanceId: String(args.instanceId ?? "") as ProviderInstanceId,
+            threadId: call.threadId,
+            isSubagent: args.isSubagent === true,
+            signal: call.signal,
+          });
+          return (snapshot ?? null) as unknown as Schema.Json;
+        }
+        if (call.name === "seszat_read_skill") {
+          return await handlers.readSkill({
+            revision: String(args.revision ?? ""),
+            skill: String(args.skill ?? ""),
+            ...(typeof args.path === "string" ? { path: args.path } : {}),
+            driver: String(args.driver ?? ""),
+            instanceId: String(args.instanceId ?? "") as ProviderInstanceId,
+            threadId: call.threadId,
+            isSubagent: args.isSubagent === true,
+            signal: call.signal,
+          });
+        }
+        if (call.name === "seszat_edit_guidance") {
+          if (!handlers.editGuidance) throw new Error("Guidance editing is unavailable.");
+          return await handlers.editGuidance({
+            action: args.action as OwnerLibraryEditRequest["action"],
+            ...(args.kind === "instruction" || args.kind === "skill" ? { kind: args.kind } : {}),
+            ...(typeof args.name === "string" ? { name: args.name } : {}),
+            ...(typeof args.purpose === "string" ? { purpose: args.purpose } : {}),
+            ...(typeof args.instructions === "string" ? { instructions: args.instructions } : {}),
+            ...(typeof args.reason === "string" ? { reason: args.reason } : {}),
+            threadId: call.threadId,
+            runId: call.runId,
+            userMessageId: call.userMessageId,
+            userMessageText: String(args.userMessageText ?? ""),
+            signal: call.signal,
+          });
+        }
+        throw new Error(`Unsupported owner library callback: ${call.name}`);
+      },
+    );
+    return { close: registration.close };
+  };
+
   return {
+    ownerLibrary: { register: registerOwnerLibrary },
     applicationAgents: { register },
     httpBaseUrl: httpBaseUrl.toString(),
     wsBaseUrl: wsUrl.toString(),

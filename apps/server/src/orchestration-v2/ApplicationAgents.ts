@@ -65,10 +65,18 @@ export const WorkContext = Context.Reference<ApplicationBinding | undefined>(
 
 interface Registration {
   readonly binding: ApplicationBinding;
+  readonly ownerKey?: string;
   readonly manifest: ApplicationAgent;
   readonly queue: Queue.Queue<ApplicationAgentEvent, Cause.Done>;
   readonly pending: Map<string, { runId: string; reply: Deferred.Deferred<Schema.Json, string> }>;
 }
+
+const RESERVED_TURN_CONTEXT_CALLBACKS = new Set([
+  "seszat_turn_context",
+  "seszat_owner_snapshot",
+  "seszat_read_skill",
+  "seszat_edit_guidance",
+]);
 
 // Each application turn has a fresh native context. Replay only conversation messages,
 // never the provider transcript, hidden workspace instructions or tool credentials.
@@ -136,8 +144,15 @@ const make = Effect.gen(function* () {
   const digest = (...parts: readonly string[]) =>
     crypto.digestHex(Digest.sha256, new TextEncoder().encode(json(parts)));
   const active = new Map<string, Registration>();
+  const ownerRegistrations = new Map<string, Registration>();
   const disconnect = Effect.fn("ApplicationAgents.disconnect")(function* (entry: Registration) {
     if (active.get(entry.binding.sessionId) === entry) active.delete(entry.binding.sessionId);
+    if (
+      entry.ownerKey !== undefined &&
+      ownerRegistrations.get(entry.ownerKey) === entry
+    ) {
+      ownerRegistrations.delete(entry.ownerKey);
+    }
     yield* Queue.end(entry.queue);
     for (const { reply } of entry.pending.values())
       yield* Deferred.fail(reply, "The application disconnected.");
@@ -149,6 +164,7 @@ const make = Effect.gen(function* () {
     sessionId: string,
     person: string | null,
     dispatch: ThreadManagementService.ThreadManagementService["Service"]["dispatch"],
+    guidanceOwner?: string | null | undefined,
   ) => {
     const local = new Map<string, Registration>();
     const lookup = (agentId: string) => {
@@ -166,6 +182,12 @@ const make = Effect.gen(function* () {
             const key = installationKey === undefined ? undefined : Redacted.value(installationKey);
             if (key !== undefined && !/^[a-f0-9]{64}$/i.test(key))
               return yield* error("Invalid installation key.");
+            if (manifest.turnContext === "owner") {
+              if (guidanceOwner === undefined || guidanceOwner !== person)
+                return yield* error("Owner library requires an authenticated owner session.");
+              if (key !== undefined || tools.length)
+                return yield* error("Owner library requires a dedicated registration without tools.");
+            }
             if (
               manifest.turnContext === "work" &&
               (key !== undefined || tools.length || workBinding())
@@ -173,7 +195,7 @@ const make = Effect.gen(function* () {
               return yield* error("Work context requires a dedicated registration.");
             if (
               manifest.turnContext &&
-              tools.some((t) => t.name === "seszat_turn_context" || t.name === "seszat_read_skill")
+              tools.some((t) => RESERVED_TURN_CONTEXT_CALLBACKS.has(t.name))
             )
               return yield* error("Private callback names cannot be registered as tools.");
             if (lookup(agentId))
@@ -191,21 +213,26 @@ const make = Effect.gen(function* () {
               return yield* error(
                 "Application tools require distinct names and valid object schemas.",
               );
+            const ownerKey = manifest.turnContext === "owner" ? (person ?? "") : undefined;
             const id = yield* digest(
               person ?? "",
               agentId,
               key === undefined ? "session" : "installation",
-              manifest.turnContext === "work" ? yield* randomUuidV4 : (key ?? sessionId),
+              manifest.turnContext === "work" || manifest.turnContext === "owner"
+                ? yield* randomUuidV4
+                : (key ?? sessionId),
             );
             const queue = yield* Queue.unbounded<ApplicationAgentEvent, Cause.Done>();
             const entry: Registration = {
               binding: { agentId, sessionId: id },
+              ...(ownerKey === undefined ? {} : { ownerKey }),
               manifest,
               queue,
               pending: new Map(),
             };
-            const old = active.get(id);
+            const old = ownerKey !== undefined ? ownerRegistrations.get(ownerKey) : active.get(id);
             active.set(id, entry);
+            if (ownerKey !== undefined) ownerRegistrations.set(ownerKey, entry);
             local.set(agentId, entry);
             if (old) yield* disconnect(old);
             yield* Queue.offer(queue, { type: "ready", turnContext: manifest.turnContext });
@@ -231,7 +258,7 @@ const make = Effect.gen(function* () {
         if (!completed) return yield* error("This application tool call has already ended.");
         return;
       }
-      if (entry.manifest.turnContext === "work")
+      if (entry.manifest.turnContext === "work" || entry.manifest.turnContext === "owner")
         return yield* error("A context source cannot bind conversations.");
       const { threadId, agentId } = input;
       yield* dispatch({
@@ -266,7 +293,9 @@ const make = Effect.gen(function* () {
       workBinding,
       binding: (agentId: string) => {
         const entry = lookup(agentId);
-        return entry?.manifest.turnContext === "work" ? undefined : entry?.binding;
+        return entry?.manifest.turnContext === "work" || entry?.manifest.turnContext === "owner"
+          ? undefined
+          : entry?.binding;
       },
     };
   };
@@ -321,7 +350,11 @@ const make = Effect.gen(function* () {
           return yield* Effect.fail("Invalid application tool arguments.");
         return yield* exchange({ ...input, arguments: input.arguments });
       });
-    const context = Effect.fnUntraced(function* (driver: string, entryId?: string) {
+    const context = Effect.fnUntraced(function* (
+      driver: string,
+      entryId?: string,
+      path?: string,
+    ) {
       if (!entry.manifest.turnContext) return yield* Effect.fail("No private context source.");
       const value = yield* exchange({
         callId: yield* randomUuidV4,
@@ -330,6 +363,7 @@ const make = Effect.gen(function* () {
           driver,
           instanceId: run.providerInstanceId,
           ...(entryId === undefined ? {} : { entryId }),
+          ...(path === undefined ? {} : { path }),
         },
       });
       if (active.get(binding.sessionId) !== entry || !(yield* current))
@@ -342,7 +376,125 @@ const make = Effect.gen(function* () {
     });
     return { manifest: entry.manifest, call, cancel, context };
   };
-  return { connection, forRun };
+
+  const forOwner = (
+    ownerSubject: string | null | undefined,
+    run: OrchestrationV2Run,
+    current: Effect.Effect<boolean>,
+  ) => {
+    const ownerKey = ownerSubject ?? "";
+    const entry = ownerRegistrations.get(ownerKey);
+    if (!entry) return undefined;
+    const exchangeOwner = Effect.fn("ApplicationAgents.exchangeOwner")(function* (input: {
+      name: string;
+      arguments: Record<string, Schema.Json>;
+    }) {
+      const callId = yield* digest(run.threadId, run.id, yield* randomUuidV4);
+      const reply = yield* Deferred.make<Schema.Json, string>();
+      if (
+        !(yield* current) ||
+        ownerRegistrations.get(ownerKey) !== entry ||
+        active.get(entry.binding.sessionId) !== entry ||
+        entry.pending.has(callId)
+      ) {
+        return yield* Effect.fail("Owner library is no longer active.");
+      }
+      entry.pending.set(callId, { runId: run.id, reply });
+      return yield* Queue.offer(entry.queue, {
+        type: "call",
+        callId,
+        name: input.name,
+        arguments: input.arguments,
+        threadId: run.threadId,
+        runId: run.id,
+        userMessageId: run.userMessageId,
+      }).pipe(
+        Effect.andThen(Deferred.await(reply)),
+        Effect.timeoutOrElse({
+          duration: "30 seconds",
+          orElse: () => Effect.fail("Owner library request timed out."),
+        }),
+        Effect.ensuring(
+          Effect.gen(function* () {
+            entry.pending.delete(callId);
+            yield* Queue.offer(entry.queue, { type: "cancel", callId });
+          }),
+        ),
+      );
+    });
+    const snapshot = Effect.fnUntraced(function* (input: {
+      readonly driver: string;
+      readonly isSubagent: boolean;
+    }) {
+      const value = yield* exchangeOwner({
+        name: "seszat_owner_snapshot",
+        arguments: {
+          driver: input.driver,
+          instanceId: run.providerInstanceId,
+          isSubagent: input.isSubagent,
+        },
+      });
+      if (ownerRegistrations.get(ownerKey) !== entry || !(yield* current)) {
+        return yield* Effect.fail("Owner library disconnected.");
+      }
+      return value;
+    });
+    const readSkill = Effect.fnUntraced(function* (input: {
+      readonly revision: string;
+      readonly skill: string;
+      readonly path?: string;
+      readonly driver: string;
+      readonly isSubagent: boolean;
+    }) {
+      const value = yield* exchangeOwner({
+        name: "seszat_read_skill",
+        arguments: {
+          revision: input.revision,
+          skill: input.skill,
+          ...(input.path === undefined ? {} : { path: input.path }),
+          driver: input.driver,
+          instanceId: run.providerInstanceId,
+          isSubagent: input.isSubagent,
+        },
+      });
+      if (ownerRegistrations.get(ownerKey) !== entry || !(yield* current)) {
+        return yield* Effect.fail("Owner library disconnected.");
+      }
+      return value;
+    });
+    const editGuidance = Effect.fnUntraced(function* (input: {
+      readonly action: "save" | "remove" | "list";
+      readonly kind?: "instruction" | "skill";
+      readonly name?: string;
+      readonly purpose?: string;
+      readonly instructions?: string;
+      readonly reason?: string;
+      readonly userMessageText: string;
+    }) {
+      const value = yield* exchangeOwner({
+        name: "seszat_edit_guidance",
+        arguments: {
+          action: input.action,
+          ...(input.kind === undefined ? {} : { kind: input.kind }),
+          ...(input.name === undefined ? {} : { name: input.name }),
+          ...(input.purpose === undefined ? {} : { purpose: input.purpose }),
+          ...(input.instructions === undefined ? {} : { instructions: input.instructions }),
+          ...(input.reason === undefined ? {} : { reason: input.reason }),
+          userMessageText: input.userMessageText,
+        },
+      });
+      if (ownerRegistrations.get(ownerKey) !== entry || !(yield* current)) {
+        return yield* Effect.fail("Owner library disconnected.");
+      }
+      return value;
+    });
+    return { snapshot, readSkill, editGuidance };
+  };
+
+  const hasOwnerLibrary = (ownerSubject: string | null | undefined) =>
+    ownerRegistrations.has(ownerSubject ?? "");
+
+  return { connection, forRun, forOwner, hasOwnerLibrary };
 });
 
 export class ApplicationAgents extends Context.Service<

@@ -25,6 +25,7 @@ import {
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
   isCompactionCommandMessage,
+  isDelegatedAppThread,
   isDeliveredProviderTurn,
   parseGoalCommand,
   RunId,
@@ -47,6 +48,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as EffectAcpErrors from "@seszat/effect-acp/errors";
 
 import * as ServerConfig from "../config.ts";
+import { ServerEnvironmentIdentity } from "../environment/ServerEnvironment.ts";
 import {
   CLAUDE_PROVIDER,
   CLAUDE_QUERY_ENDED_BEFORE_TURN_DETAIL,
@@ -500,6 +502,10 @@ export const layer: Layer.Layer<
     const projects = yield* ProjectService.ProjectService;
     const setupScripts = yield* ProjectSetupScriptRunner.ProjectSetupScriptRunner;
     const providerAuth = yield* ProviderAuthService.ProviderAuthService;
+    const environmentIdentity = yield* Effect.serviceOption(ServerEnvironmentIdentity);
+    const environmentId = Option.isSome(environmentIdentity)
+      ? yield* environmentIdentity.value.getEnvironmentId
+      : undefined;
     const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
     const applications = yield* Effect.serviceOption(ApplicationAgents.ApplicationAgents);
     const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
@@ -1532,6 +1538,60 @@ export const layer: Layer.Layer<
         inheritedBackgroundTurnItems,
       });
       const { isCurrentAttemptInStatus } = runControls;
+      const isSubagentThread = isDelegatedAppThread(projection.thread);
+      const ownerLibraryEligible = yield* Effect.gen(function* () {
+        if (application || work) {
+          return false;
+        }
+        if (LocalGuidance.messageExcludesOwnerLibrary(projection.thread, message)) {
+          return false;
+        }
+        let parent: typeof projection.thread | undefined;
+        if (isSubagentThread) {
+          const parentId = projection.thread.lineage.parentThreadId;
+          if (parentId === null) return false;
+          parent = yield* projectionStore
+            .getThread(parentId)
+            .pipe(Effect.catchCause(() => Effect.succeed(undefined)));
+        }
+        if (!LocalGuidance.eligibleOwnerThread(projection.thread, environmentId, parent)) {
+          return false;
+        }
+        if (
+          message.senderThreadId !== undefined &&
+          message.senderThreadId !== projection.thread.id
+        ) {
+          const senderAllowed = yield* LocalGuidance.eligibleSenderThread({
+            getThread: (id) =>
+              projectionStore
+                .getThread(id)
+                .pipe(Effect.catchCause(() => Effect.succeed(undefined))),
+            targetThread: projection.thread,
+            senderThreadId: message.senderThreadId,
+            environmentId,
+          });
+          if (!senderAllowed) return false;
+        }
+        return true;
+      });
+      const ownerHasLibrary =
+        Option.isSome(applications) &&
+        applications.value.hasOwnerLibrary(projection.thread.ownerSubject ?? null);
+      const ownerRegistration =
+        ownerLibraryEligible && Option.isSome(applications)
+          ? applications.value.forOwner(
+              projection.thread.ownerSubject ?? null,
+              run,
+              projectionStore.getRun(threadId, runId).pipe(
+                Effect.map(
+                  (live) =>
+                    live?.activeAttemptId === attempt.id &&
+                    (live.status === "starting" || live.status === "running"),
+                ),
+                Effect.orElseSucceed(() => false),
+              ),
+            )
+          : undefined;
       const resolvedPolicy = yield* runtimePolicy
         .resolve({
           thread:
@@ -1540,6 +1600,10 @@ export const layer: Layer.Layer<
               : { ...projection.thread, workspaceRoot: locationContext.executionCwd },
           modelSelection: run.modelSelection,
           ownerGuidance: message.ownerGuidance,
+          // Once an owner library is registered, it is the single writer for that owner:
+          // skip legacy file-backed owner instructions and per-instance local_guidance.
+          suppressOwnerInstructions: ownerHasLibrary,
+          allowLegacyLocalGuidance: !ownerHasLibrary,
         })
         .pipe(Effect.result);
       if (resolvedPolicy._tag === "Failure") {
@@ -1553,19 +1617,113 @@ export const layer: Layer.Layer<
         });
         return;
       }
-      const baseRuntimePolicy = resolvedPolicy.success;
+      let baseRuntimePolicy = resolvedPolicy.success;
+      if (ownerRegistration !== undefined) {
+        const snapshotResult = yield* ownerRegistration
+          .snapshot({
+            driver: providerThread.driver,
+            isSubagent: isSubagentThread,
+          })
+          .pipe(
+            Effect.catch((cause) =>
+              Effect.logWarning("Owner library snapshot failed; continuing without it.", {
+                threadId,
+                runId,
+                cause,
+              }).pipe(Effect.as(undefined)),
+            ),
+          );
+        if (snapshotResult !== undefined) {
+          const parsed = LocalGuidance.parseOwnerLibrarySnapshot(snapshotResult);
+          if (parsed.warnings.length > 0) {
+            yield* Effect.logWarning("Owner library snapshot had validation warnings.", {
+              threadId,
+              runId,
+              warnings: parsed.warnings,
+            });
+          }
+          if (parsed.snapshot !== undefined) {
+            const compiled = LocalGuidance.renderOwnerLibrary(parsed.snapshot);
+            if (compiled.truncatedSkills > 0) {
+              yield* Effect.logWarning("Owner library skill catalog exceeded byte cap.", {
+                threadId,
+                runId,
+                truncatedSkills: compiled.truncatedSkills,
+              });
+            }
+            const pinnedRevision = parsed.snapshot.revision;
+            const canEditGuidance = message.ownerGuidance === true && !isSubagentThread;
+            const ownerLibrary: NonNullable<
+              ProviderAdapter.ProviderAdapterV2RuntimePolicy["ownerLibrary"]
+            > = {
+              revision: pinnedRevision,
+              skills: [...compiled.skills],
+              readSkill: (skill, path) =>
+                ownerRegistration
+                  .readSkill({
+                    revision: pinnedRevision,
+                    skill,
+                    ...(path === undefined ? {} : { path }),
+                    driver: providerThread.driver,
+                    isSubagent: isSubagentThread,
+                  })
+                  .pipe(
+                    Effect.flatMap((value) =>
+                      typeof value === "string" &&
+                      Buffer.byteLength(value, "utf8") <= LocalGuidance.OWNER_SKILL_READ_MAX_BYTES
+                        ? Effect.succeed(value)
+                        : Effect.fail("Skill unavailable."),
+                    ),
+                  ),
+              ...(canEditGuidance
+                ? {
+                    editGuidance: (editInput) =>
+                      ownerRegistration.editGuidance({
+                        ...editInput,
+                        userMessageText: message.text,
+                      }),
+                  }
+                : {}),
+            };
+            const { ownerInstructions: _legacyOwner, ...policyWithoutLegacyOwner } =
+              baseRuntimePolicy;
+            baseRuntimePolicy = {
+              ...policyWithoutLegacyOwner,
+              ...(compiled.text === undefined ? {} : { ownerInstructions: compiled.text }),
+              ownerLibrary,
+            };
+          }
+        }
+      }
       // Codex and Claude retain personal context and resource results in native history. Never resume
       // or fork a private history across a change of content, owner, instance or access.
       // Work grants are live and scoped to one request. Never resume their native histories.
       const guidanceRevision =
         work && LocalGuidance.supportsDriver(providerThread.driver)
-          ? crypto.randomUUID()
+          ? `remote:${crypto.randomUUID()}`
           : baseRuntimePolicy.localGuidance?.revision;
       const acceptsHistory = (source: OrchestrationV2ProviderThread) =>
         source.nativeThreadRef?.nativeId == null
           ? Effect.succeed(true)
           : LocalGuidance.nativeRevision(sql, source.nativeThreadRef.nativeId).pipe(
-              Effect.map((revision) => revision === guidanceRevision),
+              Effect.flatMap((revision) => {
+                if (revision === guidanceRevision) return Effect.succeed(true);
+                if (
+                  baseRuntimePolicy.ownerLibrary !== undefined &&
+                  guidanceRevision === undefined &&
+                  revision !== undefined &&
+                  !revision.startsWith("remote:")
+                ) {
+                  return LocalGuidance.isOwnLocalRevision(
+                    sql,
+                    projection.thread.ownerSubject ?? null,
+                    source.providerInstanceId,
+                    source.driver,
+                    revision,
+                  );
+                }
+                return Effect.succeed(false);
+              }),
             );
       const guidanceChanged = !(yield* acceptsHistory(providerThread));
       const resolvedRuntimePolicy = application
@@ -3564,11 +3722,13 @@ export const layer: Layer.Layer<
       // Only the launching registration can answer this request. Resolve after provider
       // startup, so a queued turn cannot carry stale private text through the projection.
       const contextMode = registered?.manifest.turnContext;
+      const activeContextMode =
+        contextMode === "application" || contextMode === "work" ? contextMode : undefined;
       const startTurn: typeof session.startTurn =
-        registered && contextMode
+        registered && activeContextMode
           ? (input) =>
               LocalGuidance.privateContext(
-                contextMode,
+                activeContextMode,
                 session.driver,
                 guidanceRevision ?? "application",
                 registered.context,
@@ -3596,7 +3756,7 @@ export const layer: Layer.Layer<
         commandId: CommandId.make(`command:effect:provider-turn.start:${run.id}`),
         appThread: projection.thread,
         providerSessionId,
-        session: contextMode ? { ...deliverySession, startTurn } : deliverySession,
+        session: activeContextMode ? { ...deliverySession, startTurn } : deliverySession,
         run: runningRun,
         rootNode: runningRootNode,
         checkpointScope,

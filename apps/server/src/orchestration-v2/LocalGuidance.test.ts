@@ -7,12 +7,25 @@ import {
   AuthPersonClientScopes,
   AuthStandardClientScopes,
   ProviderInstanceId,
+  ThreadId,
+  type OrchestrationV2AppThread,
 } from "@seszat/contracts";
 import * as Effect from "effect/Effect";
+import * as Redacted from "effect/Redacted";
+import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ApplicationAgents from "./ApplicationAgents.ts";
 import * as Guidance from "./LocalGuidance.ts";
-import { makeClaudeQueryOptions } from "./Adapters/ClaudeAdapterV2.ts";
+import {
+  claudeEffectiveQueryPolicyKey,
+  makeClaudeQueryOptions,
+} from "./Adapters/ClaudeAdapterV2.ts";
+import {
+  CODEX_ADDITIONAL_CONTEXT_VALUE_MAX_BYTES,
+  codexOwnerInstructionsContext,
+  OWNER_INSTRUCTIONS_SUPERSEDE_HEADER,
+} from "../provider/CodexDeveloperInstructions.ts";
 
 // Conversation scopes alone must never expose an owner’s guidance to a paired device or service.
 it("distinguishes an owner session from a grant with the same conversation scopes", () => {
@@ -87,11 +100,6 @@ it.effect("keeps a skill private to its owner, instance and requesting turn", ()
       (yield* Guidance.read(sql, null, ProviderInstanceId.make("second"), "codex")).entries,
       [],
     );
-    const skillId = (preview: string) => {
-      const id = preview.match(/seszat:\/\/guidance\/([\w-]+)/)?.[1];
-      if (!id) throw new Error("Missing skill URI");
-      return id;
-    };
     const first = yield* Guidance.forTurn(sql, null, instanceId, "codex");
     yield* Guidance.edit(sql, null, skill, "codex");
     assert.equal(
@@ -101,9 +109,11 @@ it.effect("keeps a skill private to its owner, instance and requesting turn", ()
     yield* Guidance.edit(sql, null, { ...skill, instructions: "Second version" }, "codex");
     const second = yield* Guidance.forTurn(sql, null, instanceId, "codex");
     if (!first || !second) throw new Error("Missing guidance");
-    assert.equal(first.readSkill(skillId(first.preview)), skill.instructions);
-    assert.isUndefined(second.readSkill(skillId(first.preview)));
-    assert.equal(second.readSkill(skillId(second.preview)), "Second version");
+    assert.include(first.preview, "read_skill");
+    assert.notInclude(first.preview, "seszat://guidance/");
+    assert.equal(first.readSkill(skill.name), skill.instructions);
+    assert.equal(second.readSkill(skill.name), "Second version");
+    assert.isUndefined(first.readSkill("unknown"));
     const nativeId = crypto.randomUUID();
     yield* Guidance.bindNative(sql, nativeId, first.revision);
     yield* Guidance.edit(sql, null, { ...skill, action: "remove" }, "codex");
@@ -184,14 +194,12 @@ it.effect("offers Claude only the selected instructions and an on-demand skill f
     const context = JSON.stringify(payload);
     assert.include(context, instruction.instructions);
     assert.include(context, skill.purpose);
-    assert.include(context, "ReadMcpResourceTool");
+    assert.include(context, "read_skill");
     assert.notInclude(context, skill.instructions);
-    const id = context.match(/seszat:\/\/guidance\/([\w-]+)/)?.[1];
-    if (!id) throw new Error("No skill reference");
     yield* Guidance.edit(sql, null, { ...skill, instructions: "Check dates" }, driver);
-    assert.equal(turn.readSkill(id), skill.instructions);
+    assert.equal(turn.readSkill(skill.name), skill.instructions);
     const next = yield* Guidance.forTurn(sql, null, instanceId, driver);
-    assert.isUndefined(next?.readSkill(id));
+    assert.equal(next?.readSkill(skill.name), "Check dates");
     assert.isTrue(
       yield* Effect.isFailure(Guidance.bindNative(sql, nativeThreadId, next?.revision)),
     );
@@ -219,12 +227,262 @@ it.effect("checks work skills on demand against the original live source", () =>
       },
     );
     if (!context) throw new Error("Missing work context");
+    assert.include(context.preview, "read_skill");
+    assert.notInclude(context.preview, "seszat://guidance/");
     assert.notInclude(context.preview, "Check dates");
-    const uri = context.preview.match(/seszat:\/\/guidance\/([\w-]+)/)?.[1];
-    if (!uri) throw new Error("Missing work resource");
+    assert.deepEqual(context.skills, ["offer"]);
     assert.isUndefined(context.readSkill("key"));
-    assert.equal(yield* context.readSkill(uri)!, "Check dates");
+    assert.equal(yield* context.readSkill("offer")!, "Check dates");
     granted = false;
-    assert.isTrue(yield* Effect.isFailure(context.readSkill(uri)!));
+    assert.isTrue(yield* Effect.isFailure(context.readSkill("offer")!));
   }),
+);
+
+// Large owner libraries must split into <= 4,000 B Codex chunks keeping application authority and deterministic supersede headers.
+it("splits large owner instructions for Codex with application authority and deterministic supersede headers", () => {
+  const large = Array.from({ length: 120 }, (_, i) => `Rule ${i + 1}: ${"ż".repeat(40)}`).join("\n");
+  const first = codexOwnerInstructionsContext(large, { dynamic: true });
+  const keys = Object.keys(first);
+  assert.isAbove(keys.length, 1);
+  for (const key of keys) {
+    assert.equal(first[key]!.kind, "application");
+    assert.isAtMost(
+      Buffer.byteLength(first[key]!.value, "utf8"),
+      CODEX_ADDITIONAL_CONTEXT_VALUE_MAX_BYTES,
+    );
+  }
+  assert.include(first[keys[0]!]!.value, OWNER_INSTRUCTIONS_SUPERSEDE_HEADER);
+  // Deleting tail rules must change every active chunk's tag so Codex replaces all earlier chunks cleanly.
+  const shrunk = codexOwnerInstructionsContext(large.split("\n").slice(0, 80).join("\n"), {
+    dynamic: true,
+  });
+  assert.notEqual(shrunk[Object.keys(shrunk)[0]!]!.value, first[keys[0]!]!.value);
+  const single = codexOwnerInstructionsContext("Updated rule.", { dynamic: true });
+  assert.equal(single.owner_instructions?.kind, "application");
+  assert.include(single.owner_instructions?.value ?? "", OWNER_INSTRUCTIONS_SUPERSEDE_HEADER);
+  assert.include(single.owner_instructions?.value ?? "", "Updated rule.");
+  // Cleared dynamic library emits a constant supersede notice, whereas static undefined emits nothing.
+  const cleared = codexOwnerInstructionsContext(undefined, { dynamic: true });
+  assert.include(cleared.owner_instructions?.value ?? "", "No standing owner instructions");
+  assert.deepEqual(codexOwnerInstructionsContext(undefined), {});
+});
+
+// Claude must reopen via resume when owner instructions change and pass owner rules to native subagents.
+it("hashes ownerInstructions into Claude query policy key and injects them into SubagentStart", async () => {
+  const basePolicy = {
+    permissionMode: "default" as const,
+    installPermissionCallback: false,
+  };
+  const keyA = claudeEffectiveQueryPolicyKey(basePolicy, {}, undefined, "Rule A");
+  const keyB = claudeEffectiveQueryPolicyKey(basePolicy, {}, undefined, "Rule B");
+  assert.notEqual(keyA, keyB);
+  const options = makeClaudeQueryOptions({
+    nativeThreadId: crypto.randomUUID(),
+    modelSelection: { instanceId: ProviderInstanceId.make("claude"), model: "claude-opus-4-6" },
+    cwd: null,
+    resume: false,
+    ownerInstructions: "Standing owner rule",
+  });
+  const subagentHook = options.hooks?.SubagentStart?.[0]?.hooks[0];
+  if (!subagentHook) throw new Error("Expected SubagentStart hook for ownerInstructions");
+  const payload = await subagentHook(
+    {
+      hook_event_name: "SubagentStart",
+      session_id: "sess",
+      transcript_path: "",
+      cwd: "",
+      agent_id: "sub-1",
+      agent_type: "general",
+    },
+    undefined,
+    { signal: new AbortController().signal },
+  );
+  assert.include(JSON.stringify(payload), "Standing owner rule");
+});
+
+// One malformed or long-purpose skill entry must not silently drop valid rules and skills.
+it("sanitizes owner library snapshots per entry and supports 1024-char skill purposes", () => {
+  const longPurpose = "p".repeat(1_024);
+  const parsed = Guidance.parseOwnerLibrarySnapshot({
+    revision: "rev-2",
+    rules: "Keep answers brief.",
+    skills: [
+      { name: "valid", purpose: longPurpose },
+      { name: "", purpose: "missing name" },
+      { name: "oversized-purpose", purpose: "q".repeat(1_200), invocation: "bogus" },
+      { name: "valid", purpose: "duplicate" },
+    ],
+  });
+  assert.isDefined(parsed.snapshot);
+  assert.equal(parsed.snapshot!.rules, "Keep answers brief.");
+  assert.deepEqual(
+    parsed.snapshot!.skills.map((s) => s.name),
+    ["valid", "oversized-purpose"],
+  );
+  assert.equal(parsed.snapshot!.skills[0]!.purpose.length, 1_024);
+  assert.equal(parsed.snapshot!.skills[1]!.purpose.length, 1_024);
+  assert.isAbove(parsed.warnings.length, 0);
+  const compiled = Guidance.renderOwnerLibrary({
+    revision: "rev-1",
+    rules: "Always respond in Polish.",
+    skills: [
+      { name: "planning", purpose: "Design changes before coding." },
+      { name: "prepare-repo", purpose: "Onboard a repo.", invocation: "explicit" },
+    ],
+  });
+  assert.include(compiled.text ?? "", "Always respond in Polish.");
+  assert.include(compiled.text ?? "", "read_skill");
+  assert.include(compiled.text ?? "", "`planning` — Design changes before coding.");
+  assert.include(compiled.text ?? "", "`prepare-repo` [explicit] — Onboard a repo.");
+  assert.deepEqual(compiled.skills, ["planning", "prepare-repo"]);
+  assert.equal(compiled.truncatedSkills, 0);
+});
+
+// Personal-threads scoping and origin gates must protect non-personal Spaces and cross-person turns including subagents.
+it("enforces personal-threads DB membership for owner threads/subagents and blocks env-owner writes into another person's thread", () => {
+  const dir = mkdtempSync(join(tmpdir(), "seszat-owner-scope-"));
+  const path = join(dir, "tet.sqlite");
+  try {
+    const db = new DatabaseSync(path);
+    try {
+      db.exec(`CREATE TABLE seszat_personal_threads(environment_id, thread_id);
+        INSERT INTO seszat_personal_threads VALUES ('home', 'thread:personal')`);
+    } finally {
+      db.close();
+    }
+    const baseThread = (
+      id: string,
+      overrides: Partial<OrchestrationV2AppThread> = {},
+    ): OrchestrationV2AppThread =>
+      ({
+        id: ThreadId.make(id),
+        ownerSubject: null,
+        deletedAt: null,
+        archivedAt: null,
+        lineage: { rootThreadId: ThreadId.make(id), parentThreadId: null, relationshipToParent: null },
+        ...overrides,
+      }) as unknown as OrchestrationV2AppThread;
+
+    const personal = baseThread("thread:personal");
+    const nonPersonal = baseThread("thread:family");
+    const subagentOfPersonal = baseThread("thread:child-1", {
+      lineage: {
+        rootThreadId: personal.id,
+        parentThreadId: personal.id,
+        relationshipToParent: "subagent",
+      },
+    });
+    const subagentOfNonPersonal = baseThread("thread:child-2", {
+      lineage: {
+        rootThreadId: nonPersonal.id,
+        parentThreadId: nonPersonal.id,
+        relationshipToParent: "subagent",
+      },
+    });
+
+    assert.isTrue(Guidance.eligibleOwnerThread(personal, "home", undefined, path));
+    assert.isFalse(Guidance.eligibleOwnerThread(nonPersonal, "home", undefined, path));
+    assert.isTrue(Guidance.eligibleOwnerThread(subagentOfPersonal, "home", personal, path));
+    assert.isFalse(Guidance.eligibleOwnerThread(subagentOfNonPersonal, "home", nonPersonal, path));
+
+    const threadMap = new Map<ThreadId, OrchestrationV2AppThread>([
+      [personal.id, personal],
+      [nonPersonal.id, nonPersonal],
+      [subagentOfPersonal.id, subagentOfPersonal],
+      [subagentOfNonPersonal.id, subagentOfNonPersonal],
+    ]);
+    const getThread = (id: ThreadId) => Effect.succeed(threadMap.get(id));
+    assert.isFalse(
+      Effect.runSync(
+        Guidance.eligibleSenderThread({
+          getThread,
+          targetThread: personal,
+          senderThreadId: nonPersonal.id,
+          environmentId: "home",
+          path,
+        }),
+      ),
+    );
+    assert.isTrue(
+      Effect.runSync(
+        Guidance.eligibleSenderThread({
+          getThread,
+          targetThread: subagentOfPersonal,
+          senderThreadId: personal.id,
+          environmentId: "home",
+          path,
+        }),
+      ),
+    );
+
+    // Environment owner (no senderSubject) sending into another OIDC person's thread must not pull their library.
+    const dadsThread = { ownerSubject: "krzysztof" };
+    assert.isTrue(
+      Guidance.messageExcludesOwnerLibrary(dadsThread, {
+        createdBy: "user",
+        senderSubject: undefined,
+      }),
+    );
+    assert.isFalse(
+      Guidance.messageExcludesOwnerLibrary(dadsThread, {
+        createdBy: "user",
+        senderSubject: "krzysztof",
+      }),
+    );
+    // Scheduled/wake runs on Dad's thread have no senderSubject and remain eligible.
+    assert.isFalse(
+      Guidance.messageExcludesOwnerLibrary(dadsThread, {
+        createdBy: "agent",
+        senderSubject: undefined,
+      }),
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// Owner library registration must require an authenticated owner session with no tools or installation key.
+it.effect("enforces owner session auth on ApplicationAgents turnContext owner registrations", () =>
+  Effect.gen(function* () {
+    const apps = yield* ApplicationAgents.ApplicationAgents;
+    const noopDispatch = (() => Effect.void) as never;
+    const unauthorizedConn = apps.connection("sess-1", null, noopDispatch, undefined);
+    assert.isTrue(
+      yield* Effect.isFailure(
+        Stream.runHead(
+          unauthorizedConn.register({
+            agentId: "owner-lib",
+            instructions: "",
+            turnContext: "owner",
+            tools: [],
+          }),
+        ),
+      ),
+    );
+    const ownerConn = apps.connection("sess-2", null, noopDispatch, null);
+    assert.isTrue(
+      yield* Effect.isFailure(
+        Stream.runHead(
+          ownerConn.register({
+            agentId: "owner-lib-bad-key",
+            instructions: "",
+            turnContext: "owner",
+            tools: [],
+            installationKey: Redacted.make("a".repeat(64)),
+          }),
+        ),
+      ),
+    );
+    assert.isFalse(apps.hasOwnerLibrary(null));
+    const ready = yield* Stream.runHead(
+      ownerConn.register({
+        agentId: "owner-lib",
+        instructions: "",
+        turnContext: "owner",
+        tools: [],
+      }),
+    );
+    assert.equal(ready._tag, "Some");
+    assert.isFalse(apps.hasOwnerLibrary(null));
+  }).pipe(Effect.provide(ApplicationAgents.layer)),
 );

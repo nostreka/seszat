@@ -78,6 +78,8 @@ export interface RuntimePolicyV2Shape {
     readonly thread: OrchestrationV2AppThread;
     readonly modelSelection: ModelSelection;
     readonly ownerGuidance?: boolean | undefined;
+    readonly suppressOwnerInstructions?: boolean | undefined;
+    readonly allowLegacyLocalGuidance?: boolean | undefined;
   }) => Effect.Effect<ProviderAdapter.ProviderAdapterV2RuntimePolicy, RuntimePolicyV2Error>;
 }
 
@@ -188,8 +190,11 @@ export const layer: Layer.Layer<
               ),
             ),
           );
-        const owner = yield* ownerInstructions.forOwner(input.thread.ownerSubject);
+        const owner = input.suppressOwnerInstructions
+          ? undefined
+          : yield* ownerInstructions.forOwner(input.thread.ownerSubject);
         const localGuidance =
+          input.allowLegacyLocalGuidance !== false &&
           input.ownerGuidance &&
           LocalGuidance.privateThread(input.thread, environmentId) &&
           provider !== undefined &&

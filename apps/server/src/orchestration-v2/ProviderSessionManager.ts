@@ -506,9 +506,14 @@ function providerThreadLoadKey(input: {
   return JSON.stringify({
     providerThread: providerThreadRuntimeKey(input.providerThread),
     modelSelection: modelSelection ?? null,
-    // Per-turn guidance changes on each request and never configures the native thread.
+    // Per-turn guidance and owner instructions never configure native thread load/resume.
     runtimePolicy: input.runtimePolicy
-      ? { ...input.runtimePolicy, localGuidance: undefined }
+      ? {
+          ...input.runtimePolicy,
+          localGuidance: undefined,
+          ownerLibrary: undefined,
+          ownerInstructions: undefined,
+        }
       : null,
   });
 }
