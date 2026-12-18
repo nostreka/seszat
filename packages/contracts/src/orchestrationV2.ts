@@ -107,6 +107,10 @@ export const ApplicationAgent = Schema.Struct({
   webSearch: Schema.optional(Schema.Boolean),
   /** Allow the provider to ask questions through the thread's runtime requests. */
   requestUserInput: Schema.optional(Schema.Boolean),
+  /** Idle lifetime in milliseconds for warm in-memory sessions (defaults to 60 minutes). */
+  idleTimeoutMs: Schema.optional(
+    Schema.Int.check(Schema.isBetween({ minimum: 1_000, maximum: 24 * 60 * 60 * 1_000 })),
+  ),
   agentId: ApplicationName,
   instructions: TrimmedNonEmptyString,
   skills: Schema.optional(
@@ -1194,6 +1198,8 @@ export const OrchestrationV2RunAttempt = Schema.Struct({
   id: RunAttemptId,
   // Provider-thread rows can be reused after recovery; retain the native input destination.
   nativeThreadId: Schema.optional(Schema.String),
+  /** Whether an application-agent attempt ran on a fresh or warm native session. */
+  applicationSessionState: Schema.optional(Schema.Literals(["fresh", "warm"])),
   runId: RunId,
   attemptOrdinal: PositiveInt,
   rootNodeId: NodeId,

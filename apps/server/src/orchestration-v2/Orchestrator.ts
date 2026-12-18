@@ -2538,6 +2538,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const commandReceipts = yield* CommandReceiptStoreV2;
   const idAllocator = yield* IdAllocator.IdAllocatorV2;
   const ownerUsers = yield* Effect.serviceOption(OwnerUsers.OwnerUsers);
+  const applications = yield* Effect.serviceOption(ApplicationAgents.ApplicationAgents);
+  const applicationProviderSessionId = (
+    thread: OrchestrationV2AppThread,
+    instanceId: ProviderInstanceId,
+  ) =>
+    ApplicationAgents.providerSessionId(
+      thread,
+      instanceId,
+      Option.isSome(applications)
+        ? applications.value.manifestDigestFor(thread.applicationAgent)
+        : undefined,
+    );
   const projects = yield* ProjectStore.ProjectStoreV2;
   const taskFolderStore = yield* TaskFolderStore.TaskFolderStore;
   const worktreeSetupTracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
@@ -4040,7 +4052,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           })
           .pipe(mapQueuedStartError));
       const providerSessionId =
-        ApplicationAgents.providerSessionId(projection.thread, queuedRun.providerInstanceId) ??
+        applicationProviderSessionId(projection.thread, queuedRun.providerInstanceId) ??
         (!canResumeAcrossInstances &&
         queuedProviderThread.providerSessionId !== null &&
         !switchPlan?.releaseProviderSessionIds.includes(queuedProviderThread.providerSessionId)
@@ -8955,7 +8967,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         input.modelSelection.instanceId,
       ).find((candidate) => candidate.id !== providerThread.id);
       const targetProviderSessionId =
-        ApplicationAgents.providerSessionId(
+        applicationProviderSessionId(
           input.projection.thread,
           input.modelSelection.instanceId,
         ) ??
@@ -10951,10 +10963,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       isProviderSwitch &&
       activeProviderThread.nativeThreadRef !== null &&
       providerSwitchPlan?.transition.type === "restart_and_resume";
+    const targetApplicationSessionId = applicationProviderSessionId(
+      projection.thread,
+      modelSelection.instanceId,
+    );
     const releasableSessions = uniqueSessions([
       ...projection.providerSessions.filter(
         (session) =>
-          providerSwitchPlan?.releaseProviderSessionIds.includes(session.id) &&
+          (providerSwitchPlan?.releaseProviderSessionIds.includes(session.id) ||
+            (targetApplicationSessionId !== undefined &&
+              session.id === activeProviderThread?.providerSessionId &&
+              session.id !== targetApplicationSessionId)) &&
           session.status !== "stopped" &&
           session.status !== "error",
       ),
@@ -10997,7 +11016,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ),
       );
       const providerSessionId =
-        ApplicationAgents.providerSessionId(projection.thread, modelSelection.instanceId) ??
+        targetApplicationSessionId ??
         reusableProviderThread?.providerSessionId ??
         (yield* mapDispatchError(command)(
           providerSessionIdFor({
@@ -11452,7 +11471,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ? rootProviderThreadsForProvider(projection, modelSelection.instanceId)[0]
         : activeProviderThread;
     const providerSessionId =
-      ApplicationAgents.providerSessionId(projection.thread, modelSelection.instanceId) ??
+      applicationProviderSessionId(projection.thread, modelSelection.instanceId) ??
       (canResumeAcrossInstances ? undefined : targetProviderThread?.providerSessionId) ??
       (yield* mapDispatchError(command)(
         providerSessionIdFor({

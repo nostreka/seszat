@@ -502,3 +502,65 @@ it.effect("enforces owner session auth on ApplicationAgents turnContext owner re
     assert.isFalse(apps.hasOwnerLibrary(null));
   }).pipe(Effect.provide(ApplicationAgents.layer)),
 );
+
+// Application turn context must report fresh/warm state, cap warm tails to 2 KiB, cap tool results to 32 KiB, and key sessions by manifest digest.
+it.effect("enforces warm application turn-context caps, session key manifest digest, and tool result capping", () =>
+  Effect.gen(function* () {
+    const states: Array<"fresh" | "warm" | undefined> = [];
+    const fresh = yield* Guidance.privateContext(
+      "application",
+      "codex",
+      "rev-1",
+      (_driver, _entry, _path, state) => {
+        states.push(state);
+        return Effect.succeed({
+          context: "stable-prefix",
+          messageTail: "[Local time: 2026-12-18 16:00 CET]",
+        });
+      },
+      "fresh",
+    );
+    assert.equal(fresh?.preview, "stable-prefix");
+    assert.equal(fresh && "messageTail" in fresh ? fresh.messageTail : undefined, "[Local time: 2026-12-18 16:00 CET]");
+    assert.equal(fresh && "warmTail" in fresh ? fresh.warmTail : undefined, undefined);
+
+    const warm = yield* Guidance.privateContext(
+      "application",
+      "codex",
+      "rev-2",
+      (_driver, _entry, _path, state) => {
+        states.push(state);
+        return Effect.succeed({
+          context: "ą".repeat(2000),
+          messageTail: "[Local time: 2026-12-18 16:05 CET]",
+        });
+      },
+      "warm",
+    );
+    assert.deepEqual(states, ["fresh", "warm"]);
+    assert.equal(warm && "warmTail" in warm ? warm.warmTail : undefined, true);
+    const totalWarmBytes =
+      Buffer.byteLength(warm?.preview ?? "", "utf8") +
+      Buffer.byteLength((warm && "messageTail" in warm ? warm.messageTail : "") ?? "", "utf8");
+    assert.isAtMost(totalWarmBytes, Guidance.APPLICATION_WARM_TAIL_MAX_BYTES);
+
+    const capped = ApplicationAgents.capApplicationToolResult("ż".repeat(25_000));
+    assert.isAtMost(Buffer.byteLength(capped, "utf8"), ApplicationAgents.APPLICATION_TOOL_RESULT_MAX_BYTES);
+    assert.isTrue(capped.endsWith("\n...[truncated]"));
+
+    const thread = {
+      applicationAgent: { agentId: "tet", sessionId: "inst-1" },
+    } as OrchestrationV2AppThread;
+    const baseManifest = {
+      agentId: "tet",
+      instructions: "Help.",
+      tools: [{ name: "home", description: "Read home", inputSchema: { type: "object" } }],
+    };
+    const key1 = ApplicationAgents.providerSessionId(thread, ProviderInstanceId.make("codex-app"), baseManifest);
+    const key2 = ApplicationAgents.providerSessionId(thread, ProviderInstanceId.make("codex-app"), {
+      ...baseManifest,
+      tools: [{ name: "home", description: "Read home v2", inputSchema: { type: "object" } }],
+    });
+    assert.notEqual(key1, key2);
+  }),
+);

@@ -1,3 +1,4 @@
+import * as NodeCrypto from "node:crypto";
 import * as Digest from "effect/crypto/Digest";
 import {
   ProviderSessionId,
@@ -42,15 +43,80 @@ export function applicationBindingsEqual(
   return left.agentId === right.agentId && left.sessionId === right.sessionId;
 }
 
+export const DEFAULT_APPLICATION_IDLE_TIMEOUT_MS = 60 * 60 * 1_000;
+export const APPLICATION_TOOL_RESULT_MAX_BYTES = 32 * 1024;
+
+function canonicalJson(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalJson);
+  if (value !== null && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const entry = (value as Record<string, unknown>)[key];
+      if (entry !== undefined) out[key] = canonicalJson(entry);
+    }
+    return out;
+  }
+  return value;
+}
+
+export function manifestDigest(manifest: ApplicationAgent): string {
+  return NodeCrypto.createHash("sha256")
+    .update(
+      JSON.stringify(
+        canonicalJson({
+          agentId: manifest.agentId,
+          instructions: manifest.instructions,
+          skills: manifest.skills ?? [],
+          tools: manifest.tools,
+          webSearch: manifest.webSearch ?? false,
+          requestUserInput: manifest.requestUserInput ?? false,
+          turnContext: manifest.turnContext ?? null,
+          idleTimeoutMs: manifest.idleTimeoutMs ?? DEFAULT_APPLICATION_IDLE_TIMEOUT_MS,
+        }),
+      ),
+    )
+    .digest("hex")
+    .slice(0, 16);
+}
+
+export function capApplicationToolResult(
+  text: string,
+  maxBytes: number = APPLICATION_TOOL_RESULT_MAX_BYTES,
+): string {
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  const suffix = "\n...[truncated]";
+  const limit = Math.max(0, maxBytes - Buffer.byteLength(suffix, "utf8"));
+  let out = "";
+  let bytes = 0;
+  for (const char of text) {
+    const size = Buffer.byteLength(char, "utf8");
+    if (bytes + size > limit) break;
+    out += char;
+    bytes += size;
+  }
+  return out + suffix;
+}
+
 // A bound conversation must never reuse the operator's process, even on its first turn
-// after binding or when switching back to a previously used instance.
-export const providerSessionId = (thread: OrchestrationV2AppThread, instance: ProviderInstanceId) =>
+// after binding or when switching back to a previously used instance. Include the manifest
+// digest in the session key so a changed tool manifest opens a fresh provider session.
+export const providerSessionId = (
+  thread: OrchestrationV2AppThread,
+  instance: ProviderInstanceId,
+  manifestOrDigest?: ApplicationAgent | string,
+) =>
   thread.applicationAgent
     ? ProviderSessionId.make(
         "provider-session:app:" +
           encodeURIComponent(instance) +
           ":" +
-          thread.applicationAgent.sessionId,
+          thread.applicationAgent.sessionId +
+          (manifestOrDigest === undefined
+            ? ""
+            : ":" +
+              (typeof manifestOrDigest === "string"
+                ? manifestOrDigest
+                : manifestDigest(manifestOrDigest))),
       )
     : undefined;
 
@@ -67,6 +133,7 @@ interface Registration {
   readonly binding: ApplicationBinding;
   readonly ownerKey?: string;
   readonly manifest: ApplicationAgent;
+  readonly manifestDigest: string;
   readonly queue: Queue.Queue<ApplicationAgentEvent, Cause.Done>;
   readonly pending: Map<string, { runId: string; reply: Deferred.Deferred<Schema.Json, string> }>;
 }
@@ -227,6 +294,7 @@ const make = Effect.gen(function* () {
               binding: { agentId, sessionId: id },
               ...(ownerKey === undefined ? {} : { ownerKey }),
               manifest,
+              manifestDigest: manifestDigest(manifest),
               queue,
               pending: new Map(),
             };
@@ -354,6 +422,7 @@ const make = Effect.gen(function* () {
       driver: string,
       entryId?: string,
       path?: string,
+      sessionState?: "fresh" | "warm",
     ) {
       if (!entry.manifest.turnContext) return yield* Effect.fail("No private context source.");
       const value = yield* exchange({
@@ -364,6 +433,7 @@ const make = Effect.gen(function* () {
           instanceId: run.providerInstanceId,
           ...(entryId === undefined ? {} : { entryId }),
           ...(path === undefined ? {} : { path }),
+          ...(entryId === undefined && sessionState !== undefined ? { sessionState } : {}),
         },
       });
       if (active.get(binding.sessionId) !== entry || !(yield* current))
@@ -374,7 +444,7 @@ const make = Effect.gen(function* () {
       for (const pending of entry.pending.values())
         if (pending.runId === run.id) yield* Deferred.fail(pending.reply, "The run ended.");
     });
-    return { manifest: entry.manifest, call, cancel, context };
+    return { manifest: entry.manifest, manifestDigest: entry.manifestDigest, call, cancel, context };
   };
 
   const forOwner = (
@@ -494,7 +564,13 @@ const make = Effect.gen(function* () {
   const hasOwnerLibrary = (ownerSubject: string | null | undefined) =>
     ownerRegistrations.has(ownerSubject ?? "");
 
-  return { connection, forRun, forOwner, hasOwnerLibrary };
+  const manifestDigestFor = (binding: ApplicationBinding | undefined) => {
+    if (binding === undefined) return undefined;
+    const entry = active.get(binding.sessionId);
+    return entry && entry.binding.agentId === binding.agentId ? entry.manifestDigest : undefined;
+  };
+
+  return { connection, forRun, forOwner, hasOwnerLibrary, manifestDigestFor };
 });
 
 export class ApplicationAgents extends Context.Service<

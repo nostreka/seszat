@@ -112,6 +112,8 @@ export const ProviderAdapterV2RuntimePolicy = Schema.Struct({
       revision: Schema.String,
       remote: Schema.optional(Schema.Literal(true)),
       preview: Schema.String,
+      messageTail: Schema.optional(Schema.String),
+      warmTail: Schema.optional(Schema.Literal(true)),
       skills: Schema.optional(Schema.Array(Schema.String)),
       readSkill: Schema.declare(
         (
