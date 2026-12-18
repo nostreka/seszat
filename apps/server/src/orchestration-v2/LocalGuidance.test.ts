@@ -240,7 +240,9 @@ it.effect("checks work skills on demand against the original live source", () =>
 
 // Large owner libraries must split into <= 4,000 B Codex chunks keeping application authority and deterministic supersede headers.
 it("splits large owner instructions for Codex with application authority and deterministic supersede headers", () => {
-  const large = Array.from({ length: 120 }, (_, i) => `Rule ${i + 1}: ${"ż".repeat(40)}`).join("\n");
+  const large = Array.from({ length: 120 }, (_, i) => `Rule ${i + 1}: ${"ż".repeat(40)}`).join(
+    "\n",
+  );
   const first = codexOwnerInstructionsContext(large, { dynamic: true });
   const keys = Object.keys(first);
   assert.isAbove(keys.length, 1);
@@ -283,6 +285,16 @@ it("hashes ownerInstructions into Claude query policy key and injects them into 
     resume: false,
     ownerInstructions: "Standing owner rule",
   });
+  // Opting out of Claude Code's default Turn-1 systemPrompt recording ensures resume applies updated rules.
+  assert.isObject(options.systemPrompt);
+  assert.equal(
+    typeof options.systemPrompt === "object" &&
+      !Array.isArray(options.systemPrompt) &&
+      options.systemPrompt.type === "preset"
+      ? options.systemPrompt.snapshot
+      : undefined,
+    false,
+  );
   const subagentHook = options.hooks?.SubagentStart?.[0]?.hooks[0];
   if (!subagentHook) throw new Error("Expected SubagentStart hook for ownerInstructions");
   const payload = await subagentHook(
@@ -359,7 +371,11 @@ it("enforces personal-threads DB membership for owner threads/subagents and bloc
         ownerSubject: null,
         deletedAt: null,
         archivedAt: null,
-        lineage: { rootThreadId: ThreadId.make(id), parentThreadId: null, relationshipToParent: null },
+        lineage: {
+          rootThreadId: ThreadId.make(id),
+          parentThreadId: null,
+          relationshipToParent: null,
+        },
         ...overrides,
       }) as unknown as OrchestrationV2AppThread;
 

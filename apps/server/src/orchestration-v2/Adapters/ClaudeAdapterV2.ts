@@ -3080,6 +3080,8 @@ export function makeClaudeQueryOptions(input: {
     systemPrompt: {
       type: "preset" as const,
       preset: "claude_code" as const,
+      // Opt out of Turn-1 system prompt recording so resumed queries honor refreshed owner instructions and workspace roots.
+      snapshot: false,
       append: [
         buildRuntimeInstructions({
           harness: "Claude Code",
@@ -13839,7 +13841,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           for (const toolUse of claudeToolUseBlocksFromAssistantMessage(message)) {
             if (
               context.input.runtimePolicy.localGuidance !== undefined &&
-              (toolUse.name === qualifiedT3McpToolName("read_skill") || toolUse.name === "read_skill")
+              (toolUse.name === qualifiedT3McpToolName("read_skill") ||
+                toolUse.name === "read_skill")
             ) {
               (context.privateResourceItems ??= new Set()).add(toolUse.id);
               continue;
