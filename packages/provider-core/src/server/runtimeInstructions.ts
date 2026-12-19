@@ -7,14 +7,24 @@ export const PULL_REQUEST_LINKING_INSTRUCTIONS = `<pull_request_linking>
 When the ${T3_MCP_SERVER_NAME} MCP server exposes link_pull_request, you must use it to register every pull request you create or work on for this thread. Call link_pull_request with the full PR URL immediately after creating a PR or starting work on an existing PR. For a stack, call it for every layer, not just the current branch or the top PR. This applies when creating or updating PRs through gh, gh stack, another CLI, or the host API: those operations do not register the PRs with this thread. Linking an already-linked PR is safe. Before finishing PR work, call list_thread_pull_requests and link any PR from your work that is missing. Do not link unrelated PRs mentioned only as background. If a linking call fails, report that failure instead of claiming the PR is linked. When asked to monitor, watch, or babysit a PR and watch_pull_request is available, call it and end your turn: Seszat wakes you when checks finish, someone else comments, or the branch conflicts, so do not poll or run your own watcher. When you hand the work back to the user, call unwatch_pull_request first so the thread returns to their inbox.
 </pull_request_linking>`;
 
+/**
+ * What a harness's native system-prompt append carries instead of the prompt: the owner's
+ * instructions it opened with, then the linking instructions.
+ */
+export function buildSessionSystemPrompt(ownerInstructions: string | undefined): string {
+  return ownerInstructions === undefined
+    ? PULL_REQUEST_LINKING_INSTRUCTIONS
+    : `${ownerInstructions}\n\n${PULL_REQUEST_LINKING_INSTRUCTIONS}`;
+}
+
 /** Omit model and effort when the harness manages them dynamically. */
 export function buildRuntimeInstructions(runtime: {
   readonly harness: string;
   readonly model?: string | undefined;
   readonly modelName?: string | undefined;
   readonly reasoningEffort?: string | undefined;
-  /** False when the session's system prompt already carries the linking instructions. */
-  readonly pullRequestLinking?: boolean;
+  /** True when the session's system prompt carries `buildSessionSystemPrompt` instead. */
+  readonly sessionCarriesInstructions?: boolean;
   /** Adds the folder list of a multi-folder thread and the thread owner's instructions. */
   readonly runtimePolicy?:
     | Pick<ProviderAdapterV2RuntimePolicy, "cwd" | "workspace" | "ownerInstructions">
@@ -32,10 +42,13 @@ export function buildRuntimeInstructions(runtime: {
   const workspace =
     runtime.runtimePolicy === undefined ? "" : buildWorkspaceInstructions(runtime.runtimePolicy);
   const linked =
-    runtime.pullRequestLinking === false
+    runtime.sessionCarriesInstructions === true
       ? runtimeInfo
       : `${runtimeInfo}\n\n${PULL_REQUEST_LINKING_INSTRUCTIONS}`;
-  const owner = runtime.runtimePolicy?.ownerInstructions;
+  const owner =
+    runtime.sessionCarriesInstructions === true
+      ? undefined
+      : runtime.runtimePolicy?.ownerInstructions;
   return [
     ...(owner === undefined ? [] : [owner]),
     linked,

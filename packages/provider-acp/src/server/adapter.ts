@@ -892,12 +892,21 @@ export interface AcpAdapterV2Flavor {
    */
   readonly supportsImagePrompts?: boolean;
   /**
-   * True when this session's native system prompt carries Seszat's PR-linking instructions, so
-   * turns omit them. Must use the same negotiated check that sent them on session setup.
+   * True when this session's native system prompt carries `buildSessionSystemPrompt` for the
+   * owner instructions in its runtime input's policy, so turns omit them. The agent reads it only
+   * when a session opens, so a turn with other owner instructions restarts the runtime and
+   * resumes the session. Must use the same negotiated check that sent it on session setup.
    */
-  readonly sessionCarriesPullRequestLinking?: (
+  readonly sessionCarriesInstructions?: (
     initializeResult: EffectAcpSchema.InitializeResponse,
   ) => boolean;
+  /**
+   * Runs once a turn is the session's active turn, before its prompt or wake drain, so host
+   * tools that check the caller's active turn (such as `read_skill`) can find it.
+   */
+  readonly bindTurn?: (
+    turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
+  ) => Effect.Effect<void>;
 }
 
 /**
@@ -2999,6 +3008,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         let latestThreadId = input.threadId;
         let latestRuntimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy =
           input.runtimePolicy;
+        // The owner instructions the next runtime starts with; see `sessionCarriesInstructions`.
+        let sessionOwnerInstructions = input.runtimePolicy.ownerInstructions;
         const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
         const activeTurn = yield* Ref.make<ActiveAcpTurn | null>(null);
         // Foreground completion releases the turn while its prompt RPC can remain open.
@@ -3927,9 +3938,14 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           onTermination: AcpAdapterV2RuntimeInput["onTermination"] = () =>
             handleRuntimeTerminationAtGeneration(runtimeGeneration),
         ): AcpAdapterV2RuntimeInput => {
+          const { ownerInstructions: _openedOwnerInstructions, ...runtimePolicy } =
+            input.runtimePolicy;
           return {
             cwd: input.runtimePolicy.cwd ?? process.cwd(),
-            runtimePolicy: input.runtimePolicy,
+            runtimePolicy:
+              sessionOwnerInstructions === undefined
+                ? runtimePolicy
+                : { ...runtimePolicy, ownerInstructions: sessionOwnerInstructions },
             ...(input.runtimePolicy.workspace === undefined
               ? {}
               : { extraRoots: input.runtimePolicy.workspace.extraRoots }),
@@ -11733,9 +11749,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             harness: flavor.runtimeHarness ?? driver,
             model: turnInput.modelSelection.model,
             runtimePolicy: turnInput.runtimePolicy,
-            pullRequestLinking:
-              sessionSetup === null ||
-              flavor.sessionCarriesPullRequestLinking?.(sessionSetup.initializeResult) !== true,
+            sessionCarriesInstructions:
+              sessionSetup !== null &&
+              flavor.sessionCarriesInstructions?.(sessionSetup.initializeResult) === true,
           });
           // The agent keeps its own history, so resend only after compaction or when the text changes.
           const sendRuntimeInstructions =
@@ -12196,11 +12212,27 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             latestThreadId = turnInput.threadId;
             latestRuntimePolicy = turnInput.runtimePolicy;
             const requestedSessionId = yield* nativeThreadId(driver, turnInput.providerThread);
-            const restartAfterInterrupt = yield* restartRuntimeAfterTeardownIfRequired(
+            // Other owner instructions (an edit, or a guest's turn without them) reopen the
+            // session in a new runtime, unless that would end work still running in this one.
+            const turnOwnerInstructions = turnInput.runtimePolicy.ownerInstructions;
+            if (turnOwnerInstructions !== sessionOwnerInstructions) {
+              const setup = yield* Ref.get(activeSessionSetup);
+              if (
+                (yield* Ref.get(runtimeRestartRequired)) ||
+                (setup !== null &&
+                  flavor.sessionCarriesInstructions?.(setup.initializeResult) === true &&
+                  !acpIsProviderContinuationMessage(turnInput.message) &&
+                  !(yield* sessionHasPendingBackgroundWork))
+              ) {
+                sessionOwnerInstructions = turnOwnerInstructions;
+                yield* Ref.set(runtimeRestartRequired, true);
+              }
+            }
+            const restartedRuntime = yield* restartRuntimeAfterTeardownIfRequired(
               turnInput.threadId,
             );
             const needsSessionActivation =
-              (yield* Ref.get(activeSessionId)) !== requestedSessionId || restartAfterInterrupt;
+              (yield* Ref.get(activeSessionId)) !== requestedSessionId || restartedRuntime;
             if (needsSessionActivation) {
               const activated = yield* activateSession(requestedSessionId, turnInput.threadId);
               yield* Ref.set(activeSessionId, activated.sessionId);
@@ -12452,6 +12484,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               });
             }
             yield* Ref.set(activeTurn, context);
+            yield* flavor.bindTurn?.(turnInput) ?? Effect.void;
             yield* Ref.set(stoppedRunQuarantine, false);
             const runningTurn = providerTurnPayload(context, "running", null);
             yield* emitProviderEvent({

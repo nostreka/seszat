@@ -16,8 +16,10 @@ import * as Semaphore from "effect/Semaphore";
 import * as Scope from "effect/Scope";
 import * as EffectAcpErrors from "@seszat/effect-acp/errors";
 
+import { McpProviderSessions } from "@seszat/provider-core/server/McpProviderSessions";
 import * as ProviderHost from "@seszat/provider-core/server/ProviderHost";
-import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@seszat/provider-core/server/runtimeInstructions";
+import { buildSessionSystemPrompt } from "@seszat/provider-core/server/runtimeInstructions";
+import { bindGuidanceTurn } from "../../mcp/GuidanceResource.ts";
 import type { AntigravityAuth } from "../../provider/AntigravityAuth.ts";
 import type * as AcpSessionRuntime from "@seszat/provider-acp/server/AcpSessionRuntime";
 import {
@@ -160,6 +162,7 @@ interface AntigravityFlavorServices {
   readonly fileSystem: FileSystem.FileSystem;
   readonly path: Path.Path;
   readonly host: ProviderHost.ProviderHost["Service"];
+  readonly mcpSessions: McpProviderSessions["Service"];
 }
 
 export function makeAntigravityAcpAdapterFlavor(
@@ -205,7 +208,9 @@ export function makeAntigravityAcpAdapterFlavor(
               : {}),
             ...(profileMcpLogFile === undefined ? {} : { profileMcpLogFile }),
             clientFileReads: true,
-            sessionSystemPromptAppend: PULL_REQUEST_LINKING_INSTRUCTIONS,
+            sessionSystemPromptAppend: buildSessionSystemPrompt(
+              input.runtimePolicy.ownerInstructions,
+            ),
           }),
         )
         .pipe(Effect.provideService(Scope.Scope, scope));
@@ -313,7 +318,11 @@ export function makeAntigravityAcpAdapterFlavor(
     mcpOverHttp: true,
     // Antigravity freezes its toolbox per turn, so optional Seszat tools run through `tool_call`.
     deferMcpTools: "proxy",
-    sessionCarriesPullRequestLinking: antigravityAppendsSystemPrompt,
+    sessionCarriesInstructions: antigravityAppendsSystemPrompt,
+    bindTurn: (turnInput) =>
+      options.mcpSessions
+        .read(turnInput.threadId)
+        .pipe(Effect.map((session) => bindGuidanceTurn(session, turnInput))),
     makeRuntime,
     buildAttachmentPrompt: ({ text, attachments, resolveAttachmentPath, promptCapabilities }) =>
       buildAntigravityPrompt({
@@ -462,6 +471,7 @@ export const makeAntigravityAdapterV2 = Effect.fn("makeAntigravityAdapterV2")(fu
     fileSystem: yield* FileSystem.FileSystem,
     path: yield* Path.Path,
     host: yield* ProviderHost.ProviderHost,
+    mcpSessions: yield* McpProviderSessions,
   };
   return yield* makeAcpAdapterV2({
     instanceId: options.instanceId,
