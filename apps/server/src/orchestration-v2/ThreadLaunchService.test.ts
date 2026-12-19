@@ -83,6 +83,7 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import { ProviderSessionManagerV2 } from "./ProviderSessionManager.ts";
 import * as RuntimeRequest from "./RuntimeRequestService.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
+import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@seszat/provider-core/server/IdAllocator";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
@@ -438,6 +439,7 @@ function makeHarness(options: HarnessOptions = {}) {
   return {
     layer: Layer.mergeAll(
       layerLaunch,
+      layerOrchestrator,
       layerRegistry,
       layerThreadManagement,
       layerTitleRegeneration,
@@ -855,6 +857,51 @@ it.effect("a run asked for a result stores what its agent submits once it fits t
       })
       .pipe(Effect.result);
     assert.isTrue(Result.isFailure(unusable));
+  }).pipe(Effect.provide(harness.layer));
+});
+
+// Catches: a steer that comes after its run ended starting a run that owes no result.
+it.effect("a late steer with an output schema starts a run that requires that schema", () => {
+  const harness = makeHarness();
+  const outputSchema = { type: "object", properties: { done: { type: "boolean" } } };
+  return Effect.gen(function* () {
+    const launches = yield* ThreadLaunch.ThreadLaunchService;
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    const sink = yield* EventSink.EventSinkV2;
+    const launched = yield* launches.launch(
+      launchInput({ command: "command:late-steer", thread: "thread:late-steer", message: "Fix" }),
+    );
+    const run = launched.projection.runs[0]!;
+    const now = yield* DateTime.now;
+    yield* sink.write({
+      events: [
+        {
+          id: EventId.make("event:late-steer:ended"),
+          type: "run.updated",
+          threadId: launched.threadId,
+          occurredAt: now,
+          payload: { ...run, status: "completed", completedAt: now },
+        },
+      ],
+    });
+    const messageId = MessageId.make("message:late-steer");
+    yield* threads.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("command:late-steer:steer"),
+      threadId: launched.threadId,
+      messageId,
+      text: "Also cover the edge case",
+      attachments: [],
+      outputSchema,
+      deliveryIntent: "steer",
+      dispatchMode: { type: "steer_active", targetRunId: run.id },
+      createdBy: "user",
+      creationSource: "web",
+    });
+    const late = (yield* threads.getThreadProjection(launched.threadId)).runs.find(
+      (candidate) => candidate.userMessageId === messageId,
+    );
+    assert.deepStrictEqual(late?.outputSchema, outputSchema);
   }).pipe(Effect.provide(harness.layer));
 });
 
