@@ -462,6 +462,12 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
               candidate.effect_type = 'provider-turn.interrupt'
               AND active.effect_type = 'provider-turn.steer'
             )
+            -- An allocation waiting out exhausted model capacity can back off for days and owns
+            -- no parent state, so it must not hold back the parent's capture, turns or Stop.
+            AND NOT (
+              active.effect_type = 'model-routing.allocate'
+              AND active.status = 'pending'
+            )
         )
         AND ${
           maxRunningTitleGenerations === undefined

@@ -17,6 +17,7 @@ import {
   type OrchestrationV2ThreadProjection,
 } from "@seszat/contracts";
 import { expect, it } from "@effect/vitest";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
@@ -613,5 +614,41 @@ it.effect("cleans up unfinished delegated workspaces on cancel and permanent set
         reason: "Setup exited with code 1.",
       },
     ]);
+  }),
+);
+
+// Catches a task whose only eligible models stay exhausted for days waiting
+// silently instead of failing back to the parent, which alone can relax it.
+it.effect("fails a delegated task back when no model frees up within 30 minutes", () =>
+  Effect.gen(function* () {
+    const now = yield* Clock.currentTimeMillis;
+    const waitUntil = (minutes: number | null) =>
+      runAllocation({
+        projection: parentProjection({ projectId: ProjectId.make("project:parent") }),
+        routing: {
+          allocate: () =>
+            Effect.fail(
+              new ModelRoutingError({
+                message: "Every eligible complex target is temporarily exhausted.",
+                retryable: true,
+                exhausted: true,
+                availableAt:
+                  minutes === null ? null : new Date(now + minutes * 60_000).toISOString(),
+              }),
+            ),
+          releaseExecution: () => Effect.void,
+        },
+      });
+
+    expect((yield* waitUntil(10)).dispatched).toMatchObject([{ state: "pending" }]);
+    for (const minutes of [3 * 24 * 60, null]) {
+      const { dispatched } = yield* waitUntil(minutes);
+      expect(dispatched).toMatchObject([
+        { type: "delegated_task.routing.update", state: "unavailable" },
+      ]);
+      expect((dispatched[0] as { reason: string }).reason).toMatch(
+        minutes === null ? /known to free up/ : /frees up before/,
+      );
+    }
   }),
 );
