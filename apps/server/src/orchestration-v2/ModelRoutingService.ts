@@ -97,6 +97,8 @@ export class ModelRoutingError extends Schema.TaggedError<ModelRoutingError>()(
     retryable: Schema.Boolean,
     exhausted: Schema.optionalKey(Schema.Boolean),
     retryAfterMs: Schema.optional(Schema.Number),
+    /** When the coordinator expects an eligible target to free up; null when it cannot tell. */
+    availableAt: Schema.optionalKey(Schema.NullOr(Schema.String)),
     cause: Schema.optional(Schema.Defect()),
   },
 ) {}
@@ -735,7 +737,13 @@ const make = Effect.gen(function* () {
       let response = yield* admit();
       if (response.status === "policyStale") response = yield* admit(response.document);
       if (response.status === "waiting")
-        return yield* exhaustedError(response.reason, response.retryAfterMs);
+        return yield* new ModelRoutingError({
+          message: response.reason,
+          retryable: true,
+          exhausted: true,
+          retryAfterMs: response.retryAfterMs,
+          availableAt: response.availableAt,
+        });
       if (response.status === "unsatisfiable") return yield* routingError(response.reason);
       if (response.status === "policyStale")
         return yield* routingError(

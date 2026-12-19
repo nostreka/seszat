@@ -12,6 +12,7 @@ import {
   type ThreadId,
 } from "@seszat/contracts";
 import { modelSelectionsEqual } from "@seszat/shared/model";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
@@ -34,6 +35,8 @@ import type { OrchestrationEffectV2 } from "./EffectOutbox.ts";
 
 const isExecutionError = Schema.is(OrchestrationEffectExecutionError);
 const digest = (value: string) => NodeCrypto.createHash("sha256").update(value).digest("hex");
+// Past this, waiting is a decision for the parent (relax families, wait, ask), not for routing.
+const MAX_SILENT_MODEL_WAIT_MS = 30 * 60_000;
 
 /** Allocating is an outbox operation; provider execution starts only after its durable decision. */
 export const layer = Layer.effect(
@@ -337,10 +340,28 @@ export const layer = Layer.effect(
                     "The delegated task could not be started after repeated dispatch failures.",
                   retryable: false,
                 });
-            if (failure.retryable) {
+            const waitsTooLong =
+              failure.availableAt !== undefined &&
+              (failure.availableAt === null ||
+                Date.parse(failure.availableAt) - (yield* Clock.currentTimeMillis) >
+                  MAX_SILENT_MODEL_WAIT_MS);
+            if (failure.retryable && !waitsTooLong) {
               yield* changeStatus("pending", failure.message);
               return yield* failure;
             }
+            const message = waitsTooLong
+              ? [
+                  failure.message,
+                  failure.availableAt === null
+                    ? "No eligible model is known to free up."
+                    : `No eligible model frees up before ${failure.availableAt}.`,
+                  request.requirements.excludeFamilies.length > 0
+                    ? `Excluded families: ${request.requirements.excludeFamilies.join(", ")}.`
+                    : "",
+                ]
+                  .filter((part) => part !== "")
+                  .join(" ")
+              : failure.message;
             // Remote settlement can fail for the same reason the child cannot start;
             // the local release is durable and reconciliation settles it later, so
             // recording the failure must not depend on the coordinator.
@@ -348,7 +369,7 @@ export const layer = Layer.effect(
             yield* routing
               .releaseExecution(task.id, "startFailed")
               .pipe(Effect.ignore({ log: true }));
-            yield* changeStatus("unavailable", failure.message);
+            yield* changeStatus("unavailable", message);
           }),
         ),
       );
