@@ -675,8 +675,10 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
         )
       : storeSession;
     yield* rememberRuntimeModes(previousModes, supportedRuntimeModes);
-    if (!accountChanged && (!before.draft.usageLimits || before.draft.usageLimits.unavailable)) {
-      yield* refreshUsage();
+    // Each start marks the provider checked, so frequent starts skip the health checks that read
+    // limits; a good reading is refreshed here on the interval instead.
+    if (!accountChanged) {
+      yield* refreshUsage(!!before.draft.usageLimits && !before.draft.usageLimits.unavailable);
     }
   });
 
