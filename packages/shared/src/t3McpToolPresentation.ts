@@ -247,6 +247,8 @@ const UNPREFIXED_TOOLS: Readonly<Record<string, T3McpToolDefinition>> = {
     "schedule-run",
   ),
   request_secret: tool(["Ask for", "Asking for", "Asked for", "a secret"], "secret-request"),
+  read_skill: tool(["Read", "Reading", "Read", "a skill"], "thread-read"),
+  edit_guidance: tool(["Manage", "Managing", "Managed", "Rules & Skills"], "thread-update"),
   html_preview: tool(["Preview", "Previewing", "Previewed", "an HTML page"], "html-preview"),
   html_read: tool(["Read", "Reading", "Read", "a saved HTML version"], "html-preview"),
   react_to_message: tool(["React", "Reacting", "Reacted", "to a message"], "send-to-user"),

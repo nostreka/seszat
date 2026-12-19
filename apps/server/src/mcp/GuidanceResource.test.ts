@@ -403,11 +403,19 @@ it.effect("enforces manifest, path traversal, revocation, subagent ownership and
   }),
 );
 
-// Antigravity reaches read_skill only through the tool_call proxy; a bound turn must read
-// SKILL.md, a sibling and a nested file there, and be refused as soon as the grant is revoked.
-it.effect("serves read_skill to an Antigravity turn through tool_call until the grant is revoked", () => {
+// Antigravity reaches read_skill and edit_guidance only through the tool_call proxy. A bound
+// owner turn must read SKILL.md, a sibling and a nested file and edit its guidance there; a
+// subagent or guest turn must be refused the edit, and a revoked grant the next read.
+it.effect("serves read_skill and edit_guidance to Antigravity turns through tool_call", () => {
+  const GUEST_ID = ThreadId.make("thread:guest-shared");
   const thread = makeThread(PARENT_ID);
+  const childThread = makeThread(CHILD_ID, {
+    lineage: { rootThreadId: PARENT_ID, parentThreadId: PARENT_ID, relationshipToParent: "subagent" },
+  });
+  const guestThread = makeThread(GUEST_ID, { guestShare: {} as never });
   const session = makeSession(PARENT_ID);
+  const childSession = makeSession(CHILD_ID);
+  const guestSession = makeSession(GUEST_ID);
   return Effect.gen(function* () {
     const files: Record<string, string> = {
       "planning:SKILL.md": "# Planning",
@@ -415,28 +423,30 @@ it.effect("serves read_skill to an Antigravity turn through tool_call until the 
       "planning:references/api.md": "Nested API guide.",
     };
     let granted = true;
-    bindGuidanceTurn(
-      session,
-      makeTurnInput(
-        thread,
-        {
-          runtimeMode: "full-access",
-          interactionMode: "default",
-          cwd: null,
-          ownerLibrary: {
-            revision: "rev-1",
-            skills: ["planning"],
-            readSkill: (skill, path) => {
-              const content = files[`${skill}:${path ?? "SKILL.md"}`];
-              return granted && content !== undefined
-                ? Effect.succeed(content)
-                : Effect.fail("Skill unavailable.");
-            },
-          },
-        },
-        "antigravity",
-      ),
-    );
+    const edited: Array<unknown> = [];
+    const ownerLibrary = {
+      revision: "rev-1",
+      skills: ["planning"],
+      readSkill: (skill: string, path?: string) => {
+        const content = files[`${skill}:${path ?? "SKILL.md"}`];
+        return granted && content !== undefined
+          ? Effect.succeed(content)
+          : Effect.fail("Skill unavailable.");
+      },
+      editGuidance: (input: { readonly action: string }) => {
+        edited.push(input);
+        return Effect.succeed({ status: "listed" });
+      },
+    };
+    const policy = {
+      runtimeMode: "full-access" as const,
+      interactionMode: "default" as const,
+      cwd: null,
+      ownerLibrary,
+    };
+    bindGuidanceTurn(session, makeTurnInput(thread, policy, "antigravity"));
+    bindGuidanceTurn(childSession, makeTurnInput(childThread, policy, "antigravity"));
+    bindGuidanceTurn(guestSession, makeTurnInput(guestThread, policy, "antigravity"));
     const server = yield* McpServer.McpServer;
     const client = McpSchema.McpServerClient.of({
       clientId: 1,
@@ -450,27 +460,53 @@ it.effect("serves read_skill to an Antigravity turn through tool_call until the 
       },
       getClient: Effect.die("unused"),
     });
-    const readThroughProxy = (args: { readonly skill: string; readonly path?: string }) =>
+    const throughProxy = (
+      name: string,
+      args: Record<string, unknown>,
+      scope = callerScope(session),
+    ) =>
       server
-        .callTool({ name: "tool_call", arguments: { name: "read_skill", arguments: args } })
+        .callTool({ name: "tool_call", arguments: { name, arguments: args } })
         .pipe(
-          Effect.provideService(McpInvocationContext, callerScope(session)),
+          Effect.provideService(McpInvocationContext, scope),
           Effect.provideService(McpSchema.McpServerClient, client),
         );
     const content = (result: McpSchema.CallToolResult) =>
       (result.structuredContent as { readonly content?: string } | undefined)?.content;
 
-    assert.equal(content(yield* readThroughProxy({ skill: "planning" })), "# Planning");
+    assert.equal(content(yield* throughProxy("read_skill", { skill: "planning" })), "# Planning");
     assert.equal(
-      content(yield* readThroughProxy({ skill: "planning", path: "technical-design.md" })),
+      content(
+        yield* throughProxy("read_skill", { skill: "planning", path: "technical-design.md" }),
+      ),
       "Sibling design notes.",
     );
     assert.equal(
-      content(yield* readThroughProxy({ skill: "planning", path: "references/api.md" })),
+      content(yield* throughProxy("read_skill", { skill: "planning", path: "references/api.md" })),
       "Nested API guide.",
     );
+
+    const ownerEdit = yield* throughProxy("edit_guidance", { action: "list" });
+    assert.notEqual(ownerEdit.isError, true);
+    assert.deepEqual(ownerEdit.structuredContent, { status: "listed" });
+    const childEdit = yield* throughProxy(
+      "edit_guidance",
+      { action: "list" },
+      callerScope(childSession, true),
+    );
+    assert.isTrue(childEdit.isError);
+    assert.include(JSON.stringify(childEdit.content), "Guidance editing is unavailable");
+    const guestEdit = yield* throughProxy(
+      "edit_guidance",
+      { action: "list" },
+      callerScope(guestSession),
+    );
+    assert.isTrue(guestEdit.isError);
+    assert.include(JSON.stringify(guestEdit.content), "Guidance editing is unavailable");
+    assert.equal(edited.length, 1);
+
     granted = false;
-    const revoked = yield* readThroughProxy({ skill: "planning" });
+    const revoked = yield* throughProxy("read_skill", { skill: "planning" });
     assert.isTrue(revoked.isError);
     assert.isUndefined(content(revoked));
   }).pipe(
@@ -483,8 +519,16 @@ it.effect("serves read_skill to an Antigravity turn through tool_call until the 
         Layer.provide(liveThreadsLayer),
         Layer.provide(
           testLayers({
-            threads: new Map([[PARENT_ID, thread]]),
-            sessions: new Map([[PARENT_ID, session]]),
+            threads: new Map([
+              [PARENT_ID, thread],
+              [CHILD_ID, childThread],
+              [GUEST_ID, guestThread],
+            ]),
+            sessions: new Map([
+              [PARENT_ID, session],
+              [CHILD_ID, childSession],
+              [GUEST_ID, guestSession],
+            ]),
             driver: "antigravity",
           }),
         ),

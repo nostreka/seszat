@@ -12,7 +12,7 @@ When the ${T3_MCP_SERVER_NAME} MCP server exposes link_pull_request, you must us
  * instructions it opened with, then the linking instructions.
  */
 export function buildSessionSystemPrompt(ownerInstructions: string | undefined): string {
-  return ownerInstructions === undefined
+  return !ownerInstructions
     ? PULL_REQUEST_LINKING_INSTRUCTIONS
     : `${ownerInstructions}\n\n${PULL_REQUEST_LINKING_INSTRUCTIONS}`;
 }
