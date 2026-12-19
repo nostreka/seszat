@@ -46,7 +46,10 @@ import {
 } from "../sourceRecording/SourceLocationStore.ts";
 import { SourceRecordingService } from "../sourceRecording/SourceRecordingService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
-import { layer as workingLocationPreparationLayer } from "./WorkingLocationPreparation.ts";
+import {
+  WorkingLocationPreparation,
+  layer as workingLocationPreparationLayer,
+} from "./WorkingLocationPreparation.ts";
 import type * as ProviderAdapter from "@seszat/provider-core/server/ProviderAdapter";
 
 const makeTestLayer = (
@@ -69,6 +72,11 @@ const makeTestLayer = (
               allowNonZeroExit: true,
             })
             .pipe(Effect.map((result) => result.exitCode === 0)),
+        // Real Git behind the default-branch fallback, so reaching it succeeds instead of dying.
+        resolvePrimaryRemoteName: driver.resolvePrimaryRemoteName,
+        resolveDefaultBranchName: driver.resolveDefaultBranchName,
+        resolveWorktreeBaseRemote: driver.resolveWorktreeBaseRemote,
+        fetchWorktreeBaseCommit: driver.fetchWorktreeBaseCommit,
       } as GitWorkflow.GitWorkflowService["Service"]);
     }),
   ).pipe(Layer.provide(git));
@@ -108,6 +116,7 @@ const makeTestLayer = (
   );
   return Layer.mergeAll(
     locationService,
+    preparation,
     conversationLocationStoreLayer,
     sourceLocationStoreLayer,
     recording,
@@ -291,6 +300,34 @@ it.effect("prepares a delegated worktree from the parent's unpushed branch", () 
       });
       assert.equal(prepared.branch, "child/stack");
       assert.equal(fetch.mock.calls.length, 0);
+    }),
+  ).pipe(Effect.provide(layer));
+});
+
+// Catches a missing commit ID silently starting the worktree from the default branch.
+it.effect("refuses a missing commit instead of falling back to the default branch", () => {
+  const layer = makeTestLayer(() => Effect.succeed({ status: "no-script" as const }));
+  return Effect.scoped(
+    Effect.gen(function* () {
+      const preparation = yield* WorkingLocationPreparation;
+      const threadId = ThreadId.make("thread:missing-commit");
+      const { repo } = yield* setupSourceRepoAndAttachment(threadId, "missing-commit");
+      for (const startFromOrigin of [false, true]) {
+        const failure = yield* preparation
+          .prepare({
+            operationId: `missing-commit:${startFromOrigin}`,
+            threadId,
+            source: {
+              type: "worktree",
+              repositoryRoot: repo,
+              baseRef: "0".repeat(40),
+              startFromOrigin,
+            },
+            runSetup: false,
+          })
+          .pipe(Effect.flip);
+        assert.equal(failure.reason, "ref_not_found");
+      }
     }),
   ).pipe(Effect.provide(layer));
 });
