@@ -85,6 +85,7 @@ export interface SelectionInput {
   readonly publishedPools: ReadonlySet<string> | null;
   readonly rotation: RotationState;
   readonly boostedFamilies: ReadonlyArray<ModelFamily>;
+  readonly pinCandidateId?: string | undefined;
   readonly nowMs: number;
 }
 
@@ -107,6 +108,8 @@ export interface SelectionOutcome {
   readonly availableAtMs: number | null;
   /** Per eligible candidate, the headroom it was ranked by. */
   readonly headrooms: ReadonlyMap<string, number>;
+  /** Per eligible candidate, whether a session window placed it in reserve. */
+  readonly reserves: ReadonlyMap<string, boolean>;
 }
 
 function isStale(window: QuotaWindow, nowMs: number): boolean {
@@ -228,6 +231,7 @@ function compareRank(
 export function selectCandidate(input: SelectionInput): SelectionOutcome {
   const availability = new Map<string, CandidateAvailability>();
   const headrooms = new Map<string, number>();
+  const reserves = new Map<string, boolean>();
   const groups = new Map<
     string,
     {
@@ -304,6 +308,7 @@ export function selectCandidate(input: SelectionInput): SelectionOutcome {
     }
 
     headrooms.set(candidate.candidateId, headroom);
+    reserves.set(candidate.candidateId, reserve);
     const poolKey = bindings.map((binding) => binding.poolId).join("|");
     const groupKey = `${poolKey}/${candidate.modelFamily}`;
     const existing = groups.get(groupKey);
@@ -327,12 +332,33 @@ export function selectCandidate(input: SelectionInput): SelectionOutcome {
       availability,
       availableAtMs: earliestAvailableAtMs,
       headrooms,
+      reserves,
     };
+  }
+
+  let pinnedGroupKey: string | undefined;
+  if (input.pinCandidateId !== undefined) {
+    for (const [groupKey, group] of groups) {
+      if (group.candidateIds.includes(input.pinCandidateId)) {
+        pinnedGroupKey = groupKey;
+        break;
+      }
+    }
+    if (pinnedGroupKey === undefined) {
+      return {
+        selected: null,
+        shares: [],
+        availability,
+        availableAtMs: earliestAvailableAtMs,
+        headrooms,
+        reserves,
+      };
+    }
   }
 
   const hasNonReserve = [...groups.values()].some((group) => !group.reserve);
   const eligible = [...groups.entries()]
-    .filter(([, group]) => !hasNonReserve || !group.reserve)
+    .filter(([groupKey, group]) => !hasNonReserve || !group.reserve || groupKey === pinnedGroupKey)
     .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
   const familiesPerPool = new Map<string, number>();
   for (const [, group] of eligible) {
@@ -353,14 +379,14 @@ export function selectCandidate(input: SelectionInput): SelectionOutcome {
   // so even changing quota weights use the same units across requests.
   const familyShares = new Map<ModelFamily, number>();
   const rotationWeightUpdates = new Map<string, number>();
-  let chosenKey = eligible[0]![0];
+  let chosenKey = pinnedGroupKey ?? eligible[0]![0];
   let chosenWeight = Number.NEGATIVE_INFINITY;
   for (const { groupKey, family, weight } of weighted) {
     const share = weight / total;
     familyShares.set(family, (familyShares.get(family) ?? 0) + share);
     const next = (input.rotation.weights.get(groupKey) ?? 0) + share;
     rotationWeightUpdates.set(groupKey, next);
-    if (next > chosenWeight) {
+    if (pinnedGroupKey === undefined ? next > chosenWeight : groupKey === pinnedGroupKey) {
       chosenWeight = next;
       chosenKey = groupKey;
     }
@@ -370,7 +396,7 @@ export function selectCandidate(input: SelectionInput): SelectionOutcome {
   const chosen = groups.get(chosenKey)!;
   const rotated = [...chosen.candidateIds].sort();
   const cursor = input.rotation.cursors.get(chosenKey) ?? 0;
-  const candidateId = rotated[cursor % rotated.length]!;
+  const candidateId = input.pinCandidateId ?? rotated[cursor % rotated.length]!;
 
   return {
     selected: {
@@ -379,11 +405,15 @@ export function selectCandidate(input: SelectionInput): SelectionOutcome {
       headroom: chosen.headroom,
       reserve: chosen.reserve,
       rotationWeightUpdates,
-      cursorUpdate: { groupKey: chosenKey, cursor: (cursor + 1) % 1_000_000_007 },
+      cursorUpdate: {
+        groupKey: chosenKey,
+        cursor: input.pinCandidateId === undefined ? (cursor + 1) % 1_000_000_007 : cursor,
+      },
     },
     shares: Array.from(familyShares, ([family, share]) => ({ family, share })),
     availability,
     availableAtMs: earliestAvailableAtMs,
     headrooms,
+    reserves,
   };
 }

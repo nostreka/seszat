@@ -5012,6 +5012,17 @@ export const layerWsRpc = (
           modelRouting.getState.pipe(
             Effect.mapError((error) => new SettingsSyncError({ message: error.message })),
           ),
+        [WS_METHODS.serverPreviewModelRouting]: (input) =>
+          Effect.gen(function* () {
+            const settings = yield* serverSettings.getSettings;
+            return yield* modelRouting.preview({
+              settings,
+              projectId: input.projectId ?? null,
+              runtimeMode: input.runtimeMode,
+              locationContext: input.locationContext,
+              tiers: input.tiers,
+            });
+          }).pipe(Effect.mapError((error) => new SettingsSyncError({ message: error.message }))),
         [WS_METHODS.serverUpdateModelRouting]: (input) =>
           modelRouting
             .publishPolicy(input)

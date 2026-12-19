@@ -14,6 +14,11 @@ import {
   type ServerSettings,
   ModelRoutingAllocation,
   modelRoutingCandidateId,
+  modelRoutingPoolModel,
+  modelRoutingUsesProxyPool,
+  type ModelRoutingPreviewCandidate,
+  type ModelRoutingPreviewResult,
+  type ModelRoutingTierPreview,
   type ServerProvider,
   type ModelRoutingLocalBudget,
   ModelRoutingAllocationResponse,
@@ -43,16 +48,26 @@ import {
 } from "@seszat/contracts";
 import {
   buildDefaultModelRoutingOffer,
+  buildDefaultModelRoutingPolicy,
   buildModelRoutingOffer,
   NO_CONTEXT_REQUIREMENTS,
   type ModelRoutingContextRequirements,
+  type ModelRoutingOfferEntry,
 } from "@seszat/shared/modelRouting";
+import {
+  selectCandidate,
+  type CandidateBinding,
+  type PoolWindow,
+  type SelectableCandidate,
+} from "@seszat/shared/modelRoutingSelection";
 import {
   ModelRoutingConflictError,
   ModelRoutingRequestError,
   openModelRoutingStore,
   policyRevision,
   type ModelRoutingStore,
+  type ModelRoutingStorePreviewCandidate,
+  type ModelRoutingStorePreviewResult,
 } from "@seszat/shared/modelRoutingStore";
 import { modelSelectionsEqual } from "@seszat/shared/model";
 import { exhaustedUsageWindow } from "@seszat/shared/usageLimits";
@@ -123,10 +138,10 @@ const applicationUnavailable =
 interface IndependentJob {
   readonly settings: ServerSettings;
   readonly projectId: ProjectId | null;
-  readonly applicationAgent?: boolean;
-  readonly runtimeMode?: RuntimeMode;
-  readonly pin?: ModelSelection;
-  readonly ephemeral?: ReadonlySet<ProviderInstanceId>;
+  readonly applicationAgent?: boolean | undefined;
+  readonly runtimeMode?: RuntimeMode | undefined;
+  readonly pin?: ModelSelection | undefined;
+  readonly ephemeral?: ReadonlySet<ProviderInstanceId> | undefined;
 }
 
 export interface ModelRoutingRequirement {
@@ -212,13 +227,18 @@ function localBudgetForModel(
 
 // Resolve a portable harness name only among eligible local accounts. An
 // exhausted account must not mask a second one offering the same model.
-function jobProviders(job: IndependentJob, snapshots: readonly ServerProvider[], now: number) {
+function jobProviders(
+  job: IndependentJob,
+  snapshots: readonly ServerProvider[],
+  now: number,
+  options?: { readonly includeUnpinned?: boolean },
+) {
   const { settings, projectId, pin, runtimeMode } = job;
   const allowed: ServerProvider[] = [];
   for (const snapshot of snapshots) {
     const id = snapshot.instanceId;
     if (job.applicationAgent && !ApplicationAgents.supportsIsolation(snapshot.driver)) continue;
-    if (pin && pin.instanceId !== id) continue;
+    if (pin && !options?.includeUnpinned && pin.instanceId !== id) continue;
     if (
       (snapshot.applicationOnly === true) !==
       (settings.providerInstances[id]?.applicationOnly === true)
@@ -467,9 +487,10 @@ const make = Effect.gen(function* () {
     const job = input.job;
     let now = yield* Clock.currentTimeMillis;
     const dedicated = job?.applicationAgent && hasApplicationProviders(job.settings);
+    const keepUnpinned = Boolean(local && job?.pin && !job.applicationAgent && !job.ephemeral);
     let snapshots = yield* providers.getProviders;
     if (job) {
-      snapshots = jobProviders(job, snapshots, now);
+      snapshots = jobProviders(job, snapshots, now, { includeUnpinned: keepUnpinned });
       if (
         !document &&
         !job.pin &&
@@ -481,13 +502,35 @@ const make = Effect.gen(function* () {
         // take a fresh snapshot so the offer and its budgets are from one read.
         yield* modelForNewThread(providers, job.settings, job.projectId, job.applicationAgent);
         now = yield* Clock.currentTimeMillis;
-        snapshots = jobProviders(job, yield* providers.getProviders, now);
+        snapshots = jobProviders(job, yield* providers.getProviders, now, {
+          includeUnpinned: keepUnpinned,
+        });
       }
     } else {
       snapshots = snapshots.filter((provider) => !provider.applicationOnly);
     }
+    const autoPolicy =
+      !document && local && job && !job.applicationAgent && !job.ephemeral
+        ? buildDefaultModelRoutingPolicy(snapshots)
+        : null;
+    const useAutoPolicy =
+      autoPolicy !== null &&
+      (!job?.pin ||
+        autoPolicy.classes[input.complexity].targets.some(
+          (target) =>
+            snapshots.some(
+              (provider) =>
+                provider.instanceId === job.pin!.instanceId && provider.driver === target.harness,
+            ) &&
+            modelSelectionsEqual(job.pin!, {
+              instanceId: job.pin!.instanceId,
+              model: target.model,
+              options: target.options,
+            }),
+        ));
+    const effectivePolicy = document?.policy ?? (useAutoPolicy ? autoPolicy : null);
     let parentSelection = input.parentSelection;
-    if (job && !document) {
+    if (job && !effectivePolicy) {
       parentSelection =
         job.pin ??
         (job.ephemeral
@@ -510,23 +553,33 @@ const make = Effect.gen(function* () {
         : (input.context ?? NO_CONTEXT_REQUIREMENTS),
       providers: snapshots,
     };
-    const candidates = document
+    const candidates = effectivePolicy
       ? buildModelRoutingOffer({
           ...requirements,
-          policy: document.policy,
+          policy: effectivePolicy,
           complexity: input.complexity,
         })
       : buildDefaultModelRoutingOffer({ ...requirements, parentSelection });
-    if (!document && candidates.offer.length > 1)
+    if (!effectivePolicy && candidates.offer.length > 1)
       return yield* routingError(
         "Multiple local models are available. Choose a parent model or configure a routing policy.",
       );
     const exclusions = new Set(input.excludeFamilies ?? []);
-    const eligible = candidates.offer.filter(
-      ({ modelFamily, selection }) =>
-        (!job?.pin || modelSelectionsEqual(job.pin, selection)) &&
-        (exclusions.size === 0 || (modelFamily !== "unknown" && !exclusions.has(modelFamily))),
+    const familyEligible = candidates.offer.filter(
+      ({ modelFamily }) =>
+        exclusions.size === 0 || (modelFamily !== "unknown" && !exclusions.has(modelFamily)),
     );
+    const pinnedMatch = job?.pin
+      ? familyEligible.find(({ selection }) => modelSelectionsEqual(job.pin!, selection))
+      : undefined;
+    const eligible = job?.pin
+      ? pinnedMatch
+        ? keepUnpinned
+          ? familyEligible
+          : [pinnedMatch]
+        : []
+      : familyEligible;
+    const pinCandidateId = keepUnpinned ? pinnedMatch?.candidateId : undefined;
     if (
       eligible.length === 0 &&
       candidates.skipped.some((s) => s.reasonCode === "model-exhausted")
@@ -543,15 +596,19 @@ const make = Effect.gen(function* () {
       );
     let defaultPolicy: ModelRoutingPolicy | undefined;
     if (!document) {
-      const { harness, selection } = eligible[0]!;
-      const tier = {
-        enabled: true,
-        targets: [{ harness, model: selection.model, options: selection.options ?? [] }],
-      };
-      defaultPolicy = {
-        schemaVersion: 2,
-        classes: { routine: tier, standard: tier, complex: tier, all_in: tier },
-      };
+      if (useAutoPolicy && autoPolicy) {
+        defaultPolicy = autoPolicy;
+      } else {
+        const { harness, selection } = eligible[0]!;
+        const tier = {
+          enabled: true,
+          targets: [{ harness, model: selection.model, options: selection.options ?? [] }],
+        };
+        defaultPolicy = {
+          schemaVersion: 2,
+          classes: { routine: tier, standard: tier, complex: tier, all_in: tier },
+        };
+      }
     }
     const revision =
       document?.revision ?? ModelRoutingPolicyRevision.make(policyRevision(defaultPolicy!));
@@ -566,7 +623,7 @@ const make = Effect.gen(function* () {
         return { candidateId, modelFamily, localTargetRef, localBudget };
       },
     );
-    return { policyRevision: revision, defaultPolicy, offer };
+    return { policyRevision: revision, defaultPolicy, offer, pinCandidateId };
   });
   const read = (executionId: string) =>
     sql<AllocationRow>`SELECT * FROM model_routing_allocations WHERE execution_id = ${executionId}`;
@@ -649,6 +706,7 @@ const make = Effect.gen(function* () {
           role: input.role,
           excludedFamilies,
           candidates: prepared.offer,
+          ...(prepared.pinCandidateId ? { pinCandidateId: prepared.pinCandidateId } : {}),
         };
         const response = yield* request(
           MODEL_ROUTING_PATHS.allocations,
@@ -869,6 +927,316 @@ const make = Effect.gen(function* () {
       WHERE run.run_id = model_routing_runs.run_id AND run.status IN ('starting', 'running', 'waiting'))`;
   });
 
+  const preview = Effect.fn("ModelRoutingService.preview")(function* (input: {
+    readonly settings: ServerSettings;
+    readonly projectId: ProjectId | null;
+    readonly runtimeMode?: RuntimeMode | undefined;
+    readonly locationContext?: boolean | undefined;
+    readonly tiers?: ReadonlyArray<TaskComplexity> | undefined;
+  }): Effect.fn.Return<ModelRoutingPreviewResult, ModelRoutingError> {
+    const requestedTiers: ReadonlyArray<TaskComplexity> =
+      input.tiers && input.tiers.length > 0
+        ? input.tiers
+        : ["routine", "standard", "complex", "all_in"];
+    const document = (yield* getPolicy).document;
+    const remoteState = local === null ? yield* getState : null;
+    const now = yield* Clock.currentTimeMillis;
+    const snapshots = jobProviders(
+      {
+        settings: input.settings,
+        projectId: input.projectId,
+        runtimeMode: input.runtimeMode,
+      },
+      yield* providers.getProviders,
+      now,
+    ).filter((provider) => !provider.applicationOnly);
+
+    const effectivePolicy = document?.policy ?? buildDefaultModelRoutingPolicy(snapshots);
+    const source: "policy" | "default" = document ? "policy" : "default";
+    if (!effectivePolicy) {
+      return {
+        source,
+        policyRevision: document?.revision ?? null,
+        tiers: requestedTiers.map((complexity) => ({
+          complexity,
+          enabled: false,
+          status: "unsatisfiable" as const,
+          reason: "No ready provider models are available.",
+          winner: null,
+          alternatives: [],
+        })),
+      };
+    }
+
+    const remotePools = remoteState?.pools ?? [];
+    const remotePublishedPools =
+      remoteState && remoteState.poolBudgetFresh
+        ? new Set(remotePools.filter((pool) => pool.published).map((pool) => pool.poolId as string))
+        : null;
+    const remoteWindows: Array<PoolWindow> = remotePools.flatMap((pool) =>
+      pool.published
+        ? pool.windows.map((window) => ({
+            poolId: pool.poolId,
+            windowId: window.windowId,
+            kind: window.kind,
+            scope: window.scope,
+            observedAtMs: Date.parse(window.observedAt),
+            state: window.state,
+            headroom: window.headroom,
+            remainingPercent: window.remainingPercent,
+            capacityShare: window.capacityShare,
+            resetsAtMs: window.resetsAt === null ? null : Date.parse(window.resetsAt),
+          }))
+        : [],
+    );
+
+    const evaluateRemote = (
+      complexity: TaskComplexity,
+      offerEntries: ReadonlyArray<ModelRoutingOfferEntry>,
+    ): ModelRoutingStorePreviewResult => {
+      const classPolicy = effectivePolicy.classes[complexity];
+      if (!classPolicy.enabled) {
+        return {
+          status: "unsatisfiable",
+          reason: `Routing tier ${complexity} is disabled.`,
+          selectedCandidateId: null,
+          candidates: [],
+        };
+      }
+      if (classPolicy.targets.length === 0) {
+        return {
+          status: "unsatisfiable",
+          reason: `Routing tier ${complexity} has no targets.`,
+          selectedCandidateId: null,
+          candidates: [],
+        };
+      }
+      const selectable: Array<SelectableCandidate> = [];
+      const evaluations = new Map<string, ModelRoutingStorePreviewCandidate>();
+      for (const entry of offerEntries) {
+        const bindings: Array<CandidateBinding> = [];
+        if (modelRoutingUsesProxyPool(entry.harness)) {
+          for (const pool of remotePools) {
+            if (!pool.published) continue;
+            const matched = modelRoutingPoolModel(pool.models, entry.selection.model);
+            if (!matched) continue;
+            const windowIds = pool.windows
+              .filter((window) => window.scope === "model" && window.models.includes(matched))
+              .map((window) => window.windowId as string);
+            bindings.push({ poolId: pool.poolId, windowIds });
+          }
+        }
+        if (
+          remotePublishedPools !== null &&
+          bindings.length === 0 &&
+          modelRoutingUsesProxyPool(entry.harness)
+        ) {
+          evaluations.set(entry.candidateId, {
+            candidateId: entry.candidateId,
+            available: false,
+            reserve: false,
+            headroom: null,
+            availableAt: null,
+            reasonCode: "pool-missing",
+          });
+          continue;
+        }
+        selectable.push({
+          candidateId: entry.candidateId,
+          modelFamily: entry.modelFamily,
+          bindings,
+          localBudget: bindings.length === 0 ? entry.localBudget : undefined,
+        });
+      }
+      if (selectable.length === 0) {
+        return {
+          status: "unsatisfiable",
+          reason: `No executable ${complexity} candidate is available here.`,
+          selectedCandidateId: null,
+          candidates: [...evaluations.values()],
+        };
+      }
+      const outcome = selectCandidate({
+        candidates: selectable,
+        windows: remoteWindows,
+        publishedPools: remotePublishedPools,
+        rotation: { weights: new Map(), cursors: new Map() },
+        boostedFamilies: effectivePolicy.boostedFamilies ?? [],
+        nowMs: now,
+      });
+      for (const candidate of selectable) {
+        const availability = outcome.availability.get(candidate.candidateId);
+        const available = availability?.available ?? false;
+        const selected = outcome.selected?.candidateId === candidate.candidateId;
+        evaluations.set(candidate.candidateId, {
+          candidateId: candidate.candidateId,
+          available,
+          reserve: outcome.reserves.get(candidate.candidateId) ?? false,
+          headroom: available ? (outcome.headrooms.get(candidate.candidateId) ?? null) : null,
+          availableAt:
+            availability?.availableAtMs == null
+              ? null
+              : DateTime.formatIso(DateTime.makeUnsafe(availability.availableAtMs)),
+          reasonCode: selected
+            ? "selected"
+            : available
+              ? "eligible"
+              : availability?.reason === "pool-missing"
+                ? "pool-missing"
+                : "exhausted",
+        });
+      }
+      const ordered = offerEntries
+        .map((entry) => evaluations.get(entry.candidateId))
+        .filter((entry): entry is ModelRoutingStorePreviewCandidate => entry !== undefined);
+      if (outcome.selected === null) {
+        return {
+          status: "waiting",
+          reason: `Every eligible ${complexity} target is temporarily exhausted.`,
+          selectedCandidateId: null,
+          candidates: ordered,
+        };
+      }
+      const selectedEntry = offerEntries.find(
+        (entry) => entry.candidateId === outcome.selected!.candidateId,
+      )!;
+      const reason = outcome.selected.reserve
+        ? `Reserve (${selectedEntry.modelFamily}): session window nearly spent.`
+        : effectivePolicy.boostedFamilies?.includes(selectedEntry.modelFamily)
+          ? `Selected ${selectedEntry.selection.model} (headroom ${outcome.selected.headroom.toFixed(2)}, boosted).`
+          : `Selected ${selectedEntry.selection.model} (headroom ${outcome.selected.headroom.toFixed(2)}).`;
+      return {
+        status: "ready",
+        reason,
+        selectedCandidateId: outcome.selected.candidateId,
+        candidates: ordered,
+      };
+    };
+
+    const rankAlternative = (
+      left: ModelRoutingPreviewCandidate,
+      right: ModelRoutingPreviewCandidate,
+    ): number => {
+      if (left.available !== right.available) return left.available ? -1 : 1;
+      if (left.reserve !== right.reserve) return left.reserve ? 1 : -1;
+      const lh = left.headroom ?? Number.NEGATIVE_INFINITY;
+      const rh = right.headroom ?? Number.NEGATIVE_INFINITY;
+      if (Math.abs(lh - rh) > 1e-9) return rh - lh;
+      return 0;
+    };
+
+    const tiers: Array<ModelRoutingTierPreview> = [];
+    for (const complexity of requestedTiers) {
+      const classPolicy = effectivePolicy.classes[complexity];
+      if (!classPolicy.enabled) {
+        tiers.push({
+          complexity,
+          enabled: false,
+          status: "unsatisfiable",
+          reason: `Routing tier ${complexity} is disabled.`,
+          winner: null,
+          alternatives: [],
+        });
+        continue;
+      }
+      const { offer } = buildModelRoutingOffer({
+        policy: effectivePolicy,
+        complexity,
+        providers: snapshots,
+        context: {
+          repositoryFree: input.projectId === null,
+          locationContext: input.locationContext === true,
+        },
+      });
+      const enriched = offer.map((entry) => {
+        if ((local !== null || !modelRoutingUsesProxyPool(entry.harness)) && !entry.localBudget) {
+          const provider = snapshots.find((p) => p.instanceId === entry.localTargetRef);
+          return {
+            ...entry,
+            localBudget: localBudgetForModel(provider, entry.selection.model, now),
+          };
+        }
+        return entry;
+      });
+      const offerById = new Map(enriched.map((entry) => [entry.candidateId as string, entry]));
+      const evaluation =
+        local !== null
+          ? local.preview(
+              {
+                complexity,
+                candidates: enriched.map(
+                  ({ candidateId, modelFamily, localTargetRef, localBudget }) => ({
+                    candidateId,
+                    modelFamily,
+                    localTargetRef,
+                    localBudget,
+                  }),
+                ),
+              },
+              document ? undefined : effectivePolicy,
+            )
+          : evaluateRemote(complexity, enriched);
+
+      const previewCandidates: Array<ModelRoutingPreviewCandidate> = [];
+      for (const item of evaluation.candidates) {
+        const entry = offerById.get(item.candidateId);
+        if (!entry) continue;
+        previewCandidates.push({
+          candidateId: entry.candidateId,
+          instanceId: entry.selection.instanceId,
+          harness: entry.harness,
+          model: entry.selection.model,
+          modelFamily: entry.modelFamily,
+          options: entry.selection.options ?? [],
+          available: item.available,
+          reserve: item.reserve,
+          headroom: item.headroom,
+          availableAt: item.availableAt,
+          reasonCode: item.reasonCode,
+        });
+      }
+
+      const winner =
+        evaluation.selectedCandidateId === null
+          ? null
+          : (previewCandidates.find(
+              (candidate) => candidate.candidateId === evaluation.selectedCandidateId,
+            ) ?? null);
+      const bestByFamily = new Map<string, ModelRoutingPreviewCandidate>();
+      if (winner) bestByFamily.set(winner.modelFamily, winner);
+      for (const candidate of previewCandidates) {
+        if (winner && candidate.modelFamily === winner.modelFamily) continue;
+        const current = bestByFamily.get(candidate.modelFamily);
+        if (!current || rankAlternative(candidate, current) < 0) {
+          bestByFamily.set(candidate.modelFamily, candidate);
+        }
+      }
+      const alternatives = winner
+        ? [
+            winner,
+            ...[...bestByFamily.values()]
+              .filter((candidate) => candidate.modelFamily !== winner.modelFamily)
+              .sort(rankAlternative),
+          ]
+        : [...bestByFamily.values()].sort(rankAlternative);
+
+      tiers.push({
+        complexity,
+        enabled: true,
+        status: evaluation.status,
+        reason: evaluation.reason,
+        winner,
+        alternatives,
+      });
+    }
+
+    return {
+      source,
+      policyRevision: document?.revision ?? null,
+      tiers,
+    };
+  });
+
   const normalize = (error: unknown) =>
     isModelRoutingError(error)
       ? error
@@ -877,6 +1245,8 @@ const make = Effect.gen(function* () {
     getPolicy,
     publishPolicy,
     getState,
+    preview: (input: Parameters<typeof preview>[0]) =>
+      preview(input).pipe(Effect.mapError(normalize)),
     checkThreadModel,
     independent: (input: Parameters<typeof independent>[0]) =>
       independent(input).pipe(Effect.mapError(normalize)),

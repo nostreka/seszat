@@ -598,3 +598,168 @@ it.effect("waiting for model capacity does not spend the durable effect retry bu
     );
   }),
 );
+
+// Catches preview advancing rotation, zero-config default tiers missing effort scaling, or pinned auto-send failing to rotate or silently substituting an exhausted model.
+it.effect("previews default tiers read-only and commits pinned winners while advancing rotation", () =>
+  Effect.gen(function* () {
+    const codex = Schema.decodeSync(ServerProvider)({
+      ...provider,
+      instanceId: "local-codex",
+      driver: "codex",
+      supportsRepositoryFree: true,
+      models: [
+        {
+          slug: "gpt-5.4",
+          name: "GPT 5.4",
+          isCustom: false,
+          isDefault: true,
+          capabilities: {
+            modelFamily: "openai",
+            optionDescriptors: [
+              {
+                id: "reasoningEffort",
+                label: "Reasoning",
+                type: "select",
+                role: "reasoning",
+                options: [
+                  { id: "low", label: "Low" },
+                  { id: "medium", label: "Medium", isDefault: true },
+                  { id: "high", label: "High" },
+                  { id: "xhigh", label: "Extra high" },
+                ],
+              },
+            ],
+          },
+        },
+      ],
+    });
+    const claude = Schema.decodeSync(ServerProvider)({
+      ...provider,
+      instanceId: "local-claude",
+      driver: "claudeAgent",
+      supportsRepositoryFree: true,
+      models: [
+        {
+          slug: "claude-opus",
+          name: "Claude Opus",
+          isCustom: false,
+          isDefault: true,
+          capabilities: {
+            modelFamily: "anthropic",
+            optionDescriptors: [
+              {
+                id: "effort",
+                label: "Effort",
+                type: "select",
+                role: "reasoning",
+                options: [
+                  { id: "low", label: "Low" },
+                  { id: "medium", label: "Medium", isDefault: true },
+                  { id: "high", label: "High" },
+                  { id: "max", label: "Max" },
+                ],
+              },
+            ],
+          },
+        },
+      ],
+    });
+    let snapshots: Array<typeof provider> = [codex, claude];
+    const settings: ServerSettings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      providerInstances: {
+        [codex.instanceId]: { driver: codex.driver, enabled: true },
+        [claude.instanceId]: { driver: claude.driver, enabled: true },
+      },
+    };
+    yield* Effect.gen(function* () {
+      const routing = yield* ModelRoutingService;
+      const first = yield* routing.preview({
+        settings,
+        projectId: null,
+        tiers: ["standard", "complex", "all_in"],
+      });
+      expect(first.source).toBe("default");
+      const standard = first.tiers.find((t) => t.complexity === "standard")!;
+      const complex = first.tiers.find((t) => t.complexity === "complex")!;
+      const allIn = first.tiers.find((t) => t.complexity === "all_in")!;
+      expect(standard.status).toBe("ready");
+      expect(standard.winner).not.toBeNull();
+      expect(standard.alternatives.map((c) => c.modelFamily).sort()).toEqual([
+        "anthropic",
+        "openai",
+      ]);
+      expect(standard.alternatives[0]!.candidateId).toBe(standard.winner!.candidateId);
+      expect(standard.winner!.options[0]?.value).toBe("medium");
+      expect(complex.winner!.options[0]?.value).toBe("high");
+      expect(["xhigh", "max"]).toContain(allIn.winner!.options[0]?.value);
+
+      // Repeated previews must be read-only and keep the exact same winner.
+      const second = yield* routing.preview({
+        settings,
+        projectId: null,
+        tiers: ["standard"],
+      });
+      expect(second.tiers[0]!.winner!.candidateId).toBe(standard.winner!.candidateId);
+
+      // Committing the exact previewed winner must honor the pin and advance rotation.
+      const pin = {
+        instanceId: standard.winner!.instanceId,
+        model: standard.winner!.model,
+        options: standard.winner!.options,
+      };
+      const committed = yield* routing
+        .independent({ settings, projectId: null, complexity: "standard", pin })
+        .pipe(Effect.scoped);
+      expect(committed.selection).toEqual(pin);
+
+      const afterCommit = yield* routing.preview({
+        settings,
+        projectId: null,
+        tiers: ["standard"],
+      });
+      expect(afterCommit.tiers[0]!.winner!.modelFamily).not.toBe(standard.winner!.modelFamily);
+
+      // If the pinned model becomes exhausted before send, commit must fail instead of substituting.
+      const exhausted = Schema.decodeSync(ServerProvider)({
+        ...(standard.winner!.instanceId === codex.instanceId ? codex : claude),
+        usageLimits: {
+          checkedAt: new Date().toISOString(),
+          windows: [
+            {
+              id: "session",
+              kind: "session",
+              label: "Session",
+              usedPercent: 100,
+              exhausted: true,
+              resetsAt: new Date(Date.now() + 60_000).toISOString(),
+            },
+          ],
+        },
+      });
+      snapshots =
+        standard.winner!.instanceId === codex.instanceId ? [exhausted, claude] : [codex, exhausted];
+      const failure = yield* routing
+        .independent({ settings, projectId: null, complexity: "standard", pin })
+        .pipe(Effect.scoped, Effect.flip);
+      expect(isModelRoutingWaiting(failure)).toBe(true);
+    }).pipe(
+      Effect.provide(
+        layer.pipe(
+          Layer.provide(SqlitePersistence.layerMemory),
+          Layer.provide(configLayerTest("/test", { prefix: "seszat-preview-routing-" })),
+          Layer.provide(
+            Layer.mock(ServerEnvironmentIdentity)({
+              getEnvironmentId: Effect.succeed(EnvironmentId.make("local-preview")),
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(ProviderRegistry)({ getProviders: Effect.sync(() => snapshots) }),
+          ),
+          Layer.provide(noHttp),
+          Layer.provide(NodeServices.layer),
+        ),
+      ),
+    );
+  }),
+);

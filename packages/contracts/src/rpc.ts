@@ -16,6 +16,8 @@ import {
   ModelRoutingPolicyResult,
   ModelRoutingPolicy,
   ModelRoutingPolicyRevision,
+  ModelRoutingPreviewRequest,
+  ModelRoutingPreviewResult,
   ModelRoutingStateResult,
 } from "./modelRouting.ts";
 import {
@@ -709,6 +711,7 @@ export const WS_METHODS = {
   serverGetModelRouting: "server.getModelRouting",
   serverUpdateModelRouting: "server.updateModelRouting",
   serverGetModelRoutingState: "server.getModelRoutingState",
+  serverPreviewModelRouting: "server.previewModelRouting",
   serverGetSharedSettings: "server.getSharedSettings",
   serverUpdateSharedSettings: "server.updateSharedSettings",
   serverDiscoverSourceControl: "server.discoverSourceControl",
@@ -1236,6 +1239,11 @@ const WsServerUpdateModelRoutingRpc = Rpc.make(WS_METHODS.serverUpdateModelRouti
 const WsServerGetModelRoutingStateRpc = Rpc.make(WS_METHODS.serverGetModelRoutingState, {
   payload: Schema.Struct({}),
   success: ModelRoutingStateResult,
+  error: Schema.Union([SettingsSyncError, EnvironmentAuthorizationError]),
+});
+const WsServerPreviewModelRoutingRpc = Rpc.make(WS_METHODS.serverPreviewModelRouting, {
+  payload: ModelRoutingPreviewRequest,
+  success: ModelRoutingPreviewResult,
   error: Schema.Union([SettingsSyncError, EnvironmentAuthorizationError]),
 });
 
@@ -3195,6 +3203,7 @@ export const WsSeszatRpcGroup = RpcGroup.make(
   WsServerGetModelRoutingRpc,
   WsServerUpdateModelRoutingRpc,
   WsServerGetModelRoutingStateRpc,
+  WsServerPreviewModelRoutingRpc,
   WsServerGetSharedSettingsRpc,
   WsServerUpdateSharedSettingsRpc,
   WsPeopleGetRpc,
