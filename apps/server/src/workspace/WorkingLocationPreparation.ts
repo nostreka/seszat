@@ -264,11 +264,12 @@ export const layer = Layer.effect(
                   );
                 }
               }
+              const looksLikeObjectId = /^[0-9a-f]{4,64}$/i.test(source.baseRef);
               const localCommit =
                 source.pinnedCommit === undefined &&
                 source.remoteName === undefined &&
                 source.startFromOrigin === false &&
-                /^[0-9a-f]{4,64}$/i.test(source.baseRef)
+                looksLikeObjectId
                   ? yield* git
                       .resolveCommit({ cwd: root, revision: source.baseRef })
                       .pipe(Effect.orElseSucceed(() => null))
@@ -364,8 +365,10 @@ export const layer = Layer.effect(
                   }
                 }
                 // Appending ^{commit} changes a :/ search pattern instead of peeling its result.
+                // A missing commit ID fails below; only a missing branch falls back to the default.
                 if (
                   baseCommit === null &&
+                  !looksLikeObjectId &&
                   !startRef.startsWith(":") &&
                   !(yield* workflow.hasCommit({ cwd: root, refName: startRef }))
                 ) {
