@@ -253,3 +253,20 @@ it.effect("never drains a wake in an owner-instructed session once the rules are
     assert.equal(fakeAgy.agys[0]?.prompts.length, 1);
   }).pipe(Effect.provide(layer));
 });
+
+// regression: a wake run refused at turn start ended unstarted and left the adapter's wake latch
+// set, so no later reply agy sent after its turn ever woke the thread again.
+it.effect("wakes the thread again after a refused wake run", () => {
+  const { layer, start } = antigravityThread("antigravity-owner-rules-wake-after-refusal");
+  return Effect.gen(function* () {
+    const { send, wake } = yield* start;
+    yield* send(rulesA);
+
+    const refused = yield* wake(undefined, "agy-session-1");
+    assert.notEqual(refused.run.status, "completed");
+
+    const drained = yield* wake(rulesA, "agy-session-1");
+    assert.equal(drained.run.status, "completed");
+    assert.equal(drained.nativeId, "agy-session-1");
+  }).pipe(Effect.provide(layer));
+});
