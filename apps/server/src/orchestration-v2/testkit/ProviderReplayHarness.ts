@@ -57,6 +57,7 @@ import * as ProviderRuntimeRecoveryService from "../ProviderRuntimeRecoveryServi
 import type * as ProviderSessionManager from "../ProviderSessionManager.ts";
 import * as ProviderTurnStartServiceTestkit from "../ProviderTurnStartService.testkit.ts";
 import * as RuntimeLayer from "../runtimeLayer.ts";
+import type { OwnerInstructions } from "../OwnerInstructions.ts";
 import * as RuntimePolicy from "../RuntimePolicy.ts";
 import * as ThreadCommandExecutor from "../ThreadCommandExecutor.ts";
 import * as CommandOutputRecorder from "./CommandOutputRecorder.ts";
@@ -225,7 +226,7 @@ export interface ProviderReplayLayerOptions {
    */
   readonly continuationRequests?: Layer.Layer<never>;
   /** The thread owner's instructions each turn resolves, read again for every turn. */
-  readonly ownerInstructions?: Effect.Effect<string | undefined>;
+  readonly ownerInstructions?: OwnerInstructions["Service"];
 }
 
 export function runOrchestratorV2ProviderReplayScenario<
@@ -306,12 +307,18 @@ export function layerWithRegistry<Error>(
       ).pipe(Effect.orDie);
       return {
         resolve: (input) =>
-          Effect.map(options.ownerInstructions ?? Effect.undefined, (ownerInstructions) => ({
-            runtimeMode: input.thread.runtimeMode,
-            interactionMode: input.thread.interactionMode,
-            cwd: input.thread.workspaceRoot ?? workspace,
-            ...(ownerInstructions === undefined ? {} : { ownerInstructions }),
-          })),
+          Effect.map(
+            input.suppressOwnerInstructions
+              ? Effect.undefined
+              : (options.ownerInstructions?.forOwner(input.thread.ownerSubject) ??
+                  Effect.undefined),
+            (ownerInstructions) => ({
+              runtimeMode: input.thread.runtimeMode,
+              interactionMode: input.thread.interactionMode,
+              cwd: input.thread.workspaceRoot ?? workspace,
+              ...(ownerInstructions === undefined ? {} : { ownerInstructions }),
+            }),
+          ),
       };
     }),
   );

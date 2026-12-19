@@ -2567,6 +2567,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const providerSwitchService = yield* ProviderSwitchServiceV2;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const runtimePolicy = yield* RuntimePolicyV2;
+  // Checkpoints need the working directory and mode ceiling. Guidance belongs to turn start.
+  const resolveCheckpointPolicy = (
+    thread: OrchestrationV2AppThread,
+    modelSelection: ModelSelection,
+  ) =>
+    runtimePolicy.resolve({
+      thread,
+      modelSelection,
+      suppressOwnerInstructions: true,
+      allowLegacyLocalGuidance: false,
+    });
   const threadForkService = yield* ThreadForkServiceV2;
   const threadDispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
   const messageIntake = yield* KeyedLock.make<ThreadId>();
@@ -4015,15 +4026,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         storedCheckpointScope !== undefined &&
         storedCheckpointScope.cwd === projection.thread.worktreePath
           ? storedCheckpointScope.cwd
-          : yield* runtimePolicy
-              .resolve({ thread: projection.thread, modelSelection: queuedRun.modelSelection })
-              .pipe(
-                Effect.map(
-                  (resolvedRuntimePolicy) =>
-                    resolvedRuntimePolicy.cwd ?? projection.thread.worktreePath ?? process.cwd(),
-                ),
-                mapQueuedStartError,
-              );
+          : yield* resolveCheckpointPolicy(projection.thread, queuedRun.modelSelection).pipe(
+              Effect.map(
+                (resolvedRuntimePolicy) =>
+                  resolvedRuntimePolicy.cwd ?? projection.thread.worktreePath ?? process.cwd(),
+              ),
+              mapQueuedStartError,
+            );
       // The thread may have moved between worktree and checkout while this message waited.
       const reusableCheckpointScope =
         storedCheckpointScope?.cwd === executionCwd ? storedCheckpointScope : undefined;
@@ -9074,18 +9083,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         replacementProviderSessionId: nextProviderSessionId,
       };
     }
-    const resolvedRuntimePolicy = yield* runtimePolicy
-      .resolve({ thread: input.projection.thread, modelSelection: input.modelSelection })
-      .pipe(
-        Effect.mapError(
-          (cause) =>
-            new OrchestratorDispatchError({
-              commandId: input.command.commandId,
-              commandType: input.command.type,
-              cause,
-            }),
-        ),
-      );
+    const resolvedRuntimePolicy = yield* resolveCheckpointPolicy(
+      input.projection.thread,
+      input.modelSelection,
+    ).pipe(
+      Effect.mapError(
+        (cause) =>
+          new OrchestratorDispatchError({
+            commandId: input.command.commandId,
+            commandType: input.command.type,
+            cause,
+          }),
+      ),
+    );
     const checkpointScope = yield* checkpointService
       .prepareRootRunScope({
         threadId: input.command.threadId,
@@ -10574,7 +10584,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const checkpointScope =
         queueBehindRun.status === "preparing" || worktreeMissingRun !== undefined
           ? null
-          : yield* runtimePolicy.resolve({ thread: projection.thread, modelSelection }).pipe(
+          : yield* resolveCheckpointPolicy(projection.thread, modelSelection).pipe(
               Effect.flatMap((resolvedRuntimePolicy) =>
                 checkpointService.prepareRootRunScope({
                   threadId: command.threadId,
@@ -11069,26 +11079,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const checkpointScope =
         dispatchMode.type === "defer_start"
           ? null
-          : yield* runtimePolicy
-              .resolve({
-                thread: projection.thread,
-                modelSelection,
-              })
-              .pipe(
-                mapDispatchError(command),
-                Effect.flatMap((resolvedRuntimePolicy) =>
-                  checkpointService.prepareRootRunScope({
-                    threadId: command.threadId,
-                    runId,
-                    rootNodeId,
-                    providerThreadId,
-                    cwd:
-                      resolvedRuntimePolicy.cwd ?? projection.thread.worktreePath ?? process.cwd(),
-                    createdAt: now,
-                  }),
-                ),
-                mapDispatchError(command),
-              );
+          : yield* resolveCheckpointPolicy(projection.thread, modelSelection).pipe(
+              mapDispatchError(command),
+              Effect.flatMap((resolvedRuntimePolicy) =>
+                checkpointService.prepareRootRunScope({
+                  threadId: command.threadId,
+                  runId,
+                  rootNodeId,
+                  providerThreadId,
+                  cwd: resolvedRuntimePolicy.cwd ?? projection.thread.worktreePath ?? process.cwd(),
+                  createdAt: now,
+                }),
+              ),
+              mapDispatchError(command),
+            );
       const run: OrchestrationV2Run = {
         id: runId,
         threadId: command.threadId,
@@ -11469,18 +11473,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const existingProviderSession = projection.providerSessions.find(
       (candidate) => candidate.id === providerSessionId,
     );
-    const resolvedRuntimePolicy = yield* runtimePolicy
-      .resolve({ thread: projection.thread, modelSelection })
-      .pipe(
-        Effect.mapError(
-          (cause) =>
-            new OrchestratorDispatchError({
-              commandId: command.commandId,
-              commandType: command.type,
-              cause,
-            }),
-        ),
-      );
+    const resolvedRuntimePolicy = yield* resolveCheckpointPolicy(
+      projection.thread,
+      modelSelection,
+    ).pipe(
+      Effect.mapError(
+        (cause) =>
+          new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause,
+          }),
+      ),
+    );
 
     const capabilities = yield* adapter.getCapabilities().pipe(
       Effect.mapError(
@@ -15919,9 +15924,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         });
       }
       const now = yield* DateTime.now;
-      const resolvedRuntimePolicy = yield* runtimePolicy
-        .resolve({ thread: projection.thread, modelSelection: state.run.modelSelection })
-        .pipe(mapDispatchError(command));
+      const resolvedRuntimePolicy = yield* resolveCheckpointPolicy(
+        projection.thread,
+        state.run.modelSelection,
+      ).pipe(mapDispatchError(command));
       const checkpointScope = yield* checkpointService
         .prepareRootRunScope({
           threadId: command.threadId,

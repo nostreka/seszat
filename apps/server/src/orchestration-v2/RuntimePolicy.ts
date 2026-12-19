@@ -12,6 +12,7 @@ import {
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
@@ -20,6 +21,7 @@ import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.
 import * as ProviderAdapter from "@seszat/provider-core/server/ProviderAdapter";
 import * as ServerSettings from "../serverSettings.ts";
 import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
+import * as ApplicationAgents from "./ApplicationAgents.ts";
 import * as OwnerInstructions from "./OwnerInstructions.ts";
 import * as LocalGuidance from "./LocalGuidance.ts";
 
@@ -151,6 +153,7 @@ export const layer: Layer.Layer<
     const environmentId = yield* (yield* ServerEnvironmentIdentity).getEnvironmentId;
     const workspaceFolders = yield* WorkspaceFolders.WorkspaceFolders;
     const providerInstances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
+    const applications = yield* Effect.serviceOption(ApplicationAgents.ApplicationAgents);
     const ownerInstructions = yield* OwnerInstructions.OwnerInstructions;
     const sql = yield* SqlClient.SqlClient;
     // The same ceiling the orchestrator enforces, fixed for the server's life.
@@ -190,10 +193,16 @@ export const layer: Layer.Layer<
               ),
             ),
           );
-        const owner = input.suppressOwnerInstructions
-          ? undefined
-          : yield* ownerInstructions.forOwner(input.thread.ownerSubject);
+        // Registrations can change during the lifetime of the server.
+        const ownerHasLibrary =
+          Option.isSome(applications) &&
+          applications.value.hasOwnerLibrary(input.thread.ownerSubject ?? null);
+        const owner =
+          ownerHasLibrary || input.suppressOwnerInstructions
+            ? undefined
+            : yield* ownerInstructions.forOwner(input.thread.ownerSubject);
         const localGuidance =
+          !ownerHasLibrary &&
           input.allowLegacyLocalGuidance !== false &&
           input.ownerGuidance &&
           LocalGuidance.privateThread(input.thread, environmentId) &&
