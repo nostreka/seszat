@@ -1714,6 +1714,17 @@ export const layer: Layer.Layer<
           : LocalGuidance.nativeRevision(sql, source.nativeThreadRef.nativeId).pipe(
               Effect.flatMap((revision) => {
                 if (revision === guidanceRevision) return Effect.succeed(true);
+                // A provider wake drains in the session that owes it even after an owner edit, and
+                // the next turn moves to a fresh session. Withdrawn instructions never drain there.
+                if (
+                  keysOwnerInstructions &&
+                  message.createdBy === "agent" &&
+                  message.creationSource === "provider" &&
+                  guidanceRevision?.startsWith("owner-instructions:") === true &&
+                  revision?.startsWith("owner-instructions:") === true
+                ) {
+                  return Effect.succeed(true);
+                }
                 if (
                   !keysOwnerInstructions &&
                   baseRuntimePolicy.ownerLibrary !== undefined &&

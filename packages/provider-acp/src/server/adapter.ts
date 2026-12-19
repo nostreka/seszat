@@ -893,9 +893,10 @@ export interface AcpAdapterV2Flavor {
   readonly supportsImagePrompts?: boolean;
   /**
    * True when this session's native system prompt carries `buildSessionSystemPrompt` for the
-   * owner instructions in its runtime input's policy, so turns omit them. The agent reads it only
-   * when a session opens, so a turn with other owner instructions restarts the runtime and
-   * resumes the session. Must use the same negotiated check that sent it on session setup.
+   * owner instructions in its runtime input's policy, so turns omit them. The agent keeps the
+   * prompt a session opened with and stacks a different one on resume, so a session is never
+   * resumed or continued under other owner instructions; a fresh session (`forceNewNativeThread`)
+   * restarts the runtime with them. Must use the same negotiated check that sent it on setup.
    */
   readonly sessionCarriesInstructions?: (
     initializeResult: EffectAcpSchema.InitializeResponse,
@@ -10946,20 +10947,48 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
          * agy keeps the system prompt a session opened with and appends a different one when it
          * resumes, so a session never continues under other owner instructions. Refused as a
          * resume, the turn's caller opens a fresh session instead (`forceNewNativeThread`).
+         * Only a wake the session still owes may drain there after an owner edit, and never once
+         * the instructions are withdrawn.
          */
-        const refuseOtherOwnerInstructions = (
-          ownerInstructions: string | undefined,
-        ): Effect.Effect<void, EffectAcpErrors.AcpRequestError> =>
-          carriesInstructions && (ownerInstructions || undefined) !== sessionOwnerInstructions
-            ? Effect.fail(
-                new EffectAcpErrors.AcpRequestError({
-                  code: -32602,
-                  errorMessage:
-                    "This session's system prompt carries other owner instructions; open a fresh session.",
-                  method: "session/resume",
-                }),
-              )
-            : Effect.void;
+        const refuseOtherOwnerInstructions = Effect.fnUntraced(function* (
+          next: string | undefined,
+          drainsOwedWake: Effect.Effect<boolean> = Effect.succeed(false),
+        ) {
+          const ownerInstructions = next || undefined;
+          if (!carriesInstructions || ownerInstructions === sessionOwnerInstructions) return;
+          if (
+            ownerInstructions !== undefined &&
+            sessionOwnerInstructions !== undefined &&
+            (yield* drainsOwedWake)
+          ) {
+            return;
+          }
+          return yield* new EffectAcpErrors.AcpRequestError({
+            code: -32602,
+            errorMessage:
+              "This session's system prompt carries other owner instructions; open a fresh session.",
+            method: "session/resume",
+          });
+        });
+
+        /**
+         * Sets the owner instructions the next fresh session opens with; one opened on the running
+         * process would keep the ones it started with, so a change restarts it. Returns the undo
+         * for a fresh session that fails to start, which leaves the running process in place.
+         */
+        const switchOwnerInstructions = Effect.fnUntraced(function* (next: string | undefined) {
+          const previous = sessionOwnerInstructions;
+          const restartWasRequired = yield* Ref.get(runtimeRestartRequired);
+          const ownerInstructions = next || undefined;
+          if (ownerInstructions !== previous) {
+            sessionOwnerInstructions = ownerInstructions;
+            if (carriesInstructions) yield* Ref.set(runtimeRestartRequired, true);
+          }
+          return Effect.suspend(() => {
+            sessionOwnerInstructions = previous;
+            return Ref.set(runtimeRestartRequired, restartWasRequired);
+          });
+        });
 
         // Re-applying the thread's mode would undo a deliberate exit, such as leaving plan mode once
         // the plan was approved. Report it instead, so picking the old mode again is a real change.
@@ -12230,7 +12259,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             latestThreadId = turnInput.threadId;
             latestRuntimePolicy = turnInput.runtimePolicy;
             const requestedSessionId = yield* nativeThreadId(driver, turnInput.providerThread);
-            yield* refuseOtherOwnerInstructions(turnInput.runtimePolicy.ownerInstructions);
+            yield* refuseOtherOwnerInstructions(
+              turnInput.runtimePolicy.ownerInstructions,
+              Effect.succeed(acpIsProviderContinuationMessage(turnInput.message)),
+            );
             const restartedRuntime = yield* restartRuntimeAfterTeardownIfRequired(
               turnInput.threadId,
             );
@@ -13195,12 +13227,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     yield* awaitRuntimeTeardown();
                     // A fresh session takes these owner instructions into its system prompt; one
                     // opened on this process would keep the ones the process started with.
-                    const ownerInstructions =
-                      threadInput.runtimePolicy.ownerInstructions || undefined;
-                    if (ownerInstructions !== sessionOwnerInstructions) {
-                      sessionOwnerInstructions = ownerInstructions;
-                      if (carriesInstructions) yield* Ref.set(runtimeRestartRequired, true);
-                    }
+                    const restoreOwnerInstructions = yield* switchOwnerInstructions(
+                      threadInput.runtimePolicy.ownerInstructions,
+                    );
                     const previousItemIdentityVersion = itemIdentityVersion;
                     itemIdentityVersion = 2;
                     prepareTerminalEnvironment(yield* readMcpContext(threadInput.threadId));
@@ -13210,6 +13239,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                           itemIdentityVersion = previousItemIdentityVersion;
                         }),
                       ),
+                      Effect.onError(() => restoreOwnerInstructions),
                     );
                   }
                   const now = yield* DateTime.now;
@@ -13288,6 +13318,13 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   if (threadInput.runtimePolicy !== undefined) {
                     yield* refuseOtherOwnerInstructions(
                       threadInput.runtimePolicy.ownerInstructions,
+                      Ref.get(activeSessionId).pipe(
+                        Effect.flatMap((active) =>
+                          active === sessionId
+                            ? sessionHasPendingBackgroundWork
+                            : Effect.succeed(false),
+                        ),
+                      ),
                     ).pipe(Effect.tapError(() => restorePreviousItemIdentity));
                   }
                   const restartAfterInterrupt = yield* restartRuntimeAfterTeardownIfRequired(
@@ -13996,13 +14033,19 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     });
                   }
                   yield* awaitRuntimeTeardown();
+                  // Seszat keys no revision to the session a rollback opens, so it carries no owner
+                  // instructions: the next owner turn moves to a fresh session with them.
+                  const restoreOwnerInstructions = yield* switchOwnerInstructions(undefined);
                   itemIdentityVersion = 2;
                   prepareTerminalEnvironment(
                     yield* readMcpContext(rollbackInput.providerThread.appThreadId),
                   );
                   const replacement = yield* startFreshSession(
                     rollbackInput.providerThread.appThreadId,
-                  ).pipe(Effect.retry({ times: 1 }));
+                  ).pipe(
+                    Effect.retry({ times: 1 }),
+                    Effect.onError(() => restoreOwnerInstructions),
+                  );
                   const now = yield* DateTime.now;
                   return {
                     providerThread: {

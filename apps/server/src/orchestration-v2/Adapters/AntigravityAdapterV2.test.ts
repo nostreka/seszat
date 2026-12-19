@@ -3,6 +3,7 @@ import { NodeServices } from "@effect/platform-node";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import {
   ANTIGRAVITY_DEFAULT_MODEL,
+  CheckpointId,
   EnvironmentId,
   MessageId,
   NodeId,
@@ -58,7 +59,7 @@ const library = (revision: string, content: string) => ({
 
 /** A Seszat thread on the Antigravity adapter over a stubbed `agy acp`. */
 const harness = Effect.fn(function* (appendsSystemPrompt: boolean) {
-  const { agys, makeRuntime } = makeFakeAgy({ appendsSystemPrompt });
+  const { agys, control, makeRuntime } = makeFakeAgy({ appendsSystemPrompt });
   const adapter = yield* makeAntigravityAdapterV2({
     instanceId,
     selfInvocation: { command: process.execPath, args: [] } as never,
@@ -186,7 +187,22 @@ const harness = Effect.fn(function* (appendsSystemPrompt: boolean) {
     );
   });
 
-  return { adapter, agys, runTurn, openFreshSession, readSkill };
+  // Edit from here: the thread rolls back into a fresh native session.
+  const rollBack = Effect.gen(function* () {
+    const snapshot = yield* session.rollbackThread({
+      providerThread,
+      target: {
+        type: "thread_start",
+        checkpointId: CheckpointId.make("checkpoint:start"),
+        appRunOrdinal: 0,
+      },
+      providerThreadTurns: [],
+    });
+    providerThread = snapshot.providerThread;
+    return providerThread.nativeThreadRef?.nativeId;
+  });
+
+  return { adapter, agys, control, runTurn, openFreshSession, rollBack, readSkill };
 });
 
 const testLayer = Layer.mergeAll(
@@ -279,5 +295,38 @@ it.effect("sends owner instructions in the prompt when agy cannot append them", 
     assert.include(agys[0]!.prompts[0]!, "Always answer in Polish.");
     assert.include(agys[0]!.prompts[0]!, "<pull_request_linking>");
     assert.include(agys[0]!.prompts[1]!, "Always answer in English.");
+  }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
+
+// A rollback's fresh session gets no guidance revision, so it must carry no owner rules: a guest
+// turn may reopen it cold, and the next owner turn moves to a fresh session with them.
+it.effect("rolls an owner-instructed thread back into a session without owner rules", () =>
+  Effect.gen(function* () {
+    const { adapter, agys, runTurn, rollBack } = yield* harness(true);
+    yield* runTurn(policy(rulesA));
+    assert.equal(yield* rollBack, "agy-session-2");
+    assert.equal(agys[1]?.append, PULL_REQUEST_LINKING_INSTRUCTIONS);
+    assert.deepEqual(agys[1]?.created, ["agy-session-2"]);
+    yield* adapter.openSession({
+      threadId,
+      providerSessionId: ProviderSessionId.make("provider-session:antigravity-guest"),
+      modelSelection,
+      runtimePolicy: policy(undefined),
+      initialNativeThreadId: "agy-session-2",
+    });
+    assert.equal(agys[2]?.append, PULL_REQUEST_LINKING_INSTRUCTIONS);
+    assert.deepEqual(agys[2]?.resumed, ["agy-session-2"]);
+  }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
+
+// A fresh session that fails to start leaves the running agy and its session in place, so the
+// thread must keep running there under the rules that agy started with.
+it.effect("keeps the running agy's owner instructions when a fresh session fails to start", () =>
+  Effect.gen(function* () {
+    const { agys, control, runTurn, openFreshSession } = yield* harness(true);
+    control.failNextStart = true;
+    assert.isTrue(Exit.isFailure(yield* Effect.exit(openFreshSession(policy(rulesB)))));
+    assert.isTrue(Exit.isSuccess(yield* runTurn(policy(rulesA))));
+    assert.equal(agys[0]?.prompts.length, 1);
   }).pipe(Effect.scoped, Effect.provide(testLayer)),
 );

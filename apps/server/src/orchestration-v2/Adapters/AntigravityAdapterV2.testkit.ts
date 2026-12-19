@@ -1,4 +1,5 @@
 import type * as EffectAcpSchema from "@seszat/effect-acp/compat";
+import * as EffectAcpErrors from "@seszat/effect-acp/errors";
 import type * as AcpSessionRuntime from "@seszat/provider-acp/server/AcpSessionRuntime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -14,10 +15,13 @@ export interface FakeAgy {
   /** Sessions this process continued with `session/resume`. */
   readonly resumed: Array<string>;
   readonly prompts: Array<string>;
+  /** Sends what agy would send once its turn has settled, such as a late reply that wakes it. */
+  reply?: (sessionId: string, text: string) => Effect.Effect<void, unknown>;
 }
 
 /**
- * A stand-in for `agy acp` that answers every prompt at once. Each process records the system
+ * A stand-in for `agy acp` that answers every prompt at once; `control.failNextStart` makes the
+ * next process fail to start. Each process records the system
  * prompt append it started with and the sessions it opened, so tests can see when Seszat
  * starts a fresh session and when it resumes one.
  */
@@ -40,6 +44,7 @@ export function makeFakeAgy(options: { readonly appendsSystemPrompt: boolean }) 
     modelConfigId: undefined,
   });
   const agys: Array<FakeAgy> = [];
+  const control = { failNextStart: false };
   let sessions = 0;
   const makeRuntime = (input: AntigravityAdapterV2RuntimeInput) =>
     Effect.sync(() => {
@@ -50,6 +55,8 @@ export function makeFakeAgy(options: { readonly appendsSystemPrompt: boolean }) 
         prompts: [],
       };
       agys.push(agy);
+      const failsToStart = control.failNextStart;
+      control.failNextStart = false;
       const create = () => {
         const sessionId = `agy-session-${++sessions}`;
         agy.created.push(sessionId);
@@ -74,7 +81,23 @@ export function makeFakeAgy(options: { readonly appendsSystemPrompt: boolean }) 
         handleTerminalWaitForExit: ignore,
         handleTerminalKill: ignore,
         handleTerminalRelease: ignore,
-        handleSessionUpdate: ignore,
+        handleSessionUpdate: (
+          handler: (
+            notification: EffectAcpSchema.SessionNotification,
+          ) => Effect.Effect<void, unknown>,
+        ) =>
+          Effect.sync(() => {
+            // agy closes every reply with a usage_update.
+            agy.reply = (sessionId, text) =>
+              Effect.forEach(
+                [
+                  { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
+                  { sessionUpdate: "usage_update", used: 1_000, size: 1_000_000 },
+                ],
+                (update) => handler({ sessionId, update } as EffectAcpSchema.SessionNotification),
+                { discard: true },
+              );
+          }),
         handleElicitationComplete: ignore,
         handleUnknownExtRequest: ignore,
         handleUnknownExtNotification: ignore,
@@ -82,9 +105,11 @@ export function makeFakeAgy(options: { readonly appendsSystemPrompt: boolean }) 
         handleExtNotification: ignore,
         initialize: () => Effect.succeed(initializeResult),
         start: () =>
-          Effect.sync(() =>
-            input.resumeSessionId === undefined ? create() : resume(input.resumeSessionId),
-          ),
+          failsToStart
+            ? Effect.fail(EffectAcpErrors.AcpRequestError.invalidParams("agy failed to start"))
+            : Effect.sync(() =>
+                input.resumeSessionId === undefined ? create() : resume(input.resumeSessionId),
+              ),
         getEvents: () => Stream.empty,
         drainEvents: Effect.void,
         getModeState: Effect.succeed(undefined),
@@ -123,5 +148,5 @@ export function makeFakeAgy(options: { readonly appendsSystemPrompt: boolean }) 
         notify: () => Effect.void,
       } as unknown as AcpSessionRuntime.AcpSessionRuntime["Service"];
     });
-  return { agys, makeRuntime };
+  return { agys, control, makeRuntime };
 }
