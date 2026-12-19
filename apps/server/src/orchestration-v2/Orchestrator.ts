@@ -9988,8 +9988,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
     const output = outputSchema === undefined ? {} : { outputSchema };
+    // An explicit steer still joins the running turn, which keeps its own schema. Its schema
+    // is for the new run it starts when it arrives too late to steer.
+    const steersWithoutSchema =
+      command.deliveryIntent === "steer" && dispatchMode.type === "steer_active";
     if (
-      (freshContext || command.outputSchema !== undefined) &&
+      (freshContext || (command.outputSchema !== undefined && !steersWithoutSchema)) &&
       (dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active")
     ) {
       dispatchMode = { type: "queue_after_active" };
@@ -10315,8 +10319,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ))) &&
         !(yield* stopReachedRun(command, command.threadId, target.id))
       ) {
-        // Such a caller's message waits for its own turn instead.
-        if (yield* limitForbidsParkedSteer) {
+        // Such a caller's message, or a steer that asks for a result, waits for its own turn.
+        if (command.outputSchema !== undefined || (yield* limitForbidsParkedSteer)) {
           dispatchMode = { type: "queue_after_active" };
         } else {
           const adapter = yield* providerAdapters

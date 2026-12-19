@@ -4453,7 +4453,11 @@ export const OrchestrationV2Command = Schema.Union([
     idleCompaction: Schema.optional(OrchestrationV2IdleCompaction),
     /** Start a new provider session without the thread's earlier context. Never steers. */
     freshContext: Schema.optional(Schema.Boolean),
-    /** Asks the run for a result as data matching this JSON Schema. Never steers. */
+    /**
+     * Asks the run for a result as data matching this JSON Schema, so the message gets its own run.
+     * With `deliveryIntent: "steer"` it steers the running turn anyway and the schema is ignored;
+     * it applies only when the steer starts a new run because no turn can take it.
+     */
     outputSchema: Schema.optional(Schema.Record(Schema.String, Schema.Json)),
     commandId: CommandId,
     threadId: ThreadId,

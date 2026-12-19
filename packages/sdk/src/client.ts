@@ -163,6 +163,12 @@ export interface SendMessageInput {
   readonly delivery?: MessageDeliveryMode;
   readonly targetRunId?: RunId;
   readonly freshContext?: boolean;
+  /**
+   * Asks the run for a result as data matching this JSON Schema. The message never joins a running
+   * turn, except with `delivery: "steer"`: a steer that reaches the running turn ignores the schema
+   * (that run keeps its own), and one that starts a new run instead, because the turn already ended
+   * or cannot take it yet, asks that run for the result.
+   */
   readonly outputSchema?: Readonly<Record<string, Schema.Json>>;
   readonly creationSource?: OrchestrationV2CreationSource;
   readonly retryOnLostAck?: boolean;
