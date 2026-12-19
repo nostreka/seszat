@@ -224,7 +224,7 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
   ),
   complexity: Schema.optional(TaskComplexity).annotate({
     description:
-      "Required for a new child: routine for mechanical work, standard for normal implementation, complex for difficult judgment, all_in for the hardest work. Seszat chooses the model and reasoning.",
+      "Required for a new child: default to standard (or routine for mechanical work), use complex only with a concrete reason, and use all_in only when the user explicitly asks for maximum effort across subagents. Seszat chooses the model and reasoning.",
   }),
   excludeFamilies: Schema.optional(Schema.Array(ModelFamily)),
   differentFromTaskIds: Schema.optional(Schema.Array(NodeId)).annotate({

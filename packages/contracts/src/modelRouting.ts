@@ -6,10 +6,12 @@ import {
   IsoDateTime,
   NonNegativeInt,
   PositiveInt,
+  ProjectId,
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
 import { ModelFamily, ProviderOptionSelections } from "./model.ts";
-import { ProviderDriverKind } from "./providerInstance.ts";
+import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
+import { RuntimeMode } from "./providerPolicy.ts";
 import { ServerProviderUsageWindow } from "./providerUsageLimits.ts";
 import { TaskComplexity } from "./settings.ts";
 
@@ -347,6 +349,8 @@ export const ModelRoutingAllocationRequest = Schema.Struct({
     .check(Schema.isMaxLength(16))
     .pipe(Schema.withDecodingDefault(Effect.succeed([]))),
   candidates: Schema.Array(ModelRoutingOfferCandidate).check(Schema.isMaxLength(128)),
+  /** When set, commit this exact offered candidate while advancing rotation across all eligible families. */
+  pinCandidateId: Schema.optional(ModelRoutingCandidateId),
   reason: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(500))),
 });
 export type ModelRoutingAllocationRequest = typeof ModelRoutingAllocationRequest.Type;
@@ -585,6 +589,47 @@ export const ModelRoutingStateResult = Schema.Struct({
   allocations: Schema.Array(ModelRoutingAllocation),
 });
 export type ModelRoutingStateResult = typeof ModelRoutingStateResult.Type;
+
+export const ModelRoutingPreviewCandidate = Schema.Struct({
+  candidateId: ModelRoutingCandidateId,
+  instanceId: ProviderInstanceId,
+  harness: ProviderDriverKind,
+  model: TrimmedNonEmptyString,
+  modelFamily: ModelFamily,
+  options: ProviderOptionSelections,
+  available: Schema.Boolean,
+  reserve: Schema.Boolean,
+  headroom: Schema.NullOr(Schema.Number),
+  availableAt: Schema.NullOr(IsoDateTime),
+  reasonCode: ModelRoutingCandidateReasonCode,
+});
+export type ModelRoutingPreviewCandidate = typeof ModelRoutingPreviewCandidate.Type;
+
+export const ModelRoutingTierPreview = Schema.Struct({
+  complexity: TaskComplexity,
+  enabled: Schema.Boolean,
+  status: Schema.Literals(["ready", "waiting", "unsatisfiable"]),
+  reason: Schema.NullOr(TrimmedNonEmptyString),
+  winner: Schema.NullOr(ModelRoutingPreviewCandidate),
+  /** Winner first (when ready), followed by one best candidate per remaining model family in this tier. */
+  alternatives: Schema.Array(ModelRoutingPreviewCandidate),
+});
+export type ModelRoutingTierPreview = typeof ModelRoutingTierPreview.Type;
+
+export const ModelRoutingPreviewRequest = Schema.Struct({
+  projectId: Schema.optional(Schema.NullOr(ProjectId)),
+  runtimeMode: Schema.optional(RuntimeMode),
+  locationContext: Schema.optional(Schema.Boolean),
+  tiers: Schema.optional(Schema.Array(TaskComplexity)),
+});
+export type ModelRoutingPreviewRequest = typeof ModelRoutingPreviewRequest.Type;
+
+export const ModelRoutingPreviewResult = Schema.Struct({
+  source: Schema.Literals(["policy", "default"]),
+  policyRevision: Schema.NullOr(ModelRoutingPolicyRevision),
+  tiers: Schema.Array(ModelRoutingTierPreview),
+});
+export type ModelRoutingPreviewResult = typeof ModelRoutingPreviewResult.Type;
 
 export const ModelRoutingErrorCode = Schema.Literals([
   "invalid-request",

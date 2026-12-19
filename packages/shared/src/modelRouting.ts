@@ -225,6 +225,132 @@ function resolveTarget(
   );
 }
 
+const DEFAULT_REASONING_OPTION_IDS = new Set([
+  "reasoningEffort",
+  "effort",
+  "reasoning",
+  "variant",
+  "reasoning_effort",
+  "thinking_level",
+  "thought_level",
+  "thinking",
+]);
+
+function defaultEffortOption(
+  model: ServerProvider["models"][number],
+  complexity: TaskComplexity,
+): ModelRoutingTarget["options"] {
+  const descriptors = model.capabilities?.optionDescriptors ?? [];
+  const descriptor =
+    descriptors.find((entry) => entry.type === "select" && entry.role === "reasoning") ??
+    descriptors.find(
+      (entry) =>
+        entry.type === "select" && !entry.role && DEFAULT_REASONING_OPTION_IDS.has(entry.id),
+    );
+  if (!descriptor || descriptor.type !== "select") return [];
+  const options = descriptor.options.filter(
+    (option) => !descriptor.promptInjectedValues?.includes(option.id),
+  );
+  if (options.length === 0) return [];
+  const byId = (ids: ReadonlyArray<string>) =>
+    ids.map((id) => options.find((option) => option.id === id)).find((entry) => entry !== undefined);
+  let chosen: (typeof options)[number] | undefined;
+  switch (complexity) {
+    case "routine":
+      chosen = byId(["low", "minimal"]) ?? options[0];
+      break;
+    case "standard":
+      chosen =
+        byId(["medium", "normal"]) ??
+        options.find((option) => option.isDefault) ??
+        options[Math.floor((options.length - 1) / 2)];
+      break;
+    case "complex":
+      chosen =
+        byId(["high"]) ??
+        (options.length >= 2 && ["xhigh", "max"].includes(options.at(-1)!.id)
+          ? options.at(-2)
+          : options.at(-1));
+      break;
+    case "all_in":
+      chosen = byId(["xhigh", "max", "high"]) ?? options.at(-1);
+      break;
+  }
+  return chosen ? [{ id: descriptor.id, value: chosen.id }] : [];
+}
+
+/**
+ * Derive a zero-config routing baseline from connected providers' current
+ * default models so automatic routing works immediately without manual tier
+ * tables. Manual policies override this when saved.
+ */
+export function buildDefaultModelRoutingPolicy(
+  providers: ReadonlyArray<ServerProvider>,
+): ModelRoutingPolicy | null {
+  const tiers: Record<TaskComplexity, Array<ModelRoutingTarget>> = {
+    routine: [],
+    standard: [],
+    complex: [],
+    all_in: [],
+  };
+  const seen: Record<TaskComplexity, Set<string>> = {
+    routine: new Set(),
+    standard: new Set(),
+    complex: new Set(),
+    all_in: new Set(),
+  };
+
+  for (const provider of providers) {
+    if (
+      provider.applicationOnly ||
+      !provider.enabled ||
+      !provider.installed ||
+      provider.status !== "ready" ||
+      provider.auth.status === "unauthenticated" ||
+      !isProviderAvailable(provider)
+    ) {
+      continue;
+    }
+    const usable = provider.models.filter(
+      (entry) =>
+        entry.capabilities?.modelFamily !== undefined &&
+        (!entry.subProvider ||
+          !provider.subProviders?.some(
+            (sub) => sub.name === entry.subProvider && sub.unavailableReason,
+          )),
+    );
+    const chosen =
+      usable.find((entry) => entry.isDefault && entry.slug !== "default") ??
+      usable.find((entry) => entry.isDefault) ??
+      usable.find((entry) => entry.slug !== "default") ??
+      usable[0];
+    if (!chosen) continue;
+
+    for (const complexity of ["routine", "standard", "complex", "all_in"] as const) {
+      const target: ModelRoutingTarget = {
+        harness: provider.driver,
+        model: chosen.slug,
+        options: defaultEffortOption(chosen, complexity),
+      };
+      const id = modelRoutingCandidateId(target);
+      if (seen[complexity].has(id)) continue;
+      seen[complexity].add(id);
+      tiers[complexity].push(target);
+    }
+  }
+
+  if (tiers.standard.length === 0) return null;
+  return {
+    schemaVersion: 2,
+    classes: {
+      routine: { enabled: tiers.routine.length > 0, targets: tiers.routine },
+      standard: { enabled: tiers.standard.length > 0, targets: tiers.standard },
+      complex: { enabled: tiers.complex.length > 0, targets: tiers.complex },
+      all_in: { enabled: tiers.all_in.length > 0, targets: tiers.all_in },
+    },
+  };
+}
+
 export function buildModelRoutingOffer(input: ModelRoutingOfferInput): ModelRoutingOfferResult {
   const offer: Array<ModelRoutingOfferEntry> = [];
   const skipped: Array<ModelRoutingSkippedOffer> = [];

@@ -297,6 +297,7 @@ const RPC_AGGREGATES = {
   [WS_METHODS.serverRunEphemeral]: "server",
   [WS_METHODS.serverGetModelRouting]: "server",
   [WS_METHODS.serverGetModelRoutingState]: "server",
+  [WS_METHODS.serverPreviewModelRouting]: "server",
   [WS_METHODS.serverGetPeerConnections]: "server",
   [WS_METHODS.serverGetSharedSettings]: "server",
   [WS_METHODS.serverUpdateModelRouting]: "server",

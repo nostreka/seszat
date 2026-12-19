@@ -10,6 +10,7 @@ import {
   MODEL_ROUTING_START_LEASE_MS,
   type ModelRoutingActivityRequest,
   type ModelRoutingAllocationRequest,
+  type ModelRoutingCandidateReasonCode,
   type ModelRoutingConfirmRequest,
   modelRoutingCandidateId,
   modelRoutingPoolModel,
@@ -22,7 +23,8 @@ import {
   type ModelRoutingReconcileRequest,
   type ModelRoutingSettleRequest,
   type ModelRoutingTarget,
-} from "@seszat/contracts/modelRouting";
+  type TaskComplexity,
+} from "@seszat/contracts";
 
 import {
   poolHeadroom,
@@ -259,12 +261,20 @@ function requirementsHash(input: {
   readonly complexity: string;
   readonly role: string;
   readonly excludedFamilies: ReadonlyArray<string>;
+  readonly pinCandidateId?: string | undefined;
 }): string {
   // Deduplicated and ordered, so a caller repeating a family in its retry is a
   // replay rather than a different requirement.
-  return sha256(
-    canonicalJson([input.complexity, input.role, [...new Set(input.excludedFamilies)].sort()]),
-  ).slice(0, 32);
+  const fields: ReadonlyArray<unknown> =
+    input.pinCandidateId === undefined
+      ? [input.complexity, input.role, [...new Set(input.excludedFamilies)].sort()]
+      : [
+          input.complexity,
+          input.role,
+          [...new Set(input.excludedFamilies)].sort(),
+          input.pinCandidateId,
+        ];
+  return sha256(canonicalJson(fields)).slice(0, 32);
 }
 
 function toPoolWindow(row: PoolWindowRow): PoolWindow {
@@ -282,9 +292,32 @@ function toPoolWindow(row: PoolWindowRow): PoolWindow {
   };
 }
 
+export interface ModelRoutingStorePreviewCandidate {
+  readonly candidateId: string;
+  readonly available: boolean;
+  readonly reserve: boolean;
+  readonly headroom: number | null;
+  readonly availableAt: string | null;
+  readonly reasonCode: ModelRoutingCandidateReasonCode;
+}
+
+export interface ModelRoutingStorePreviewResult {
+  readonly status: "ready" | "waiting" | "unsatisfiable";
+  readonly reason: string | null;
+  readonly selectedCandidateId: string | null;
+  readonly candidates: ReadonlyArray<ModelRoutingStorePreviewCandidate>;
+}
+
 export interface ModelRoutingStore {
   readonly readPolicy: () => unknown;
   readonly writePolicy: (request: ModelRoutingPolicyPutRequest) => unknown;
+  readonly preview: (
+    request: {
+      readonly complexity: TaskComplexity;
+      readonly candidates: ReadonlyArray<ModelRoutingOfferCandidate>;
+    },
+    defaultPolicy?: ModelRoutingPolicy,
+  ) => ModelRoutingStorePreviewResult;
   readonly allocate: (
     request: ModelRoutingAllocationRequest,
     defaultPolicy?: ModelRoutingPolicy,
@@ -673,6 +706,153 @@ export async function openModelRoutingStore(
         return { document: policyDocument() };
       }),
 
+    preview: (request, defaultPolicy) => {
+      const nowMs = now();
+      const published = currentPolicy();
+      const stored =
+        published ??
+        (defaultPolicy && {
+          revision: policyRevision(defaultPolicy),
+          policy: defaultPolicy,
+        });
+      if (stored === undefined) {
+        return {
+          status: "unsatisfiable",
+          reason: "No shared routing policy is published yet.",
+          selectedCandidateId: null,
+          candidates: [],
+        };
+      }
+      const classPolicy = stored.policy.classes[request.complexity];
+      if (!classPolicy.enabled) {
+        return {
+          status: "unsatisfiable",
+          reason: `Routing class ${request.complexity} is disabled in the routing policy.`,
+          selectedCandidateId: null,
+          candidates: [],
+        };
+      }
+      const targets = new Map<string, ModelRoutingTarget>(
+        classPolicy.targets.map((target) => [modelRoutingCandidateId(target), target] as const),
+      );
+      if (targets.size === 0) {
+        return {
+          status: "unsatisfiable",
+          reason: `Routing class ${request.complexity} has no targets.`,
+          selectedCandidateId: null,
+          candidates: [],
+        };
+      }
+      const offered = new Map<string, ModelRoutingOfferCandidate>(
+        request.candidates.map((candidate) => [candidate.candidateId as string, candidate] as const),
+      );
+      const fresh = publishedPools(nowMs) !== null;
+      const eligible: Array<SelectableCandidate> = [];
+      const evaluations = new Map<string, ModelRoutingStorePreviewCandidate>();
+      for (const [candidateId, target] of targets) {
+        const offer = offered.get(candidateId);
+        if (offer === undefined) continue;
+        const bindings = targetBindings(target);
+        if (fresh && bindings.length === 0 && options.usesPool?.(target.harness)) {
+          evaluations.set(candidateId, {
+            candidateId,
+            available: false,
+            reserve: false,
+            headroom: null,
+            availableAt: null,
+            reasonCode: "pool-missing",
+          });
+          continue;
+        }
+        eligible.push({
+          candidateId,
+          modelFamily: offer.modelFamily,
+          bindings,
+          localBudget: bindings.length === 0 ? offer.localBudget : undefined,
+        });
+      }
+      if (eligible.length === 0) {
+        const anyPoolMissing = [...evaluations.values()].some(
+          (entry) => entry.reasonCode === "pool-missing",
+        );
+        return {
+          status: "unsatisfiable",
+          reason: anyPoolMissing
+            ? `No published pool serves an offered ${request.complexity} target.`
+            : `This environment offered no ${request.complexity} target.`,
+          selectedCandidateId: null,
+          candidates: [...evaluations.values()],
+        };
+      }
+      const outcome = selectCandidate({
+        candidates: eligible,
+        windows: allPoolWindows(),
+        publishedPools: publishedPools(nowMs),
+        rotation: rotationState(),
+        boostedFamilies: stored.policy.boostedFamilies ?? [],
+        nowMs,
+      });
+      for (const candidate of eligible) {
+        const availability = outcome.availability.get(candidate.candidateId);
+        const available = availability?.available ?? false;
+        const selected = outcome.selected?.candidateId === candidate.candidateId;
+        evaluations.set(candidate.candidateId, {
+          candidateId: candidate.candidateId,
+          available,
+          reserve: outcome.reserves.get(candidate.candidateId) ?? false,
+          headroom: available ? (outcome.headrooms.get(candidate.candidateId) ?? null) : null,
+          availableAt:
+            availability?.availableAtMs == null ? null : iso(availability.availableAtMs),
+          reasonCode: selected
+            ? "selected"
+            : available
+              ? "eligible"
+              : availability?.reason === "pool-missing"
+                ? "pool-missing"
+                : "exhausted",
+        });
+      }
+      const ordered = [...targets.keys()]
+        .map((candidateId) => evaluations.get(candidateId))
+        .filter((entry): entry is ModelRoutingStorePreviewCandidate => entry !== undefined);
+      if (
+        outcome.selected === null &&
+        eligible.every(
+          (candidate) =>
+            outcome.availability.get(candidate.candidateId)?.reason === "pool-missing",
+        )
+      ) {
+        return {
+          status: "unsatisfiable",
+          reason: `No published pool serves an eligible ${request.complexity} target.`,
+          selectedCandidateId: null,
+          candidates: ordered,
+        };
+      }
+      if (outcome.selected === null) {
+        return {
+          status: "waiting",
+          reason: `Every eligible ${request.complexity} target is temporarily exhausted.`,
+          selectedCandidateId: null,
+          candidates: ordered,
+        };
+      }
+      const selectedId = outcome.selected.candidateId;
+      const selectedTarget = targets.get(selectedId)!;
+      const selectedFamily = offered.get(selectedId)!.modelFamily;
+      const reason = outcome.selected.reserve
+        ? `Reserve (${selectedFamily}): session window nearly spent.`
+        : stored.policy.boostedFamilies?.includes(selectedFamily)
+          ? `Selected ${targetLabel(selectedTarget)} (headroom ${outcome.selected.headroom.toFixed(2)}, boosted).`
+          : `Selected ${targetLabel(selectedTarget)} (headroom ${outcome.selected.headroom.toFixed(2)}).`;
+      return {
+        status: "ready",
+        reason,
+        selectedCandidateId: selectedId,
+        candidates: ordered,
+      };
+    },
+
     allocate: (request, defaultPolicy) =>
       transact(() => {
         const nowMs = now();
@@ -680,6 +860,7 @@ export async function openModelRoutingStore(
           complexity: request.complexity,
           role: request.role,
           excludedFamilies: request.excludedFamilies,
+          pinCandidateId: request.pinCandidateId,
         });
 
         const existing = findAllocation(
@@ -848,6 +1029,7 @@ export async function openModelRoutingStore(
           publishedPools: publishedPools(nowMs),
           rotation: rotationState(),
           boostedFamilies: stored.policy.boostedFamilies ?? [],
+          pinCandidateId: request.pinCandidateId,
           nowMs,
         });
         for (const evaluation of evaluations) {

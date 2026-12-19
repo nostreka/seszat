@@ -5158,7 +5158,10 @@ export type OrchestrationV2ArchivedShellSnapshot = typeof OrchestrationV2Archive
 /** Resolve the tier on the host at each launch. Persist only the concrete choice on a thread. */
 export const NewThreadModelSelection = Schema.Union([
   ModelSelection,
-  Schema.Struct({ complexity: TaskComplexity }),
+  Schema.Struct({
+    complexity: TaskComplexity,
+    pin: Schema.optional(ModelSelection),
+  }),
 ]);
 export type NewThreadModelSelection = typeof NewThreadModelSelection.Type;
 
