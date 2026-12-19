@@ -10,6 +10,7 @@ import {
   ModelRoutingPolicy,
   type ServerSettings,
   ModelRoutingAllocationRequest,
+  NodeId,
   ProviderDriverKind,
   ProviderInstanceId,
   RunId,
@@ -597,6 +598,68 @@ it.effect("waiting for model capacity does not spend the durable effect retry bu
       ),
     );
   }),
+);
+
+// Catches a waiting model allocation in backoff blocking later effects on the same thread.
+it.effect("lets later thread effects pass an allocation waiting for model capacity", () =>
+  Effect.gen(function* () {
+    const outbox = yield* EffectOutboxV2;
+    const workerId = "allocation-wait-worker";
+    const threadId = ThreadId.make("thread:allocation-wait");
+    yield* outbox.enqueue([
+      {
+        id: "effect:allocation-wait:allocate",
+        commandId: CommandId.make("command:allocation-wait:delegate"),
+        threadId,
+        request: {
+          type: "model-routing.allocate",
+          parentRunId: RunId.make("run:allocation-wait"),
+          parentNodeId: NodeId.make("node:allocation-wait:parent"),
+          taskId: NodeId.make("node:allocation-wait:task"),
+          sourceCommandId: CommandId.make("command:allocation-wait:delegate"),
+          requirements: {
+            role: "implementer",
+            complexity: "complex",
+            excludeFamilies: ["anthropic", "google"],
+            differentFromTaskIds: [],
+          },
+          runtimeMode: "auto",
+          interactionMode: "default",
+        },
+      },
+    ]);
+    const allocate = yield* outbox.claimNext({ workerId });
+    expect(Option.getOrUndefined(allocate)?.id).toBe("effect:allocation-wait:allocate");
+    yield* outbox.retry({
+      effectId: "effect:allocation-wait:allocate",
+      workerId,
+      error: "Every eligible complex target is temporarily exhausted.",
+      delayMs: 15 * 60_000,
+    });
+
+    yield* outbox.enqueue([
+      {
+        id: "effect:allocation-wait:stop",
+        commandId: CommandId.make("command:allocation-wait:stop"),
+        threadId,
+        request: { type: "delegated-tasks.stop" },
+      },
+    ]);
+    const stop = yield* outbox.claimNext({ workerId });
+    expect(Option.getOrUndefined(stop)?.id).toBe("effect:allocation-wait:stop");
+    yield* outbox.succeed({ effectId: "effect:allocation-wait:stop", workerId });
+    yield* outbox.cancelUnsettled({
+      threadId,
+      effectTypes: ["model-routing.allocate"],
+      reason: "Test cleanup.",
+    });
+  }).pipe(
+    Effect.provide(
+      outboxLayer.pipe(
+        Layer.provide(SqlitePersistence.layerMemory.pipe(Layer.provide(NodeServices.layer))),
+      ),
+    ),
+  ),
 );
 
 // Catches preview advancing rotation, zero-config default tiers missing effort scaling, or pinned auto-send failing to rotate or silently substituting an exhausted model.
