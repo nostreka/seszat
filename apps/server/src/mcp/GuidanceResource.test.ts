@@ -9,10 +9,14 @@ import {
   type OrchestrationV2Run,
 } from "@seszat/contracts";
 import type { ProviderAdapterV2TurnInput } from "@seszat/provider-core/server/ProviderAdapter";
-import { McpProviderSessions } from "@seszat/provider-core/server/McpProviderSessions";
+import {
+  McpProviderSessions,
+  layer as mcpProviderSessionsLayer,
+} from "@seszat/provider-core/server/McpProviderSessions";
 import type { McpProviderSessionConfig } from "@seszat/provider-core/server/mcpSession";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import { McpSchema, McpServer } from "effect/ai";
 import { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
 import { ProviderInstanceRegistry } from "../provider/ProviderInstanceRegistry.ts";
 import {
@@ -20,8 +24,15 @@ import {
   editGuidanceForCaller,
   readSkillForCaller,
 } from "./GuidanceResource.ts";
+import * as McpHttpServer from "./McpHttpServer.ts";
 import { McpInvocationContext, type McpInvocationScope } from "./McpInvocationContext.ts";
-import { idleThreadProjection, liveThreadShell } from "./McpToolAccess.testkit.ts";
+import {
+  idleThreadProjection,
+  liveThreadShell,
+  liveThreadsLayer,
+} from "./McpToolAccess.testkit.ts";
+import * as GuidanceHandlers from "./toolkits/guidance/handlers.ts";
+import { GuidanceToolkit } from "./toolkits/guidance/tools.ts";
 
 const INSTANCE_ID = ProviderInstanceId.make("codex");
 const RUN_ID = RunId.make("run:guidance-test");
@@ -62,12 +73,13 @@ function makeSession(threadId: ThreadId): McpProviderSessionConfig {
 function makeTurnInput(
   appThread: OrchestrationV2AppThread,
   runtimePolicy: ProviderAdapterV2TurnInput["runtimePolicy"],
+  driver = "codex",
 ): ProviderAdapterV2TurnInput {
   return {
     runId: RUN_ID,
     attemptId: ATTEMPT_ID,
     appThread,
-    providerThread: { driver: "codex" },
+    providerThread: { driver },
     modelSelection: { instanceId: INSTANCE_ID, model: "gpt-5" },
     runtimePolicy,
   } as unknown as ProviderAdapterV2TurnInput;
@@ -77,10 +89,15 @@ function testLayers(options: {
   readonly threads: ReadonlyMap<ThreadId, OrchestrationV2AppThread>;
   readonly sessions: ReadonlyMap<ThreadId, McpProviderSessionConfig>;
   readonly runStatus?: OrchestrationV2Run["status"];
+  readonly driver?: string;
 }) {
-  const sessionsLayer = Layer.succeed(McpProviderSessions, {
-    read: (threadId: ThreadId) => Effect.succeed(options.sessions.get(threadId)),
-  } as unknown as McpProviderSessions["Service"]);
+  // The real store keeps each config's identity, which bound guidance turns are keyed by.
+  const sessionsLayer = Layer.effectDiscard(
+    Effect.gen(function* () {
+      const sessions = yield* McpProviderSessions;
+      for (const session of options.sessions.values()) yield* sessions.set(session);
+    }),
+  ).pipe(Layer.provideMerge(mcpProviderSessionsLayer));
   const projectionsLayer = Layer.mock(ProjectionStoreV2)({
     getThread: (threadId) => {
       const thread = options.threads.get(threadId);
@@ -100,7 +117,7 @@ function testLayers(options: {
       Effect.succeed({
         snapshot: {
           getSnapshot: Effect.succeed({
-            driver: "codex",
+            driver: options.driver ?? "codex",
             applicationOnly: false,
             enabled: true,
             installed: true,
@@ -385,3 +402,137 @@ it.effect("enforces manifest, path traversal, revocation, subagent ownership and
     );
   }),
 );
+
+// Antigravity reaches read_skill and edit_guidance only through the tool_call proxy. A bound
+// owner turn must read SKILL.md, a sibling and a nested file and edit its guidance there; a
+// subagent or guest turn must be refused the edit, and a revoked grant the next read.
+it.effect("serves read_skill and edit_guidance to Antigravity turns through tool_call", () => {
+  const GUEST_ID = ThreadId.make("thread:guest-shared");
+  const thread = makeThread(PARENT_ID);
+  const childThread = makeThread(CHILD_ID, {
+    lineage: { rootThreadId: PARENT_ID, parentThreadId: PARENT_ID, relationshipToParent: "subagent" },
+  });
+  const guestThread = makeThread(GUEST_ID, { guestShare: {} as never });
+  const session = makeSession(PARENT_ID);
+  const childSession = makeSession(CHILD_ID);
+  const guestSession = makeSession(GUEST_ID);
+  return Effect.gen(function* () {
+    const files: Record<string, string> = {
+      "planning:SKILL.md": "# Planning",
+      "planning:technical-design.md": "Sibling design notes.",
+      "planning:references/api.md": "Nested API guide.",
+    };
+    let granted = true;
+    const edited: Array<unknown> = [];
+    const ownerLibrary = {
+      revision: "rev-1",
+      skills: ["planning"],
+      readSkill: (skill: string, path?: string) => {
+        const content = files[`${skill}:${path ?? "SKILL.md"}`];
+        return granted && content !== undefined
+          ? Effect.succeed(content)
+          : Effect.fail("Skill unavailable.");
+      },
+      editGuidance: (input: { readonly action: string }) => {
+        edited.push(input);
+        return Effect.succeed({ status: "listed" });
+      },
+    };
+    const policy = {
+      runtimeMode: "full-access" as const,
+      interactionMode: "default" as const,
+      cwd: null,
+      ownerLibrary,
+    };
+    bindGuidanceTurn(session, makeTurnInput(thread, policy, "antigravity"));
+    bindGuidanceTurn(childSession, makeTurnInput(childThread, policy, "antigravity"));
+    bindGuidanceTurn(guestSession, makeTurnInput(guestThread, policy, "antigravity"));
+    const server = yield* McpServer.McpServer;
+    const client = McpSchema.McpServerClient.of({
+      clientId: 1,
+      clientCapabilities: {},
+      clientInfo: { name: "agy", version: "1.5.28" },
+      protocolVersion: "2025-06-18",
+      initializePayload: {
+        protocolVersion: "2025-06-18",
+        capabilities: {},
+        clientInfo: { name: "agy", version: "1.5.28" },
+      },
+      getClient: Effect.die("unused"),
+    });
+    const throughProxy = (
+      name: string,
+      args: Record<string, unknown>,
+      scope = callerScope(session),
+    ) =>
+      server
+        .callTool({ name: "tool_call", arguments: { name, arguments: args } })
+        .pipe(
+          Effect.provideService(McpInvocationContext, scope),
+          Effect.provideService(McpSchema.McpServerClient, client),
+        );
+    const content = (result: McpSchema.CallToolResult) =>
+      (result.structuredContent as { readonly content?: string } | undefined)?.content;
+
+    assert.equal(content(yield* throughProxy("read_skill", { skill: "planning" })), "# Planning");
+    assert.equal(
+      content(
+        yield* throughProxy("read_skill", { skill: "planning", path: "technical-design.md" }),
+      ),
+      "Sibling design notes.",
+    );
+    assert.equal(
+      content(yield* throughProxy("read_skill", { skill: "planning", path: "references/api.md" })),
+      "Nested API guide.",
+    );
+
+    const ownerEdit = yield* throughProxy("edit_guidance", { action: "list" });
+    assert.notEqual(ownerEdit.isError, true);
+    assert.deepEqual(ownerEdit.structuredContent, { status: "listed" });
+    const childEdit = yield* throughProxy(
+      "edit_guidance",
+      { action: "list" },
+      callerScope(childSession, true),
+    );
+    assert.isTrue(childEdit.isError);
+    assert.include(JSON.stringify(childEdit.content), "Guidance editing is unavailable");
+    const guestEdit = yield* throughProxy(
+      "edit_guidance",
+      { action: "list" },
+      callerScope(guestSession),
+    );
+    assert.isTrue(guestEdit.isError);
+    assert.include(JSON.stringify(guestEdit.content), "Guidance editing is unavailable");
+    assert.equal(edited.length, 1);
+
+    granted = false;
+    const revoked = yield* throughProxy("read_skill", { skill: "planning" });
+    assert.isTrue(revoked.isError);
+    assert.isUndefined(content(revoked));
+  }).pipe(
+    Effect.provide(
+      Layer.mergeAll(
+        McpHttpServer.toolkitRegistration(GuidanceToolkit, GuidanceHandlers.layer),
+        McpHttpServer.layerToolSearch,
+      ).pipe(
+        Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+        Layer.provide(liveThreadsLayer),
+        Layer.provide(
+          testLayers({
+            threads: new Map([
+              [PARENT_ID, thread],
+              [CHILD_ID, childThread],
+              [GUEST_ID, guestThread],
+            ]),
+            sessions: new Map([
+              [PARENT_ID, session],
+              [CHILD_ID, childSession],
+              [GUEST_ID, guestSession],
+            ]),
+            driver: "antigravity",
+          }),
+        ),
+      ),
+    ),
+  );
+});

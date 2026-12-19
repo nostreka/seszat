@@ -77,6 +77,7 @@ import { HtmlToolkit } from "./html/tools.ts";
 import { IssuesToolkit } from "./issues/tools.ts";
 import { MessageToolkit } from "./message/tools.ts";
 import { ThemeToolkit } from "./theme/tools.ts";
+import { GuidanceToolkit } from "./guidance/tools.ts";
 import {
   resolveT3McpToolDefinition,
   resolveT3McpToolPresentation,
@@ -134,6 +135,7 @@ it("publishes unique tool names with reference-free object-root inputs", () => {
     IssuesToolkit,
     MessageToolkit,
     ThemeToolkit,
+    GuidanceToolkit,
   ]) {
     for (const tool of Object.values(toolkit.tools)) {
       const publicName = publicT3McpToolName(tool.name);

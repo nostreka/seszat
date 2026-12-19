@@ -1,0 +1,255 @@
+import { NodeServices } from "@effect/platform-node";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import { assert, it } from "@effect/vitest";
+import {
+  ANTIGRAVITY_DEFAULT_MODEL,
+  CommandId,
+  MessageId,
+  ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ThreadId,
+} from "@seszat/contracts";
+import * as IdAllocator from "@seszat/provider-core/server/IdAllocator";
+import * as ProviderContinuationRequests from "@seszat/provider-core/server/ProviderContinuationRequests";
+import * as ProviderHost from "@seszat/provider-core/server/ProviderHost";
+import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@seszat/provider-core/server/runtimeInstructions";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as SqlClient from "effect/sql/SqlClient";
+import { TestClock } from "effect/testing";
+
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import { makeAntigravityAdapterV2 } from "./Adapters/AntigravityAdapterV2.ts";
+import { makeFakeAgy } from "./Adapters/AntigravityAdapterV2.testkit.ts";
+import * as LocalGuidance from "./LocalGuidance.ts";
+import * as Orchestrator from "./Orchestrator.ts";
+import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
+
+const instanceId = ProviderInstanceId.make("antigravity");
+const threadId = ThreadId.make("thread:antigravity-owner-rules");
+const rulesA = "## Rules\nAlways answer in Polish.";
+const rulesB = "## Rules\nAlways answer in English.";
+
+/**
+ * An Antigravity thread on the full orchestrator over a stubbed `agy acp`, whose owner
+ * instructions the test sets before each turn.
+ */
+const antigravityThread = (name: string) => {
+  const fakeAgy = makeFakeAgy({ appendsSystemPrompt: true });
+  const rules: { current: string | undefined } = { current: undefined };
+  const registry = ProviderAdapterRegistry.layerFromAdaptersEffect(
+    Effect.gen(function* () {
+      const adapter = yield* makeAntigravityAdapterV2({
+        instanceId,
+        selfInvocation: { command: process.execPath, args: [] } as never,
+        makeRuntime: fakeAgy.makeRuntime,
+        withProcess: (_stop, task) => task,
+        defaultModel: Effect.succeed(undefined),
+        continuationRequests: yield* ProviderContinuationRequests.ProviderContinuationRequests,
+      });
+      return [adapter];
+    }),
+  ).pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom)),
+        NodeCrypto.layerSecureRandom,
+        Layer.succeed(ProviderHost.ProviderHost, {
+          paths: { attachmentsDir: "/tmp/seszat-antigravity-rules/attachments" },
+          resolveAttachmentPath: () => null,
+        } as unknown as ProviderHost.ProviderHost["Service"]),
+        NodeServices.layer,
+      ),
+    ),
+  );
+  const layer = Layer.merge(
+    ProviderReplayHarness.layerWithRegistry({ name }, registry, {
+      layerDatabase: SqlitePersistence.layerMemory,
+      runContinuationWorker: true,
+      // Continuation runs only start on an enabled instance.
+      settings: ProviderReplayHarness.enabledInstanceSettings({
+        driver: ProviderDriverKind.make("antigravity"),
+        modelSelection: { instanceId },
+      }),
+      ownerInstructions: Effect.sync(() => rules.current),
+    }),
+    SqlitePersistence.layerMemory,
+  );
+
+  const start = Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const sql = yield* SqlClient.SqlClient;
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create"),
+      threadId,
+      projectId: ProjectId.make("project:antigravity-owner-rules"),
+      workspaceRoot: null,
+      title: "Owner rules",
+      modelSelection: { instanceId, model: ANTIGRAVITY_DEFAULT_MODEL },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+
+    // Waits until the thread's `count`th run has ended and returns it.
+    // Use both an iteration floor and a wall-clock deadline so idle event-loop turns during
+    // async I/O on loaded CI runners cannot exhaust the wait before a run finishes.
+    const ended = Effect.fn(function* (count: number) {
+      const deadlineAt = performance.now() + 30_000;
+      for (let tick = 0; tick <= 600 || performance.now() < deadlineAt; tick++) {
+        const projection = yield* orchestrator.getThreadProjection(threadId);
+        const run = projection.runs[count - 1];
+        if (
+          (run?.status === "completed" && run.checkpointId !== null) ||
+          (run !== undefined && ["failed", "cancelled", "interrupted"].includes(run.status))
+        ) {
+          const providerThread = projection.providerThreads.find(
+            (candidate) => candidate.id === run.providerThreadId,
+          );
+          const message = projection.messages.find(
+            (candidate) => candidate.id === run.userMessageId,
+          );
+          return { projection, run, message, nativeId: providerThread?.nativeThreadRef?.nativeId };
+        }
+        if (run?.status === "running" || tick % 5 === 0) {
+          yield* TestClock.adjust("100 millis");
+        }
+        yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 10)));
+      }
+      const projection = yield* orchestrator.getThreadProjection(threadId);
+      const run = projection.runs[count - 1];
+      return assert.fail(
+        `Run ${count} did not end (status=${run?.status ?? "missing"}, checkpointId=${run?.checkpointId ?? "null"}, runs=${projection.runs.length})`,
+      );
+    });
+
+    let sent = 0;
+    // Sends the next message under `next` owner instructions and returns its completed run.
+    const send = Effect.fn(function* (next: string | undefined) {
+      rules.current = next;
+      sent += 1;
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(`send:${sent}`),
+        threadId,
+        messageId: MessageId.make(`message:${sent}`),
+        text: `Question ${sent}`,
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const turn = yield* ended((yield* orchestrator.getThreadProjection(threadId)).runs.length);
+      assert.equal(turn.run.status, "completed", `Turn ${sent}`);
+      return turn;
+    });
+
+    // agy replies after its turn settled, which wakes the thread under `next` owner instructions.
+    const wake = Effect.fn(function* (next: string | undefined, nativeId: string) {
+      rules.current = next;
+      const runs = (yield* orchestrator.getThreadProjection(threadId)).runs.length;
+      yield* fakeAgy.agys.at(-1)!.reply!(nativeId, "Done in the background.");
+      return yield* ended(runs + 1);
+    });
+
+    const revisionOf = (nativeId: string | null | undefined) =>
+      LocalGuidance.nativeRevision(sql, nativeId ?? "");
+    return { send, wake, revisionOf };
+  });
+  return { fakeAgy, layer, start };
+};
+
+// agy 1.5.28 stacks a different append onto a resumed session's system prompt, so an Antigravity
+// native session must carry one set of owner instructions for its whole life: unchanged ones
+// keep it, and changed or withdrawn ones move the thread to a fresh session with its history.
+it.effect(
+  "moves an Antigravity thread to a fresh native session when its owner instructions change",
+  () => {
+    const { fakeAgy, layer, start } = antigravityThread("antigravity-owner-rules");
+    return Effect.gen(function* () {
+      const { send, revisionOf } = yield* start;
+
+      // The first turn opens a session carrying the rules and keys it by their digest.
+      const first = yield* send(rulesA);
+      assert.equal(first.nativeId, "agy-session-1");
+      assert.equal(
+        yield* revisionOf(first.nativeId),
+        LocalGuidance.ownerInstructionsRevision(rulesA),
+      );
+
+      // Unchanged rules keep the session and its agy process.
+      const second = yield* send(rulesA);
+      assert.equal(second.nativeId, "agy-session-1");
+      assert.equal(fakeAgy.agys.length, 1);
+
+      // Edited rules move the thread to a fresh session from a new agy, never a resume of the old
+      // one, and carry the conversation over in a recovery handoff.
+      const edited = yield* send(rulesB);
+      assert.equal(edited.nativeId, "agy-session-2");
+      assert.equal(
+        yield* revisionOf(edited.nativeId),
+        LocalGuidance.ownerInstructionsRevision(rulesB),
+      );
+      const editedAgy = fakeAgy.agys.at(-1)!;
+      assert.equal(editedAgy.append, `${rulesB}\n\n${PULL_REQUEST_LINKING_INSTRUCTIONS}`);
+      assert.deepEqual(editedAgy.created, ["agy-session-2"]);
+      assert.notInclude(editedAgy.resumed, "agy-session-1");
+      assert.include(editedAgy.prompts[0]!, "Question 1");
+      assert.isTrue(
+        edited.projection.contextHandoffs.some(
+          (handoff) => handoff.delivery?.nativeThreadId === "agy-session-2",
+        ),
+      );
+
+      // Withdrawn rules (a guest's turn, revoked access) do the same, without any rules.
+      const withdrawn = yield* send(undefined);
+      assert.equal(withdrawn.nativeId, "agy-session-3");
+      assert.isUndefined(yield* revisionOf(withdrawn.nativeId));
+      const withdrawnAgy = fakeAgy.agys.at(-1)!;
+      assert.equal(withdrawnAgy.append, PULL_REQUEST_LINKING_INSTRUCTIONS);
+      assert.deepEqual(withdrawnAgy.created, ["agy-session-3"]);
+      assert.deepEqual(withdrawnAgy.resumed, []);
+    }).pipe(Effect.provide(layer));
+  },
+);
+
+// A wake agy still owes must drain in the session that owes it even after an owner edit, or it
+// stays buffered and every later turn fails on pending work; the next turn then moves on.
+it.effect("drains a wake in its session after an owner edit, then moves to a fresh one", () => {
+  const { fakeAgy, layer, start } = antigravityThread("antigravity-owner-rules-wake");
+  return Effect.gen(function* () {
+    const { send, wake } = yield* start;
+    yield* send(rulesA);
+
+    const drained = yield* wake(rulesB, "agy-session-1");
+    assert.equal(drained.run.status, "completed");
+    assert.include(drained.message, { createdBy: "agent", creationSource: "provider" });
+    assert.equal(drained.nativeId, "agy-session-1");
+    assert.equal(fakeAgy.agys.length, 1);
+
+    const next = yield* send(rulesB);
+    assert.equal(next.nativeId, "agy-session-2");
+    assert.equal(fakeAgy.agys.at(-1)?.append, `${rulesB}\n\n${PULL_REQUEST_LINKING_INSTRUCTIONS}`);
+  }).pipe(Effect.provide(layer));
+});
+
+// Withdrawn owner instructions (a guest's or revoked turn) never continue in a session that
+// carries them, not even to drain a wake.
+it.effect("never drains a wake in an owner-instructed session once the rules are withdrawn", () => {
+  const { fakeAgy, layer, start } = antigravityThread("antigravity-owner-rules-withdrawn-wake");
+  return Effect.gen(function* () {
+    const { send, wake } = yield* start;
+    yield* send(rulesA);
+
+    const refused = yield* wake(undefined, "agy-session-1");
+    assert.notEqual(refused.run.status, "completed");
+    assert.equal(fakeAgy.agys.length, 1);
+    assert.equal(fakeAgy.agys[0]?.prompts.length, 1);
+  }).pipe(Effect.provide(layer));
+});
