@@ -224,6 +224,8 @@ export interface ProviderReplayLayerOptions {
    * orchestrator offers. It is a reference, so the layer's type cannot name it.
    */
   readonly continuationRequests?: Layer.Layer<never>;
+  /** The thread owner's instructions each turn resolves, read again for every turn. */
+  readonly ownerInstructions?: Effect.Effect<string | undefined>;
 }
 
 export function runOrchestratorV2ProviderReplayScenario<
@@ -304,11 +306,12 @@ export function layerWithRegistry<Error>(
       ).pipe(Effect.orDie);
       return {
         resolve: (input) =>
-          Effect.succeed({
+          Effect.map(options.ownerInstructions ?? Effect.undefined, (ownerInstructions) => ({
             runtimeMode: input.thread.runtimeMode,
             interactionMode: input.thread.interactionMode,
             cwd: input.thread.workspaceRoot ?? workspace,
-          }),
+            ...(ownerInstructions === undefined ? {} : { ownerInstructions }),
+          })),
       };
     }),
   );

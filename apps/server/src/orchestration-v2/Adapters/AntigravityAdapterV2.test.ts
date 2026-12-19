@@ -14,18 +14,15 @@ import {
   type OrchestrationV2AppThread,
   type OrchestrationV2ProviderThread,
 } from "@seszat/contracts";
-import type * as EffectAcpSchema from "@seszat/effect-acp/compat";
-import * as EffectAcpErrors from "@seszat/effect-acp/errors";
-import type * as AcpSessionRuntime from "@seszat/provider-acp/server/AcpSessionRuntime";
 import * as IdAllocator from "@seszat/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@seszat/provider-core/server/McpProviderSessions";
 import * as ProviderHost from "@seszat/provider-core/server/ProviderHost";
 import type * as ProviderAdapter from "@seszat/provider-core/server/ProviderAdapter";
 import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@seszat/provider-core/server/runtimeInstructions";
-import * as Deferred from "effect/Deferred";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
-import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
 
 import { readSkillForCaller } from "../../mcp/GuidanceResource.ts";
@@ -33,143 +30,41 @@ import { McpInvocationContext } from "../../mcp/McpInvocationContext.ts";
 import { idleThreadProjection, liveThreadShell } from "../../mcp/McpToolAccess.testkit.ts";
 import { ProviderInstanceRegistry } from "../../provider/ProviderInstanceRegistry.ts";
 import { ProjectionStoreV2 } from "../ProjectionStore.ts";
-import {
-  makeAntigravityAdapterV2,
-  type AntigravityAdapterV2RuntimeInput,
-} from "./AntigravityAdapterV2.ts";
+import { makeAntigravityAdapterV2 } from "./AntigravityAdapterV2.ts";
+import { makeFakeAgy } from "./AntigravityAdapterV2.testkit.ts";
 
 const instanceId = ProviderInstanceId.make("antigravity");
 const threadId = ThreadId.make("thread:antigravity-owner");
+const providerSessionId = ProviderSessionId.make("provider-session:antigravity-owner");
 const modelSelection = { instanceId, model: ANTIGRAVITY_DEFAULT_MODEL };
-const basePolicy = {
+const policy = (
+  ownerInstructions: string | undefined,
+  ownerLibrary?: ProviderAdapter.ProviderAdapterV2RuntimePolicy["ownerLibrary"],
+): ProviderAdapter.ProviderAdapterV2RuntimePolicy => ({
   cwd: null,
-  runtimeMode: "full-access" as const,
-  interactionMode: "default" as const,
-};
+  runtimeMode: "full-access",
+  interactionMode: "default",
+  ...(ownerInstructions === undefined ? {} : { ownerInstructions }),
+  ...(ownerLibrary === undefined ? {} : { ownerLibrary }),
+});
 const rulesA = "## Rules\nAlways answer in Polish.";
 const rulesB = "## Rules\nAlways answer in English.";
-const rulesC = "## Rules\nAlways answer in German.";
 const withRules = (rules: string) => `${rules}\n\n${PULL_REQUEST_LINKING_INSTRUCTIONS}`;
+const library = (revision: string, content: string) => ({
+  revision,
+  skills: ["planning"],
+  readSkill: () => Effect.succeed(content),
+});
 
-interface FakeAgy {
-  readonly append: string | undefined;
-  readonly resumed: Array<string>;
-  readonly prompts: Array<string>;
-  failNextResume: boolean;
-  onUpdate?: (notification: EffectAcpSchema.SessionNotification) => Effect.Effect<void, unknown>;
-}
-
-type OwnerLibrary = ProviderAdapter.ProviderAdapterV2RuntimePolicy["ownerLibrary"];
-
-/** A Seszat thread on a stubbed `agy acp` whose runtimes record what each one was started with. */
+/** A Seszat thread on the Antigravity adapter over a stubbed `agy acp`. */
 const harness = Effect.fn(function* (appendsSystemPrompt: boolean) {
-  const initializeResult = {
-    protocolVersion: 1,
-    agentInfo: { name: "agy", version: "1.5.28" },
-    agentCapabilities: {
-      sessionCapabilities: { resume: {} },
-      ...(appendsSystemPrompt
-        ? { _meta: { antigravity: { systemPrompt: { append: true } } } }
-        : {}),
-    },
-    authMethods: [],
-  } as unknown as EffectAcpSchema.InitializeResponse;
-  const started = (sessionId: string): AcpSessionRuntime.AcpSessionRuntimeStartResult => ({
-    sessionId,
-    initializeResult,
-    sessionSetupResult: { sessionId } as never,
-    modelConfigId: undefined,
-  });
-  const agys: Array<FakeAgy> = [];
-  let failNextRuntimeResume = false;
-  const makeRuntime = (input: AntigravityAdapterV2RuntimeInput) =>
-    Effect.sync(() => {
-      const agy: FakeAgy = {
-        append: input.sessionSystemPromptAppend,
-        resumed: [],
-        prompts: [],
-        failNextResume: failNextRuntimeResume,
-      };
-      failNextRuntimeResume = false;
-      agys.push(agy);
-      const ignore = () => Effect.void;
-      return {
-        handleRequestPermission: ignore,
-        handleElicitation: ignore,
-        handleMcpConnect: ignore,
-        handleMcpMessage: ignore,
-        handleMcpDisconnect: ignore,
-        handleMcpNotification: ignore,
-        handleReadTextFile: ignore,
-        handleWriteTextFile: ignore,
-        handleCreateTerminal: ignore,
-        handleTerminalOutput: ignore,
-        handleTerminalWaitForExit: ignore,
-        handleTerminalKill: ignore,
-        handleTerminalRelease: ignore,
-        handleSessionUpdate: (handler: NonNullable<FakeAgy["onUpdate"]>) =>
-          Effect.sync(() => {
-            agy.onUpdate = handler;
-          }),
-        handleElicitationComplete: ignore,
-        handleUnknownExtRequest: ignore,
-        handleUnknownExtNotification: ignore,
-        handleExtRequest: ignore,
-        handleExtNotification: ignore,
-        initialize: () => Effect.succeed(initializeResult),
-        start: () => Effect.succeed(started(input.resumeSessionId ?? "agy-session")),
-        getEvents: () => Stream.empty,
-        drainEvents: Effect.void,
-        getModeState: Effect.succeed(undefined),
-        getConfigOptions: Effect.succeed([]),
-        configOptionChanges: Stream.make([]),
-        newSession: () => Effect.succeed(started("agy-other-session")),
-        loadSession: (sessionId: string) => Effect.succeed(started(sessionId)),
-        resumeSession: (sessionId: string) =>
-          Effect.suspend(() => {
-            if (agy.failNextResume) {
-              agy.failNextResume = false;
-              return Effect.fail(EffectAcpErrors.AcpRequestError.invalidParams("resume failed"));
-            }
-            agy.resumed.push(sessionId);
-            return Effect.succeed(started(sessionId));
-          }),
-        forkSession: () => Effect.die("unused"),
-        listSessions: () => Effect.succeed({ sessions: [] }),
-        closeSession: () => Effect.succeed({}),
-        deleteSession: () => Effect.succeed({}),
-        listProviders: Effect.succeed({ providers: [] }),
-        setProvider: () => Effect.succeed({}),
-        disableProvider: () => Effect.succeed({}),
-        logout: Effect.succeed({}),
-        prompt: (
-          payload: { readonly prompt: ReadonlyArray<EffectAcpSchema.ContentBlock> },
-          options?: { readonly dispatched?: Deferred.Deferred<void> },
-        ) =>
-          Effect.gen(function* () {
-            agy.prompts.push(
-              payload.prompt.map((block) => (block.type === "text" ? block.text : "")).join("\n"),
-            );
-            if (options?.dispatched) yield* Deferred.succeed(options.dispatched, undefined);
-            return { stopReason: "end_turn" as const };
-          }),
-        cancel: Effect.void,
-        setMode: () => Effect.succeed({}),
-        setSessionModel: () => Effect.succeed({}),
-        setConfigOption: () => Effect.succeed({ configOptions: [] }),
-        setModel: () => Effect.void,
-        request: () => Effect.succeed({}),
-        notify: () => Effect.void,
-      } as unknown as AcpSessionRuntime.AcpSessionRuntime["Service"];
-    });
-
+  const { agys, makeRuntime } = makeFakeAgy({ appendsSystemPrompt });
   const adapter = yield* makeAntigravityAdapterV2({
     instanceId,
     selfInvocation: { command: process.execPath, args: [] } as never,
     makeRuntime,
     withProcess: (_stop, task) => task,
     defaultModel: Effect.succeed(undefined),
-    continuationRequests: { offer: () => Effect.void },
   });
   const mcpSession = {
     environmentId: EnvironmentId.make("env:antigravity-test"),
@@ -181,18 +76,16 @@ const harness = Effect.fn(function* (appendsSystemPrompt: boolean) {
     browserToolsAvailable: false,
   };
   yield* (yield* McpProviderSessions.McpProviderSessions).set(mcpSession);
-
-  const providerSessionId = ProviderSessionId.make("provider-session:antigravity-owner");
   const session = yield* adapter.openSession({
     threadId,
     providerSessionId,
     modelSelection,
-    runtimePolicy: { ...basePolicy, ownerInstructions: rulesA },
+    runtimePolicy: policy(rulesA),
   });
-  const providerThread = yield* session.ensureThread({
+  let providerThread: OrchestrationV2ProviderThread = yield* session.ensureThread({
     threadId,
     modelSelection,
-    runtimePolicy: { ...basePolicy, ownerInstructions: rulesA },
+    runtimePolicy: policy(rulesA),
     providerSessionId,
   });
   const appThread = idleThreadProjection(liveThreadShell(threadId))
@@ -200,18 +93,13 @@ const harness = Effect.fn(function* (appendsSystemPrompt: boolean) {
 
   let ordinal = 0;
   let current: ProviderAdapter.ProviderAdapterV2TurnInput | undefined;
-  const runTurn = (
-    ownerInstructions: string | undefined,
-    ownerLibrary?: OwnerLibrary,
-    options?: { readonly failResumeOfNextRuntime?: boolean },
-  ) =>
+  const runTurn = (runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy) =>
     Effect.gen(function* () {
       ordinal += 1;
-      failNextRuntimeResume = options?.failResumeOfNextRuntime === true;
       current = {
         threadId,
         appThread,
-        providerThread: providerThread as OrchestrationV2ProviderThread,
+        providerThread,
         runId: RunId.make(`run:${ordinal}`),
         attemptId: RunAttemptId.make(`attempt:${ordinal}`),
         rootNodeId: NodeId.make(`node:${ordinal}`),
@@ -225,16 +113,25 @@ const harness = Effect.fn(function* (appendsSystemPrompt: boolean) {
           creationSource: "web",
         },
         modelSelection,
-        runtimePolicy: {
-          ...basePolicy,
-          ...(ownerInstructions === undefined ? {} : { ownerInstructions }),
-          ...(ownerLibrary === undefined ? {} : { ownerLibrary }),
-        },
+        runtimePolicy,
       };
       const startedTurn = yield* Effect.exit(session.startTurn(current));
       // Let the prompt fiber settle and the deferred finalize run.
       yield* TestClock.adjust("10 seconds");
       return startedTurn;
+    });
+  // How Seszat leaves a session whose owner instructions changed: a fresh native session.
+  const openFreshSession = (runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy) =>
+    Effect.gen(function* () {
+      providerThread = yield* session.ensureThread({
+        threadId,
+        modelSelection,
+        runtimePolicy,
+        providerSessionId,
+        existingProviderThread: { ...providerThread, nativeThreadRef: null },
+        forceNewNativeThread: true,
+      });
+      return providerThread.nativeThreadRef?.nativeId;
     });
 
   // What read_skill sees for the latest turn while that turn's run is running.
@@ -289,23 +186,7 @@ const harness = Effect.fn(function* (appendsSystemPrompt: boolean) {
     );
   });
 
-  // A reply agy sends after its turn settled is a wake the session still owes the thread.
-  const leaveWakePending = Effect.gen(function* () {
-    yield* agys.at(-1)!.onUpdate!({
-      sessionId: "agy-session",
-      update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Done." } },
-    } as EffectAcpSchema.SessionNotification);
-    yield* TestClock.adjust("1 millis");
-    assert.isTrue(yield* session.hasPendingBackgroundWork!);
-  });
-
-  return { agys, runTurn, readSkill, leaveWakePending };
-});
-
-const library = (revision: string, content: string): OwnerLibrary => ({
-  revision,
-  skills: ["planning"],
-  readSkill: () => Effect.succeed(content),
+  return { adapter, agys, runTurn, openFreshSession, readSkill };
 });
 
 const testLayer = Layer.mergeAll(
@@ -324,72 +205,76 @@ const testLayer = Layer.mergeAll(
   } as unknown as ProviderHost.ProviderHost["Service"]),
 ).pipe(Layer.provideMerge(NodeServices.layer));
 
-// Owner rules must reach agy's system prompt once and follow edits by reopening the same
-// session; a turn without them must never run in a session that still carries them, even
-// with background work pending; each turn must be bound for read_skill.
-it.effect(
-  "carries owner instructions in agy's system prompt and reopens the session when they change",
-  () =>
-    Effect.gen(function* () {
-      const { agys, runTurn, readSkill, leaveWakePending } = yield* harness(true);
-      assert.equal(agys.length, 1);
-      assert.equal(agys[0]?.append, withRules(rulesA));
+// agy 1.5.28 stacks a different append onto a resumed session's system prompt. Owner rules
+// must reach it once, a session must only ever resume with the rules it opened with, and
+// changed rules (an edit or a guest's turn) must get a fresh session from a new agy.
+it.effect("keeps each agy session on the owner instructions it opened with", () =>
+  Effect.gen(function* () {
+    const { adapter, agys, runTurn, openFreshSession, readSkill } = yield* harness(true);
+    assert.equal(agys.length, 1);
+    assert.equal(agys[0]?.append, withRules(rulesA));
+    assert.deepEqual(agys[0]?.created, ["agy-session-1"]);
 
-      // The system prompt already carries the rules, so the prompt never repeats them.
-      yield* runTurn(rulesA, library("rev-1", "# Planning"));
-      assert.equal(agys.length, 1);
-      assert.notInclude(agys[0]!.prompts[0]!, "Always answer");
-      assert.notInclude(agys[0]!.prompts[0]!, "<pull_request_linking>");
-      assert.equal(yield* readSkill, "# Planning");
+    // The system prompt already carries the rules, so the prompt never repeats them.
+    yield* runTurn(policy(rulesA, library("rev-1", "# Planning")));
+    assert.notInclude(agys[0]!.prompts[0]!, "Always answer");
+    assert.notInclude(agys[0]!.prompts[0]!, "<pull_request_linking>");
+    assert.equal(yield* readSkill, "# Planning");
 
-      // A skill body edit changes only the library revision: agy keeps its session, and
-      // read_skill follows the new turn's revision.
-      yield* runTurn(rulesA, library("rev-2", "# Planning v2"));
-      assert.equal(agys.length, 1);
-      assert.equal(yield* readSkill, "# Planning v2");
+    // A skill body edit changes only the library revision: the same session continues, and
+    // read_skill follows the new turn's revision.
+    yield* runTurn(policy(rulesA, library("rev-2", "# Planning v2")));
+    assert.equal(agys.length, 1);
+    assert.equal(agys[0]?.prompts.length, 2);
+    assert.equal(yield* readSkill, "# Planning v2");
 
-      // Edited rules reopen the same session in a new agy carrying them.
-      yield* runTurn(rulesB);
-      assert.equal(agys.length, 2);
-      assert.equal(agys[1]?.append, withRules(rulesB));
-      assert.deepEqual(agys[1]?.resumed, ["agy-session"]);
-      assert.notInclude(agys[1]!.prompts[0]!, "Always answer");
+    // A session is never resumed under other rules; the refusal reads as a failed resume.
+    const refused = yield* runTurn(policy(rulesB));
+    assert.isTrue(Exit.isFailure(refused));
+    assert.include(
+      Exit.isFailure(refused) ? Cause.pretty(refused.cause) : "",
+      "carries other owner instructions",
+    );
+    assert.equal(agys.length, 1);
+    assert.deepEqual(agys[0]?.resumed, []);
 
-      // An edit waits while the session owes a wake.
-      yield* leaveWakePending;
-      yield* runTurn(rulesA);
-      assert.equal(agys.length, 2);
+    // Edited rules get a fresh session from a new agy carrying only them.
+    assert.equal(yield* openFreshSession(policy(rulesB)), "agy-session-2");
+    assert.equal(agys.length, 2);
+    assert.equal(agys[1]?.append, withRules(rulesB));
+    assert.deepEqual(agys[1]?.created, ["agy-session-2"]);
+    assert.deepEqual(agys[1]?.resumed, []);
+    yield* runTurn(policy(rulesB));
+    assert.equal(agys[1]?.prompts.length, 1);
 
-      // A guest's turn never waits: it retires the pending wake and reopens without the rules,
-      // and read_skill has no owner library to serve.
-      yield* leaveWakePending;
-      yield* runTurn(undefined);
-      assert.equal(agys.length, 3);
-      assert.equal(agys[2]?.append, PULL_REQUEST_LINKING_INSTRUCTIONS);
-      assert.deepEqual(agys[2]?.resumed, ["agy-session"]);
-      assert.isTrue(yield* Effect.isFailure(readSkill));
+    // After a Seszat restart the same rules resume the same session.
+    yield* adapter.openSession({
+      threadId,
+      providerSessionId: ProviderSessionId.make("provider-session:antigravity-reopened"),
+      modelSelection,
+      runtimePolicy: policy(rulesB),
+      initialNativeThreadId: "agy-session-2",
+    });
+    assert.equal(agys[2]?.append, withRules(rulesB));
+    assert.deepEqual(agys[2]?.resumed, ["agy-session-2"]);
+    assert.deepEqual(agys[2]?.created, []);
 
-      // A restart whose resume fails leaves that agy with rules C; a later turn with other
-      // rules must not reuse it.
-      const failed = yield* runTurn(rulesC, undefined, { failResumeOfNextRuntime: true });
-      assert.isTrue(failed._tag === "Failure");
-      assert.equal(agys.length, 4);
-      assert.equal(agys[3]?.append, withRules(rulesC));
-      yield* runTurn(rulesB);
-      assert.equal(agys.length, 5);
-      assert.equal(agys[4]?.append, withRules(rulesB));
-      assert.deepEqual(agys[4]?.resumed, ["agy-session"]);
-      assert.deepEqual(agys[3]?.prompts, []);
-    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+    // A guest's turn gets a fresh session without the rules, and no owner library.
+    assert.equal(yield* openFreshSession(policy(undefined)), "agy-session-3");
+    assert.equal(agys[3]?.append, PULL_REQUEST_LINKING_INSTRUCTIONS);
+    assert.deepEqual(agys[3]?.resumed, []);
+    yield* runTurn(policy(undefined));
+    assert.isTrue(yield* Effect.isFailure(readSkill));
+  }).pipe(Effect.scoped, Effect.provide(testLayer)),
 );
 
 // Without agy's system-prompt append the rules ride the prompt instead, and an edit is
-// resent there rather than restarting agy.
+// resent there on the same session.
 it.effect("sends owner instructions in the prompt when agy cannot append them", () =>
   Effect.gen(function* () {
     const { agys, runTurn } = yield* harness(false);
-    yield* runTurn(rulesA);
-    yield* runTurn(rulesB);
+    yield* runTurn(policy(rulesA));
+    yield* runTurn(policy(rulesB));
     assert.equal(agys.length, 1);
     assert.include(agys[0]!.prompts[0]!, "Always answer in Polish.");
     assert.include(agys[0]!.prompts[0]!, "<pull_request_linking>");

@@ -1698,10 +1698,16 @@ export const layer: Layer.Layer<
       // Codex and Claude retain personal context and resource results in native history. Never resume
       // or fork a private history across a change of content, owner, instance or access.
       // Work grants are live and scoped to one request. Never resume their native histories.
+      // Antigravity keys its native sessions by the owner instructions in their system prompt.
+      const keysOwnerInstructions = LocalGuidance.keysHistoryByOwnerInstructions(
+        providerThread.driver,
+      );
       const guidanceRevision =
-        work && LocalGuidance.supportsDriver(providerThread.driver)
+        work && (LocalGuidance.supportsDriver(providerThread.driver) || keysOwnerInstructions)
           ? `remote:${crypto.randomUUID()}`
-          : baseRuntimePolicy.localGuidance?.revision;
+          : keysOwnerInstructions
+            ? LocalGuidance.ownerInstructionsRevision(baseRuntimePolicy.ownerInstructions)
+            : baseRuntimePolicy.localGuidance?.revision;
       const acceptsHistory = (source: OrchestrationV2ProviderThread) =>
         source.nativeThreadRef?.nativeId == null
           ? Effect.succeed(true)
@@ -1709,6 +1715,7 @@ export const layer: Layer.Layer<
               Effect.flatMap((revision) => {
                 if (revision === guidanceRevision) return Effect.succeed(true);
                 if (
+                  !keysOwnerInstructions &&
                   baseRuntimePolicy.ownerLibrary !== undefined &&
                   guidanceRevision === undefined &&
                   revision !== undefined &&
@@ -3132,7 +3139,7 @@ export const layer: Layer.Layer<
             )
           : userText;
       if (
-        LocalGuidance.supportsDriver(session.driver) &&
+        (LocalGuidance.supportsDriver(session.driver) || keysOwnerInstructions) &&
         !application &&
         (loadedProviderThread.nativeThreadRef?.nativeId !==
           providerThread.nativeThreadRef?.nativeId ||
@@ -3651,7 +3658,7 @@ export const layer: Layer.Layer<
           )
             return undefined;
           const freshContext = handoffContextForThread(replacement);
-          if (LocalGuidance.supportsDriver(session.driver)) {
+          if (LocalGuidance.supportsDriver(session.driver) || keysOwnerInstructions) {
             yield* LocalGuidance.bindNative(
               sql,
               replacement.nativeThreadRef.nativeId,

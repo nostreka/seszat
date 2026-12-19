@@ -1,3 +1,5 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off - A synchronous digest keys native histories.
+import * as NodeCrypto from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import {
   AuthPersonClientScopes,
@@ -215,6 +217,19 @@ export const privateThread = (thread: OrchestrationV2AppThread, environmentId: s
 
 export const supportsDriver = (driver: string | undefined) =>
   driver === "codex" || driver === "claudeAgent";
+
+/**
+ * Antigravity carries the owner's instructions in its session system prompt. agy keeps the one a
+ * session opened with and appends a different one on resume, so its native sessions are keyed by
+ * their digest: other instructions open a fresh session instead of resuming one.
+ */
+export const keysHistoryByOwnerInstructions = (driver: string | undefined) =>
+  driver === "antigravity";
+
+export const ownerInstructionsRevision = (ownerInstructions: string | undefined) =>
+  ownerInstructions
+    ? `owner-instructions:${NodeCrypto.createHash("sha256").update(ownerInstructions).digest("base64url")}`
+    : undefined;
 
 export const supported = (provider: ServerProvider) =>
   supportsDriver(provider.driver) &&

@@ -3008,7 +3008,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         let latestThreadId = input.threadId;
         let latestRuntimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy =
           input.runtimePolicy;
-        // The owner instructions the next runtime starts with; see `followOwnerInstructions`.
+        // The owner instructions the next runtime starts with; see `refuseOtherOwnerInstructions`.
         let sessionOwnerInstructions = input.runtimePolicy.ownerInstructions || undefined;
         const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
         const activeTurn = yield* Ref.make<ActiveAcpTurn | null>(null);
@@ -10942,51 +10942,24 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             }),
           );
         });
-        // Work that outlived its turn runs in the agent process, so ending the process retires it.
-        const retireSettledBackgroundWork = Effect.fnUntraced(function* () {
-          yield* runtimeCallbackPermit.withPermit(
-            Effect.gen(function* () {
-              yield* awaitAdmittedNativeResponses;
-              yield* quarantineNativeTransportAtGeneration(
-                yield* Ref.get(runtimeCallbackGeneration),
-              );
-              yield* advanceRuntimeCallbackGeneration;
-            }),
-          );
-          yield* requireRuntimeRestart;
-          if (runtimeScope !== undefined) {
-            yield* Scope.close(runtimeScope, Exit.void).pipe(Effect.ignore);
-          }
-          // Client terminals belong to the session, so the runtime scope leaves them running.
-          if (clientTerminals !== undefined) yield* clientTerminals.disposeAll;
-          yield* endReleasedTools("interrupted");
-          const orphanCarryover = yield* Ref.getAndSet(carryoverSubagents, null);
-          yield* quarantineStoppedRun();
-          yield* cancelPendingRuntimeRequests();
-          yield* terminalizeCarryoverSubagents(orphanCarryover, "interrupted");
-        });
         /**
-         * Follows the owner instructions a turn or thread runs with. When the session's system
-         * prompt carries them, the agent reads them only as the session opens, so a change restarts
-         * the runtime and resumes the session. An edit can wait while `editWaits`; dropping them (a
-         * guest's or excluded turn, revoked access) never runs in a session that still has them.
+         * agy keeps the system prompt a session opened with and appends a different one when it
+         * resumes, so a session never continues under other owner instructions. Refused as a
+         * resume, the turn's caller opens a fresh session instead (`forceNewNativeThread`).
          */
-        const followOwnerInstructions = Effect.fnUntraced(function* (
-          next: string | undefined,
-          editWaits: Effect.Effect<boolean>,
-        ) {
-          const ownerInstructions = next || undefined;
-          if (ownerInstructions === sessionOwnerInstructions) return;
-          if (carriesInstructions && !(yield* Ref.get(runtimeRestartRequired))) {
-            if (ownerInstructions !== undefined) {
-              if (yield* editWaits) return;
-            } else if (yield* sessionHasPendingBackgroundWork) {
-              yield* retireSettledBackgroundWork();
-            }
-            yield* Ref.set(runtimeRestartRequired, true);
-          }
-          sessionOwnerInstructions = ownerInstructions;
-        });
+        const refuseOtherOwnerInstructions = (
+          ownerInstructions: string | undefined,
+        ): Effect.Effect<void, EffectAcpErrors.AcpRequestError> =>
+          carriesInstructions && (ownerInstructions || undefined) !== sessionOwnerInstructions
+            ? Effect.fail(
+                new EffectAcpErrors.AcpRequestError({
+                  code: -32602,
+                  errorMessage:
+                    "This session's system prompt carries other owner instructions; open a fresh session.",
+                  method: "session/resume",
+                }),
+              )
+            : Effect.void;
 
         // Re-applying the thread's mode would undo a deliberate exit, such as leaving plan mode once
         // the plan was approved. Report it instead, so picking the old mode again is a real change.
@@ -12257,13 +12230,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             latestThreadId = turnInput.threadId;
             latestRuntimePolicy = turnInput.runtimePolicy;
             const requestedSessionId = yield* nativeThreadId(driver, turnInput.providerThread);
-            // An edit waits for a wake or running work to finish in the session it started in.
-            yield* followOwnerInstructions(
-              turnInput.runtimePolicy.ownerInstructions,
-              acpIsProviderContinuationMessage(turnInput.message)
-                ? Effect.succeed(true)
-                : sessionHasPendingBackgroundWork,
-            );
+            yield* refuseOtherOwnerInstructions(turnInput.runtimePolicy.ownerInstructions);
             const restartedRuntime = yield* restartRuntimeAfterTeardownIfRequired(
               turnInput.threadId,
             );
@@ -13226,11 +13193,14 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                           "Cannot replace ACP session while a turn or background work is active",
                       });
                     yield* awaitRuntimeTeardown();
-                    // A new session on this process would keep its system prompt.
-                    yield* followOwnerInstructions(
-                      threadInput.runtimePolicy.ownerInstructions,
-                      Effect.succeed(false),
-                    );
+                    // A fresh session takes these owner instructions into its system prompt; one
+                    // opened on this process would keep the ones the process started with.
+                    const ownerInstructions =
+                      threadInput.runtimePolicy.ownerInstructions || undefined;
+                    if (ownerInstructions !== sessionOwnerInstructions) {
+                      sessionOwnerInstructions = ownerInstructions;
+                      if (carriesInstructions) yield* Ref.set(runtimeRestartRequired, true);
+                    }
                     const previousItemIdentityVersion = itemIdentityVersion;
                     itemIdentityVersion = 2;
                     prepareTerminalEnvironment(yield* readMcpContext(threadInput.threadId));
@@ -13315,12 +13285,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   const restorePreviousItemIdentity = Effect.sync(() => {
                     itemIdentityVersion = previousItemIdentityVersion;
                   });
-                  // A restart already due picks these up; an edit alone waits for the turn.
                   if (threadInput.runtimePolicy !== undefined) {
-                    yield* followOwnerInstructions(
+                    yield* refuseOtherOwnerInstructions(
                       threadInput.runtimePolicy.ownerInstructions,
-                      Effect.succeed(true),
-                    );
+                    ).pipe(Effect.tapError(() => restorePreviousItemIdentity));
                   }
                   const restartAfterInterrupt = yield* restartRuntimeAfterTeardownIfRequired(
                     threadInput.providerThread.appThreadId,
@@ -13722,7 +13690,27 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                           yield* Ref.set(runtimeTeardownState, { _tag: "Idle" });
                           yield* Deferred.succeed(teardownBarrier, undefined).pipe(Effect.ignore);
                         } else if (clearSettledBackgroundWork) {
-                          yield* retireSettledBackgroundWork();
+                          // Work that outlived its turn runs in the agent process, so Stop retires it.
+                          yield* runtimeCallbackPermit.withPermit(
+                            Effect.gen(function* () {
+                              yield* awaitAdmittedNativeResponses;
+                              yield* quarantineNativeTransportAtGeneration(
+                                yield* Ref.get(runtimeCallbackGeneration),
+                              );
+                              yield* advanceRuntimeCallbackGeneration;
+                            }),
+                          );
+                          yield* requireRuntimeRestart;
+                          if (runtimeScope !== undefined) {
+                            yield* Scope.close(runtimeScope, Exit.void).pipe(Effect.ignore);
+                          }
+                          // Client terminals belong to the session, so the runtime scope leaves them running.
+                          if (clientTerminals !== undefined) yield* clientTerminals.disposeAll;
+                          yield* endReleasedTools("interrupted");
+                          const orphanCarryover = yield* Ref.getAndSet(carryoverSubagents, null);
+                          yield* quarantineStoppedRun();
+                          yield* cancelPendingRuntimeRequests();
+                          yield* terminalizeCarryoverSubagents(orphanCarryover, "interrupted");
                         }
                         return undefined;
                       }

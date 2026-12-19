@@ -1,0 +1,166 @@
+import { NodeServices } from "@effect/platform-node";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import { assert, it } from "@effect/vitest";
+import {
+  ANTIGRAVITY_DEFAULT_MODEL,
+  CommandId,
+  MessageId,
+  ProjectId,
+  ProviderInstanceId,
+  ThreadId,
+} from "@seszat/contracts";
+import * as IdAllocator from "@seszat/provider-core/server/IdAllocator";
+import * as ProviderHost from "@seszat/provider-core/server/ProviderHost";
+import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@seszat/provider-core/server/runtimeInstructions";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as SqlClient from "effect/sql/SqlClient";
+import { TestClock } from "effect/testing";
+
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import { makeAntigravityAdapterV2 } from "./Adapters/AntigravityAdapterV2.ts";
+import { makeFakeAgy } from "./Adapters/AntigravityAdapterV2.testkit.ts";
+import * as LocalGuidance from "./LocalGuidance.ts";
+import * as Orchestrator from "./Orchestrator.ts";
+import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
+
+const instanceId = ProviderInstanceId.make("antigravity");
+const threadId = ThreadId.make("thread:antigravity-owner-rules");
+const rulesA = "## Rules\nAlways answer in Polish.";
+const rulesB = "## Rules\nAlways answer in English.";
+
+// agy 1.5.28 stacks a different append onto a resumed session's system prompt, so an Antigravity
+// native session must carry one set of owner instructions for its whole life: unchanged ones
+// keep it, and changed or withdrawn ones move the thread to a fresh session with its history.
+it.effect(
+  "moves an Antigravity thread to a fresh native session when its owner instructions change",
+  () => {
+    const fakeAgy = makeFakeAgy({ appendsSystemPrompt: true });
+    let ownerInstructions: string | undefined = rulesA;
+    const registry = ProviderAdapterRegistry.layerFromAdaptersEffect(
+      makeAntigravityAdapterV2({
+        instanceId,
+        selfInvocation: { command: process.execPath, args: [] } as never,
+        makeRuntime: fakeAgy.makeRuntime,
+        withProcess: (_stop, task) => task,
+        defaultModel: Effect.succeed(undefined),
+      }).pipe(Effect.map((adapter) => [adapter])),
+    ).pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom)),
+          NodeCrypto.layerSecureRandom,
+          Layer.succeed(ProviderHost.ProviderHost, {
+            paths: { attachmentsDir: "/tmp/seszat-antigravity-rules/attachments" },
+            resolveAttachmentPath: () => null,
+          } as unknown as ProviderHost.ProviderHost["Service"]),
+          NodeServices.layer,
+        ),
+      ),
+    );
+    const layer = Layer.merge(
+      ProviderReplayHarness.layerWithRegistry({ name: "antigravity-owner-rules" }, registry, {
+        layerDatabase: SqlitePersistence.layerMemory,
+        ownerInstructions: Effect.sync(() => ownerInstructions),
+      }),
+      SqlitePersistence.layerMemory,
+    );
+
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sql = yield* SqlClient.SqlClient;
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create"),
+        threadId,
+        projectId: ProjectId.make("project:antigravity-owner-rules"),
+        workspaceRoot: null,
+        title: "Owner rules",
+        modelSelection: { instanceId, model: ANTIGRAVITY_DEFAULT_MODEL },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+
+      let sent = 0;
+      // Sends the next message and returns the native session its turn ran in.
+      const send = Effect.fn(function* (rules: string | undefined) {
+        ownerInstructions = rules;
+        sent += 1;
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`send:${sent}`),
+          threadId,
+          messageId: MessageId.make(`message:${sent}`),
+          text: `Question ${sent}`,
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        for (let tick = 0; ; tick++) {
+          const projection = yield* orchestrator.getThreadProjection(threadId);
+          const run = projection.runs.at(-1);
+          if (run?.status === "completed" && run.checkpointId !== null) {
+            const providerThread = projection.providerThreads.find(
+              (candidate) => candidate.id === run.providerThreadId,
+            );
+            return { projection, nativeId: providerThread?.nativeThreadRef?.nativeId };
+          }
+          if (tick > 600 || (run !== undefined && ["failed", "cancelled"].includes(run.status))) {
+            return assert.fail(`Turn ${sent} did not complete: ${run?.status}`);
+          }
+          yield* TestClock.adjust("100 millis");
+          yield* Effect.promise(() => new Promise<void>((resolve) => setImmediate(resolve)));
+        }
+      });
+      const revisionOf = (nativeId: string | null | undefined) =>
+        LocalGuidance.nativeRevision(sql, nativeId ?? "");
+
+      // The first turn opens a session carrying the rules and keys it by their digest.
+      const first = yield* send(rulesA);
+      assert.equal(first.nativeId, "agy-session-1");
+      assert.equal(
+        yield* revisionOf(first.nativeId),
+        LocalGuidance.ownerInstructionsRevision(rulesA),
+      );
+
+      // Unchanged rules keep the session and its agy process.
+      const second = yield* send(rulesA);
+      assert.equal(second.nativeId, "agy-session-1");
+      assert.equal(fakeAgy.agys.length, 1);
+
+      // Edited rules move the thread to a fresh session from a new agy, never a resume of the old
+      // one, and carry the conversation over in a recovery handoff.
+      const edited = yield* send(rulesB);
+      assert.equal(edited.nativeId, "agy-session-2");
+      assert.equal(
+        yield* revisionOf(edited.nativeId),
+        LocalGuidance.ownerInstructionsRevision(rulesB),
+      );
+      const editedAgy = fakeAgy.agys.at(-1)!;
+      assert.equal(editedAgy.append, `${rulesB}\n\n${PULL_REQUEST_LINKING_INSTRUCTIONS}`);
+      assert.deepEqual(editedAgy.created, ["agy-session-2"]);
+      assert.notInclude(editedAgy.resumed, "agy-session-1");
+      assert.include(editedAgy.prompts[0]!, "Question 1");
+      assert.isTrue(
+        edited.projection.contextHandoffs.some(
+          (handoff) => handoff.delivery?.nativeThreadId === "agy-session-2",
+        ),
+      );
+
+      // Withdrawn rules (a guest's turn, revoked access) do the same, without any rules.
+      const withdrawn = yield* send(undefined);
+      assert.equal(withdrawn.nativeId, "agy-session-3");
+      assert.isUndefined(yield* revisionOf(withdrawn.nativeId));
+      const withdrawnAgy = fakeAgy.agys.at(-1)!;
+      assert.equal(withdrawnAgy.append, PULL_REQUEST_LINKING_INSTRUCTIONS);
+      assert.deepEqual(withdrawnAgy.created, ["agy-session-3"]);
+      assert.deepEqual(withdrawnAgy.resumed, []);
+    }).pipe(Effect.provide(layer));
+  },
+);
