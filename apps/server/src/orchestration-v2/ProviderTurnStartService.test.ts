@@ -98,8 +98,11 @@ const antigravityThread = (name: string) => {
     });
 
     // Waits until the thread's `count`th run has ended and returns it.
+    // Use both an iteration floor and a wall-clock deadline so idle event-loop turns during
+    // async I/O on loaded CI runners cannot exhaust the wait before a run finishes.
     const ended = Effect.fn(function* (count: number) {
-      for (let tick = 0; tick <= 600; tick++) {
+      const deadlineAt = performance.now() + 30_000;
+      for (let tick = 0; tick <= 600 || performance.now() < deadlineAt; tick++) {
         const projection = yield* orchestrator.getThreadProjection(threadId);
         const run = projection.runs[count - 1];
         if (
@@ -114,10 +117,16 @@ const antigravityThread = (name: string) => {
           );
           return { projection, run, message, nativeId: providerThread?.nativeThreadRef?.nativeId };
         }
-        yield* TestClock.adjust("100 millis");
-        yield* Effect.promise(() => new Promise<void>((resolve) => setImmediate(resolve)));
+        if (run?.status === "running" || tick % 5 === 0) {
+          yield* TestClock.adjust("100 millis");
+        }
+        yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 10)));
       }
-      return assert.fail(`Run ${count} did not end`);
+      const projection = yield* orchestrator.getThreadProjection(threadId);
+      const run = projection.runs[count - 1];
+      return assert.fail(
+        `Run ${count} did not end (status=${run?.status ?? "missing"}, checkpointId=${run?.checkpointId ?? "null"}, runs=${projection.runs.length})`,
+      );
     });
 
     let sent = 0;
