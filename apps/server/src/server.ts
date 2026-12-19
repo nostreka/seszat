@@ -198,6 +198,7 @@ import * as OidcAuth from "./auth/OidcAuth.ts";
 import * as EnvironmentAuthPolicy from "./auth/EnvironmentAuthPolicy.ts";
 import * as GuestHttp from "./guest/http.ts";
 import * as LinkThreadHttp from "./peer/linkThreadHttp.ts";
+import * as PersonalWorkHttp from "./personalWork/http.ts";
 import * as ProcessDiagnostics from "./diagnostics/ProcessDiagnostics.ts";
 import * as HostResources from "./resourceTelemetry/HostResources.ts";
 import * as ProcessResourceMonitor from "./diagnostics/ProcessResourceMonitor.ts";
@@ -856,6 +857,7 @@ const layerMakeRoutes = (host: HostLayers | undefined) =>
       ServerHttp.layerAttachmentUploadRoute,
       GuestHttp.layer,
       LinkThreadHttp.layer,
+      PersonalWorkHttp.layer,
       DeviceHubProxy.layer,
       ServerBrowserStream.routeLayer,
       PreviewTunnel.routeLayer,

@@ -188,6 +188,25 @@ To link another host, generate a fresh pairing code there. Run `seszat environme
 
 An optional shared service can supply preferences and coordinate allocations. It must implement `/v1/preferences` and the `/v1/model-routing` protocol from `@seszat/contracts`. Configure it with `seszat settings-sync connect --url <https-url> --token-file <private-file>`, then restart the server. `seszat settings-sync status` checks the connection. `seszat settings-sync disconnect` restores local operation after restart.
 
+## Personal Work for an assistant
+
+A personal assistant can record an owner's assignments as tasks in a Nostreka Tasks server, read them back and close them. The server offers this only when `userdata/personal-work.json` exists in its data directory when it starts:
+
+```json
+{
+  "tasks": { "server": "https://tasks.example", "tokenFile": "/path/to/tasks-token" },
+  "owners": [
+    {
+      "subject": "owner-subject",
+      "account": "tasks-member-subject",
+      "tokenFile": "/path/to/owner-token"
+    }
+  ]
+}
+```
+
+Each owner calls `POST /api/internal/tetra/{personal-work, personal-work-read, personal-work-settle, work-projects, work-tasks}` with `Authorization: Bearer <the contents of that owner's tokenFile>` (at least 32 characters). An owner reaches only Tasks projects whose `nostreka.members` metadata names its `account`. The server writes to Tasks as `seszat` with the token in `tasks.tokenFile`. `tasks.server` must use HTTPS, or HTTP to a loopback address. The token files are read for every request, so rotating a token takes effect without a restart. Changes to `personal-work.json` itself take effect only after a restart. An invalid file is logged and leaves the routes off.
+
 ## Development
 
 Run `pnpm run typecheck` and `pnpm run test` in the repository root. The server build includes dependency licenses in `dist/server/THIRD_PARTY_NOTICES`.
