@@ -580,69 +580,60 @@ const layerBase: Layer.Layer<
     });
 
     // Whether a stored run is an application's event run never changes, so committed answers keep.
-    const storedEventRuns = new Map<string, boolean>();
-    const isStoredEventRun = Effect.fnUntraced(function* (runIds: ReadonlyArray<RunId>) {
+    // The value is the run's thread for an event run, and null for any other run.
+    const storedEventRuns = new Map<RunId, ThreadId | null>();
+    const storedEventRunThreads = Effect.fnUntraced(function* (runIds: ReadonlyArray<RunId>) {
       const unknown = runIds.filter((id) => !storedEventRuns.has(id));
       if (unknown.length > 0) {
-        const rows = yield* sql<{ readonly run_id: string; readonly event: number }>`
-          SELECT run_id, json_extract(payload_json, '$.applicationEvent') IS NOT NULL AS event
+        const rows = yield* sql<{
+          readonly run_id: RunId;
+          readonly thread_id: ThreadId;
+          readonly event: number;
+        }>`
+          SELECT run_id, thread_id,
+            json_extract(payload_json, '$.applicationEvent') IS NOT NULL AS event
           FROM orchestration_v2_projection_runs
           WHERE run_id IN (SELECT value FROM json_each(${JSON.stringify(unknown)}))`;
         for (const row of rows) {
           if (storedEventRuns.size >= 4096) storedEventRuns.clear();
-          storedEventRuns.set(row.run_id, row.event === 1);
+          storedEventRuns.set(row.run_id, row.event === 1 ? row.thread_id : null);
         }
       }
-      return new Set(runIds.filter((id) => storedEventRuns.get(id) === true));
+      return runIds.flatMap((id) => {
+        const threadId = storedEventRuns.get(id);
+        return threadId == null ? [] : [[id, threadId] as const];
+      });
     });
 
     /**
      * An application's event run leaves the thread's activity time alone until something of it
      * reaches the person. Its events change their records, as cleanup does, and touch nothing.
-     * An event without a run belongs to the event run its write records, or to the thread's
-     * active one.
+     * An event belongs to the run it names. A runless event belongs to the run its write is for:
+     * the run that guards the write, or the only run the write records. Anything else, such as an
+     * application's notification or a person's message, keeps its effect.
      */
     const quietSilentEventRuns = Effect.fnUntraced(function* (
       events: ReadonlyArray<OrchestrationV2DomainEvent>,
+      guardRunId?: RunId,
     ) {
       const runOf = (event: OrchestrationV2DomainEvent): RunId | undefined =>
         event.type === "run.created" || event.type === "run.updated"
           ? event.payload.id
           : event.runId;
-      const written = new Map<RunId, OrchestrationV2Run>();
-      for (const event of events)
-        if (event.type === "run.created" || event.type === "run.updated")
-          written.set(event.payload.id, event.payload);
-      const referenced = [...new Set(events.flatMap((event) => runOf(event) ?? []))].filter(
-        (id) => !written.has(id),
-      );
+      const named = new Set(events.flatMap((event) => runOf(event) ?? []));
+      const ownRun = guardRunId ?? (named.size === 1 ? [...named][0] : undefined);
       const eventRuns = new Map<RunId, ThreadId>();
-      for (const run of written.values())
-        if (run.applicationEvent !== undefined) eventRuns.set(run.id, run.threadId);
-      const stored = yield* isStoredEventRun(referenced);
-      for (const event of events) {
-        const runId = runOf(event);
-        if (runId !== undefined && stored.has(runId)) eventRuns.set(runId, event.threadId);
-      }
-      // Session records never move activity, so only other runless events need an owner.
-      const runlessThreads = [
-        ...new Set(
-          events.flatMap((event) =>
-            runOf(event) === undefined && !event.type.startsWith("provider-session.")
-              ? [event.threadId]
-              : [],
-          ),
-        ),
-      ].filter((threadId) => ![...eventRuns.values()].includes(threadId));
-      const activeOwners =
-        runlessThreads.length === 0
-          ? []
-          : yield* sql<{ readonly run_id: RunId; readonly thread_id: ThreadId }>`
-              SELECT run_id, thread_id FROM orchestration_v2_projection_runs
-              WHERE thread_id IN (SELECT value FROM json_each(${JSON.stringify(runlessThreads)}))
-                AND status IN ('preparing', 'starting', 'running', 'waiting')
-                AND json_extract(payload_json, '$.applicationEvent') IS NOT NULL`;
-      for (const row of activeOwners) eventRuns.set(row.run_id, row.thread_id);
+      for (const event of events)
+        if (
+          (event.type === "run.created" || event.type === "run.updated") &&
+          event.payload.applicationEvent !== undefined
+        )
+          eventRuns.set(event.payload.id, event.payload.threadId);
+      const unwritten = [...named, ...(ownRun === undefined ? [] : [ownRun])].filter(
+        (id) => !eventRuns.has(id),
+      );
+      for (const [runId, threadId] of yield* storedEventRunThreads(unwritten))
+        eventRuns.set(runId, threadId);
       if (eventRuns.size === 0) return events;
       const spoken = new Set(
         events.flatMap((event) =>
@@ -663,24 +654,24 @@ const layerBase: Layer.Layer<
           LIMIT 1`;
         if (reached !== undefined) spoken.add(runId);
       }
-      const ownerOf = new Map<ThreadId, RunId>();
-      for (const [runId, threadId] of eventRuns)
-        if (!spoken.has(runId)) ownerOf.set(threadId, runId);
-      const silent = (event: OrchestrationV2DomainEvent) => {
-        const runId = runOf(event) ?? ownerOf.get(event.threadId);
-        return runId !== undefined && eventRuns.has(runId) && !spoken.has(runId);
-      };
-      return events.map((event) =>
-        event.cleanup !== true && silent(event) ? { ...event, cleanup: true as const } : event,
-      );
+      return events.map((event) => {
+        const runId = runOf(event) ?? ownRun;
+        return event.cleanup !== true &&
+          runId !== undefined &&
+          eventRuns.has(runId) &&
+          !spoken.has(runId)
+          ? { ...event, cleanup: true as const }
+          : event;
+      });
     });
 
     const normalizeEvents = (
       input: ReadonlyArray<OrchestrationV2DomainEvent>,
       moveTurnItemToEnd?: OrchestrationV2TurnItem["id"],
       keepStoredContextUsage = false,
+      guardRunId?: RunId,
     ) =>
-      Effect.flatMap(quietSilentEventRuns(input), (events) =>
+      Effect.flatMap(quietSilentEventRuns(input, guardRunId), (events) =>
         normalizeQuietEvents(events, moveTurnItemToEnd, keepStoredContextUsage),
       );
 
@@ -1050,6 +1041,7 @@ const layerBase: Layer.Layer<
                 : input.events,
               undefined,
               input.keepStoredContextUsage,
+              input.runId,
             );
             const storedEvents = yield* eventStore.append({
               ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
@@ -1126,6 +1118,9 @@ const layerBase: Layer.Layer<
             input.guardPendingRequestCancellations === true
               ? yield* guardRequestCancellations(input.events)
               : input.events,
+            undefined,
+            false,
+            input.runId,
           );
           const storedEvents = yield* eventStore.append({
             ...(input.commandId === undefined ? {} : { commandId: input.commandId }),

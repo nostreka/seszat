@@ -720,7 +720,8 @@ it.effect("keeps an event's text out of every record but its private input", () 
 
 // Ordinary commands could rewrite a queued event, overwrite or claim its speech, continue it as a
 // person turn or steer into it, and its speech was missing from transcripts and timelines. A turn
-// that had not spoken still moved the thread's activity time and showed its errors.
+// that had not spoken still moved the thread's activity time and showed its errors, and then hid
+// the activity of an unrelated notification sent while it ran.
 it.effect("lets only the application start an event turn and speak for it", () => {
   const harness = makeHarness();
   return Effect.gen(function* () {
@@ -868,14 +869,24 @@ it.effect("lets only the application start an event turn and speak for it", () =
       ],
     });
     assert.deepEqual((yield* threads.getThreadProjection(threadId)).thread.updatedAt, quiet);
+    const advancedSince = (since: DateTime.Utc) =>
+      Effect.map(threads.getThreadProjection(threadId), ({ thread }) =>
+        DateTime.isGreaterThan(thread.updatedAt, since),
+      );
+    // An independent notification during the silent turn moves the thread like any other.
+    yield* TestClock.adjust("1 minute");
+    yield* threads.dispatch({
+      type: "thread.metadata.update",
+      commandId: CommandId.make("notify"),
+      threadId,
+      applicationAgent,
+      applicationNotification: { agentId: "example", eventId: "reminder", text: "Due now" },
+    });
+    assert.isTrue(yield* advancedSince(quiet));
+    const notified = (yield* threads.getThreadProjection(threadId)).thread.updatedAt;
     yield* TestClock.adjust("1 minute");
     yield* say("say");
-    assert.isTrue(
-      DateTime.isGreaterThan(
-        (yield* threads.getThreadProjection(threadId)).thread.updatedAt,
-        quiet,
-      ),
-    );
+    assert.isTrue(yield* advancedSince(notified));
     yield* say("say:retry");
     yield* setStatus("completed");
     yield* say("say:late-retry");
@@ -888,11 +899,14 @@ it.effect("lets only the application start an event turn and speak for it", () =
       ["assistant_message"],
     );
     const spoken = yield* threads.getThreadProjection(threadId);
-    assert.deepEqual(
+    assert.sameDeepMembers(
       spoken.messages.flatMap(({ role, createdBy, runId, text }) =>
         role === "user" ? [] : [{ role, createdBy, runId, text }],
       ),
-      [{ role: "assistant", createdBy: "agent", runId: eventA!.id, text: "Hi" }],
+      [
+        { role: "system", createdBy: "system", runId: null, text: "Due now" },
+        { role: "assistant", createdBy: "agent", runId: eventA!.id, text: "Hi" },
+      ],
     );
     assert.deepEqual(
       spoken.turnItems.flatMap((item) =>
