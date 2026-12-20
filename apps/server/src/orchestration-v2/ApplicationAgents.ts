@@ -338,6 +338,7 @@ const make = Effect.gen(function* () {
           ...personSubject,
           applicationAgent: entry.binding,
           applicationEvent: { agentId, eventId: input.eventId, kind: input.kind, text: input.text },
+          ...(input.freshContext === true ? { freshContext: true } : {}),
           messageId: eventTurnMessageId({ threadId, agentId, eventId: input.eventId }),
           text: "",
           attachments: [],
