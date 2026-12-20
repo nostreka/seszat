@@ -25,6 +25,18 @@ import type { NativeSessionRecord } from "./nativeHistoryPlan.ts";
 
 /** One page of `thread/list`; the server pages with an opaque cursor. */
 const LIST_PAGE_SIZE = 200;
+const ALL_THREAD_SOURCE_KINDS = [
+  "cli",
+  "vscode",
+  "exec",
+  "appServer",
+  "subAgent",
+  "subAgentReview",
+  "subAgentCompact",
+  "subAgentThreadSpawn",
+  "subAgentOther",
+  "unknown",
+] as const satisfies ReadonlyArray<CodexSchema.V2ThreadListParams__ThreadSourceKind>;
 
 /**
  * A continuing cursor at the ceiling fails the inventory: an unseen fork would
@@ -142,7 +154,7 @@ export const makeCodexHistoryAdapter = Effect.gen(function* () {
                           archived,
                           // Omitted filters hide other model providers and noninteractive sessions.
                           modelProviders: [],
-                          sourceKinds: CodexSchema.V2ThreadListParams__ThreadSourceKind.literals,
+                          sourceKinds: ALL_THREAD_SOURCE_KINDS,
                           ...(cursor === null ? {} : { cursor }),
                         },
                       );

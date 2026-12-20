@@ -17,7 +17,7 @@ import * as PeerConnections from "./peerConnections/PeerConnections.ts";
 import * as SecretResolver from "@seszat/secret-provider-core/server/SecretResolver";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import { WebSocket } from "@effect/platform-node/NodeWS";
-// @effect-diagnostics-next-line nodeBuiltinImport:off - Bind an isolated WebSocket negotiation fixture.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Bind an isolated WebSocket negotiation fixture.
 import * as NodeHttp from "node:http";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -130,7 +130,6 @@ import {
   mergeShellSnapshotProjects,
 } from "../../../packages/sdk/src/projection.ts";
 import * as Statement from "effect/sql/Statement";
-import { vi } from "vite-plus/test";
 
 import * as AssetSigner from "./assets/AssetSigner.ts";
 import * as WorkspacePreviewRevisions from "./assets/WorkspacePreviewRevisions.ts";
@@ -158,6 +157,8 @@ import * as DirectEndpoints from "./environment/DirectEndpoints.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
 import * as EnvironmentTheme from "./environmentTheme.ts";
 import * as GitWorkflowService from "./git/GitWorkflowService.ts";
+import * as CheckpointStore from "./checkpointing/CheckpointStore.ts";
+import * as HomeWidgets from "./homeWidgets.ts";
 import * as HostResources from "./resourceTelemetry/HostResources.ts";
 import * as ManagedProjectFolders from "./project/ManagedProjectFolders.ts";
 import * as ThreadWorkspaceService from "./project/ThreadWorkspaceService.ts";
@@ -182,6 +183,7 @@ import * as ProviderAuthService from "./provider/ProviderAuthService.ts";
 import * as AcpRegistrySessions from "./provider/AcpRegistrySessions.ts";
 import * as ProviderInstanceRegistry from "./provider/ProviderInstanceRegistry.ts";
 import * as ProviderLatestVersions from "@seszat/provider-core/server/ProviderLatestVersions";
+import * as McpProviderSessions from "@seszat/provider-core/server/McpProviderSessions";
 import * as ProviderMaintenanceRunner from "./provider/providerMaintenanceRunner.ts";
 import * as ProviderRegistry from "./provider/ProviderRegistry.ts";
 import * as ApplicationAgents from "./orchestration-v2/ApplicationAgents.ts";
@@ -1467,7 +1469,8 @@ it.effect("shares each live event item across subscribers and dedupes bodies per
       }
       return value;
     };
-    const live: ReadonlyArray<OrchestrationV2StoredEvent> = freeze([
+    let serializedEvents = 0;
+    const rawLive: ReadonlyArray<OrchestrationV2StoredEvent> = [
       {
         sequence: 1,
         commandId: null,
@@ -1515,11 +1518,16 @@ it.effect("shares each live event item across subscribers and dedupes bodies per
           },
         },
       },
-    ] as ReadonlyArray<OrchestrationV2StoredEvent>);
-    const stringify = yield* Effect.acquireRelease(
-      Effect.sync(() => vi.spyOn(JSON, "stringify")),
-      (spy) => Effect.sync(() => spy.mockRestore()),
-    );
+    ];
+    for (const entry of rawLive) {
+      Object.defineProperty(entry.event, "toJSON", {
+        value() {
+          serializedEvents += 1;
+          return { ...entry.event };
+        },
+      });
+    }
+    const live = freeze(rawLive);
     // The EventSink hands every subscriber the same projected objects.
     const subscribe = (acceptDedupedBodies: boolean) =>
       subscribeOrchestrationV2Thread({ threadId, afterSequence: 0, acceptDedupedBodies }).pipe(
@@ -1544,10 +1552,7 @@ it.effect("shares each live event item across subscribers and dedupes bodies per
       textOmitted: true,
     });
     // The live buffer sizes each shared item once, not once per subscriber.
-    assert.lengthOf(
-      stringify.mock.calls.filter(([value]) => value?.kind === "event"),
-      live.length,
-    );
+    assert.equal(serializedEvents, live.length);
   }).pipe(Effect.scoped, Effect.provide(ReplayTestLayer)),
 );
 
@@ -1856,7 +1861,7 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
   Layer.mock(ProviderMaintenanceRunner.ProviderMaintenanceRunner)({}),
   Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({}),
   Layer.mock(PullRequestReviewGuideService.PullRequestReviewGuideService)({}),
-  Layer.mock(PullRequestService.PullRequestService)({}),
+  Layer.mock(PullRequestService.PullRequestService)({ pollsChecks: () => false }),
   Layer.mock(IssueService.IssueService)({}),
   Layer.mock(ThreadIssueService.ThreadIssueService)({}),
   Layer.mock(IssueTrackerConnections.IssueTrackerConnections)({}),
@@ -1865,7 +1870,7 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
   Layer.mock(ResourceTelemetry.ResourceTelemetry)({}),
   Layer.mock(ReviewService.ReviewService)({}),
   Layer.mock(ScheduledTasks.ScheduledTaskService)({}),
-  Workflows.layerDisabled,
+  Layer.succeed(Workflows.Workflows, Workflows.disabled),
   Layer.mock(WorkflowRuntime.WorkflowDefinitions)({}),
   Layer.mock(SecretRequests.SecretRequests)({}),
   Layer.mock(SecretResolver.SecretResolver)({}),
@@ -1891,6 +1896,9 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
   Layer.mock(LayoutCommandApprovalWrites.LayoutCommandApprovalWrites)({}),
   Layer.mock(WorkspaceFileSystem.WorkspaceFileSystem)({}),
   Layer.mock(WorktreeSetupTracker.WorktreeSetupTracker)({}),
+  Layer.mock(CheckpointStore.CheckpointStore)({}),
+  Layer.mock(HomeWidgets.HomeWidgetService)({}),
+  Layer.mock(McpProviderSessions.McpProviderSessions)({}),
   FeatureFlags.layerTest(),
 );
 

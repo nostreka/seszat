@@ -119,6 +119,7 @@ export interface T3CodeToolAvailability {
   readonly browser: boolean;
   readonly device: boolean;
   readonly nativeSubagents?: boolean;
+  readonly homeWidgets?: boolean;
 }
 
 const normalizeAvailability = (

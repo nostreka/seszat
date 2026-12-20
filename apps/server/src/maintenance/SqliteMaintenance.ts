@@ -41,17 +41,15 @@ export async function reclaimSqliteSpace(input: {
       if (open.stdout.trim())
         return report("protected", "The database is open in another process.");
     } catch (error) {
-      if (
-        !(
-          error instanceof Error &&
-          "code" in error &&
-          error.code === 1 &&
-          "stdout" in error &&
-          !String(error.stdout).trim() &&
-          "stderr" in error &&
-          !String(error.stderr).trim()
-        )
-      )
+      if (!(
+        error instanceof Error &&
+        "code" in error &&
+        error.code === 1 &&
+        "stdout" in error &&
+        !String(error.stdout).trim() &&
+        "stderr" in error &&
+        !String(error.stderr).trim()
+      ))
         throw error;
     }
     const { DatabaseSync } = await import("node:sqlite");

@@ -1,4 +1,4 @@
-// @effect-diagnostics globalJsonInEffect:off
+// oxlint-disable effecttsgo/global-json-in-effect -- serializes an opaque MCP message for the HTTP body; no schema describes it
 import { T3_MCP_SERVER_NAME } from "@seszat/contracts/t3McpNaming";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";

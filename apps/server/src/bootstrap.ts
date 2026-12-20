@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - reads the bootstrap envelope from an inherited file descriptor with fstatSync and a readline stream
+// oxlint-disable effecttsgo/node-builtin-import -- reads the bootstrap envelope from an inherited file descriptor with fstatSync and a readline stream
 import * as NodeFS from "node:fs";
 import * as NodeNet from "node:net";
 import * as NodeReadline from "node:readline";

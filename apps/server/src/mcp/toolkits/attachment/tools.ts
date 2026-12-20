@@ -7,8 +7,10 @@ import {
   RunId,
   ThreadId,
   OrchestrationV2RunStatus,
+  OrchestratorMcpClientRequestId,
   OrchestratorMcpFailure,
 } from "@seszat/contracts";
+import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as FileSystem from "effect/FileSystem";
 import * as Schema from "effect/Schema";
@@ -49,11 +51,12 @@ const AttachmentDiscardTool = Tool.make("t3_attachment_discard", {
 }).annotate(Tool.Destructive, true);
 const AttachmentSendTool = Tool.make("t3_thread_send_attachments", {
   ...shared,
-  dependencies: [...shared.dependencies, DocumentText.DocumentText],
+  dependencies: [...shared.dependencies, DocumentText.DocumentText, Digest.Digest],
   description:
-    "Send attachments to any same-owner thread. Across projects use your pending uploads and plain text. No broader target modes or retry key. Success doesn't imply a read or completion.",
+    "Send attachments to any same-owner thread within your mode limits. Across projects use your pending uploads and plain text. Retry with the same `clientRequestId`. Success confirms Seszat accepted it.",
   parameters: Schema.Struct({
     threadId: Schema.optional(ThreadId),
+    clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
     message: Schema.optional(Schema.String.check(Schema.isMaxLength(120000))),
     attachments: Schema.Array(McpAttachmentInput).check(
       Schema.isMinLength(1),

@@ -1,6 +1,6 @@
 import { ConversationLocationService } from "../conversationLocations/ConversationLocationService.ts";
 import { AutomaticWorkAdmission } from "../maintenance/AutomaticWorkAdmission.ts";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- Effect's Crypto has no incremental digest.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Effect's Crypto has no incremental digest.
 import * as NodeCrypto from "node:crypto";
 import {
   CommandId,
@@ -212,6 +212,9 @@ export const layer = Layer.effect(
           preparedWorkspace: task.preparedWorkspace,
           preparedWorkspaceProjectId: workspaceMetadata?.projectId,
         }).pipe(
+          Effect.tapError((cause) =>
+            Effect.logWarning("Reading the parent's location context failed", { cause }),
+          ),
           Effect.mapError(
             () =>
               new ModelRoutingError({

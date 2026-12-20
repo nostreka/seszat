@@ -1258,11 +1258,9 @@ export interface SeszatClient {
   };
   readonly applicationAgents: {
     /**
-     * Requires orchestration:read and orchestration:operate. Wait for the server acknowledgement
-     * before creating a thread. The subscription registers again on reconnect.
-     * To survive credential rotation, keep a private random 32-byte installationKey (hex)
-     * for this application, person and host. Without it only this session can reconnect.
-     * Authorize side effects in the handler using the supplied IDs and honor its abort signal.
+     * Requires orchestration:read and orchestration:operate; wait for acknowledgement before creating
+     * a thread. Pass a stable private 32-byte hex `installationKey` to survive credential rotation,
+     * and authorize side effects inside the handler using the supplied IDs and abort signal.
      * With turnContext set, handle seszat_turn_context privately for the routed driver, instanceId
      * and sessionState ("fresh" | "warm"). Return a string or `{ context?, messageTail? }` for
      * application context (warm tails are capped at 2 KiB), or work entries and on-demand

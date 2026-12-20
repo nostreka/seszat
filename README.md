@@ -2,7 +2,7 @@
 
 **A self-hosted engine for building applications around coding agents.**
 
-Seszat is an **unofficial fork of [T3 Code](https://github.com/pingdotgg/t3code)**, based on [v0.1.16](https://github.com/pingdotgg/t3code/tree/v0.1.16). It is developed independently by Nostreka. T3 Tools, Inc. is not affiliated with Seszat and does not maintain or endorse it.
+Seszat is an **unofficial fork of [T3 Code](https://github.com/pingdotgg/t3code)**, based on [v0.1.17](https://github.com/pingdotgg/t3code/tree/v0.1.17). It is developed independently by Nostreka. T3 Tools, Inc. is not affiliated with Seszat and does not maintain or endorse it.
 
 > **Seszat 1.2.22** · [Install from GitHub Releases](#install-from-github-releases) or [build from source](#build-from-source).
 
@@ -69,7 +69,7 @@ mkdir seszat-client && cd seszat-client &&
 
 ## Build from source
 
-For a local build, use pnpm 12.14.0 with Node.js 24.13.1 or later.
+For a local build, use pnpm 12.26.0 with Node.js 24.13.1 or later.
 
 ```sh
 git clone https://github.com/nostreka/seszat.git
@@ -215,8 +215,8 @@ GitHub Actions runs the checks, build, and packaging on pull requests and branch
 
 ## Credits and license
 
-Thank you to **T3 Tools, Inc.** and [everyone who contributed to T3 Code](https://github.com/pingdotgg/t3code/graphs/contributors) for the server, provider integrations, and orchestration system at the heart of Seszat. They shared that work under the [MIT license](https://github.com/pingdotgg/t3code/blob/v0.1.16/LICENSE).
+Thank you to **T3 Tools, Inc.** and [everyone who contributed to T3 Code](https://github.com/pingdotgg/t3code/graphs/contributors) for the server, provider integrations, and orchestration system at the heart of Seszat. They shared that work under the [MIT license](https://github.com/pingdotgg/t3code/blob/v0.1.17/LICENSE).
 
 Seszat is based on T3 Code commit [`64fe9a6`](https://github.com/pingdotgg/t3code/commit/64fe9a63cd58b36bf61ef950796c1a2f7fcfcbff). The Seszat fork was started by [Kacper Bąk](https://github.com/i-kacba).
 
-Seszat uses the [MIT license](LICENSE) and retains the original copyright notice. The license grants no rights to T3 Tools, Inc.’s names, logos, or branding. See the [upstream trademark policy](https://github.com/pingdotgg/t3code/blob/v0.1.16/TRADEMARK.md).
+Seszat uses the [MIT license](LICENSE) and retains the original copyright notice. The license grants no rights to T3 Tools, Inc.’s names, logos, or branding. See the [upstream trademark policy](https://github.com/pingdotgg/t3code/blob/v0.1.17/TRADEMARK.md).

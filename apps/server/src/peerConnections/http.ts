@@ -31,13 +31,15 @@ const receive = Effect.gen(function* () {
     ),
   );
 }).pipe(
-  Effect.catchTags({ "PeerConnectionError": (error) =>
-    Effect.succeed(
-      HttpServerResponse.text(error.message, {
-        status: error.reason === "unavailable" ? 503 : 403,
-        headers: { "Cache-Control": "no-store" },
-      }),
-    ) }),
+  Effect.catchTags({
+    PeerConnectionError: (error) =>
+      Effect.succeed(
+        HttpServerResponse.text(error.message, {
+          status: error.reason === "unavailable" ? 503 : 403,
+          headers: { "Cache-Control": "no-store" },
+        }),
+      ),
+  }),
   Effect.provideService(HttpServerRequest.MaxBodySize, ByteSize.bytes(64 * 1024)),
 );
 

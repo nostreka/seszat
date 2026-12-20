@@ -20,13 +20,13 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { TestClock } from "effect/testing";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
-import { makeAntigravityAdapterV2 } from "./Adapters/AntigravityAdapterV2.ts";
-import { makeFakeAgy } from "./Adapters/AntigravityAdapterV2.testkit.ts";
+import { makeAntigravityAdapter } from "./Adapters/AntigravityAdapter.ts";
+import { makeFakeAgy } from "./Adapters/AntigravityAdapter.testkit.ts";
 import * as LocalGuidance from "./LocalGuidance.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import { OwnerInstructionsReadError } from "./OwnerInstructions.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
-import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
+import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 
 const instanceId = ProviderInstanceId.make("antigravity");
 const threadId = ThreadId.make("thread:antigravity-owner-rules");
@@ -44,7 +44,7 @@ const antigravityThread = (name: string) => {
   };
   const registry = ProviderAdapterRegistry.layerFromAdaptersEffect(
     Effect.gen(function* () {
-      const adapter = yield* makeAntigravityAdapterV2({
+      const adapter = yield* makeAntigravityAdapter({
         instanceId,
         selfInvocation: { command: process.execPath, args: [] } as never,
         makeRuntime: fakeAgy.makeRuntime,
@@ -69,7 +69,7 @@ const antigravityThread = (name: string) => {
   );
   const layer = Layer.merge(
     ProviderReplayHarness.layerWithRegistry({ name }, registry, {
-      layerDatabase: SqlitePersistence.layerMemory,
+      databaseLayer: SqlitePersistence.layerMemory,
       runContinuationWorker: true,
       // Continuation runs only start on an enabled instance.
       settings: ProviderReplayHarness.enabledInstanceSettings({

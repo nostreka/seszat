@@ -1,5 +1,5 @@
 import { isDelegatedAppThread, OrchestratorMcpFailure } from "@seszat/contracts";
-import type { ProviderAdapterV2TurnInput } from "@seszat/provider-core/server/ProviderAdapter";
+import type { ProviderAdapterTurnInput } from "@seszat/provider-core/server/ProviderAdapter";
 import type { McpProviderSessionConfig } from "@seszat/provider-core/server/mcpSession";
 import { McpProviderSessions } from "@seszat/provider-core/server/McpProviderSessions";
 import * as Effect from "effect/Effect";
@@ -17,8 +17,8 @@ import { McpInvocationContext } from "./McpInvocationContext.ts";
 
 interface BoundGuidanceTurn {
   readonly source: "owner" | "local" | "remote";
-  readonly runId: ProviderAdapterV2TurnInput["runId"];
-  readonly attemptId: ProviderAdapterV2TurnInput["attemptId"];
+  readonly runId: ProviderAdapterTurnInput["runId"];
+  readonly attemptId: ProviderAdapterTurnInput["attemptId"];
   readonly driver: string;
   readonly owner: string | null;
   readonly skills: ReadonlySet<string>;
@@ -27,7 +27,7 @@ interface BoundGuidanceTurn {
     path?: string,
   ) => string | undefined | Effect.Effect<string, string>;
   readonly editGuidance?: NonNullable<
-    NonNullable<ProviderAdapterV2TurnInput["runtimePolicy"]["ownerLibrary"]>["editGuidance"]
+    NonNullable<ProviderAdapterTurnInput["runtimePolicy"]["ownerLibrary"]>["editGuidance"]
   >;
   totalReadBytes: number;
 }
@@ -38,7 +38,7 @@ const turns = new WeakMap<McpProviderSessionConfig, BoundGuidanceTurn>();
 
 export function bindGuidanceTurn(
   session: McpProviderSessionConfig | undefined,
-  input: ProviderAdapterV2TurnInput,
+  input: ProviderAdapterTurnInput,
 ) {
   if (!session) return;
   if (input.modelSelection.instanceId !== session.providerInstanceId) {

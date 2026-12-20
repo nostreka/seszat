@@ -73,18 +73,20 @@ export const makeOpenCodeHistoryAdapter = Effect.gen(function* () {
   const withClient = <A, E>(
     instance: NativeHistoryInstance,
     clientDirectory: string,
-    use: (client: ReturnType<typeof runtime.createOpenCodeSdkClient>) => Effect.Effect<A, E>,
+    use: (
+      client: Effect.Success<ReturnType<typeof runtime.createOpenCodeSdkClient>>,
+    ) => Effect.Effect<A, E>,
   ) =>
     withConnection(instance, (connection) =>
-      use(
-        runtime.createOpenCodeSdkClient({
+      runtime
+        .createOpenCodeSdkClient({
           baseUrl: connection.url,
           directory: clientDirectory,
           ...(connection.serverPassword === undefined
             ? {}
             : { serverPassword: connection.serverPassword }),
-        }),
-      ),
+        })
+        .pipe(Effect.flatMap(use)),
     );
 
   const adapter: NativeHistoryAdapter = {

@@ -18,14 +18,14 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 
-import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
+import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import type * as ProviderAdapter from "@seszat/provider-core/server/ProviderAdapter";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderContinuationRequests from "@seszat/provider-core/server/ProviderContinuationRequests";
-import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
+import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { scratchFolders } from "../peer/RemoteDelegation.testkit.ts";
 
@@ -39,10 +39,10 @@ const modelSelection = { instanceId, model: "gpt-5.4" };
 const adapter = {
   instanceId,
   driver,
-  getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+  getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
   planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
   openSession: () => Effect.die("No provider process needed for delegated task records"),
-} as ProviderAdapter.ProviderAdapterV2["Service"];
+} as ProviderAdapter.ProviderAdapter["Service"];
 
 /** Every parent wake the orchestrator offers, for the tests to read. */
 class Offers extends Context.Service<
@@ -61,7 +61,7 @@ const layerTest = Layer.mergeAll(
     { name: "remote-delegated-task" },
     ProviderAdapterRegistry.layerFromAdapters([adapter]),
     {
-      layerDatabase,
+      databaseLayer: layerDatabase,
       managedFolders: scratchFolders,
       runEffectWorker: false,
       continuationRequests: Layer.effect(
@@ -234,7 +234,10 @@ it.layer(layerTest)("a delegated task in a linked environment", (it) => {
         commandId: CommandId.make("command:archive:records"),
         threadId: parent.threadId,
       });
-      assert.isNotNull((yield* orchestrator.getThreadShell(parent.threadId))?.archivedAt);
+      const archived = yield* orchestrator.getThreadProjection(parent.threadId);
+      assert.isNotNull(archived.thread.archivedAt);
+      assert.equal(archived.runs[0]?.delegatedCompletion?.disposition, "disposed");
+      assert.equal(archived.subagents[0]?.completionDelivery?.state, "disposed");
     }),
   );
 
@@ -302,6 +305,17 @@ it.layer(layerTest)("a delegated task in a linked environment", (it) => {
       const offered = yield* Ref.get(offers);
       assert.equal(offered.length, 1);
       assert.equal(offered[0]?.threadId, parent.threadId);
+
+      // The task has finished, but the parent has not acknowledged its result yet.
+      yield* orchestrator.dispatch({
+        type: "thread.archive",
+        commandId: CommandId.make("command:archive:completes"),
+        threadId: parent.threadId,
+      });
+      const archived = yield* orchestrator.getThreadProjection(parent.threadId);
+      assert.equal(archived.subagents[0]?.result, task?.result);
+      assert.equal(archived.subagents[0]?.completionDelivery?.state, "disposed");
+      assert.isNull(archived.runs[0]?.delegatedCompletion?.delivery);
     }),
   );
 });

@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - The test issuer serves OIDC discovery over loopback HTTP.
+// oxlint-disable effecttsgo/node-builtin-import -- The test issuer serves OIDC discovery over loopback HTTP.
 import * as NodeHttp from "node:http";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";

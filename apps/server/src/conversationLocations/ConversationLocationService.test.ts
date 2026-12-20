@@ -32,7 +32,7 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { layerTest as configLayer } from "../config.ts";
-import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
+import { CodexProviderCapabilities } from "../orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import { EffectOutboxV2, layer as outboxLayer } from "../orchestration-v2/EffectOutbox.ts";
 import type * as ProviderAdapter from "@seszat/provider-core/server/ProviderAdapter";
 import { layerFromAdapters as adapterLayer } from "../orchestration-v2/ProviderAdapterRegistry.ts";
@@ -42,7 +42,7 @@ import {
   layer as threadLayer,
 } from "../orchestration-v2/ThreadManagementService.ts";
 import { ModelRoutingService } from "../orchestration-v2/ModelRoutingService.ts";
-import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
+import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
@@ -85,10 +85,10 @@ const antigravitySelection = {
 const adapter = {
   instanceId: modelSelection.instanceId,
   driver: ProviderDriverKind.make("codex"),
-  getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+  getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
   planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
   openSession: () => Effect.die("Provider execution is outside this persistence fixture"),
-} as ProviderAdapter.ProviderAdapterV2["Service"];
+} as ProviderAdapter.ProviderAdapter["Service"];
 
 function makeHarness(
   options: {
@@ -122,7 +122,7 @@ function makeHarness(
   const orchestrator = ProviderReplayHarness.layerWithRegistry(
     { name: "conversation-locations" },
     providers,
-    { layerDatabase: SqlitePersistence.layerMemory, runEffectWorker: false },
+    { databaseLayer: SqlitePersistence.layerMemory, runEffectWorker: false },
   );
   const threadsLayer = threadLayer.pipe(
     Layer.provide(Layer.mock(ModelRoutingService)({})),
@@ -933,7 +933,7 @@ const runSourceTurn = Effect.gen(function* () {
         status: "running",
         cwd: projection.thread.workspaceRoot ?? "/workspace",
         model: projection.thread.modelSelection.model,
-        capabilities: CodexProviderCapabilitiesV2,
+        capabilities: CodexProviderCapabilities,
         createdAt: now,
         updatedAt: now,
         lastError: null,

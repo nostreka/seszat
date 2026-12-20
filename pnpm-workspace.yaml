@@ -8,6 +8,7 @@ allowBuilds:
   esbuild: true
   koffi: false
   node-pty: true
+  onnxruntime-node: false
   utf-8-validate: false
 
 overrides:
@@ -18,15 +19,20 @@ overrides:
   "@effect/platform-node-shared": 4.2.0
   "@effect/platform-node": 4.2.0
   "effect": 4.2.0
+  "mdast-util-math": 3.0.0
   "micromark": 4.0.2
+  "micromark-core-commonmark": 2.0.3
+  "micromark-extension-gfm-footnote": 2.1.0
+  "micromark-extension-gfm-table": 2.1.1
+  "remark-math>micromark-extension-math": npm:micromark-extension-llm-math@3.1.0
   "mdast-util-to-hast": 13.2.1
-  "vite-plus": 1.8.0
+  "vite-plus": 1.9.0
   "@types/node": 24.12.4
 
 packageExtensions:
   "@effect/vitest@*":
     dependencies:
-      vite-plus: 1.8.0
+      vite-plus: 1.9.0
 
 patchedDependencies:
   "@effect/vitest@4.2.0": patches/@effect__vitest@4.2.0.patch
@@ -35,6 +41,11 @@ patchedDependencies:
   "@muse-code/sdk@1.4.6": patches/@muse-code__sdk@1.4.6.patch
   "@opencode-ai/sdk@1.15.13": patches/@opencode-ai__sdk@1.15.13.patch
   effect@4.2.0: patches/effect@4.2.0.patch
+  mdast-util-math@3.0.0: patches/mdast-util-math@3.0.0.patch
   mdast-util-to-hast@13.2.1: patches/mdast-util-to-hast@13.2.1.patch
   micromark@4.0.2: patches/micromark@4.0.2.patch
+  micromark-core-commonmark@2.0.3: patches/micromark-core-commonmark@2.0.3.patch
+  micromark-extension-gfm-footnote@2.1.0: patches/micromark-extension-gfm-footnote@2.1.0.patch
+  micromark-extension-gfm-table@2.1.1: patches/micromark-extension-gfm-table@2.1.1.patch
+  micromark-extension-llm-math@3.1.0: patches/micromark-extension-llm-math@3.1.0.patch
   node-pty@1.2.0-beta.15: patches/node-pty@1.2.0-beta.15.patch

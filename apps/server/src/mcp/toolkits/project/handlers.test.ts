@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - a directory junction needs no privilege on Windows.
+// oxlint-disable effecttsgo/node-builtin-import -- a directory junction needs no privilege on Windows.
 import * as NodeFSP from "node:fs/promises";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import { expect, it } from "@effect/vitest";
@@ -885,7 +885,13 @@ it.effect("a launch binds only an existing checkout that is one of the project's
         Stream.unwrap,
         Stream.runCollect,
         Effect.provide(
-          Layer.mergeAll(dependencies, imports, Layer.mock(HandoffImport.HandoffImport)({})),
+          Layer.mergeAll(
+            dependencies,
+            imports,
+            Layer.mock(HandoffImport.HandoffImport)({
+              destination: () => Effect.succeed({ projectId }),
+            }),
+          ),
         ),
       );
     expect(imported.at(-1)?.result).toMatchObject({ projectId, created: true });

@@ -76,8 +76,8 @@ import * as ScheduledTasks from "../scheduledTasks/ScheduledTaskService.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
-import { ClaudeProviderCapabilitiesV2 } from "./Adapters/ClaudeAdapterV2.ts";
-import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
+import { ClaudeProviderCapabilities } from "./Adapters/ClaudeAdapter.ts";
+import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { ProviderSessionManagerV2 } from "./ProviderSessionManager.ts";
@@ -96,7 +96,7 @@ import * as ThreadLaunch from "./ThreadLaunchService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 import * as ThreadTitleRegeneration from "./ThreadTitleRegenerationService.ts";
-import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
+import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import type * as ProviderAdapter from "@seszat/provider-core/server/ProviderAdapter";
 
@@ -137,10 +137,10 @@ const otherProject = {
 const adapter = {
   instanceId: modelSelection.instanceId,
   driver: ProviderDriverKind.make("codex"),
-  getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+  getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
   planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
   openSession: () => Effect.die("provider execution is disabled in launch tests"),
-} as ProviderAdapter.ProviderAdapterV2["Service"];
+} as ProviderAdapter.ProviderAdapter["Service"];
 
 const claudeModelSelection = {
   instanceId: ProviderInstanceId.make("claudeAgent"),
@@ -149,19 +149,19 @@ const claudeModelSelection = {
 const claudeAdapter = {
   instanceId: claudeModelSelection.instanceId,
   driver: ProviderDriverKind.make("claudeAgent"),
-  getCapabilities: () => Effect.succeed(ClaudeProviderCapabilitiesV2),
+  getCapabilities: () => Effect.succeed(ClaudeProviderCapabilities),
   planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
   openSession: () => Effect.die("provider execution is disabled in launch tests"),
-} as ProviderAdapter.ProviderAdapterV2["Service"];
+} as ProviderAdapter.ProviderAdapter["Service"];
 
 interface HarnessOptions {
-  readonly databaseLayer?: ProviderReplayHarness.ProviderReplayLayerOptions["layerDatabase"];
+  readonly databaseLayer?: ProviderReplayHarness.ProviderReplayLayerOptions["databaseLayer"];
   readonly forgeMirror?: boolean;
   readonly fetchMirror?: GitVcsDriver.GitVcsDriver["Service"]["fetchRemoteTrackingBranch"];
   readonly resolveRemoteTrackingCommit?: GitWorkflow.GitWorkflowService["Service"]["resolveRemoteTrackingCommit"];
   readonly prepareSource?: SourceRecordingService["Service"]["prepare"];
   readonly closeTerminal?: TerminalManager.TerminalManager["Service"]["close"];
-  readonly adapters?: ReadonlyArray<ProviderAdapter.ProviderAdapterV2["Service"]>;
+  readonly adapters?: ReadonlyArray<ProviderAdapter.ProviderAdapter["Service"]>;
   readonly managedFolders?: Layer.Layer<ManagedProjectFolders.ManagedProjectFolders>;
   /** Defaults to a project that tracks no repository, so worktrees are single checkouts. */
   readonly taskFolders?: Layer.Layer<TaskFolders.TaskFolders>;
@@ -201,7 +201,7 @@ function makeHarness(options: HarnessOptions = {}) {
   const layerOrchestrator = ProviderReplayHarness.layerWithRegistry(
     { name: "thread-layerLaunch" },
     layerRegistry,
-    { layerDatabase, runEffectWorker: false, managedFolders },
+    { databaseLayer: layerDatabase, runEffectWorker: false, managedFolders },
   ).pipe(Layer.provide(Layer.mock(ConversationLocationService)({})));
   const layerServerSettings = ServerSettings.layerTest(options.serverSettings);
   const layerReceipts = CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase));
@@ -297,6 +297,7 @@ function makeHarness(options: HarnessOptions = {}) {
     }),
     Layer.succeed(ProjectService.ProjectService, {
       create: () => Effect.die("unused"),
+      finishClone: () => Effect.die("unused"),
       bootstrap: () => Effect.die("unused"),
       update: () => Effect.die("unused"),
       delete: () => Effect.die("unused"),
@@ -2697,7 +2698,7 @@ it.effect("creates a strong provider-thread mapping for an imported native sessi
     const launched = yield* launches.launch(input);
 
     assert.deepInclude(launched.projection.providerThreads[0], {
-      id: IdAllocator.deriveProviderThread({
+      id: IdAllocator.derive.providerThread({
         driver: input.importedNativeThread.ref.driver,
         providerInstanceId: modelSelection.instanceId,
         nativeThreadId: input.importedNativeThread.ref.nativeId,
@@ -2721,7 +2722,7 @@ it.effect.each([true, false])(
   "keeps live question attachments provider-only (isolated %s)",
   (isolated) => {
     const harness = makeHarness();
-    const respondToRuntimeRequest: ProviderAdapter.ProviderAdapterV2SessionRuntime["respondToRuntimeRequest"] =
+    const respondToRuntimeRequest: ProviderAdapter.ProviderAdapterSessionRuntime["respondToRuntimeRequest"] =
       vi.fn(() => Effect.void);
     const runtime = Layer.fresh(RuntimeRequest.layer).pipe(
       Layer.provide(
@@ -2730,7 +2731,7 @@ it.effect.each([true, false])(
             Effect.succeed(
               Option.some({
                 respondToRuntimeRequest,
-              } as ProviderAdapter.ProviderAdapterV2SessionRuntime),
+              } as ProviderAdapter.ProviderAdapterSessionRuntime),
             ),
         }),
       ),
@@ -2760,7 +2761,7 @@ it.effect.each([true, false])(
           driver: adapter.driver,
           providerInstanceId: modelSelection.instanceId,
           model: modelSelection.model,
-          capabilities: CodexProviderCapabilitiesV2,
+          capabilities: CodexProviderCapabilities,
           cwd: "/repo",
           status: "ready",
           createdAt: now,
@@ -3098,7 +3099,9 @@ it.effect("shared intake preserves durable attachment bytes after a lost launch 
     assert.equal(rejectedEdit._tag, "OrchestratorCommandRejectedError");
     assert.equal((yield* claimedFiles).length, beforeRejectedEdit);
     assert.deepEqual(yield* fs.readFile(filePath), new Uint8Array([5, 6, 7, 8]));
-    const send = ThreadMessageIntake.sendToThread({
+    const sendAttachments = yield* ThreadMessageIntake.makeAttachmentSender;
+    const send = sendAttachments({
+      retryable: false,
       commandId: CommandId.make("intake-send"),
       scope: { person: null, purpose: "control" },
       threadId: input.threadId,
@@ -3667,7 +3670,7 @@ it.effect("starts the agent of a new worktree thread only after its branch is re
         .pipe(Effect.orDie);
       const launched = yield* launches.launch(input);
       yield* Deferred.await(branchNameStarted);
-      yield* tracker.stream(launched.threadId).pipe(
+      yield* tracker.stream({ threadId: launched.threadId }).pipe(
         Stream.filter(
           (snapshot) =>
             snapshot?.stages.some(
@@ -3750,7 +3753,7 @@ it.effect("starts the agent on the temporary branch when branch naming hangs", (
       );
       yield* Deferred.await(branchNameStarted);
       yield* TestClock.adjust("20 seconds");
-      yield* tracker.stream(launched.threadId).pipe(
+      yield* tracker.stream({ threadId: launched.threadId }).pipe(
         Stream.filter((snapshot) => snapshot?.phase === "done"),
         Stream.runHead,
       );
@@ -3812,7 +3815,7 @@ it.effect.each([0, 1])("waits for required async setup with exit %s", (exitCode)
         "preparing",
       );
       yield* Deferred.succeed(completion, undefined);
-      yield* tracker.stream(launched.threadId).pipe(
+      yield* tracker.stream({ threadId: launched.threadId }).pipe(
         Stream.filter((snapshot) => snapshot?.phase === (exitCode === 0 ? "done" : "failed")),
         Stream.runHead,
       );

@@ -20,7 +20,7 @@ import * as Guidance from "./LocalGuidance.ts";
 import {
   claudeEffectiveQueryPolicyKey,
   makeClaudeQueryOptions,
-} from "./Adapters/ClaudeAdapterV2.ts";
+} from "./Adapters/ClaudeAdapter.ts";
 import {
   CODEX_ADDITIONAL_CONTEXT_VALUE_MAX_BYTES,
   codexOwnerInstructionsContext,

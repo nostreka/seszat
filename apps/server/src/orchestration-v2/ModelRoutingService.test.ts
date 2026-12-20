@@ -1,5 +1,5 @@
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
-// @effect-diagnostics nodeBuiltinImport:off - Isolated temporary homes owned by this test.
+// oxlint-disable effecttsgo/node-builtin-import -- Isolated temporary homes owned by this test.
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";

@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - the path policy is synchronous: lstatSync and realpathSync.native resolve symlinks before containment
+// oxlint-disable effecttsgo/node-builtin-import -- the path policy is synchronous: lstatSync and realpathSync.native resolve symlinks before containment
 import type { RuntimeMode } from "@seszat/contracts";
 import type * as EffectAcpSchema from "@seszat/effect-acp/compat";
 import * as NodeFS from "node:fs";

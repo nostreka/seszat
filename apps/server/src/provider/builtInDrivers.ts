@@ -1,15 +1,15 @@
 import {
   AcpRegistryDriver,
   type AcpRegistryDriverEnv,
-} from "@seszat/provider-acp-registry/server";
+} from "@seszat/provider-acp-registry/server/driver";
 import { AntigravityDriver, type AntigravityDriverEnv } from "./Drivers/AntigravityDriver.ts";
 import { ClaudeDriver, type ClaudeDriverEnv } from "./Drivers/ClaudeDriver.ts";
 import { CodexDriver, type CodexDriverEnv } from "./Drivers/CodexDriver.ts";
 import { CursorDriver, type CursorDriverEnv } from "@seszat/provider-cursor/server";
 import { FxDriver, type FxDriverEnv } from "@seszat/provider-fx/server";
-import { OpenCodeDriver, type OpenCodeDriverEnv } from "@seszat/provider-opencode/server";
-import { MuseDriver, type MuseDriverEnv } from "@seszat/provider-muse/server";
-import { PiDriver, type PiDriverEnv } from "@seszat/provider-pi/server";
+import { OpenCodeDriver, type OpenCodeDriverEnv } from "@seszat/provider-opencode/server/driver";
+import { MuseDriver, type MuseDriverEnv } from "@seszat/provider-muse/server/driver";
+import { PiDriver, type PiDriverEnv } from "@seszat/provider-pi/server/driver";
 import type {
   AnyProviderDriver,
   ProviderUsageReaderEnv,

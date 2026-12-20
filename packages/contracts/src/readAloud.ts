@@ -12,7 +12,7 @@ export const SpeechSynthesisProvider = Schema.Union([
   Schema.Literal("local"),
 ]);
 export type SpeechSynthesisProvider = typeof SpeechSynthesisProvider.Type;
-const READ_ALOUD_LABELS = {
+export const READ_ALOUD_LABELS = {
   off: "Off",
   system: "System voices",
   local: "Local model",
@@ -49,7 +49,9 @@ export const ReadAloudSettings = Schema.Struct({
   backgroundPlayback: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
 });
 export type ReadAloudSettings = typeof ReadAloudSettings.Type;
-const DEFAULT_READ_ALOUD_SETTINGS: ReadAloudSettings = {
+/** The speeds clients offer, within the settings' range. */
+export const READ_ALOUD_SPEEDS = [0.75, 1, 1.25, 1.5] as const;
+export const DEFAULT_READ_ALOUD_SETTINGS: ReadAloudSettings = {
   provider: "off",
   environmentId: null,
   model: "",
@@ -144,6 +146,8 @@ export const SpeechSynthesisModelInstall = Schema.Struct({
   linkedFrom: Schema.optionalKey(Schema.String),
 });
 export type SpeechSynthesisModelInstall = typeof SpeechSynthesisModelInstall.Type;
+/** The local model that times the words of speech whose provider reports none. */
+export const WORD_TIMING_MODEL_ID = "word-timing";
 /** An empty model loads the environment's default local model. */
 export const SpeechSynthesisPrepareRequest = Schema.Struct({
   model: Schema.String.check(Schema.isMaxLength(160)),
@@ -184,6 +188,11 @@ export const SpeechSynthesisCatalog = Schema.Struct({
   ),
 });
 export type SpeechSynthesisCatalog = typeof SpeechSynthesisCatalog.Type;
+
+/** Whether synthesis already honors the speed setting; otherwise players speed up playback. */
+export const speechSpeedAppliedByProvider = (catalog: SpeechSynthesisCatalog, model: string) =>
+  catalog.models.find((entry) => entry.id === model)?.speedAppliedByProvider ??
+  catalog.speedAppliedByProvider;
 
 export const EMPTY_SPEECH_SYNTHESIS_CATALOG: SpeechSynthesisCatalog = {
   defaultModel: "",

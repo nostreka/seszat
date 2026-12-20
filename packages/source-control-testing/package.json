@@ -1,0 +1,21 @@
+{
+  "name": "@seszat/source-control-testing",
+  "version": "1.2.22",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    "./TestSourceControlHost": {
+      "types": "./src/TestSourceControlHost.ts",
+      "import": "./src/TestSourceControlHost.ts"
+    }
+  },
+  "dependencies": {
+    "@effect/platform-node": "4.2.0",
+    "@seszat/contracts": "workspace:*",
+    "@seszat/shared": "workspace:*",
+    "@seszat/source-control-core": "workspace:*",
+    "@types/node": "24.12.4",
+    "effect": "4.2.0"
+  }
+}

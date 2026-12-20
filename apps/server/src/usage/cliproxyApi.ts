@@ -250,7 +250,8 @@ const decodeConsumeResponse = Schema.decodeUnknownEffect(
 const HUB_DRIVERS = new Map([
   ["codex", ProviderDriverKind.make("codex")],
   ["claude", ProviderDriverKind.make("claudeAgent")],
-  ["xai", ProviderDriverKind.make("grok")],
+  // Grok Build logins report as the cursor driver; the legacy grok driver is retired.
+  ["xai", ProviderDriverKind.make("cursor")],
 ]);
 
 const CODEX_BASE = "https://chatgpt.com/backend-api/wham";

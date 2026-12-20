@@ -24,6 +24,6 @@
   },
   "dependencies": {
     "effect": "4.2.0",
-    "vite-plus": "1.8.0"
+    "vite-plus": "1.9.0"
   }
 }

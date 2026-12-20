@@ -1,6 +1,6 @@
 /** Worktrees use isolated state outside their checkout; ambient SESZAT_HOME could otherwise select the live userdata database. */
 
-// @effect-diagnostics nodeBuiltinImport:off - hashes the canonical worktree path before Effect services exist.
+// oxlint-disable effecttsgo/node-builtin-import -- hashes the canonical worktree path before Effect services exist.
 import * as NodeCrypto from "node:crypto";
 import * as NodeOS from "node:os";
 import * as Effect from "effect/Effect";
