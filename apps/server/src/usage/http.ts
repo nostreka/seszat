@@ -17,6 +17,7 @@ import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 
 import { ServerConfig } from "../config.ts";
 import { annotateEnvironmentRequest } from "../auth/http.ts";
+import { loopbackBindAddress } from "../auth/utils.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { UsageLimitSources } from "./UsageLimitSources.ts";
@@ -25,9 +26,39 @@ const tailnetAddresses = new NodeNet.BlockList();
 tailnetAddresses.addSubnet("100.64.0.0", 10, "ipv4");
 tailnetAddresses.addSubnet("fd7a:115c:a1e0::", 48, "ipv6");
 
-const isTailnetAddress = (address: string) => {
+const loopbackAddresses = new NodeNet.BlockList();
+loopbackAddresses.addSubnet("127.0.0.0", 8, "ipv4");
+loopbackAddresses.addAddress("::1", "ipv6");
+
+const isIn = (addresses: NodeNet.BlockList, address: string) => {
   const family = NodeNet.isIP(address);
-  return family !== 0 && tailnetAddresses.check(address, family === 4 ? "ipv4" : "ipv6");
+  return family !== 0 && addresses.check(address, family === 4 ? "ipv4" : "ipv6");
+};
+
+const isTailnetAddress = (address: string) => isIn(tailnetAddresses, address);
+
+/**
+ * Whether a usage limits request comes from a tailnet client. An engine bound to its tailnet
+ * address trusts only the transport peer. A loopback engine, such as stock Nostreka AI, is reached
+ * through a local reverse proxy (Caddy, Tailscale Serve) and trusts only the client that proxy
+ * appended to X-Forwarded-For. A loopback relay that appends nothing, a Cloudflare tunnel, or a
+ * browser page never counts as a tailnet client.
+ */
+export const isTailnetUsageClient = (input: {
+  readonly host: string | undefined;
+  readonly peer: string;
+  readonly headers: Readonly<Record<string, string | undefined>>;
+}) => {
+  if (input.headers.origin !== undefined) return false;
+  if (isTailnetAddress(input.host ?? "")) return isTailnetAddress(input.peer);
+  if (
+    loopbackBindAddress(input.host) === undefined ||
+    !isIn(loopbackAddresses, input.peer) ||
+    input.headers["cf-ray"] !== undefined
+  ) {
+    return false;
+  }
+  return isTailnetAddress(input.headers["x-forwarded-for"]?.split(",").at(-1)?.trim() ?? "");
 };
 
 export const usageHttpApiLayer = HttpApiBuilder.group(
@@ -74,16 +105,15 @@ export const usageHttpApiLayer = HttpApiBuilder.group(
       Effect.fn("environment.usage.limits")(function* (args) {
         yield* annotateEnvironmentRequest(args.endpoint.name);
         const request = yield* HttpServerRequest.HttpServerRequest;
-        const peer = Option.getOrElse(request.remoteAddress, () => "");
-        // Use the transport peer, never Host/Forwarded headers supplied by the caller.
-        // Loopback proxies (including public relays) must not turn into anonymous tailnet clients.
         if (
-          !isTailnetAddress(config.host ?? "") ||
-          !isTailnetAddress(peer) ||
-          request.headers.origin !== undefined
+          !isTailnetUsageClient({
+            host: config.host,
+            peer: Option.getOrElse(request.remoteAddress, () => ""),
+            headers: request.headers,
+          })
         ) {
           return yield* new EnvironmentHttpForbiddenError({
-            message: "Usage limits require a direct tailnet connection.",
+            message: "Usage limits require a tailnet connection.",
           });
         }
         yield* HttpEffect.appendPreResponseHandler((_request, response) =>
