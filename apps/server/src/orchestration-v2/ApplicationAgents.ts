@@ -394,7 +394,7 @@ const make = Effect.gen(function* () {
         ),
       );
     });
-    const call: NonNullable<ProviderAdapter.ProviderAdapterV2TurnInput["callApplicationTool"]> =
+    const call: NonNullable<ProviderAdapter.ProviderAdapterTurnInput["callApplicationTool"]> =
       Effect.fn("ApplicationAgents.call")(function* (input) {
         const tool = entry.manifest.tools.find((candidate) => candidate.name === input.name);
         if (!tool) return yield* Effect.fail("This application tool is not granted.");

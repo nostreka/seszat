@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off globalDate:off extendsNativeError:off - The synchronous store uses Node SQLite, native errors and injectable wall-clock time outside the Effect runtime.
+// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-date, effecttsgo/extends-native-error -- The synchronous store uses Node SQLite, native errors and injectable wall-clock time outside the Effect runtime.
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";

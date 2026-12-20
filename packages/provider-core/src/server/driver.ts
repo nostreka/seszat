@@ -53,7 +53,7 @@ export interface ProviderInstance {
   readonly snapshot: ManagedServerProvider;
   /** Reads the operator can perform without prompting, using this instance's effective policy. */
   readonly threadReadScope?: (
-    policy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
+    policy: ProviderAdapter.ProviderAdapterRuntimePolicy,
   ) => Effect.Effect<"host" | "workspace" | undefined>;
   readonly snapshotForCwd?: (
     cwd: string,
@@ -79,7 +79,7 @@ export interface ProviderInstance {
   readonly consumeResetCredit?: (
     creditId: string | undefined,
   ) => Effect.Effect<ProviderConsumeResetCreditOutcome, ProviderDriverError>;
-  readonly orchestrationAdapter: ProviderAdapter.ProviderAdapterV2["Service"];
+  readonly orchestrationAdapter: ProviderAdapter.ProviderAdapter["Service"];
   readonly textGeneration: ProviderTextGeneration;
   /** Opt in only with tools, ambient context and session persistence disabled. */
   readonly generateEphemeral?: (
@@ -90,6 +90,8 @@ export interface ProviderInstance {
   /** Its text generation can investigate a checkout read-only, which review guides need. */
   readonly investigatesCheckout?: boolean;
   readonly auth?: ProviderAuthController;
+  /** When the login's allowance is narrower than the session credential binding. */
+  readonly usageLimitKey?: string;
   readonly acpSessionManagement?: {
     readonly listSessions: (input: {
       readonly cwd: string;

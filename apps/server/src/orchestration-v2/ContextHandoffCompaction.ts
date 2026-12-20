@@ -6,13 +6,13 @@ import type { ProviderTurnId, ThreadTokenUsageSnapshot } from "@seszat/contracts
 import { ContextHandoffBudgetError } from "@seszat/provider-core/server/failure";
 import {
   ProviderAdapterEventStreamError,
-  type ProviderAdapterV2Error,
-  type ProviderAdapterV2Event,
-  type ProviderAdapterV2SessionRuntime,
+  type ProviderAdapterError,
+  type ProviderAdapterEvent,
+  type ProviderAdapterSessionRuntime,
 } from "@seszat/provider-core/server/ProviderAdapter";
 
-type TurnInput = Parameters<ProviderAdapterV2SessionRuntime["startTurn"]>[0];
-type Terminal = Extract<ProviderAdapterV2Event, { type: "turn.terminal" }>;
+type TurnInput = Parameters<ProviderAdapterSessionRuntime["startTurn"]>[0];
+type Terminal = Extract<ProviderAdapterEvent, { type: "turn.terminal" }>;
 const isContextHandoffBudgetError = Schema.is(ContextHandoffBudgetError);
 
 /**
@@ -21,16 +21,16 @@ const isContextHandoffBudgetError = Schema.is(ContextHandoffBudgetError);
  * failure stands.
  */
 export function withContextHandoffCompaction(
-  session: ProviderAdapterV2SessionRuntime,
+  session: ProviderAdapterSessionRuntime,
   start: (input: TurnInput, compacted: boolean) => ReturnType<typeof session.startTurn>,
-): ProviderAdapterV2SessionRuntime {
+): ProviderAdapterSessionRuntime {
   let active:
     | {
         input: TurnInput;
         turnId?: ProviderTurnId;
         usage: ThreadTokenUsageSnapshot | null;
         settled: boolean;
-        done: Deferred.Deferred<Terminal, ProviderAdapterV2Error>;
+        done: Deferred.Deferred<Terminal, ProviderAdapterError>;
       }
     | undefined;
   const observe = (events: typeof session.events) =>
@@ -72,7 +72,7 @@ export function withContextHandoffCompaction(
           return event;
         }),
       ),
-      Stream.filter((event): event is ProviderAdapterV2Event => event !== null),
+      Stream.filter((event): event is ProviderAdapterEvent => event !== null),
       Stream.ensuring(
         Effect.suspend(() =>
           active === undefined
@@ -94,12 +94,13 @@ export function withContextHandoffCompaction(
     ...(session.subscribeEvents === undefined
       ? {}
       : {
-          subscribeEvents: session.subscribeEvents.pipe(
-            Effect.map((subscription) => ({
-              ...subscription,
-              events: observe(subscription.events),
-            })),
-          ),
+          subscribeEvents: (accept) =>
+            session.subscribeEvents!(accept).pipe(
+              Effect.map((subscription) => ({
+                ...subscription,
+                events: observe(subscription.events),
+              })),
+            ),
         }),
     startTurn: (input) =>
       start(input, false).pipe(
@@ -115,7 +116,7 @@ export function withContextHandoffCompaction(
                 input,
                 usage: null as ThreadTokenUsageSnapshot | null,
                 settled: false,
-                done: yield* Deferred.make<Terminal, ProviderAdapterV2Error>(),
+                done: yield* Deferred.make<Terminal, ProviderAdapterError>(),
               };
               active = compact;
               yield* session.compactThread!({

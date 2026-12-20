@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - Bridges Playwright's WebSocket transport to the desktop's fds.
+// oxlint-disable effecttsgo/node-builtin-import -- Bridges Playwright's WebSocket transport to the desktop's fds.
 /** Playwright needs a CDP WebSocket; the secret loopback endpoint relays desktop debugger frames over bootstrap fds. */
 import * as NodeStream from "@effect/platform-node/NodeStream";
 import * as NodeSocketServer from "@effect/platform-node/NodeSocketServer";
@@ -96,11 +96,10 @@ const headless = DesktopBrowserChannel.of({
 
 export const headlessLayer = Layer.succeed(DesktopBrowserChannel, headless);
 
-const make = Effect.gen(function* () {
-  const config = yield* ServerConfig.ServerConfig;
-  const inputFd = config.desktopBrowserFd;
-  const controlFd = config.desktopBrowserControlFd;
-  if (inputFd === undefined || controlFd === undefined) return headless;
+export const makeFromInput = Effect.fn("DesktopBrowserChannel.makeFromInput")(function* <E = never>(
+  input: Stream.Stream<Uint8Array, Error>,
+  writeLine: (line: string) => Effect.Effect<void, E>,
+) {
   const changes = yield* PubSub.unbounded<{ key: DesktopTabKey; attached: boolean }>();
   const attachedTabs = new Set<string>();
   // Missing reports protect desktop tabs until the renderer explicitly marks them hidden.
@@ -113,23 +112,14 @@ const make = Effect.gen(function* () {
   const command = (message: DesktopBrowserCommandType) =>
     writeLock.withPermits(1)(
       encodeCommand(message).pipe(
-        Effect.flatMap((line) => writeAllToFileDescriptor(controlFd, Buffer.from(`${line}\n`))),
+        Effect.flatMap((line) => writeLine(`${line}\n`)),
         Effect.catchCause((cause) =>
           Effect.logWarning("desktop browser command failed", { cause }),
         ),
       ),
     );
 
-  // Use cancellable socket reads; filesystem pipe reads keep Node alive after scope shutdown.
-  const readable = yield* Effect.acquireRelease(
-    Effect.sync(() => new NodeNet.Socket({ fd: inputFd, readable: true, writable: false })),
-    (stream) => Effect.sync(() => stream.destroy()),
-  );
-  yield* NodeStream.fromReadable<Uint8Array, Error>({
-    evaluate: () => readable,
-    closeOnDone: true,
-    onError: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
-  }).pipe(
+  yield* input.pipe(
     Stream.pipeThroughChannel(Ndjson.decode({ ignoreEmptyLines: true })),
     Stream.mapEffect((value) => decodeEvent(value).pipe(Effect.option)),
     Stream.runForEach((decoded) => {
@@ -296,6 +286,28 @@ const make = Effect.gen(function* () {
       return command({ type: "viewerSize", ...key, size });
     }),
   });
+});
+
+const make = Effect.gen(function* () {
+  const config = yield* ServerConfig.ServerConfig;
+  const inputFd = config.desktopBrowserFd;
+  const controlFd = config.desktopBrowserControlFd;
+
+  if (inputFd === undefined || controlFd === undefined) return headless;
+
+  // Use cancellable socket reads; filesystem pipe reads keep Node alive after scope shutdown.
+  const readable = yield* Effect.acquireRelease(
+    Effect.sync(() => new NodeNet.Socket({ fd: inputFd, readable: true, writable: false })),
+    (stream) => Effect.sync(() => stream.destroy()),
+  );
+  return yield* makeFromInput(
+    NodeStream.fromReadable<Uint8Array, Error>({
+      evaluate: () => readable,
+      closeOnDone: true,
+      onError: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
+    }),
+    (line) => writeAllToFileDescriptor(controlFd, Buffer.from(line)),
+  );
 });
 
 export const layer = Layer.effect(DesktopBrowserChannel, make);

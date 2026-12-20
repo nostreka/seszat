@@ -8,7 +8,7 @@ import {
   type OrchestrationV2AppThread,
   type OrchestrationV2Run,
 } from "@seszat/contracts";
-import type { ProviderAdapterV2TurnInput } from "@seszat/provider-core/server/ProviderAdapter";
+import type { ProviderAdapterTurnInput } from "@seszat/provider-core/server/ProviderAdapter";
 import {
   McpProviderSessions,
   layer as mcpProviderSessionsLayer,
@@ -72,9 +72,9 @@ function makeSession(threadId: ThreadId): McpProviderSessionConfig {
 
 function makeTurnInput(
   appThread: OrchestrationV2AppThread,
-  runtimePolicy: ProviderAdapterV2TurnInput["runtimePolicy"],
+  runtimePolicy: ProviderAdapterTurnInput["runtimePolicy"],
   driver = "codex",
-): ProviderAdapterV2TurnInput {
+): ProviderAdapterTurnInput {
   return {
     runId: RUN_ID,
     attemptId: ATTEMPT_ID,
@@ -82,7 +82,7 @@ function makeTurnInput(
     providerThread: { driver },
     modelSelection: { instanceId: INSTANCE_ID, model: "gpt-5" },
     runtimePolicy,
-  } as unknown as ProviderAdapterV2TurnInput;
+  } as unknown as ProviderAdapterTurnInput;
 }
 
 function testLayers(options: {

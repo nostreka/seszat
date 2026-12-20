@@ -101,19 +101,44 @@ export const V2TurnStartParams = CodexSchema.V2TurnStartParams.pipe(
 );
 
 /** The generated `thread/start` schema omits these experimental fields; this is what the wire accepts. */
-export const V2ThreadStartParams = CodexSchema.V2ThreadStartParams.pipe(
-  Schema.fieldsAssign({
-    dynamicTools: Schema.optionalKey(
-      Schema.Array(CodexSchema.V2ThreadStartParams__DynamicToolSpec),
-    ),
-    environments: Schema.optionalKey(
-      Schema.Array(CodexSchema.V2ThreadStartParams__TurnEnvironmentParams),
-    ),
-    selectedCapabilityRoots: Schema.optionalKey(
-      Schema.Array(CodexSchema.V2ThreadStartParams__SelectedCapabilityRoot),
-    ),
-  }),
-);
+export const V2ThreadStartParams = Schema.Struct({
+  approvalPolicy: Schema.optionalKey(
+    Schema.Union([CodexSchema.V2ThreadStartParams__AskForApproval, Schema.Null]),
+  ),
+  approvalsReviewer: Schema.optionalKey(
+    Schema.Union([CodexSchema.V2ThreadStartParams__ApprovalsReviewer, Schema.Null]),
+  ),
+  baseInstructions: Schema.optionalKey(Schema.Union([Schema.String, Schema.Null])),
+  config: Schema.optionalKey(
+    Schema.Union([Schema.Record(Schema.String, Schema.Json), Schema.Null]),
+  ),
+  cwd: Schema.optionalKey(Schema.Union([Schema.String, Schema.Null])),
+  developerInstructions: Schema.optionalKey(Schema.Union([Schema.String, Schema.Null])),
+  ephemeral: Schema.optionalKey(Schema.Union([Schema.Boolean, Schema.Null])),
+  model: Schema.optionalKey(Schema.Union([Schema.String, Schema.Null])),
+  modelProvider: Schema.optionalKey(Schema.Union([Schema.String, Schema.Null])),
+  personality: Schema.optionalKey(
+    Schema.Union([CodexSchema.V2ThreadStartParams__Personality, Schema.Null]),
+  ),
+  sandbox: Schema.optionalKey(
+    Schema.Union([CodexSchema.V2ThreadStartParams__SandboxMode, Schema.Null]),
+  ),
+  serviceName: Schema.optionalKey(Schema.Union([Schema.String, Schema.Null])),
+  serviceTier: Schema.optionalKey(Schema.Union([Schema.String, Schema.Null])),
+  sessionStartSource: Schema.optionalKey(
+    Schema.Union([CodexSchema.V2ThreadStartParams__ThreadStartSource, Schema.Null]),
+  ),
+  threadSource: Schema.optionalKey(
+    Schema.Union([CodexSchema.V2ThreadStartParams__ThreadSource, Schema.Null]),
+  ),
+  dynamicTools: Schema.optionalKey(Schema.Array(CodexSchema.V2ThreadStartParams__DynamicToolSpec)),
+  environments: Schema.optionalKey(
+    Schema.Array(CodexSchema.V2ThreadStartParams__TurnEnvironmentParams),
+  ),
+  selectedCapabilityRoots: Schema.optionalKey(
+    Schema.Array(CodexSchema.V2ThreadStartParams__SelectedCapabilityRoot),
+  ),
+});
 
 export const make = Effect.fn("@seszat/effect-codex-app-server/CodexAppServerClient.make")(function* (
   stdio: Stdio.Stdio,

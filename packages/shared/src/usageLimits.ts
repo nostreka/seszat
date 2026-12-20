@@ -21,7 +21,14 @@ import { isLocalLoopbackHost, isWildcardHost } from "./hostClassification.ts";
 
 const MINUTE = 60_000;
 
-export { exhaustedUsageWindow, resolveNewThreadModelSelection } from "@seszat/contracts";
+// One implementation in contracts, which clients also use to pick a new thread's model.
+export {
+  claudeScopedWindowId,
+  exhaustedUsageWindow,
+  planUsageWindows,
+  resolveNewThreadModelSelection,
+  windowLimitsModel,
+} from "@seszat/contracts";
 
 export const CHATGPT_USAGE_URL = "https://chatgpt.com/#settings/Usage";
 export const CHATGPT_USAGE_LIMIT_CODE = "subscription_sharing_usage_limit_exceeded";
@@ -569,25 +576,30 @@ function antigravityWindowGroup(window: Pick<ServerProviderUsageWindow, "id" | "
   readonly rank: number;
   readonly key: string;
 } {
-  const separator = window.label.indexOf(" · ");
-  const labelGroup = separator > 0 ? window.label.slice(0, separator).trim().toLowerCase() : null;
-  const idPrefix = window.id.match(/^(.+)-[^-]+$/)?.[1]?.toLowerCase() ?? null;
+  // Older servers separate the family with a dot. The primary family now omits its name.
+  const label = window.label.trim().toLowerCase();
+  const labelGroup = label.match(/^(.+?)(?: · .+| session| weekly)$/)?.[1]?.trim();
+  const idPrefix = window.id.match(/^(.+)-[^-]+$/)?.[1]?.toLowerCase();
   const key =
-    (labelGroup !== "antigravity" ? labelGroup : null) ?? idPrefix ?? window.id.toLowerCase();
+    idPrefix ?? (labelGroup !== "antigravity" ? labelGroup : null) ?? window.id.toLowerCase();
   if (
     idPrefix === "gemini" ||
     idPrefix?.startsWith("gemini-") ||
+    label === "session" ||
+    label === "weekly" ||
+    label.startsWith("gemini ") ||
     labelGroup?.startsWith("gemini")
   ) {
-    return { rank: 0, key };
+    return { rank: 0, key: idPrefix ?? "gemini" };
   }
   if (
     idPrefix === "3p" ||
     idPrefix?.startsWith("3p-") ||
+    label.startsWith("claude and gpt ") ||
     labelGroup?.includes("claude") ||
     labelGroup?.includes("gpt")
   ) {
-    return { rank: 1, key };
+    return { rank: 1, key: idPrefix ?? "3p" };
   }
   return { rank: 2, key };
 }
@@ -682,9 +694,11 @@ function planCapacity(account: LimitAccount, kind: ServerProviderUsageWindow["ki
   return undefined;
 }
 
-// Codex ids name slots, so pool by kind; other drivers' ids identify distinct allowances.
+// Codex primary/secondary ids name slots; its individual credit cap is a separate allowance.
 function poolKey(driver: ServerProvider["driver"], window: ServerProviderUsageWindow): string {
-  return driver === "codex" ? window.kind : `${window.kind}:${window.id}`;
+  return driver === "codex" && window.id !== "individual"
+    ? window.kind
+    : `${window.kind}:${window.id}`;
 }
 
 function poolMember(account: LimitAccount, reported: ServerProviderUsageWindow, now: number) {

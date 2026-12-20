@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - OAuth loopback listener uses Node APIs.
+// oxlint-disable effecttsgo/node-builtin-import -- OAuth loopback listener uses Node APIs.
 import * as NodeHttp from "node:http";
 import {
   ProviderSetupError,
@@ -360,6 +360,7 @@ export const makeCodexChatGptAuth = Effect.fn("makeCodexChatGptAuth")(function* 
       .pipe(
         Effect.mapError(
           () =>
+            // oxlint-disable-next-line t3code/require-error-cause -- the transport error holds the token request, whose body carries the authorization code or refresh token
             new TransientExchangeError({
               detail: "ChatGPT sign-in is temporarily unavailable. Try again.",
             }),

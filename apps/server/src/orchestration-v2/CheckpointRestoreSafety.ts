@@ -222,6 +222,7 @@ export const isCheckpointRestoreIsolated = Effect.fn("orchestrationV2.isCheckpoi
           )),
         ];
         const shell = yield* projections.getShellSnapshot();
+        const scopeCwds = yield* projections.getCheckpointScopeCwds();
         const threads = [...shell.threads, ...shell.archivedThreads];
         const threadsById = new Map(threads.map((candidate) => [candidate.id, candidate]));
         const subagentAncestors = (candidate: OrchestrationV2ThreadShell) => {
@@ -244,6 +245,7 @@ export const isCheckpointRestoreIsolated = Effect.fn("orchestrationV2.isCheckpoi
           ReadonlyArray<OrchestrationV2ProviderThread>
         >();
         const checkedPaths = new Set<string>();
+        const sessionCwds = yield* projections.getLiveSessionCwds();
         for (const otherThread of threads) {
           if (otherThread.id === thread.id || otherThread.deletedAt !== null) continue;
           // An idle side chat that only answered questions never touched the shared worktree.
@@ -261,18 +263,22 @@ export const isCheckpointRestoreIsolated = Effect.fn("orchestrationV2.isCheckpoi
             );
             if (turnItems.length === 0) continue;
           }
-          const other = yield* projections.getCheckpointContext(otherThread.id);
+          // Only a stopped subagent in this worktree needs its runs, so most threads skip the read.
+          const runs =
+            otherThread.worktreePath === worktreePath && otherThread.activeRunId === null
+              ? (yield* projections.getCheckpointContext(otherThread.id)).runs
+              : [];
           const nativeSubagent = isProviderNativeSubagentThread(otherThread);
           const ancestors = subagentAncestors(otherThread);
           // Native children can be runless; their completion lives on the parent's task record.
           if (
             otherThread.worktreePath === worktreePath &&
             (STOPPED_SUBAGENT_STATUSES.has(otherThread.status) ||
-              (nativeSubagent && otherThread.status === "idle" && other.runs.length === 0)) &&
+              (nativeSubagent && otherThread.status === "idle" && runs.length === 0)) &&
             otherThread.activeRunId === null &&
             !isLiveSubagentShell(otherThread) &&
             ancestors !== undefined &&
-            !other.runs.some((run) => UNFINISHED_RUN_STATUSES.has(run.status)) &&
+            !runs.some((run) => UNFINISHED_RUN_STATUSES.has(run.status)) &&
             otherThread.lineage.parentThreadId !== null &&
             otherThread.forkedFrom?.type === "node"
           ) {
@@ -336,27 +342,18 @@ export const isCheckpointRestoreIsolated = Effect.fn("orchestrationV2.isCheckpoi
               }
             }
           }
-          const providerContext = yield* projections.getThreadProviderContext(otherThread.id);
           const paths = [
             otherThread.workspaceRoot,
             otherThread.worktreePath,
-            ...other.checkpointScopes.map((candidate) => candidate.cwd),
+            ...(scopeCwds.get(otherThread.id) ?? []).map((scope) => scope.cwd),
             ...((yield* dependencies.locations === undefined
               ? Effect.succeed(null)
               : dependencies.locations.current(otherThread.id))?.locations.map(
               (entry) => entry.location.cwd,
             ) ?? []),
-            // A failed turn can leave an errored session with a live event stream.
-            // A session shared across threads keeps the cwd it was opened with,
-            // often another thread's; each turn runs in the thread's own
-            // worktree or project root, which this list already covers.
-            ...providerContext.providerSessions
-              .filter(
-                (session) =>
-                  session.status !== "stopped" &&
-                  !session.capabilities.sessions.supportsMultipleProviderThreadsPerSession,
-              )
-              .map((session) => session.cwd),
+            // Errored sessions can still stream. Shared sessions retain another thread's opening cwd;
+            // turn worktrees and project roots are already covered here.
+            ...(sessionCwds.get(otherThread.id) ?? []).map((session) => session.cwd),
           ].filter((value): value is string => value !== null);
           if (
             otherThread.workspaceRoot === null &&

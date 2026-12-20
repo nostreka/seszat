@@ -23,19 +23,40 @@ export const KernelRelease = Context.Reference<string>(
   },
 );
 
+// Both defaults need the same process report. A failed read can be transient.
+let cachedGlibcVersionRuntime: string | undefined;
+
+// Without excludeNetwork, getReport() does a synchronous reverse DNS lookup per open socket.
+function readGlibcVersionRuntime(): string | undefined {
+  if (cachedGlibcVersionRuntime !== undefined) return cachedGlibcVersionRuntime;
+  const report = process.report as (NodeJS.ProcessReport & { excludeNetwork: boolean }) | undefined;
+  if (!report) return undefined;
+  const excludeNetwork = report.excludeNetwork;
+  try {
+    report.excludeNetwork = true;
+    const header = (report.getReport() as { header?: { glibcVersionRuntime?: unknown } }).header;
+    if (typeof header?.glibcVersionRuntime !== "string") return undefined;
+    cachedGlibcVersionRuntime = header.glibcVersionRuntime;
+    return cachedGlibcVersionRuntime;
+  } catch {
+    return undefined;
+  } finally {
+    report.excludeNetwork = excludeNetwork;
+  }
+}
+
 export const LinuxLibc = Context.Reference<"gnu" | "musl">(
   "@seszat/shared/HostProcess/LinuxLibc",
   {
-    defaultValue: () => {
-      try {
-        const report = process.report?.getReport() as
-          | { header?: { glibcVersionRuntime?: unknown } }
-          | undefined;
-        return typeof report?.header?.glibcVersionRuntime === "string" ? "gnu" : "musl";
-      } catch {
-        return "musl";
-      }
-    },
+    defaultValue: () => (readGlibcVersionRuntime() === undefined ? "musl" : "gnu"),
+  },
+);
+
+/** The running glibc, such as `2.39`; undefined off glibc. */
+export const GlibcVersion = Context.Reference<string | undefined>(
+  "@seszat/shared/HostProcess/GlibcVersion",
+  {
+    defaultValue: readGlibcVersionRuntime,
   },
 );
 
@@ -88,6 +109,11 @@ export const Arguments = Context.Reference<ReadonlyArray<string>>(
   },
 );
 
+/** Original shell command spelling; argv[0] and execPath instead identify the resolved binary. */
+export const InvokedAs = Context.Reference<string>("@seszat/shared/HostProcess/InvokedAs", {
+  defaultValue: () => process.argv0,
+});
+
 export const IsExecutable = Context.Reference<boolean>("@seszat/shared/HostProcess/IsExecutable", {
   defaultValue: () => NodeSea.isSea(),
 });
@@ -120,6 +146,45 @@ export const Addresses = Context.Reference<Effect.Effect<ReadonlySet<string>>>(
       );
       return new Set([...interfaces, ...resolved]);
     }),
+  },
+);
+
+/**
+ * Addresses on interfaces with no link-layer address: VPN and other tunnels
+ * (macOS utun, WireGuard, tun), which no LAN peer reaches.
+ */
+export const TunnelAddresses = Context.Reference<Effect.Effect<ReadonlySet<string>>>(
+  "@seszat/shared/HostProcess/TunnelAddresses",
+  {
+    defaultValue: () =>
+      Effect.sync(
+        () =>
+          new Set(
+            Object.values(NodeOS.networkInterfaces())
+              .flat()
+              .flatMap((entry) =>
+                entry && entry.mac === "00:00:00:00:00:00" ? [entry.address] : [],
+              ),
+          ),
+      ),
+  },
+);
+
+export const NetworkInterfaces = Context.Reference<
+  () => ReturnType<typeof NodeOS.networkInterfaces>
+>("@seszat/shared/HostProcess/NetworkInterfaces", {
+  defaultValue: () => NodeOS.networkInterfaces,
+});
+
+export const AvailableMemoryBytes = Context.Reference<() => number>(
+  "@seszat/shared/HostProcess/AvailableMemoryBytes",
+  { defaultValue: () => process.availableMemory },
+);
+
+export const TotalMemoryBytes = Context.Reference<() => number>(
+  "@seszat/shared/HostProcess/TotalMemoryBytes",
+  {
+    defaultValue: () => NodeOS.totalmem,
   },
 );
 

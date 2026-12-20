@@ -1,6 +1,7 @@
 import type {
   OrchestrationV2AppThread,
   OrchestrationV2ThreadShell,
+  OrchestrationV2ThreadShellSnapshot,
   ThreadId,
 } from "@seszat/contracts";
 import * as Cause from "effect/Cause";
@@ -81,6 +82,29 @@ export function isSnoozed(
   return !wokeOnError;
 }
 
+/**
+ * Another open thread in the worktree may still need what a settle script tears down, so only the
+ * last one to leave runs it. Children that leave cleanup to a parent there, archived or not, don't
+ * hold it back.
+ */
+export function worktreeUsedByOtherThread(
+  threadId: ThreadId,
+  worktree: {
+    readonly threads: ReadonlyArray<
+      Pick<OrchestrationV2ThreadShell, "id" | "settledOverride" | "lineage">
+    >;
+    readonly archivedThreads: ReadonlyArray<Pick<OrchestrationV2ThreadShell, "id">>;
+  },
+): boolean {
+  const ids = new Set([...worktree.threads, ...worktree.archivedThreads].map(({ id }) => id));
+  return worktree.threads.some(
+    (other) =>
+      other.id !== threadId &&
+      other.settledOverride !== "settled" &&
+      (other.lineage.parentThreadId === null || !ids.has(other.lineage.parentThreadId)),
+  );
+}
+
 export class ThreadSettlementServiceV2 extends Context.Service<
   ThreadSettlementServiceV2,
   { readonly start: () => Effect.Effect<void, never, Scope.Scope> }
@@ -96,6 +120,37 @@ export const make = Effect.gen(function* () {
   const scriptRuns = yield* FiberSet.make<void>();
   const scriptSlot = yield* Semaphore.make(1);
   const attempts = new Map<ThreadId, { timestamp: number; commandWritten: boolean }>();
+  // Scripts waiting for the last open thread in their worktree, bound to that worktree.
+  const heldSettleScripts = new Map<
+    ThreadId,
+    { readonly worktreePath: string; readonly settledAt: DateTime.Utc }
+  >();
+
+  // The script that ran covers the other settled threads queued in the same worktree.
+  const settleCoveredScripts = (
+    threadId: ThreadId,
+    worktree: Pick<OrchestrationV2ThreadShellSnapshot, "threads" | "archivedThreads">,
+  ) =>
+    Effect.forEach(
+      [...worktree.threads, ...worktree.archivedThreads],
+      (other) => {
+        if (
+          other.id === threadId ||
+          other.settledAt === null ||
+          !pending.isQueued(other.id, other.settledAt)
+        ) {
+          return Effect.void;
+        }
+        // Covered like its own run: a repeated settle event must not queue it again.
+        attempts.set(other.id, {
+          timestamp: DateTime.toEpochMillis(other.settledAt),
+          commandWritten: true,
+        });
+        heldSettleScripts.delete(other.id);
+        return pending.settle(other.id, other.settledAt);
+      },
+      { discard: true },
+    );
 
   const runSettleScript = Effect.fn("ThreadSettlementServiceV2.runSettleScript")(
     function* (threadId: ThreadId, settledAt: DateTime.Utc, expectedPath?: string) {
@@ -106,12 +161,25 @@ export const make = Effect.gen(function* () {
         if (previous.commandWritten) yield* dequeue;
         return;
       }
+      const held = heldSettleScripts.get(threadId);
+      const heldIn =
+        held !== undefined && DateTime.Equivalence(held.settledAt, settledAt)
+          ? held.worktreePath
+          : undefined;
+      // Cleared before the queue check: a newer settlement leaves this one unqueued but still held.
+      if (heldIn !== undefined) heldSettleScripts.delete(threadId);
+      // Another thread's script in the same worktree already covered this one.
+      if (!pending.isQueued(threadId, settledAt)) return;
 
       const queued = yield* projections.getThread(threadId);
       const worktreePath = queued.worktreePath;
       if (worktreePath === null || (expectedPath !== undefined && expectedPath !== worktreePath)) {
         return yield* dequeue;
       }
+      // A held script tears down the worktree that held it, never the one its thread moved to.
+      if (heldIn !== undefined && heldIn !== worktreePath) return yield* dequeue;
+      // A move drops the queued row in its own write; a waiting run still finds it in memory.
+      if (!(yield* pending.isPersisted(threadId))) return yield* dequeue;
       const isCurrent = (thread: OrchestrationV2AppThread) =>
         thread.deletedAt === null &&
         thread.settledOverride === "settled" &&
@@ -129,6 +197,12 @@ export const make = Effect.gen(function* () {
         );
         if (parent?.worktreePath === worktreePath) return yield* dequeue;
       }
+      const worktree = yield* projections.getShellSnapshot({ worktreePath });
+      // Stays queued: the last thread to leave the worktree retries it.
+      if (worktreeUsedByOtherThread(threadId, worktree)) {
+        heldSettleScripts.set(threadId, { worktreePath, settledAt });
+        return;
+      }
 
       const canWriteCommand = projections.getThread(threadId).pipe(
         Effect.map((current) => isCurrent(current) && current.projectId === thread.projectId),
@@ -144,7 +218,10 @@ export const make = Effect.gen(function* () {
       });
       const attempt = { timestamp, commandWritten: run.status !== "started" };
       attempts.set(threadId, attempt);
-      if (run.status !== "started") return yield* dequeue;
+      if (run.status !== "started") {
+        yield* dequeue;
+        return yield* settleCoveredScripts(threadId, worktree);
+      }
 
       // Once the shell receives the command, restarting must not launch it again.
       yield* (run.commandWritten ?? Effect.succeed(true)).pipe(
@@ -152,7 +229,8 @@ export const make = Effect.gen(function* () {
           Effect.gen(function* () {
             if (written) {
               attempt.commandWritten = true;
-              return yield* dequeue;
+              yield* dequeue;
+              return yield* settleCoveredScripts(threadId, worktree);
             }
             if (attempts.get(threadId) === attempt) attempts.delete(threadId);
             if (!(yield* canWriteCommand)) yield* dequeue;
@@ -202,9 +280,11 @@ export const make = Effect.gen(function* () {
       ) {
         return yield* terminals.closeOnSettle({ threadId });
       }
-      // Protect the worktree from storage cleanup while its terminals close.
-      yield* pending.enqueue(threadId, settledAt);
+      // Marking it here keeps storage cleanup off the worktree while its terminals close. The
+      // settlement's own write queued it; a move since then dropped it.
+      const queued = yield* pending.enqueue(threadId, settledAt);
       yield* terminals.closeOnSettle({ threadId });
+      if (!queued) return;
       yield* runSettleScript(threadId, settledAt, worktreePath).pipe(FiberSet.run(scriptRuns));
     },
     (effect, threadId) =>
@@ -220,11 +300,33 @@ export const make = Effect.gen(function* () {
       ),
   );
 
+  // A thread that settles, archives, is deleted or moves may be the last one a held script waited
+  // for. The event names only that thread's new state, so every held script re-checks its own worktree.
+  const retryHeldSettleScripts = Effect.suspend(() =>
+    Effect.forEach(
+      [...heldSettleScripts],
+      ([threadId, { settledAt }]) =>
+        runSettleScript(threadId, settledAt).pipe(FiberSet.run(scriptRuns)),
+      { discard: true },
+    ),
+  );
+
   const start = Effect.fn("ThreadSettlementServiceV2.start")(function* () {
     yield* forkParked(
-      Stream.runForEach(orchestrator.streamDomainEvents, (event) =>
-        event.type === "thread.settled" ? cleanUpSettledThread(event.threadId) : Effect.void,
-      ).pipe(
+      Stream.runForEach(orchestrator.streamDomainEvents, (event) => {
+        switch (event.type) {
+          case "thread.settled":
+            return cleanUpSettledThread(event.threadId).pipe(
+              Effect.andThen(retryHeldSettleScripts),
+            );
+          case "thread.archived":
+          case "thread.deleted":
+          case "thread.metadata-updated":
+            return retryHeldSettleScripts;
+          default:
+            return Effect.void;
+        }
+      }).pipe(
         Effect.catchCause((cause) =>
           Effect.logWarning("Thread settlement event stream failed", { cause }),
         ),

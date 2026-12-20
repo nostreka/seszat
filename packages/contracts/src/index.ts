@@ -76,6 +76,7 @@ export * from "./usage.ts";
 export * from "./scheduledTask.ts";
 export * from "./modelRouting.ts";
 export * from "./ephemeralRun.ts";
+export * from "./homeWidget.ts";
 export * from "./milestones.ts";
 export * from "./workflow.ts";
 export * from "./worktreeMcp.ts";
