@@ -28,6 +28,7 @@ import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import { eventTurnMessageId } from "./applicationEventTurn.ts";
 import { contextBoundaryOrdinal } from "./contextBoundary.ts";
 import { checkOutput, outputSchemaProblem } from "./runOutput.ts";
 import type * as ThreadManagementService from "./ThreadManagementService.ts";
@@ -163,7 +164,7 @@ export function withHistory(
   let budget = PROVIDER_SEND_TURN_MAX_INPUT_CHARS - text.length - 128;
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i]!;
-    if (message.applicationEvent) {
+    if (message.applicationEvent && message.role === "system") {
       if (since && DateTime.isLessThan(message.createdAt, since)) continue;
     } else if (message.runId === null || !prior.has(message.runId) || message.role === "system")
       continue;
@@ -176,7 +177,7 @@ export function withHistory(
         )
       : message.text;
     const line = JSON.stringify(
-      message.applicationEvent
+      message.applicationEvent && message.role === "system"
         ? { applicationEvent: message.applicationEvent, text: message.text }
         : { role: message.role, text: body },
     );
@@ -316,26 +317,53 @@ const make = Effect.gen(function* () {
       if (entry.manifest.turnContext === "work" || entry.manifest.turnContext === "owner")
         return yield* error("A context source cannot bind conversations.");
       const { threadId, agentId } = input;
-      yield* dispatch({
-        type: "thread.metadata.update",
-        threadId,
-        // A public command receipt must never stand in for the binding or event check.
-        // The thread binding and event ID provide idempotency under the thread lock.
-        commandId: CommandId.make(yield* randomUuidV4),
-        ...(person === null ? {} : { personSubject: person }),
-        applicationAgent: entry.binding,
-        ...(input.type === "notify"
-          ? { applicationNotification: { agentId, eventId: input.eventId, text: input.text } }
-          : {}),
-      }).pipe(
-        Effect.mapError((cause) =>
+      // A public command receipt must never stand in for the binding or event check.
+      // The thread binding and event ID provide idempotency under the thread lock.
+      const commandId = CommandId.make(yield* randomUuidV4);
+      const personSubject = person === null ? {} : { personSubject: person };
+      const dispatchError = Effect.mapError(
+        (cause: Effect.Error<ReturnType<typeof dispatch>>) =>
           error(
             cause._tag === "OrchestratorDispatchError" && typeof cause.cause === "string"
               ? cause.cause
               : cause.message,
           ),
-        ),
       );
+      if (input.type === "event") {
+        // The run has no message. Its text is stored with the run when the dispatch accepts it.
+        return yield* dispatch({
+          type: "message.dispatch",
+          commandId,
+          threadId,
+          ...personSubject,
+          applicationAgent: entry.binding,
+          applicationEvent: { agentId, eventId: input.eventId, kind: input.kind, text: input.text },
+          messageId: eventTurnMessageId({ threadId, agentId, eventId: input.eventId }),
+          text: "",
+          attachments: [],
+          createdBy: "system",
+          creationSource: "sdk",
+          // Never steers: a running turn finishes first, and later messages wait for this one.
+          dispatchMode: { type: "queue_after_active" },
+        }).pipe(dispatchError, Effect.asVoid);
+      }
+      yield* dispatch({
+        type: "thread.metadata.update",
+        threadId,
+        commandId,
+        ...personSubject,
+        applicationAgent: entry.binding,
+        ...(input.type === "bind"
+          ? {}
+          : {
+              applicationNotification: {
+                agentId,
+                eventId: input.eventId,
+                text: input.text,
+                ...(input.type === "say" ? { say: true as const } : {}),
+              },
+            }),
+      }).pipe(dispatchError);
     });
     function workBinding() {
       for (const entry of local.values())
@@ -359,6 +387,7 @@ const make = Effect.gen(function* () {
     binding: ApplicationBinding,
     run: OrchestrationV2Run,
     current: Effect.Effect<boolean>,
+    event?: { readonly eventId: string; readonly kind: string },
   ) => {
     const entry = active.get(binding.sessionId);
     if (!entry || entry.binding.agentId !== binding.agentId) return undefined;
@@ -380,6 +409,7 @@ const make = Effect.gen(function* () {
         threadId: run.threadId,
         runId: run.id,
         userMessageId: run.userMessageId,
+        ...(event === undefined ? {} : { event }),
       }).pipe(
         Effect.andThen(Deferred.await(reply)),
         Effect.timeoutOrElse({
@@ -431,7 +461,7 @@ const make = Effect.gen(function* () {
       for (const pending of entry.pending.values())
         if (pending.runId === run.id) yield* Deferred.fail(pending.reply, "The run ended.");
     });
-    return { manifest: entry.manifest, call, cancel, context };
+    return { manifest: entry.manifest, call, cancel, context, event };
   };
 
   const forOwner = (

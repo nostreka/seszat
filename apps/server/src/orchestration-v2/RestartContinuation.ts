@@ -52,6 +52,8 @@ function restartContinuationBlockReason(
   settled: boolean,
 ) {
   const { thread } = projection;
+  // An event turn runs once as its application started it.
+  if (source.applicationEvent !== undefined) return "application-event";
   if (thread.archivedAt !== null) return "archived";
   if (thread.deletedAt !== null) return "deleted";
   if (thread.settledOverride === "settled") return "settled";

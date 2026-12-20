@@ -753,6 +753,8 @@ export interface RunExecutionServiceV2StartRootRunInput {
   readonly application?: {
     readonly call: NonNullable<ProviderAdapter.ProviderAdapterTurnInput["callApplicationTool"]>;
     readonly cancel: Effect.Effect<void>;
+    /** Set for an event turn, whose model text never reaches the conversation. */
+    readonly event?: { readonly eventId: string; readonly kind: string } | undefined;
   };
   readonly runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy;
 }
@@ -2615,6 +2617,7 @@ export const layer: Layer.Layer<
           modelSelection: input.modelSelection,
           runtimePolicy: input.runtimePolicy,
           ...(input.application ? { callApplicationTool: input.application.call } : {}),
+          ...(input.application?.event === undefined ? {} : { privateReply: true as const }),
           ...(appContext.length === 0 ? {} : { appContext }),
           ...(input.readLatestProviderTurnOrdinal === undefined
             ? {}

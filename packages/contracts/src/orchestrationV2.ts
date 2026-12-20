@@ -136,6 +136,11 @@ const ApplicationEvent = Schema.Struct({
   agentId: ApplicationName,
   eventId: TrimmedNonEmptyString,
 });
+/** The application's event that started an event turn. */
+const ApplicationTurnEvent = Schema.Struct({
+  eventId: TrimmedNonEmptyString,
+  kind: ApplicationName,
+});
 export const ApplicationAgentEvent = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("ready"),
@@ -147,6 +152,8 @@ export const ApplicationAgentEvent = Schema.Union([
     threadId: ThreadId,
     runId: RunId,
     userMessageId: MessageId,
+    /** Present on every callback of an event turn, including `seszat_turn_context`. */
+    event: Schema.optional(ApplicationTurnEvent),
     callId: TrimmedNonEmptyString,
     name: ApplicationName,
     arguments: Schema.Record(Schema.String, Schema.Json),
@@ -157,6 +164,21 @@ export const ApplicationAgentCommand = Schema.Union([
   Schema.Struct({ type: Schema.Literal("bind"), agentId: ApplicationName, threadId: ThreadId }),
   Schema.Struct({
     type: Schema.Literal("notify"),
+    ...ApplicationEvent.fields,
+    threadId: ThreadId,
+    text: TrimmedNonEmptyString,
+  }),
+  /** Starts an event turn: `text` reaches the model, never the conversation. */
+  Schema.Struct({
+    type: Schema.Literal("event"),
+    ...ApplicationEvent.fields,
+    ...ApplicationTurnEvent.fields,
+    threadId: ThreadId,
+    text: TrimmedNonEmptyString,
+  }),
+  /** Posts the agent's message for a running event turn. */
+  Schema.Struct({
+    type: Schema.Literal("say"),
     ...ApplicationEvent.fields,
     threadId: ThreadId,
     text: TrimmedNonEmptyString,
@@ -1207,6 +1229,13 @@ export const OrchestrationV2Run = Schema.Struct({
   /** The JSON Schema of the result this run was asked to return as data. */
   outputSchema: Schema.optional(Schema.Record(Schema.String, Schema.Json)),
   /**
+   * An application's event turn. It has no message: its text stays private to the turn's start,
+   * and `userMessageId` only names the event.
+   */
+  applicationEvent: Schema.optional(
+    Schema.Struct({ ...ApplicationEvent.fields, ...ApplicationTurnEvent.fields }),
+  ),
+  /**
    * Its own field, written by its own event: lifecycle writers hold a copy of the run from when
    * the turn started, and their updates must not put an unanswered run back.
    */
@@ -2007,6 +2036,7 @@ export const OrchestrationV2ConversationMessage = Schema.Struct({
   ownerGuidance: Schema.optional(Schema.Literal(true)),
   /** Opaque binding stamped by the launching socket. No private content is stored here. */
   workContext: Schema.optional(ApplicationBinding),
+  /** An application's notification, or the agent's `say` in an event turn. */
   applicationEvent: Schema.optional(ApplicationEvent),
   reactionItemIds: reactionItems,
   notification: Schema.optional(OrchestrationV2Notification),
@@ -4150,7 +4180,12 @@ export const OrchestrationV2Command = Schema.Union([
     type: Schema.Literal("thread.metadata.update"),
     applicationAgent: Schema.optional(ApplicationBinding),
     applicationNotification: Schema.optional(
-      Schema.Struct({ ...ApplicationEvent.fields, text: TrimmedNonEmptyString }),
+      Schema.Struct({
+        ...ApplicationEvent.fields,
+        text: TrimmedNonEmptyString,
+        /** The agent's own message in its running event turn, not a system notification. */
+        say: Schema.optional(Schema.Literal(true)),
+      }),
     ),
     ...OrchestrationV2ActingPersonFields,
     commandId: CommandId,
@@ -4299,6 +4334,19 @@ export const OrchestrationV2Command = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("message.dispatch"),
+    /** With `applicationEvent`, the registration that starts an event turn. */
+    applicationAgent: Schema.optional(ApplicationBinding),
+    /**
+     * Starts an event turn without a message. `text` is stored with the run in the same commit,
+     * where only the turn's start reads it; the run records the event without it.
+     */
+    applicationEvent: Schema.optional(
+      Schema.Struct({
+        ...ApplicationEvent.fields,
+        ...ApplicationTurnEvent.fields,
+        text: TrimmedNonEmptyString,
+      }),
+    ),
     notification: Schema.optional(OrchestrationV2Notification),
     /** Sends this pending guest message; the server uses the guest's text, not `text`. */
     guestMessageId: Schema.optional(GuestMessageId),

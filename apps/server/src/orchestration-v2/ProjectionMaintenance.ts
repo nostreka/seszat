@@ -96,6 +96,7 @@ export const DELETED_THREAD_CONTENT_TABLES = [
   "orchestration_v2_projection_runtime_requests",
   "orchestration_v2_projection_plans",
   "mcp_app_model_context",
+  "application_event_inputs",
 ] as const;
 
 type MetadataRow = {

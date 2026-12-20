@@ -105,6 +105,7 @@ import {
 } from "@seszat/contracts";
 import {
   createOrchestrationV2TurnItemVisibility,
+  reachesPersonFromEventRun,
   withPreviousProviderTurnUsage,
 } from "@seszat/shared/orchestrationV2Timeline";
 import {
@@ -131,6 +132,7 @@ import { normalizeProjectPathForComparison } from "@seszat/shared/path";
 import { TURN_FOLD_CLASSIFICATION_TEXT_MAX_CHARS } from "@seszat/shared/turnFoldReplies";
 import { threadHtmlRenderAttachmentIds } from "../attachmentStore.ts";
 import { DELEGATED_TASK_MESSAGE_CONDITION } from "./delegatedTaskMessage.ts";
+import { isEventTurnMessageId } from "./applicationEventTurn.ts";
 import {
   DEFERRED_COMMAND_MESSAGE_CONDITION,
   JAVASCRIPT_TRIM_WHITESPACE,
@@ -2618,6 +2620,12 @@ function isSilentRunForShell(
   run: OrchestrationV2ThreadProjection["runs"][number],
   projection: Pick<OrchestrationV2ThreadProjection, "messages" | "turnItems">,
 ): boolean {
+  // An application's event turn shows only once something of it reaches the person.
+  if (run.applicationEvent !== undefined) {
+    return !projection.turnItems.some(
+      (item) => item.runId === run.id && reachesPersonFromEventRun(item),
+    );
+  }
   return (
     run.status !== "failed" &&
     projection.messages.some(
@@ -5098,7 +5106,16 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         SELECT message.run_id
         FROM orchestration_v2_projection_messages AS message
         WHERE message.message_id = ${keep.keepMessageId}
-          AND message.thread_id = ${threadId} AND message.run_id IS NOT NULL`
+          AND message.thread_id = ${threadId} AND message.run_id IS NOT NULL${
+            // An event run holds no message, only its ID.
+            isEventTurnMessageId(keep.keepMessageId)
+              ? sql`
+        UNION
+        SELECT run_id FROM orchestration_v2_projection_runs
+        WHERE thread_id = ${threadId}
+          AND json_extract(payload_json, '$.userMessageId') = ${keep.keepMessageId}`
+              : sql``
+          }`
         }
         ${
           forStop
@@ -10057,17 +10074,24 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       const inheritsHistory = inheritedRunFork(records.thread) !== null;
       if (inheritsHistory && !allowInherited) return null;
       // Only these runs and attempts can hide rows, and their columns are all visibility reads.
-      const [hidingRuns, superseded] = yield* Effect.all([
+      const [statusHidingRuns, eventRuns, superseded] = yield* Effect.all([
         sql<{ id: RunId; status: OrchestrationV2Run["status"] }>`
           SELECT run_id AS id, status FROM orchestration_v2_projection_runs
             INDEXED BY orchestration_v2_projection_runs_hidden_items_idx
           WHERE thread_id = ${threadId} AND status IN ('rolled_back', 'queued', 'cancelled')
             AND (status <> 'cancelled' OR json_extract(payload_json, '$.startedAt') IS NULL)`,
+        // An application's event run shows only its speech.
+        sql<{ id: RunId; status: OrchestrationV2Run["status"]; applicationEvent: 1 }>`
+          SELECT run_id AS id, status, 1 AS applicationEvent
+          FROM orchestration_v2_projection_runs
+          WHERE thread_id = ${threadId}
+            AND json_extract(payload_json, '$.applicationEvent') IS NOT NULL`,
         sql<{ runId: RunId; rootNodeId: NodeId; status: "superseded" }>`
           SELECT run_id AS runId, root_node_id AS rootNodeId, status
           FROM orchestration_v2_projection_run_attempts
           WHERE thread_id = ${threadId} AND status = 'superseded'`,
       ]);
+      const hidingRuns = [...statusHidingRuns, ...eventRuns];
       const stopRequests =
         superseded.length === 0
           ? []
@@ -10083,16 +10107,18 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           nodeId: null,
         })),
       });
-      // Only these runs can hide rows: every row of a rolled-back run, the queued turn of a
-      // queued run or a cancelled one that never started, and the stop result of a replaced attempt.
-      // So the hidden rows are found without reading the thread.
+      // Only these runs can hide rows: every row of a rolled-back run, all but the speech of an
+      // event run, the queued turn of a queued run or a cancelled one that never started, and the
+      // stop result of a replaced attempt. So the hidden rows are found without reading the thread.
       const stoppedRuns = new Set(stopRequests.map((row) => row.run_id));
       const runsWithStatus = (...statuses: ReadonlyArray<OrchestrationV2Run["status"]>) =>
         hidingRuns.flatMap((run) => (statuses.includes(run.status) ? [String(run.id)] : []));
-      const rolledBack = runsWithStatus("rolled_back");
+      const wholeRuns = [
+        ...new Set([...runsWithStatus("rolled_back"), ...eventRuns.map((run) => String(run.id))]),
+      ];
       const heldInput = runsWithStatus("queued", "cancelled");
       const steered = [...new Set(superseded.map((attempt) => String(attempt.runId)))].filter(
-        (runId) => !stoppedRuns.has(runId) && !rolledBack.includes(runId),
+        (runId) => !stoppedRuns.has(runId) && !wholeRuns.includes(runId),
       );
       type HiddenCandidate = {
         turn_item_id: string;
@@ -10105,12 +10131,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       const candidateColumns = sql`item.turn_item_id, item.run_id, item.node_id, item.type,
         item.ordinal, CASE WHEN item.type = 'user_message'
           THEN json_extract(item.payload_json, '$.inputIntent') END AS input_intent`;
-      const [rolledBackRows, conversationRows] = yield* Effect.all([
-        rolledBack.length === 0
+      const [wholeRunRows, conversationRows] = yield* Effect.all([
+        wholeRuns.length === 0
           ? Effect.succeed([])
           : sql<HiddenCandidate>`
               SELECT ${candidateColumns}
-              FROM json_each(${encodeIdList(rolledBack)}) AS wanted
+              FROM json_each(${encodeIdList(wholeRuns)}) AS wanted
               CROSS JOIN orchestration_v2_projection_turn_items AS item
                 INDEXED BY orchestration_v2_projection_turn_items_thread_run_idx
                 ON item.thread_id = ${threadId} AND item.run_id = wanted.value`,
@@ -10131,7 +10157,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               WHERE item.thread_id = ${threadId} AND item.type = 'run_interrupt_result'
                 AND item.run_id IN (SELECT value FROM json_each(${encodeIdList(steered)}))`,
       ]);
-      const hidden = [...rolledBackRows, ...conversationRows].filter(
+      const hidden = [...wholeRunRows, ...conversationRows].filter(
         (row) =>
           !isVisible({
             type: row.type,
@@ -11773,7 +11799,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
     // Mirrors isSilentRunForShell.
     const isSilentShellRun = (alias: string) => {
       const run = sql.literal(alias);
-      return sql`(
+      return sql`(CASE WHEN json_extract(${run}.payload_json, '$.applicationEvent') IS NOT NULL
+        THEN NOT EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_turn_items spoken
+            INDEXED BY orchestration_v2_projection_turn_items_thread_run_idx
+          WHERE spoken.thread_id = ${run}.thread_id AND spoken.run_id = ${run}.run_id
+            AND spoken.type IN ('assistant_message', 'user_input_request')
+        )
+        ELSE (
         ${run}.status <> 'failed'
         AND EXISTS (
           SELECT 1 FROM orchestration_v2_projection_messages prompt
@@ -11785,7 +11818,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             AND compaction.type = 'compaction'
             AND compaction.status = 'failed'
         )
-      )`;
+      ) END)`;
     };
     // The newest run not held or outlived before it started, matching latestUnheldRun.
     const presentedShellRunId = (threadId: Statement.Fragment) => sql`(

@@ -49,6 +49,7 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Struct from "effect/Struct";
+import { eventTurnStandIn, readEventInput } from "./applicationEventTurn.ts";
 import * as EffectAcpErrors from "@seszat/effect-acp/errors";
 
 import * as ServerConfig from "../config.ts";
@@ -1017,7 +1018,18 @@ export const layer: Layer.Layer<
       const providerThread = projection.providerThreads.find(
         (candidate) => candidate.id === run.providerThreadId,
       );
-      const message = projection.messages.find((candidate) => candidate.id === run.userMessageId);
+      const storedMessage = projection.messages.find(
+        (candidate) => candidate.id === run.userMessageId,
+      );
+      // An event run has no message. Its text is read here, from where only this start reads it.
+      const eventText =
+        storedMessage === undefined && run.applicationEvent !== undefined
+          ? yield* readEventInput(sql, threadId, run.userMessageId).pipe(
+              Effect.orElseSucceed(() => undefined),
+            )
+          : undefined;
+      const message =
+        storedMessage ?? (eventText === undefined ? undefined : eventTurnStandIn(run, eventText));
       const checkpointScope = projection.checkpointScopes.find(
         (candidate) => candidate.id === rootNode?.checkpointScopeId,
       );
@@ -1266,6 +1278,10 @@ export const layer: Layer.Layer<
         return;
       }
       const source = binding ?? message.workContext;
+      const event =
+        binding && run.applicationEvent !== undefined
+          ? { eventId: run.applicationEvent.eventId, kind: run.applicationEvent.kind }
+          : undefined;
       const registered =
         source && Option.isSome(applications)
           ? applications.value.forRun(
@@ -1277,6 +1293,7 @@ export const layer: Layer.Layer<
                 ),
                 Effect.orElseSucceed(() => false),
               ),
+              event,
             )
           : undefined;
       const application = binding ? registered : undefined;
