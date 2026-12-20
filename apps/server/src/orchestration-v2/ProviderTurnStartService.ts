@@ -1621,7 +1621,7 @@ export const layer: Layer.Layer<
           return false;
         }
         let parent: typeof projection.thread | undefined;
-        if (isSubagentThread) {
+        if (LocalGuidance.localSubagent(projection.thread)) {
           const parentId = projection.thread.lineage.parentThreadId;
           if (parentId === null) return false;
           parent = yield* projectionStore
