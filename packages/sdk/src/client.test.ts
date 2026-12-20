@@ -333,13 +333,18 @@ describe("Seszat SDK high-level client", () => {
           // 4. Thread control + conversation locations without a project.
           yield* client.threads.respondToRequest(projectlessId, {
             requestId: RuntimeRequestId.make("req-1"),
-            decision: "accept",
+            answers: { card: "This one" },
+            freshContext: true,
+          });
+          // A message answer must carry the caller's session boundary across the SDK.
+          expect(dispatchedCommands.at(-1)).toMatchObject({
+            type: "runtime-request.respond",
+            freshContext: true,
           });
           yield* client.threads.stop(projectlessId, { reason: "user requested" });
           yield* client.threads.archive(projectlessId);
           const locations = yield* client.locations.read(projectlessId);
           expect(locations.attachments).toEqual([]);
-          expect(dispatchedCommands.map((cmd) => cmd.type)).toContain("runtime-request.respond");
           expect(dispatchedCommands.map((cmd) => cmd.type)).toContain("thread.stop");
           expect(dispatchedCommands.map((cmd) => cmd.type)).toContain("thread.archive");
         }),

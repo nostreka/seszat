@@ -274,6 +274,7 @@ export const make = Effect.gen(function* () {
       windowsDrivePaths,
       oneTimeSchedules: true,
       freshContext: true,
+      freshContextOnAnswer: true,
       scheduledTaskThreadModes: true,
       scheduledTaskSendMode: true,
       scheduledTaskGateScripts: true,

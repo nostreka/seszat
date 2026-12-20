@@ -15146,7 +15146,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           .pipe(mapDispatchError(command));
         yield* refuseMovedThread(command, thread.handoff);
         // Application follow-ups always need a fresh turn, even when Codex supports steering.
-        canSteerAnswer = thread.applicationAgent === undefined;
+        canSteerAnswer = thread.applicationAgent === undefined && !command.freshContext;
         if (runs.length === 0) answerModel = command.modelSelection;
         const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
         if (
@@ -15440,6 +15440,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           // The answer is the words of whoever answered.
           ...(command.personSubject === undefined ? {} : { personSubject: command.personSubject }),
           ...(answerModel === undefined ? {} : { modelSelection: answerModel }),
+          ...(command.freshContext === true ? { freshContext: true } : {}),
           dispatchMode,
         };
         yield* dispatchMessage(answer, events, effects);
