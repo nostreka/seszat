@@ -6,6 +6,7 @@ import { assert, it } from "@effect/vitest";
 import {
   AuthPersonClientScopes,
   AuthStandardClientScopes,
+  EnvironmentId,
   ProviderInstanceId,
   ThreadId,
   type OrchestrationV2AppThread,
@@ -455,6 +456,50 @@ it("enforces personal-threads DB membership for owner threads/subagents and bloc
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// Catches the owner's own linked hosts and thread-to-thread sends running with no Rules & Skills at all.
+it("gives the owner library to full-access link work and same-owner thread sends only", () => {
+  const thread = (overrides: Partial<OrchestrationV2AppThread> = {}) =>
+    ({
+      id: ThreadId.make("thread:target"),
+      ownerSubject: null,
+      deletedAt: null,
+      archivedAt: null,
+      lineage: { rootThreadId: ThreadId.make("thread:target"), parentThreadId: null },
+      ...overrides,
+    }) as unknown as OrchestrationV2AppThread;
+  const link = (access?: "full-access" | "auto") => ({
+    linkOrigin: { sessionId: "link-1", label: "Hephaistos", ...(access ? { access } : {}) },
+  });
+  const full = thread(link("full-access"));
+  const fenced = thread(link("auto"));
+  const delegatedFrom = {
+    environmentId: EnvironmentId.make("hephaistos"),
+    threadId: ThreadId.make("thread:parent"),
+    title: "Parent",
+  };
+
+  assert.isTrue(Guidance.eligibleOwnerThread(full, "draugr"));
+  assert.isTrue(
+    Guidance.eligibleOwnerThread(thread({ ...link("full-access"), delegatedFrom }), "draugr"),
+  );
+  assert.isFalse(Guidance.eligibleOwnerThread(fenced, "draugr"));
+  assert.isFalse(Guidance.eligibleOwnerThread(thread(link()), "draugr"));
+  assert.isFalse(Guidance.eligibleOwnerThread(thread({ delegatedFrom }), "draugr"));
+
+  const linkedSender = { ...delegatedFrom, threadId: ThreadId.make("thread:a"), title: "A" };
+  // A local same-owner send carries both fields and is left to `eligibleSenderThread`.
+  assert.isFalse(
+    Guidance.messageExcludesOwnerLibrary(thread(), {
+      createdBy: "agent",
+      senderThreadId: ThreadId.make("thread:a"),
+      linkedSender,
+    }),
+  );
+  assert.isFalse(Guidance.messageExcludesOwnerLibrary(full, { createdBy: "agent", linkedSender }));
+  assert.isTrue(Guidance.messageExcludesOwnerLibrary(fenced, { createdBy: "agent", linkedSender }));
+  assert.isTrue(Guidance.messageExcludesOwnerLibrary(thread(), { createdBy: "agent", linkedSender }));
 });
 
 // Owner library registration must require an authenticated owner session with no tools or installation key.

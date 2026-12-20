@@ -8,6 +8,7 @@ import {
   GuidanceEntry,
   GuidanceError,
   isDelegatedAppThread,
+  linkOriginIsFenced,
   type OrchestrationV2AppThread,
   type OrchestrationV2ConversationMessage,
   type ProviderInstanceId,
@@ -74,24 +75,37 @@ export function sessionOwner(
     : undefined;
 }
 
-/** Eligible for the owner's unified Rules & Skills library (ordinary turns, wakes, schedules, same-owner subagents). */
+/** A full-access link's agents already run as this environment's user; a fenced link's work does not. */
+const ownerLink = (thread: Pick<OrchestrationV2AppThread, "linkOrigin">) =>
+  thread.linkOrigin !== undefined && !linkOriginIsFenced(thread.linkOrigin);
+
+/**
+ * Eligible for the owner's unified Rules & Skills library (ordinary turns, wakes, schedules,
+ * same-owner subagents, full-access link work).
+ */
 export const eligibleForOwnerLibrary = (thread: OrchestrationV2AppThread) =>
   (!requiresThread || thread.ownerSubject == null) &&
   !isMaintenanceThread(thread) &&
   !thread.applicationAgent &&
   !thread.guestShare &&
   !thread.sharedWith?.length &&
-  !thread.linkOrigin &&
-  thread.delegatedFrom == null &&
+  (thread.linkOrigin === undefined ? thread.delegatedFrom == null : ownerLink(thread)) &&
   thread.deletedAt === null &&
   thread.archivedAt === null;
+
+/**
+ * A subagent whose parent runs here. A task delegated from a linked environment has no parent
+ * here and stands on its own link.
+ */
+export const localSubagent = (thread: Pick<OrchestrationV2AppThread, "lineage">) =>
+  thread.lineage.relationshipToParent === "subagent";
 
 /** Delegated subagents inherit the owner's library only when their parent has the same owner and is eligible. */
 export const eligibleParentForOwnerLibrary = (
   thread: OrchestrationV2AppThread,
   parent: OrchestrationV2AppThread | undefined,
 ) =>
-  !isDelegatedAppThread(thread) ||
+  !localSubagent(thread) ||
   (parent !== undefined &&
     eligibleForOwnerLibrary(parent) &&
     (parent.ownerSubject ?? null) === (thread.ownerSubject ?? null));
@@ -106,7 +120,7 @@ export const eligibleOwnerThread = (
   if (!eligibleForOwnerLibrary(thread)) return false;
   const needsMembership = path !== undefined;
   if (needsMembership && thread.ownerSubject != null) return false;
-  if (isDelegatedAppThread(thread)) {
+  if (localSubagent(thread)) {
     if (!eligibleParentForOwnerLibrary(thread, parent) || parent === undefined) return false;
     if (
       needsMembership &&
@@ -146,7 +160,7 @@ export const eligibleSenderThread = Effect.fnUntraced(function* (input: {
     return false;
   }
   let senderParent: OrchestrationV2AppThread | undefined;
-  if (isDelegatedAppThread(sender)) {
+  if (localSubagent(sender)) {
     const senderParentId = sender.lineage.parentThreadId;
     if (senderParentId === null) return false;
     senderParent =
@@ -159,7 +173,7 @@ export const eligibleSenderThread = Effect.fnUntraced(function* (input: {
 
 /** Returns true when a triggering message must withhold the thread owner's library. */
 export function messageExcludesOwnerLibrary(
-  thread: Pick<OrchestrationV2AppThread, "ownerSubject">,
+  thread: Pick<OrchestrationV2AppThread, "ownerSubject" | "linkOrigin">,
   message: Pick<
     OrchestrationV2ConversationMessage,
     | "createdBy"
@@ -172,10 +186,15 @@ export function messageExcludesOwnerLibrary(
     | "context"
   >,
 ): boolean {
+  if (message.workContext !== undefined || message.context?.excludePersonalGuidance === true) {
+    return true;
+  }
+  // A local sender thread is gated by `eligibleSenderThread`. Without one, the message came from
+  // a linked environment, which speaks for this user only in its own full-access link's work.
   if (
-    message.linkedSender !== undefined ||
-    message.workContext !== undefined ||
-    message.context?.excludePersonalGuidance === true
+    message.linkedSender !== undefined &&
+    message.senderThreadId === undefined &&
+    !ownerLink(thread)
   ) {
     return true;
   }

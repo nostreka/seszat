@@ -6,6 +6,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import {
   eligibleOwnerThread,
+  localSubagent,
   OWNER_SKILL_READ_MAX_BYTES,
   OWNER_SKILL_TURN_MAX_BYTES,
   privateConversation,
@@ -159,7 +160,7 @@ const verifyActiveTurn = Effect.fn("GuidanceResource.verifyActiveTurn")(function
     }
   } else {
     let parent: typeof thread | undefined;
-    if (caller.subagent || isDelegatedAppThread(thread)) {
+    if (caller.subagent || localSubagent(thread)) {
       if (!options.allowSubagent) return yield* options.denied();
       const parentId = thread.lineage.parentThreadId;
       if (parentId === null) return yield* options.denied();
