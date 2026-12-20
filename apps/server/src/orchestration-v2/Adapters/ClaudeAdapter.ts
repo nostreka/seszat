@@ -2305,7 +2305,7 @@ export const makeClaudeQueryRunner = (
             catch: (cause) => queryRunnerError(cause, "callMcpTool"),
           }),
         // getSettings exists at runtime but is missing from the SDK's Query type. Only let
-        // T3 prepare a paid summary after disabling Claude's own precompute for this query.
+        // Seszat prepare a paid summary after disabling Claude's own precompute for this query.
         claimBackgroundCompaction: yield* Effect.cached(
           Effect.tryPromise({
             try: async () => {
@@ -2426,7 +2426,7 @@ export const makeClaudeQueryRunner = (
         const servers = input.options.mcpServers ?? {};
         const userServers = Object.keys(servers).filter((name) => name !== CLAUDE_T3_MCP_SERVER);
         // Claude answers no request while it retries one server's connect, so which server
-        // held registration twice is unknown; the last reopen keeps only T3's own server.
+        // held registration twice is unknown; the last reopen keeps only Seszat's own server.
         const withoutUserServers = reopen({
           ...input,
           options: {

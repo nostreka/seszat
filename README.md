@@ -217,6 +217,6 @@ GitHub Actions runs the checks, build, and packaging on pull requests and branch
 
 Thank you to **T3 Tools, Inc.** and [everyone who contributed to T3 Code](https://github.com/pingdotgg/t3code/graphs/contributors) for the server, provider integrations, and orchestration system at the heart of Seszat. They shared that work under the [MIT license](https://github.com/pingdotgg/t3code/blob/v0.1.17/LICENSE).
 
-Seszat is based on T3 Code commit [`64fe9a6`](https://github.com/pingdotgg/t3code/commit/64fe9a63cd58b36bf61ef950796c1a2f7fcfcbff). The Seszat fork was started by [Kacper Bąk](https://github.com/i-kacba).
+Seszat is based on T3 Code commit [`7d83e0c`](https://github.com/pingdotgg/t3code/commit/7d83e0cad934e53da313b1e4e410695d9706669d). The Seszat fork was started by [Kacper Bąk](https://github.com/i-kacba).
 
 Seszat uses the [MIT license](LICENSE) and retains the original copyright notice. The license grants no rights to T3 Tools, Inc.’s names, logos, or branding. See the [upstream trademark policy](https://github.com/pingdotgg/t3code/blob/v0.1.17/TRADEMARK.md).

@@ -516,11 +516,11 @@ const T3_MCP_TOOLS: Readonly<Record<string, T3McpToolDefinition>> = {
   ...namespaced(publicT3McpToolName),
   ...namespaced((name) => name),
   send_to_user: tool(["Send", "Sending", "Sent", "a message"], "send-to-user"),
-  t3_feedback: tool(["Write", "Writing", "Wrote", "T3 feedback"], "feedback"),
-  tool_search: tool(["Search", "Searching", "Searched", "T3 tools"], "tool-search"),
+  t3_feedback: tool(["Write", "Writing", "Wrote", "Seszat feedback"], "feedback"),
+  tool_search: tool(["Search", "Searching", "Searched", "Seszat tools"], "tool-search"),
 } satisfies Record<string, T3McpToolDefinition>;
 
-/** Every T3 MCP tool with row and summary copy; the server type-checks its toolkits against it. */
+/** Every Seszat MCP tool with row and summary copy; the server type-checks its toolkits against it. */
 export type T3McpToolId =
   | keyof typeof UNPREFIXED_TOOLS
   | `t3_${keyof typeof NAMESPACED_TOOLS}`

@@ -81,7 +81,7 @@ const WORK_LEASE_PREFIX = "work-";
 const WORK_LEASE_STALE_MS = 60_000;
 
 /**
- * Held while this server has active work, so other T3 servers on this machine can see it. `lost`
+ * Held while this server has active work, so other Seszat servers on this machine can see it. `lost`
  * ends if the lease is lost, as after a suspend longer than its stale window.
  */
 export const workLease = Effect.fn("providerMaintenanceCommandCoordinator.workLease")(function* (
@@ -110,7 +110,7 @@ export const workLease = Effect.fn("providerMaintenanceCommandCoordinator.workLe
 });
 
 /**
- * Whether any T3 server on this machine, this one included, holds a live work lease. A missing
+ * Whether any Seszat server on this machine, this one included, holds a live work lease. A missing
  * directory means none has published work; a lease or directory that cannot be read counts as work.
  */
 export const machineHasWork = (directory = lockDirectory()) =>
@@ -187,7 +187,7 @@ export const makeProviderMaintenanceCommandCoordinator = Effect.fn(
 
 const INSTALLING_STALE_MS = 20_000;
 
-/** Tells other T3 servers on this machine, through lock files, that an installation is replaced. */
+/** Tells other Seszat servers on this machine, through lock files, that an installation is replaced. */
 export const fileInstallingMarker = (directory = lockDirectory()): InstallingMarker => {
   const prefix = (installation: Installation) => `installing-${hash(installation.provider)}-`;
   const file = (installation: LocatedInstallation) =>

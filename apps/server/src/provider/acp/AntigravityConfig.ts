@@ -73,6 +73,8 @@ export function legacyAntigravityFamily(listed: ReadonlyArray<string>, model: st
 
 export const AntigravityProviderCapabilities = {
   ...AcpProviderCapabilities,
+  // Seszat offers Antigravity for conversations without a repository; upstream does not.
+  context: { ...AcpProviderCapabilities.context, repositoryFree: true },
   sessions: {
     ...AcpProviderCapabilities.sessions,
     supportsModelSwitchInSession: true,

@@ -80,7 +80,7 @@ const make = Effect.gen(function* () {
       return yield* new CodexSampleUsageWriteError({ stage: "usage.decode" });
     }
     const timestamp = DateTime.formatIso(yield* DateTime.now);
-    // thread/sample is ephemeral. Keep its receipts in T3's state, using the native response ID
+    // thread/sample is ephemeral. Keep its receipts in Seszat's state, using the native response ID
     // so the scanner also deduplicates a future Codex rollout containing this request.
     const lines = [
       { type: "session_meta", payload: { id: sample.nativeThreadId } },

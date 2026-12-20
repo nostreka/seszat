@@ -112,7 +112,7 @@ function jsonEntry(name: string, entry: unknown, project?: string): FoundMcpServ
   const url = stringOf(entry.url) ?? stringOf(entry.serverUrl) ?? stringOf(entry.httpUrl);
   if (url === undefined) return undefined;
   if (entry.type === "sse") return found(name, undefined, { ...common, unsupported: "sse" });
-  // Claude's WebSocket servers aren't HTTP ones, and T3 has no transport for them.
+  // Claude's WebSocket servers aren't HTTP ones, and Seszat has no transport for them.
   if (entry.type === "ws") return undefined;
   const headers = variables(entry.headers, valuesToEnter, (header) => `${header} header`);
   return found(name, { type: "http", url, headers }, common);
@@ -243,7 +243,7 @@ const configFiles = Effect.fn("AgentMcpServers.configFiles")(function* (
     const value = env[variable]?.trim();
     return value === undefined || value.length === 0 ? path.join(home, fallback) : value;
   };
-  // An instance's own environment can move its home, as it does when T3 starts the agent.
+  // An instance's own environment can move its home, as it does when Seszat starts the agent.
   const variable = (instance: ProviderInstanceConfig, name: string) => {
     const value = instance.environment?.findLast((entry) => entry.name === name)?.value;
     return (typeof value === "string" ? value : env[name])?.trim() ?? "";

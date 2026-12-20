@@ -97,7 +97,7 @@ export const AGENT_THREAD_ENV = "SESZAT_THREAD_ID";
  * Whatever the server launches inherits it, in its group or not, so only a group leader the CLI
  * started is the server itself. Windows has no groups: there it is what an unmarked CLI started.
  */
-export const AGENT_MCP_SERVER_ENV = "T3CODE_MCP_SERVER";
+export const AGENT_MCP_SERVER_ENV = "SESZAT_MCP_SERVER";
 
 export interface AgentCommandStopWatcher {
   /** The variable the CLI sets on each command it starts, naming that command. */

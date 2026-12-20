@@ -35,7 +35,7 @@ export interface Installation {
 /** An installation an update replaces, which always has a location. */
 export type LocatedInstallation = Installation & { readonly location: string };
 
-/** Tells other T3 servers on this machine that an installation is being replaced. */
+/** Tells other Seszat servers on this machine that an installation is being replaced. */
 export interface InstallingMarker {
   readonly isInstalling: (installation: Installation) => Effect.Effect<boolean>;
   readonly hold: (installation: LocatedInstallation) => Effect.Effect<void, never, Scope.Scope>;
@@ -52,7 +52,7 @@ export class ProviderInstallationGate extends Context.Service<
     ) => Effect.Effect<A, E, R>;
     /**
      * Runs an installation update after the instances' in-flight work, excluding new work. Naming
-     * the `installation` also holds back new work on other T3 servers on this machine.
+     * the `installation` also holds back new work on other Seszat servers on this machine.
      */
     readonly update: <A, E, R>(
       instanceIds: ReadonlyArray<ProviderInstanceId>,

@@ -45,7 +45,7 @@ export function mcpToolPresentation(input: {
   const title =
     normalizeMcpText(input.title) ??
     (server && tool ? normalizeMcpText(tool.replace(/[_-]+/gu, " ")) : undefined);
-  // T3's own tools are never a third-party integration, even ones the summary registry lacks.
+  // Seszat's own tools are never a third-party integration, even ones the summary registry lacks.
   if (!server || isT3McpServerName(server)) return title ? { title } : {};
   const name =
     normalizeMcpText(input.serverDisplayName) ??
