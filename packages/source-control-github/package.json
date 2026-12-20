@@ -1,6 +1,6 @@
 {
   "name": "@seszat/source-control-github",
-  "version": "1.2.22",
+  "version": "1.2.23",
   "private": true,
   "type": "module",
   "license": "MIT",
