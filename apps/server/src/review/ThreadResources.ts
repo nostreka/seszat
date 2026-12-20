@@ -1,7 +1,6 @@
 import {
   AuthOrchestrationOperateScope,
   EnvironmentAuthorizationError,
-  isDelegatedAppThread,
   isRuntimeModeAbove,
   ThreadImageMime,
   type ConversationChangeLocation,
@@ -45,13 +44,8 @@ export const makeThreadReader = Effect.gen(function* () {
 
   const access = Effect.fnUntraced(function* (threadId: ThreadId) {
     const { thread, run, attempt } = yield* projections.getThreadReadContext(threadId);
-    if (
-      thread.applicationAgent ||
-      thread.workflowRun ||
-      isDelegatedAppThread(thread) ||
-      thread.deletedAt ||
-      thread.archivedAt
-    )
+    // A subagent is checked against its own provider policy, like any other thread.
+    if (thread.applicationAgent || thread.workflowRun || thread.deletedAt || thread.archivedAt)
       return yield* denied();
     const modelSelection = run?.modelSelection ?? thread.modelSelection;
     const instance = yield* providers.getInstance(modelSelection.instanceId);
