@@ -8,7 +8,6 @@ import {
   GuidanceEntry,
   GuidanceError,
   isDelegatedAppThread,
-  linkOriginIsFenced,
   type OrchestrationV2AppThread,
   type OrchestrationV2ConversationMessage,
   type ProviderInstanceId,
@@ -75,9 +74,13 @@ export function sessionOwner(
     : undefined;
 }
 
-/** A full-access link's agents already run as this environment's user; a fenced link's work does not. */
+/**
+ * A full-access link's agents already run as this environment's user. A fenced link keeps its
+ * session and access after the user adopts its thread and can still send there, so its work,
+ * adopted or not, never gets the owner's library.
+ */
 const ownerLink = (thread: Pick<OrchestrationV2AppThread, "linkOrigin">) =>
-  thread.linkOrigin !== undefined && !linkOriginIsFenced(thread.linkOrigin);
+  thread.linkOrigin?.access === "full-access";
 
 /**
  * Eligible for the owner's unified Rules & Skills library (ordinary turns, wakes, schedules,
@@ -190,12 +193,11 @@ export function messageExcludesOwnerLibrary(
     return true;
   }
   // A local sender thread is gated by `eligibleSenderThread`. Without one, the message came from
-  // a linked environment, which speaks for this user only in a full-access link's work. A fenced
-  // link keeps its access after the user adopts its thread, so adoption does not admit its messages.
+  // a linked environment, which speaks for this user only in a full-access link's work.
   if (
     message.linkedSender !== undefined &&
     message.senderThreadId === undefined &&
-    thread.linkOrigin?.access !== "full-access"
+    !ownerLink(thread)
   ) {
     return true;
   }
