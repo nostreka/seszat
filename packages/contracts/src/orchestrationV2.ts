@@ -4336,9 +4336,16 @@ export const OrchestrationV2Command = Schema.Union([
     type: Schema.Literal("message.dispatch"),
     /** With `applicationEvent`, the registration that starts an event turn. */
     applicationAgent: Schema.optional(ApplicationBinding),
-    /** Starts an event turn without a message; the registration keeps its text private. */
+    /**
+     * Starts an event turn without a message. `text` is stored with the run in the same commit,
+     * where only the turn's start reads it; the run records the event without it.
+     */
     applicationEvent: Schema.optional(
-      Schema.Struct({ ...ApplicationEvent.fields, ...ApplicationTurnEvent.fields }),
+      Schema.Struct({
+        ...ApplicationEvent.fields,
+        ...ApplicationTurnEvent.fields,
+        text: TrimmedNonEmptyString,
+      }),
     ),
     notification: Schema.optional(OrchestrationV2Notification),
     /** Sends this pending guest message; the server uses the guest's text, not `text`. */

@@ -27,9 +27,8 @@ import * as Queue from "effect/Queue";
 import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
-import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
-import { discardEventInput, eventTurnMessageId, saveEventInput } from "./applicationEventTurn.ts";
+import { eventTurnMessageId } from "./applicationEventTurn.ts";
 import { contextBoundaryOrdinal } from "./contextBoundary.ts";
 import { checkOutput, outputSchemaProblem } from "./runOutput.ts";
 import type * as ThreadManagementService from "./ThreadManagementService.ts";
@@ -198,7 +197,6 @@ export function withHistory(
 
 const make = Effect.gen(function* () {
   const crypto = yield* Digest.Digest;
-  const sql = yield* SqlClient.SqlClient;
   const digest = (...parts: readonly string[]) =>
     crypto.digestHex(Digest.sha256, new TextEncoder().encode(json(parts)));
   const active = new Map<string, Registration>();
@@ -332,36 +330,22 @@ const make = Effect.gen(function* () {
           ),
       );
       if (input.type === "event") {
-        const messageId = eventTurnMessageId({ threadId, agentId, eventId: input.eventId });
-        // The text goes only where the turn's start reads it; the run itself has no message.
-        const stored = yield* saveEventInput(sql, { threadId, messageId, text: input.text }).pipe(
-          Effect.mapError(() => error("The event could not be stored.")),
-        );
-        if (stored === "conflict")
-          return yield* error(`Event ${input.eventId} was already started with different text.`);
+        // The run has no message. Its text is stored with the run when the dispatch accepts it.
         return yield* dispatch({
           type: "message.dispatch",
           commandId,
           threadId,
           ...personSubject,
           applicationAgent: entry.binding,
-          applicationEvent: { agentId, eventId: input.eventId, kind: input.kind },
-          messageId,
+          applicationEvent: { agentId, eventId: input.eventId, kind: input.kind, text: input.text },
+          messageId: eventTurnMessageId({ threadId, agentId, eventId: input.eventId }),
           text: "",
           attachments: [],
           createdBy: "system",
           creationSource: "sdk",
           // Never steers: a running turn finishes first, and later messages wait for this one.
           dispatchMode: { type: "queue_after_active" },
-        }).pipe(
-          Effect.tapError(() =>
-            stored === "new"
-              ? discardEventInput(sql, threadId, messageId).pipe(Effect.ignore)
-              : Effect.void,
-          ),
-          dispatchError,
-          Effect.asVoid,
-        );
+        }).pipe(dispatchError, Effect.asVoid);
       }
       yield* dispatch({
         type: "thread.metadata.update",

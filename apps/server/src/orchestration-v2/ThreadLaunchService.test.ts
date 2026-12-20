@@ -47,6 +47,7 @@ import {
   ProviderInstanceId,
   OrchestrationV2ThreadProjectionJson,
   type OrchestrationV2Command,
+  type OrchestrationV2TurnItem,
   ScheduledTaskId,
   type ServerProvider,
   ThreadId,
@@ -92,6 +93,7 @@ import { ProviderSessionManagerV2 } from "./ProviderSessionManager.ts";
 import * as RuntimeRequest from "./RuntimeRequestService.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
+import * as Orchestrator from "./Orchestrator.ts";
 import * as IdAllocator from "@seszat/provider-core/server/IdAllocator";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
@@ -634,7 +636,8 @@ it.effect(
 );
 
 // An event's text was stored as a hidden user message, which item reads, queue tools, search,
-// titles, replays, handoffs and exports could each return.
+// titles, replays, handoffs and exports could each return. Then it was stored before dispatch, and
+// an attempt that failed after its retry was accepted deleted the accepted run's text.
 it.effect("keeps an event's text out of every record but its private input", () => {
   const harness = makeHarness();
   return Effect.gen(function* () {
@@ -645,7 +648,26 @@ it.effect("keeps an event's text out of every record but its private input", () 
     const { threadId } = yield* launches.launch(
       launchInput({ command: "create", thread: "app-thread" }),
     );
-    const connection = applications.connection("session", null, threads.dispatch);
+    // The first attempt at the event fails only after its retry was accepted.
+    const held = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    let attempts = 0;
+    const dispatch: typeof threads.dispatch = (command) =>
+      command.type === "message.dispatch" && command.applicationEvent !== undefined && !attempts++
+        ? Deferred.succeed(held, undefined).pipe(
+            Effect.andThen(Deferred.await(release)),
+            Effect.andThen(
+              Effect.fail(
+                new Orchestrator.OrchestratorDispatchError({
+                  commandId: command.commandId,
+                  commandType: command.type,
+                  cause: "The connection dropped.",
+                }),
+              ),
+            ),
+          )
+        : threads.dispatch(command);
+    const connection = applications.connection("session", null, dispatch);
     yield* connection
       .register({ agentId: "example", instructions: "Help the person.", tools: [] })
       .pipe(Stream.runDrain, Effect.forkScoped);
@@ -653,7 +675,15 @@ it.effect("keeps an event's text out of every record but its private input", () 
     yield* connection.command({ type: "bind", agentId: "example", threadId });
     const text = "Private event text 7f3a";
     const event = { type: "event", agentId: "example", threadId, eventId: "idea-1", kind: "idea" };
+    const first = yield* connection
+      .command({ ...event, type: "event", text })
+      .pipe(Effect.flip, Effect.forkScoped);
+    yield* Deferred.await(held);
     yield* connection.command({ ...event, type: "event", text });
+    yield* Deferred.succeed(release, undefined);
+    assert.include((yield* Fiber.join(first)).message, "connection dropped");
+    const messageId = eventTurnMessageId({ threadId, agentId: "example", eventId: "idea-1" });
+    assert.equal(yield* readEventInput(sql, threadId, messageId), text);
     yield* connection.command({ ...event, type: "event", text });
     const conflict = yield* connection
       .command({ ...event, type: "event", text: "Other text" })
@@ -689,7 +719,8 @@ it.effect("keeps an event's text out of every record but its private input", () 
 });
 
 // Ordinary commands could rewrite a queued event, overwrite or claim its speech, continue it as a
-// person turn or steer into it, and its speech was missing from transcripts and timelines.
+// person turn or steer into it, and its speech was missing from transcripts and timelines. A turn
+// that had not spoken still moved the thread's activity time and showed its errors.
 it.effect("lets only the application start an event turn and speak for it", () => {
   const harness = makeHarness();
   return Effect.gen(function* () {
@@ -726,7 +757,7 @@ it.effect("lets only the application start an event turn and speak for it", () =
         commandId: CommandId.make(`event:${eventId}`),
         threadId,
         applicationAgent,
-        applicationEvent: { agentId: "example", eventId, kind: "idea" },
+        applicationEvent: { agentId: "example", eventId, kind: "idea", text: "An idea" },
         messageId: eventTurnMessageId({ threadId, agentId: "example", eventId }),
         text: "",
         attachments: [],
@@ -797,12 +828,65 @@ it.effect("lets only the application start an event turn and speak for it", () =
           ],
         });
       });
+    const quiet = (yield* threads.getThreadProjection(threadId)).thread.updatedAt;
+    yield* TestClock.adjust("1 minute");
     yield* setStatus("running");
+    const now = yield* DateTime.now;
+    yield* sink.write({
+      events: [
+        {
+          id: EventId.make("event:event-turn:error"),
+          type: "turn-item.updated",
+          threadId,
+          runId: eventA!.id,
+          providerInstanceId: eventA!.providerInstanceId,
+          occurredAt: now,
+          payload: {
+            id: TurnItemId.make("turn-item:event-turn:error"),
+            threadId,
+            runId: eventA!.id,
+            nodeId: null,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            status: "completed",
+            title: "Provider unavailable",
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "error",
+            failure: {
+              class: "provider_error",
+              message: "The provider stopped.",
+              code: null,
+              retryable: null,
+            },
+          },
+        },
+      ],
+    });
+    assert.deepEqual((yield* threads.getThreadProjection(threadId)).thread.updatedAt, quiet);
+    yield* TestClock.adjust("1 minute");
     yield* say("say");
+    assert.isTrue(
+      DateTime.isGreaterThan(
+        (yield* threads.getThreadProjection(threadId)).thread.updatedAt,
+        quiet,
+      ),
+    );
     yield* say("say:retry");
     yield* setStatus("completed");
     yield* say("say:late-retry");
     assert.include(yield* refused(say("say:other", "Bye")), "different content");
+    // Of the event's run, the person sees only its speech, in timeline pages and the snapshot.
+    const shown = (items: ReadonlyArray<{ readonly item: OrchestrationV2TurnItem }>) =>
+      items.flatMap(({ item }) => (item.runId === eventA!.id ? [item.type] : []));
+    assert.deepEqual(
+      shown((yield* threads.getTimelinePage(threadId, { limit: 50, view: "activity" })).items),
+      ["assistant_message"],
+    );
     const spoken = yield* threads.getThreadProjection(threadId);
     assert.deepEqual(
       spoken.messages.flatMap(({ role, createdBy, runId, text }) =>
@@ -816,6 +900,7 @@ it.effect("lets only the application start an event turn and speak for it", () =
       ),
       [[eventA!.id, "completed", "Hi"]],
     );
+    assert.deepEqual(shown(spoken.visibleTurnItems), ["assistant_message"]);
   }).pipe(Effect.provide(harness.layer));
 });
 

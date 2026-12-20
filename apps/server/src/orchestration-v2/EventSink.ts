@@ -24,6 +24,8 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
 import * as NodeSqliteClient from "@seszat/shared/nodeSqliteClient";
+import { reachesPersonFromEventRun } from "@seszat/shared/orchestrationV2Timeline";
+import { type EventInput, storeEventInput } from "./applicationEventTurn.ts";
 import type * as Statement from "effect/sql/Statement";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -255,6 +257,8 @@ export interface EventSinkV2Shape {
     readonly cancelUnsettledEffects?: EffectCancellation;
     /** Like writeWithEffects' updateDelegatedCompletionOnly, for this run's run.updated only. */
     readonly updateDelegatedCompletionOnlyRunId?: RunId;
+    /** An accepted event's private text, stored with its run. */
+    readonly eventInput?: EventInput;
   }) => Effect.Effect<
     {
       readonly receipt: CommandReceiptStore.CommandReceiptV2;
@@ -575,7 +579,112 @@ const layerBase: Layer.Layer<
       };
     });
 
+    // Whether a stored run is an application's event run never changes, so committed answers keep.
+    const storedEventRuns = new Map<string, boolean>();
+    const isStoredEventRun = Effect.fnUntraced(function* (runIds: ReadonlyArray<RunId>) {
+      const unknown = runIds.filter((id) => !storedEventRuns.has(id));
+      if (unknown.length > 0) {
+        const rows = yield* sql<{ readonly run_id: string; readonly event: number }>`
+          SELECT run_id, json_extract(payload_json, '$.applicationEvent') IS NOT NULL AS event
+          FROM orchestration_v2_projection_runs
+          WHERE run_id IN (SELECT value FROM json_each(${JSON.stringify(unknown)}))`;
+        for (const row of rows) {
+          if (storedEventRuns.size >= 4096) storedEventRuns.clear();
+          storedEventRuns.set(row.run_id, row.event === 1);
+        }
+      }
+      return new Set(runIds.filter((id) => storedEventRuns.get(id) === true));
+    });
+
+    /**
+     * An application's event run leaves the thread's activity time alone until something of it
+     * reaches the person. Its events change their records, as cleanup does, and touch nothing.
+     * An event without a run belongs to the event run its write records, or to the thread's
+     * active one.
+     */
+    const quietSilentEventRuns = Effect.fnUntraced(function* (
+      events: ReadonlyArray<OrchestrationV2DomainEvent>,
+    ) {
+      const runOf = (event: OrchestrationV2DomainEvent): RunId | undefined =>
+        event.type === "run.created" || event.type === "run.updated"
+          ? event.payload.id
+          : event.runId;
+      const written = new Map<RunId, OrchestrationV2Run>();
+      for (const event of events)
+        if (event.type === "run.created" || event.type === "run.updated")
+          written.set(event.payload.id, event.payload);
+      const referenced = [...new Set(events.flatMap((event) => runOf(event) ?? []))].filter(
+        (id) => !written.has(id),
+      );
+      const eventRuns = new Map<RunId, ThreadId>();
+      for (const run of written.values())
+        if (run.applicationEvent !== undefined) eventRuns.set(run.id, run.threadId);
+      const stored = yield* isStoredEventRun(referenced);
+      for (const event of events) {
+        const runId = runOf(event);
+        if (runId !== undefined && stored.has(runId)) eventRuns.set(runId, event.threadId);
+      }
+      // Session records never move activity, so only other runless events need an owner.
+      const runlessThreads = [
+        ...new Set(
+          events.flatMap((event) =>
+            runOf(event) === undefined && !event.type.startsWith("provider-session.")
+              ? [event.threadId]
+              : [],
+          ),
+        ),
+      ].filter((threadId) => ![...eventRuns.values()].includes(threadId));
+      const activeOwners =
+        runlessThreads.length === 0
+          ? []
+          : yield* sql<{ readonly run_id: RunId; readonly thread_id: ThreadId }>`
+              SELECT run_id, thread_id FROM orchestration_v2_projection_runs
+              WHERE thread_id IN (SELECT value FROM json_each(${JSON.stringify(runlessThreads)}))
+                AND status IN ('preparing', 'starting', 'running', 'waiting')
+                AND json_extract(payload_json, '$.applicationEvent') IS NOT NULL`;
+      for (const row of activeOwners) eventRuns.set(row.run_id, row.thread_id);
+      if (eventRuns.size === 0) return events;
+      const spoken = new Set(
+        events.flatMap((event) =>
+          event.type === "turn-item.updated" &&
+          event.payload.runId !== null &&
+          reachesPersonFromEventRun(event.payload)
+            ? [event.payload.runId]
+            : [],
+        ),
+      );
+      for (const [runId, threadId] of eventRuns) {
+        if (spoken.has(runId)) continue;
+        const [reached] = yield* sql`
+          SELECT 1 FROM orchestration_v2_projection_turn_items
+            INDEXED BY orchestration_v2_projection_turn_items_thread_run_idx
+          WHERE thread_id = ${threadId} AND run_id = ${runId}
+            AND type IN ('assistant_message', 'user_input_request')
+          LIMIT 1`;
+        if (reached !== undefined) spoken.add(runId);
+      }
+      const ownerOf = new Map<ThreadId, RunId>();
+      for (const [runId, threadId] of eventRuns)
+        if (!spoken.has(runId)) ownerOf.set(threadId, runId);
+      const silent = (event: OrchestrationV2DomainEvent) => {
+        const runId = runOf(event) ?? ownerOf.get(event.threadId);
+        return runId !== undefined && eventRuns.has(runId) && !spoken.has(runId);
+      };
+      return events.map((event) =>
+        event.cleanup !== true && silent(event) ? { ...event, cleanup: true as const } : event,
+      );
+    });
+
     const normalizeEvents = (
+      input: ReadonlyArray<OrchestrationV2DomainEvent>,
+      moveTurnItemToEnd?: OrchestrationV2TurnItem["id"],
+      keepStoredContextUsage = false,
+    ) =>
+      Effect.flatMap(quietSilentEventRuns(input), (events) =>
+        normalizeQuietEvents(events, moveTurnItemToEnd, keepStoredContextUsage),
+      );
+
+    const normalizeQuietEvents = (
       events: ReadonlyArray<OrchestrationV2DomainEvent>,
       moveTurnItemToEnd?: OrchestrationV2TurnItem["id"],
       keepStoredContextUsage = false,
@@ -1216,6 +1325,7 @@ const layerBase: Layer.Layer<
             }
           }
 
+          if (input.eventInput !== undefined) yield* storeEventInput(sql, input.eventInput);
           const runId = input.updateDelegatedCompletionOnlyRunId;
           const normalized = yield* normalizeEvents(
             runId === undefined

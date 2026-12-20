@@ -1206,7 +1206,7 @@ export interface ApplicationAgentRegistration {
   /**
    * Posts the agent's assistant message for the event, from a tool call of that event's running
    * turn. One message per event, shared with `notify`. The same text again succeeds without
-   * posting, even after the turn ended; different text always fails.
+   * posting, even after the turn ended or the thread was archived; different text always fails.
    */
   readonly say: (
     threadId: ThreadId,

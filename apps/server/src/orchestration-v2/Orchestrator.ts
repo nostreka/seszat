@@ -225,10 +225,13 @@ import type { OrchestrationEffectRequestV2, PendingOrchestrationEffectV2 } from 
 import * as ApplicationAgents from "./ApplicationAgents.ts";
 import {
   applicationEventMessageId,
+  type EventInput,
   eventTurnMessageId,
   eventTurnStandIn,
   isApplicationMessageId,
+  readEventInput,
 } from "./applicationEventTurn.ts";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as IdAllocator from "@seszat/provider-core/server/IdAllocator";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import {
@@ -2616,6 +2619,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const eventSink = yield* EventSinkV2;
   const commandReceipts = yield* CommandReceiptStoreV2;
   const idAllocator = yield* IdAllocator.IdAllocatorV2;
+  const sql = yield* SqlClient.SqlClient;
   const ownerUsers = yield* Effect.serviceOption(OwnerUsers.OwnerUsers);
   const projects = yield* ProjectStore.ProjectStoreV2;
   const taskFolderStore = yield* TaskFolderStore.TaskFolderStore;
@@ -6101,19 +6105,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           commandType: command.type,
           cause,
         });
-      if (thread.archivedAt !== null) {
-        return yield* rejectAppUpdate(`Thread ${command.threadId} is archived.`);
-      }
-      yield* refuseMovedThread(command, thread.handoff);
-      if ((command.personSubject ?? null) !== (thread.ownerSubject ?? null)) {
-        return yield* rejectAppUpdate(
-          `Thread ${command.threadId} belongs to a different owner and cannot be updated by this application agent.`,
-        );
-      }
-      if (command.applicationNotification !== undefined) {
+      const notification = command.applicationNotification;
+      if (notification !== undefined) {
         if (
           command.applicationAgent === undefined ||
-          command.applicationNotification.agentId !== command.applicationAgent.agentId ||
+          notification.agentId !== command.applicationAgent.agentId ||
           thread.applicationAgent === undefined ||
           !ApplicationAgents.applicationBindingsEqual(
             thread.applicationAgent,
@@ -6124,21 +6120,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             `Thread ${command.threadId} is not bound to this application agent.`,
           );
         }
-        const { agentId, eventId, text, say } = command.applicationNotification;
-        const role = say ? "assistant" : "system";
+        const { agentId, eventId, text, say } = notification;
         const messageId = applicationEventMessageId({
           threadId: command.threadId,
           agentId,
           eventId,
         });
-        const stored = yield* projectionStore
+        const existingMessage = (yield* projectionStore
           .getMessagesById(command.threadId, [messageId])
-          .pipe(mapDispatchError(command));
-        const existingMessage = stored.get(messageId);
-        // An identical retry succeeds even after the turn ended, for a lost acknowledgement.
+          .pipe(mapDispatchError(command))).get(messageId);
+        // An identical retry succeeds whatever became of the turn or the thread since, so a lost
+        // acknowledgement can always be retried.
         if (existingMessage !== undefined) {
           if (
-            existingMessage.role === role &&
+            existingMessage.role === (say ? "assistant" : "system") &&
             existingMessage.text === text &&
             existingMessage.applicationEvent?.agentId === agentId &&
             existingMessage.applicationEvent?.eventId === eventId
@@ -6149,6 +6144,24 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             `Application event ${eventId} already exists with different content.`,
           );
         }
+      }
+      if (thread.archivedAt !== null) {
+        return yield* rejectAppUpdate(`Thread ${command.threadId} is archived.`);
+      }
+      yield* refuseMovedThread(command, thread.handoff);
+      if ((command.personSubject ?? null) !== (thread.ownerSubject ?? null)) {
+        return yield* rejectAppUpdate(
+          `Thread ${command.threadId} belongs to a different owner and cannot be updated by this application agent.`,
+        );
+      }
+      if (notification !== undefined) {
+        const { agentId, eventId, text, say } = notification;
+        const role = say ? "assistant" : "system";
+        const messageId = applicationEventMessageId({
+          threadId: command.threadId,
+          agentId,
+          eventId,
+        });
         // The agent speaks for an event only from that event's own turn while it runs.
         const turnMessageId = eventTurnMessageId({ threadId: command.threadId, agentId, eventId });
         const turnRun = say
@@ -9887,13 +9900,33 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             : `Thread ${command.threadId} is not bound to this application agent.`,
       });
     }
-    // A retried event starts nothing new. The command window keeps the run that holds the event.
+    // A retried event starts nothing new; the command window keeps the run that holds the event.
+    // Its stored text was committed with that run, so different text is a different event.
     if (
       applicationEvent !== undefined &&
       projection.runs.some((run) => run.userMessageId === command.messageId)
     ) {
+      const storedText = yield* readEventInput(sql, command.threadId, command.messageId).pipe(
+        mapDispatchError(command),
+      );
+      if (storedText !== applicationEvent.text) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: `Event ${applicationEvent.eventId} was already started with different text.`,
+        });
+      }
       return;
     }
+    // The run names the event; its text stays out of every record but the private input.
+    const runEvent =
+      applicationEvent === undefined
+        ? undefined
+        : {
+            agentId: applicationEvent.agentId,
+            eventId: applicationEvent.eventId,
+            kind: applicationEvent.kind,
+          };
     // An event turn runs once as started or is cancelled; nothing continues it as another turn.
     const continuesRunId =
       command.manualContinuationOfRunId ??
@@ -11150,7 +11183,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(continuedTaskId === undefined ? {} : { delegatedTaskId: continuedTaskId }),
         ...(freshContext ? { freshContext: true } : {}),
         ...output,
-        ...(applicationEvent === undefined ? {} : { applicationEvent }),
+        ...(runEvent === undefined ? {} : { applicationEvent: runEvent }),
       };
       const attempt: OrchestrationV2RunAttempt = {
         id: attemptId,
@@ -11581,7 +11614,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...wakeWorkStartedAt(projection, command),
         ...(freshContext ? { freshContext: true } : {}),
         ...output,
-        ...(applicationEvent === undefined ? {} : { applicationEvent }),
+        ...(runEvent === undefined ? {} : { applicationEvent: runEvent }),
       };
       const attempt: OrchestrationV2RunAttempt = {
         id: attemptId,
@@ -12460,7 +12493,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ...(continuedTaskId === undefined ? {} : { delegatedTaskId: continuedTaskId }),
       ...wakeWorkStartedAt(projection, command),
       ...output,
-      ...(applicationEvent === undefined ? {} : { applicationEvent }),
+      ...(runEvent === undefined ? {} : { applicationEvent: runEvent }),
     };
     const attempt: OrchestrationV2RunAttempt = {
       id: attemptId,
@@ -20154,6 +20187,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         readonly reason: string;
       };
       readonly updateDelegatedCompletionOnlyRunId?: RunId;
+      readonly eventInput?: EventInput;
     },
     OrchestratorV2Error
   > {
@@ -20173,6 +20207,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
       | undefined;
     let updateDelegatedCompletionOnlyRunId: RunId | undefined;
+    let eventInput: EventInput | undefined;
     switch (command.type) {
       case "thread.create": {
         yield* dispatchThreadCreate(command, events);
@@ -20432,6 +20467,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               };
         cancelUnsettledEffects = yield* dispatchMessage(dispatched, events, effects);
         yield* recordSubagentFollowup(dispatched, events).pipe(mapDispatchError(command));
+        // An accepted event's text commits with its run, under this thread's lock.
+        if (
+          command.applicationEvent !== undefined &&
+          (yield* Ref.get(events)).some(
+            (event) =>
+              event.type === "run.created" && event.payload.userMessageId === command.messageId,
+          )
+        )
+          eventInput = {
+            threadId: command.threadId,
+            messageId: command.messageId,
+            text: command.applicationEvent.text,
+          };
         break;
       }
       case "notification.delivery.accept":
@@ -20899,6 +20947,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ...(updateDelegatedCompletionOnlyRunId === undefined
         ? {}
         : { updateDelegatedCompletionOnlyRunId }),
+      ...(eventInput === undefined ? {} : { eventInput }),
     };
   });
 
@@ -21210,6 +21259,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(plan.updateDelegatedCompletionOnlyRunId === undefined
           ? {}
           : { updateDelegatedCompletionOnlyRunId: plan.updateDelegatedCompletionOnlyRunId }),
+        ...(plan.eventInput === undefined ? {} : { eventInput: plan.eventInput }),
       })
       .pipe(
         Effect.mapError(
@@ -22583,6 +22633,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 export const layer: Layer.Layer<
   OrchestratorV2,
   never,
+  | SqlClient.SqlClient
   | ManagedProjectFolders
   | ConversationLocationStore
   | SourceLocationRegistry

@@ -32,31 +32,20 @@ export const isApplicationMessageId = (id: string) =>
 
 export const isEventTurnMessageId = (id: string) => id.startsWith(TURN_PREFIX);
 
-/**
- * Keeps an event turn's text where no projection, stream, search or history reads it: "new" when
- * stored now, "kept" when a retry stored the same text, "conflict" when it holds other text.
- */
-export const saveEventInput = Effect.fn("applicationEventTurn.saveEventInput")(function* (
-  sql: SqlClient.SqlClient,
-  input: { readonly threadId: ThreadId; readonly messageId: MessageId; readonly text: string },
-) {
-  const inserted = yield* sql`INSERT INTO application_event_inputs (thread_id, message_id, text)
-    VALUES (${input.threadId}, ${input.messageId}, ${input.text})
-    ON CONFLICT (thread_id, message_id) DO NOTHING
-    RETURNING 1 AS stored`;
-  if (inserted.length > 0) return "new" as const;
-  return (yield* readEventInput(sql, input.threadId, input.messageId)) === input.text
-    ? ("kept" as const)
-    : ("conflict" as const);
-});
+export interface EventInput {
+  readonly threadId: ThreadId;
+  readonly messageId: MessageId;
+  readonly text: string;
+}
 
-export const discardEventInput = (
-  sql: SqlClient.SqlClient,
-  threadId: ThreadId,
-  messageId: MessageId,
-) =>
-  sql`DELETE FROM application_event_inputs
-    WHERE thread_id = ${threadId} AND message_id = ${messageId}`.pipe(Effect.asVoid);
+/**
+ * Keeps an event turn's text where no projection, stream, search or history reads it. Written in
+ * the transaction that accepts the event's run, so an input exists exactly when its run does.
+ */
+export const storeEventInput = (sql: SqlClient.SqlClient, input: EventInput) =>
+  sql`INSERT INTO application_event_inputs (thread_id, message_id, text)
+    VALUES (${input.threadId}, ${input.messageId}, ${input.text})
+    ON CONFLICT (thread_id, message_id) DO UPDATE SET text = excluded.text`.pipe(Effect.asVoid);
 
 /** Stands in for an event run's missing message where starting a run reads one. Never stored. */
 export const eventTurnStandIn = (

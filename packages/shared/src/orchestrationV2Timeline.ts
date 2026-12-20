@@ -23,7 +23,10 @@ export function withPreviousProviderTurnUsage(
 }
 
 type TimelineRun = Pick<OrchestrationV2Run, "id" | "status"> &
-  Partial<Pick<OrchestrationV2Run, "startedAt">>;
+  Partial<Pick<OrchestrationV2Run, "startedAt">> & {
+    /** Set for an application's event run; only its speech reaches the person. */
+    readonly applicationEvent?: unknown;
+  };
 type TimelineRunAttempt = Pick<OrchestrationV2RunAttempt, "runId" | "rootNodeId" | "status">;
 type TimelineTurnItem = Pick<OrchestrationV2TurnItem, "type" | "runId" | "nodeId"> & {
   readonly status?: OrchestrationV2TurnItem["status"];
@@ -60,6 +63,14 @@ function isOrchestrationV2SupersededInterrupt(input: {
   return !hasMatchingRequest;
 }
 
+/**
+ * What an application's event run shows the person: its agent's `say` and an asynchronous choice
+ * question. Its other items (compaction, errors, anything a provider adds) stay out of view.
+ */
+export function reachesPersonFromEventRun(item: Pick<OrchestrationV2TurnItem, "type">): boolean {
+  return item.type === "assistant_message" || item.type === "user_input_request";
+}
+
 // A run that started received its queued input, even if recovery cancelled it later.
 function isHeldRun(run: TimelineRun): boolean {
   return run.status === "queued" || (run.status === "cancelled" && run.startedAt == null);
@@ -75,6 +86,7 @@ export function isOrchestrationV2TurnItemVisible(input: {
   // Runs are in ordinal order, so a streaming item's run is usually the last one.
   const run = item.runId === null ? undefined : input.runs.findLast(({ id }) => id === item.runId);
   if (run?.status === "rolled_back") return false;
+  if (run?.applicationEvent != null && !reachesPersonFromEventRun(item)) return false;
 
   // A steer can return to the queue before delivery. Keep its retained item out
   // of conversation history until its run starts; cancelled undelivered inputs stay hidden.
@@ -100,9 +112,11 @@ export function createOrchestrationV2TurnItemVisibility(input: {
   readonly items: ReadonlyArray<TimelineTurnItem>;
 }): (item: TimelineTurnItem) => boolean {
   const statuses = new Map<TimelineRun["id"], TimelineRun["status"]>();
+  const eventRuns = new Set<TimelineRun["id"]>();
   for (const run of input.runs) {
     if (run.status === "rolled_back" || isHeldRun(run)) statuses.set(run.id, run.status);
     else statuses.delete(run.id);
+    if (run.applicationEvent != null) eventRuns.add(run.id);
   }
   const supersededRoots = new Map<
     TimelineRunAttempt["runId"],
@@ -114,7 +128,7 @@ export function createOrchestrationV2TurnItemVisibility(input: {
     if (roots === undefined) supersededRoots.set(attempt.runId, (roots = new Set()));
     roots.add(attempt.rootNodeId);
   }
-  if (statuses.size === 0 && supersededRoots.size === 0) return () => true;
+  if (statuses.size === 0 && supersededRoots.size === 0 && eventRuns.size === 0) return () => true;
   const interruptRuns = new Set<TimelineTurnItem["runId"]>();
   if (supersededRoots.size > 0) {
     for (const item of input.items) {
@@ -126,6 +140,8 @@ export function createOrchestrationV2TurnItemVisibility(input: {
   return (item) => {
     const status = item.runId === null ? undefined : statuses.get(item.runId);
     if (status === "rolled_back") return false;
+    if (item.runId !== null && eventRuns.has(item.runId) && !reachesPersonFromEventRun(item))
+      return false;
     if (
       (status === "queued" || status === "cancelled") &&
       item.type === "user_message" &&
