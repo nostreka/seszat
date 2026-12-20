@@ -24,6 +24,7 @@ import { makeAntigravityAdapterV2 } from "./Adapters/AntigravityAdapterV2.ts";
 import { makeFakeAgy } from "./Adapters/AntigravityAdapterV2.testkit.ts";
 import * as LocalGuidance from "./LocalGuidance.ts";
 import * as Orchestrator from "./Orchestrator.ts";
+import { OwnerInstructionsReadError } from "./OwnerInstructions.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 
@@ -38,7 +39,9 @@ const rulesB = "## Rules\nAlways answer in English.";
  */
 const antigravityThread = (name: string) => {
   const fakeAgy = makeFakeAgy({ appendsSystemPrompt: true });
-  const rules: { current: string | undefined } = { current: undefined };
+  const rules: { current: string | undefined | OwnerInstructionsReadError } = {
+    current: undefined,
+  };
   const registry = ProviderAdapterRegistry.layerFromAdaptersEffect(
     Effect.gen(function* () {
       const adapter = yield* makeAntigravityAdapterV2({
@@ -73,7 +76,12 @@ const antigravityThread = (name: string) => {
         driver: ProviderDriverKind.make("antigravity"),
         modelSelection: { instanceId },
       }),
-      ownerInstructions: Effect.sync(() => rules.current),
+      ownerInstructions: {
+        forOwner: () =>
+          rules.current instanceof OwnerInstructionsReadError
+            ? Effect.fail(rules.current)
+            : Effect.succeed(rules.current),
+      },
     }),
     SqlitePersistence.layerMemory,
   );
@@ -130,8 +138,8 @@ const antigravityThread = (name: string) => {
     });
 
     let sent = 0;
-    // Sends the next message under `next` owner instructions and returns its completed run.
-    const send = Effect.fn(function* (next: string | undefined) {
+    // Sends the next message under `next` owner instructions and waits for the run to end.
+    const dispatch = Effect.fn(function* (next: typeof rules.current) {
       rules.current = next;
       sent += 1;
       yield* orchestrator.dispatch({
@@ -145,7 +153,10 @@ const antigravityThread = (name: string) => {
         createdBy: "user",
         creationSource: "web",
       });
-      const turn = yield* ended((yield* orchestrator.getThreadProjection(threadId)).runs.length);
+      return yield* ended((yield* orchestrator.getThreadProjection(threadId)).runs.length);
+    });
+    const send = Effect.fn(function* (next: string | undefined) {
+      const turn = yield* dispatch(next);
       assert.equal(turn.run.status, "completed", `Turn ${sent}`);
       return turn;
     });
@@ -160,7 +171,7 @@ const antigravityThread = (name: string) => {
 
     const revisionOf = (nativeId: string | null | undefined) =>
       LocalGuidance.nativeRevision(sql, nativeId ?? "");
-    return { send, wake, revisionOf };
+    return { send, wake, revisionOf, dispatch, rules, orchestrator };
   });
   return { fakeAgy, layer, start };
 };
@@ -268,5 +279,50 @@ it.effect("wakes the thread again after a refused wake run", () => {
     const drained = yield* wake(rulesA, "agy-session-1");
     assert.equal(drained.run.status, "completed");
     assert.equal(drained.nativeId, "agy-session-1");
+  }).pipe(Effect.provide(layer));
+});
+
+const missingProfile = new OwnerInstructionsReadError({
+  path: "/home/owner/.agents/people/owner.md",
+  cause: new Error("ENOENT"),
+});
+
+// A missing legacy profile must fail the turn only after dispatch accepts the message.
+it.effect("accepts a message but fails its legacy turn when the owner profile is missing", () => {
+  const { layer, start } = antigravityThread("missing-profile-dispatch");
+  return Effect.gen(function* () {
+    const { dispatch } = yield* start;
+    const { run, message } = yield* dispatch(missingProfile);
+    assert.equal(message?.text, "Question 1");
+    assert.equal(run.status, "failed");
+  }).pipe(Effect.provide(layer));
+});
+
+// Retiring the owner profile after a turn must not prevent rewinding its conversation.
+it.effect("rewinds a completed turn after the owner profile disappears", () => {
+  const { layer, start } = antigravityThread("missing-profile-rollback");
+  return Effect.gen(function* () {
+    const { send, rules, orchestrator } = yield* start;
+    const { projection } = yield* send(rulesA);
+    rules.current = missingProfile;
+    const baseline = projection.checkpoints.find(
+      (c) => (c.appRunOrdinal ?? c.ordinalWithinScope) === 0,
+    )!;
+    yield* orchestrator.dispatch({
+      type: "checkpoint.rollback",
+      commandId: CommandId.make("rewind"),
+      threadId,
+      checkpointId: baseline.id,
+      scopeId: baseline.scopeId,
+      restoreFiles: false,
+    });
+    for (let tick = 0; tick < 300; tick++) {
+      const current = yield* orchestrator.getThreadProjection(threadId);
+      assert.isNotOk(current.thread.rollbackFailure);
+      if (current.runs[0]?.status === "rolled_back") return;
+      yield* TestClock.adjust("100 millis");
+      yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 10)));
+    }
+    assert.fail("Rollback did not finish");
   }).pipe(Effect.provide(layer));
 });

@@ -69,6 +69,8 @@ export const makeThreadReader = Effect.gen(function* () {
     if (run && (!started || attempt?.providerInstanceId !== modelSelection.instanceId))
       return yield* denied();
     const policy = yield* policies.resolve({
+      suppressOwnerInstructions: true,
+      allowLegacyLocalGuidance: false,
       thread: started
         ? {
             ...thread,

@@ -476,6 +476,8 @@ export const layer: Layer.Layer<
       const resolvedRuntimePolicy = yield* runtimePolicy.resolve({
         thread: context.thread,
         modelSelection,
+        suppressOwnerInstructions: true,
+        allowLegacyLocalGuidance: false,
       });
       const existingSession = context.providerSession;
       const session = yield* sessions.open({

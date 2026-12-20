@@ -104,6 +104,7 @@ const layerWorkspaceFoldersProvided = WorkspaceFolders.layer.pipe(
 const layerRuntimePolicyProvided = RuntimePolicy.layer.pipe(
   Layer.provide(layerWorkspaceFoldersProvided),
   Layer.provide(OwnerInstructions.layer),
+  Layer.provide(ApplicationAgents.layer),
 );
 
 const layerEventStoreProvided = EventStore.layerFromOrchestrationEventStore.pipe(
