@@ -175,6 +175,7 @@ export const ApplicationAgentCommand = Schema.Union([
     ...ApplicationTurnEvent.fields,
     threadId: ThreadId,
     text: TrimmedNonEmptyString,
+    freshContext: Schema.optional(Schema.Boolean),
   }),
   /** Posts the agent's message for a running event turn. */
   Schema.Struct({

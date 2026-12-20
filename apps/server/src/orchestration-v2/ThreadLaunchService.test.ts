@@ -679,7 +679,7 @@ it.effect("keeps an event's text out of every record but its private input", () 
       .command({ ...event, type: "event", text })
       .pipe(Effect.flip, Effect.forkScoped);
     yield* Deferred.await(held);
-    yield* connection.command({ ...event, type: "event", text });
+    yield* connection.command({ ...event, type: "event", text, freshContext: true });
     yield* Deferred.succeed(release, undefined);
     assert.include((yield* Fiber.join(first)).message, "connection dropped");
     const messageId = eventTurnMessageId({ threadId, agentId: "example", eventId: "idea-1" });
@@ -695,6 +695,7 @@ it.effect("keeps an event's text out of every record but its private input", () 
       projection.runs.map((run) => run.applicationEvent),
       [{ agentId: "example", eventId: "idea-1", kind: "idea" }],
     );
+    assert.isTrue(projection.runs[0]!.freshContext);
     assert.lengthOf(projection.messages, 0);
     assert.lengthOf(projection.turnItems, 0);
     // The turn's start finds the text under the run's own ID.

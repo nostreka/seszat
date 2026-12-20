@@ -1197,11 +1197,17 @@ export interface ApplicationAgentRegistration {
    * message, and the turn's own text, reasoning and tool activity are never kept. The turn waits
    * for a running turn, and a message sent meanwhile waits for it. Every callback of the turn
    * carries `event`. The same event ID starts nothing new; different text for it fails. `kind`
-   * is the application's label (up to 64 letters, digits, `_` or `-`).
+   * is the application's label (up to 64 letters, digits, `_` or `-`). As on a send,
+   * `freshContext: true` starts a new provider session without the previous context.
    */
   readonly startEventTurn: (
     threadId: ThreadId,
-    event: { readonly eventId: string; readonly kind: string; readonly text: string },
+    event: {
+      readonly eventId: string;
+      readonly kind: string;
+      readonly text: string;
+      readonly freshContext?: boolean;
+    },
   ) => Promise<void>;
   /**
    * Posts the agent's assistant message for the event, from a tool call of that event's running
@@ -1691,8 +1697,16 @@ export function createSeszatClient(options: SeszatClientOptions): SeszatClient {
       bind: (threadId) => command({ type: "bind", agentId, threadId }),
       notify: (threadId, { eventId, text }) =>
         command({ type: "notify", agentId, threadId, eventId, text }),
-      startEventTurn: (threadId, { eventId, kind, text }) =>
-        command({ type: "event", agentId, threadId, eventId, kind, text }),
+      startEventTurn: (threadId, { eventId, kind, text, freshContext }) =>
+        command({
+          type: "event",
+          agentId,
+          threadId,
+          eventId,
+          kind,
+          text,
+          ...(freshContext === true ? { freshContext: true } : {}),
+        }),
       say: (threadId, { eventId, text }) =>
         command({ type: "say", agentId, threadId, eventId, text }),
       close: async () => {
