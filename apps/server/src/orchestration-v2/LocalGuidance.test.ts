@@ -500,6 +500,14 @@ it("gives the owner library to full-access link work and same-owner thread sends
   assert.isFalse(Guidance.messageExcludesOwnerLibrary(full, { createdBy: "agent", linkedSender }));
   assert.isTrue(Guidance.messageExcludesOwnerLibrary(fenced, { createdBy: "agent", linkedSender }));
   assert.isTrue(Guidance.messageExcludesOwnerLibrary(thread(), { createdBy: "agent", linkedSender }));
+
+  // Adopting a fenced link's thread admits the user's own turns, not that link's messages.
+  const adopted = thread({
+    linkOrigin: { sessionId: "link-1", label: "Hephaistos", access: "auto", adopted: true },
+  });
+  assert.isTrue(Guidance.eligibleOwnerThread(adopted, "draugr"));
+  assert.isFalse(Guidance.messageExcludesOwnerLibrary(adopted, { createdBy: "user" }));
+  assert.isTrue(Guidance.messageExcludesOwnerLibrary(adopted, { createdBy: "agent", linkedSender }));
 });
 
 // Owner library registration must require an authenticated owner session with no tools or installation key.

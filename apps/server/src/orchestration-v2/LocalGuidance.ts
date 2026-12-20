@@ -190,11 +190,12 @@ export function messageExcludesOwnerLibrary(
     return true;
   }
   // A local sender thread is gated by `eligibleSenderThread`. Without one, the message came from
-  // a linked environment, which speaks for this user only in its own full-access link's work.
+  // a linked environment, which speaks for this user only in a full-access link's work. A fenced
+  // link keeps its access after the user adopts its thread, so adoption does not admit its messages.
   if (
     message.linkedSender !== undefined &&
     message.senderThreadId === undefined &&
-    !ownerLink(thread)
+    thread.linkOrigin?.access !== "full-access"
   ) {
     return true;
   }
