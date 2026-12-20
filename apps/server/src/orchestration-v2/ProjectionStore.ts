@@ -131,6 +131,7 @@ import { normalizeProjectPathForComparison } from "@seszat/shared/path";
 import { TURN_FOLD_CLASSIFICATION_TEXT_MAX_CHARS } from "@seszat/shared/turnFoldReplies";
 import { threadHtmlRenderAttachmentIds } from "../attachmentStore.ts";
 import { DELEGATED_TASK_MESSAGE_CONDITION } from "./delegatedTaskMessage.ts";
+import { isEventTurnMessageId } from "./applicationEventTurn.ts";
 import {
   DEFERRED_COMMAND_MESSAGE_CONDITION,
   JAVASCRIPT_TRIM_WHITESPACE,
@@ -2618,6 +2619,12 @@ function isSilentRunForShell(
   run: OrchestrationV2ThreadProjection["runs"][number],
   projection: Pick<OrchestrationV2ThreadProjection, "messages" | "turnItems">,
 ): boolean {
+  // An application's event turn shows only once its agent speaks.
+  if (run.applicationEvent !== undefined) {
+    return !projection.messages.some(
+      (message) => message.runId === run.id && message.role === "assistant",
+    );
+  }
   return (
     run.status !== "failed" &&
     projection.messages.some(
@@ -5098,7 +5105,16 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         SELECT message.run_id
         FROM orchestration_v2_projection_messages AS message
         WHERE message.message_id = ${keep.keepMessageId}
-          AND message.thread_id = ${threadId} AND message.run_id IS NOT NULL`
+          AND message.thread_id = ${threadId} AND message.run_id IS NOT NULL${
+            // An event run holds no message, only its ID.
+            isEventTurnMessageId(keep.keepMessageId)
+              ? sql`
+        UNION
+        SELECT run_id FROM orchestration_v2_projection_runs
+        WHERE thread_id = ${threadId}
+          AND json_extract(payload_json, '$.userMessageId') = ${keep.keepMessageId}`
+              : sql``
+          }`
         }
         ${
           forStop
@@ -11773,7 +11789,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
     // Mirrors isSilentRunForShell.
     const isSilentShellRun = (alias: string) => {
       const run = sql.literal(alias);
-      return sql`(
+      return sql`(CASE WHEN json_extract(${run}.payload_json, '$.applicationEvent') IS NOT NULL
+        THEN NOT EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_messages spoken
+          WHERE spoken.thread_id = ${run}.thread_id AND spoken.run_id = ${run}.run_id
+            AND spoken.role = 'assistant'
+        )
+        ELSE (
         ${run}.status <> 'failed'
         AND EXISTS (
           SELECT 1 FROM orchestration_v2_projection_messages prompt
@@ -11785,7 +11807,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             AND compaction.type = 'compaction'
             AND compaction.status = 'failed'
         )
-      )`;
+      ) END)`;
     };
     // The newest run not held or outlived before it started, matching latestUnheldRun.
     const presentedShellRunId = (threadId: Statement.Fragment) => sql`(

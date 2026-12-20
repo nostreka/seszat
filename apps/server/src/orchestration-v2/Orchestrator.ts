@@ -223,6 +223,12 @@ import * as EffectOutbox from "./EffectOutbox.ts";
 import { withCommandMetrics } from "../observability/Metrics.ts";
 import type { OrchestrationEffectRequestV2, PendingOrchestrationEffectV2 } from "./EffectOutbox.ts";
 import * as ApplicationAgents from "./ApplicationAgents.ts";
+import {
+  applicationEventMessageId,
+  eventTurnMessageId,
+  eventTurnStandIn,
+  isApplicationMessageId,
+} from "./applicationEventTurn.ts";
 import * as IdAllocator from "@seszat/provider-core/server/IdAllocator";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import {
@@ -778,16 +784,6 @@ function wakeWorkStartedAt(
 }
 
 const threadPullRequestLinksEqual = Schema.toEquivalence(Schema.NullOr(ThreadLinkedPullRequest));
-
-function applicationEventMessageId(input: {
-  readonly threadId: ThreadId;
-  readonly agentId: string;
-  readonly eventId: string;
-}): MessageId {
-  return MessageId.make(
-    `message:application-event:${encodeURIComponent(input.threadId)}:${encodeURIComponent(input.agentId)}:${encodeURIComponent(input.eventId)}`,
-  );
-}
 
 /** The person a user message came from, when it was someone other than the environment owner. */
 function messageSenderSubject(command: {
@@ -3685,9 +3681,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         return;
       }
       if (storedQueuedRun.preparationHeld === true) return;
-      const queuedMessage = projection.messages.find(
-        (candidate) => candidate.id === storedQueuedRun.userMessageId,
-      );
+      const queuedMessage =
+        projection.messages.find((candidate) => candidate.id === storedQueuedRun.userMessageId) ??
+        eventTurnStandIn(storedQueuedRun);
       const modelSelection = queuedRunModelSelection(projection, storedQueuedRun);
       const queuedRun = {
         ...storedQueuedRun,
@@ -3770,12 +3766,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const newerRunIds = projection.runs
         .filter((run) => run.status !== "queued" && run.ordinal > queuedRun.ordinal)
         .map((run) => run.id);
+      // An event run that started has no prompt either.
       const startedAhead =
-        newerRunIds.length > 0 &&
-        (yield* projectionStore.getThreadRecords(threadId, ["turnItems"], {
-          turnItemTypes: ["user_message", "notification"],
-          turnItemRunIds: newerRunIds,
-        })).turnItems.length > 0;
+        projection.runs.some(
+          (run) =>
+            run.ordinal > queuedRun.ordinal &&
+            run.applicationEvent !== undefined &&
+            run.startedAt !== null,
+        ) ||
+        (newerRunIds.length > 0 &&
+          (yield* projectionStore.getThreadRecords(threadId, ["turnItems"], {
+            turnItemTypes: ["user_message", "notification"],
+            turnItemRunIds: newerRunIds,
+          })).turnItems.length > 0);
       const ordinal = startedAhead ? nextRunOrdinal(projection) : queuedRun.ordinal;
       const commandId = CommandId.make(`command:system:start-queued:${queuedRun.id}`);
       const rootNodeId = queuedRun.rootNodeId;
@@ -4523,19 +4526,24 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             occurredAt: now,
             payload: providerThread,
           },
-          {
-            type: "turn-item.updated",
-            threadId,
-            runId: queuedRun.id,
-            nodeId: rootNodeId,
-            providerInstanceId: queuedRun.providerInstanceId,
-            occurredAt: now,
-            payload: notificationTurnItem(
-              userTurnItem,
-              queuedMessage,
-              yield* notificationTasks(threadId, queuedMessage, projection.subagents),
-            ),
-          },
+          // An event run starts without a prompt in the conversation.
+          ...(queuedRun.applicationEvent !== undefined
+            ? []
+            : [
+                {
+                  type: "turn-item.updated" as const,
+                  threadId,
+                  runId: queuedRun.id,
+                  nodeId: rootNodeId,
+                  providerInstanceId: queuedRun.providerInstanceId,
+                  occurredAt: now,
+                  payload: notificationTurnItem(
+                    userTurnItem,
+                    queuedMessage,
+                    yield* notificationTasks(threadId, queuedMessage, projection.subagents),
+                  ),
+                },
+              ]),
           {
             type: "run.updated",
             threadId,
@@ -6116,55 +6124,100 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             `Thread ${command.threadId} is not bound to this application agent.`,
           );
         }
+        const { agentId, eventId, text, say } = command.applicationNotification;
+        const role = say ? "assistant" : "system";
         const messageId = applicationEventMessageId({
           threadId: command.threadId,
-          agentId: command.applicationNotification.agentId,
-          eventId: command.applicationNotification.eventId,
+          agentId,
+          eventId,
         });
-        const existingMessage = (yield* projectionStore
+        const stored = yield* projectionStore
           .getMessagesById(command.threadId, [messageId])
-          .pipe(mapDispatchError(command))).get(messageId);
+          .pipe(mapDispatchError(command));
+        const existingMessage = stored.get(messageId);
+        // An identical retry succeeds even after the turn ended, for a lost acknowledgement.
         if (existingMessage !== undefined) {
           if (
-            existingMessage.role === "system" &&
-            existingMessage.text === command.applicationNotification.text &&
-            existingMessage.applicationEvent?.agentId === command.applicationNotification.agentId &&
-            existingMessage.applicationEvent?.eventId === command.applicationNotification.eventId
+            existingMessage.role === role &&
+            existingMessage.text === text &&
+            existingMessage.applicationEvent?.agentId === agentId &&
+            existingMessage.applicationEvent?.eventId === eventId
           ) {
             return;
           }
           return yield* rejectAppUpdate(
-            `Application event ${command.applicationNotification.eventId} already exists with different content.`,
+            `Application event ${eventId} already exists with different content.`,
           );
         }
+        // The agent speaks for an event only from that event's own turn while it runs.
+        const turnMessageId = eventTurnMessageId({ threadId: command.threadId, agentId, eventId });
+        const turnRun = say
+          ? (yield* projectionStore
+              .getThreadRecords(command.threadId, ["runs"], { runStatuses: ["running"] })
+              .pipe(mapDispatchError(command))).runs.find(
+              (run) => run.userMessageId === turnMessageId && run.status === "running",
+            )
+          : undefined;
+        if (say && turnRun === undefined) {
+          return yield* rejectAppUpdate(`Event ${eventId} has no running event turn.`);
+        }
         const now = yield* DateTime.now;
-        yield* emit(
-          events,
-          command,
-        )({
+        const emitEvent = emit(events, command);
+        yield* emitEvent({
           type: "message.updated",
           threadId: command.threadId,
+          ...(turnRun === undefined ? {} : { runId: turnRun.id }),
           providerInstanceId: thread.providerInstanceId,
           occurredAt: now,
           payload: {
             id: messageId,
             threadId: command.threadId,
-            runId: null,
+            runId: turnRun?.id ?? null,
             nodeId: null,
-            role: "system",
-            text: command.applicationNotification.text,
+            role,
+            text,
             attachments: [],
             streaming: false,
-            createdBy: "system",
+            createdBy: say ? "agent" : "system",
             creationSource: "sdk",
-            applicationEvent: {
-              agentId: command.applicationNotification.agentId,
-              eventId: command.applicationNotification.eventId,
-            },
+            applicationEvent: { agentId, eventId },
             createdAt: now,
             updatedAt: now,
           },
         });
+        // Speech is an ordinary assistant message of the event's run, in every reader.
+        if (turnRun !== undefined) {
+          yield* emitEvent({
+            type: "turn-item.updated",
+            threadId: command.threadId,
+            runId: turnRun.id,
+            providerInstanceId: turnRun.providerInstanceId,
+            occurredAt: now,
+            payload: {
+              id: idAllocator.derive.runSignalTurnItem({
+                runId: turnRun.id,
+                signal: `say:${eventId}`,
+              }),
+              threadId: command.threadId,
+              runId: turnRun.id,
+              nodeId: null,
+              providerThreadId: turnRun.providerThreadId,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: yield* nextTurnItemOrdinal({ thread }),
+              status: "completed",
+              title: null,
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+              type: "assistant_message",
+              messageId,
+              text,
+              streaming: false,
+            },
+          });
+        }
         return;
       }
       if (
@@ -9803,6 +9856,59 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
       : rawCommand;
     yield* refuseClosedDelegatedTaskMessage(command, projection).pipe(mapDispatchError(command));
+    // Only the bound registration starts an event turn, and only under the event's own ID.
+    // Ordinary sends can claim neither an event turn's ID nor the ID of an event's message.
+    const { applicationEvent } = command;
+    if (
+      applicationEvent === undefined
+        ? isApplicationMessageId(command.messageId)
+        : command.applicationAgent === undefined ||
+          applicationEvent.agentId !== command.applicationAgent.agentId ||
+          projection.thread.applicationAgent === undefined ||
+          !ApplicationAgents.applicationBindingsEqual(
+            projection.thread.applicationAgent,
+            command.applicationAgent,
+          ) ||
+          (command.personSubject ?? null) !== (projection.thread.ownerSubject ?? null) ||
+          projection.thread.archivedAt !== null ||
+          command.messageId !==
+            eventTurnMessageId({
+              threadId: command.threadId,
+              agentId: applicationEvent.agentId,
+              eventId: applicationEvent.eventId,
+            })
+    ) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause:
+          applicationEvent === undefined
+            ? "This message ID is reserved for application events."
+            : `Thread ${command.threadId} is not bound to this application agent.`,
+      });
+    }
+    // A retried event starts nothing new. The command window keeps the run that holds the event.
+    if (
+      applicationEvent !== undefined &&
+      projection.runs.some((run) => run.userMessageId === command.messageId)
+    ) {
+      return;
+    }
+    // An event turn runs once as started or is cancelled; nothing continues it as another turn.
+    const continuesRunId =
+      command.manualContinuationOfRunId ??
+      command.usageLimitContinuationOfRunId ??
+      command.restartContinuationOfRunId;
+    if (
+      continuesRunId !== undefined &&
+      projection.runs.find((run) => run.id === continuesRunId)?.applicationEvent !== undefined
+    ) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "An application event turn cannot be continued.",
+      });
+    }
     if (
       command.modelSelection !== undefined &&
       isDelegatedSelectionChange(projection.thread, command.modelSelection)
@@ -10003,7 +10109,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
 
-    if (projection.thread.lastVisitedAt === null && !isNativeMaintenanceCommand(command)) {
+    // A silent event turn changes neither the read watermark, settling nor snoozing.
+    if (
+      projection.thread.lastVisitedAt === null &&
+      !isNativeMaintenanceCommand(command) &&
+      applicationEvent === undefined
+    ) {
       const now = yield* DateTime.now;
       // Null keeps imported history read. The first fresh dispatch establishes
       // a read watermark so its completion can be unread on every client.
@@ -10040,7 +10151,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         : run.id === taskSourceRunId,
     )?.delegatedTaskId;
 
-    if (projection.thread.settledOverride !== null) {
+    if (projection.thread.settledOverride !== null && applicationEvent === undefined) {
       const now = yield* DateTime.now;
       const thread: OrchestrationV2AppThread = {
         ...projection.thread,
@@ -10069,7 +10180,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const automaticWake =
       command.notification !== undefined ||
       command.delegatedCompletion !== undefined ||
-      command.scheduledTaskId !== undefined;
+      command.scheduledTaskId !== undefined ||
+      applicationEvent !== undefined;
     if (projection.thread.snoozedUntil != null && !automaticWake) {
       const now = yield* DateTime.now;
       const thread: OrchestrationV2AppThread = {
@@ -11038,6 +11150,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(continuedTaskId === undefined ? {} : { delegatedTaskId: continuedTaskId }),
         ...(freshContext ? { freshContext: true } : {}),
         ...output,
+        ...(applicationEvent === undefined ? {} : { applicationEvent }),
       };
       const attempt: OrchestrationV2RunAttempt = {
         id: attemptId,
@@ -11166,15 +11279,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           payload: checkpointScope,
         });
       }
-      yield* emitEvent({
-        type: "message.updated",
-        threadId: command.threadId,
-        runId,
-        nodeId: rootNodeId,
-        providerInstanceId: modelSelection.instanceId,
-        occurredAt: now,
-        payload: message,
-      });
+      // An event turn has no message; its text stays with the registration until the turn starts.
+      if (applicationEvent === undefined) {
+        yield* emitEvent({
+          type: "message.updated",
+          threadId: command.threadId,
+          runId,
+          nodeId: rootNodeId,
+          providerInstanceId: modelSelection.instanceId,
+          occurredAt: now,
+          payload: message,
+        });
+      }
       const existingItem = projection.turnItems.find(
         (item) => item.type === "user_message" && item.messageId === command.messageId,
       );
@@ -11465,6 +11581,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...wakeWorkStartedAt(projection, command),
         ...(freshContext ? { freshContext: true } : {}),
         ...output,
+        ...(applicationEvent === undefined ? {} : { applicationEvent }),
       };
       const attempt: OrchestrationV2RunAttempt = {
         id: attemptId,
@@ -11651,28 +11768,30 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           payload: checkpointScope,
         });
       }
-      yield* emitEvent({
-        type: "message.updated",
-        threadId: command.threadId,
-        runId,
-        nodeId: rootNodeId,
-        providerInstanceId: modelSelection.instanceId,
-        occurredAt: now,
-        payload: message,
-      });
-      yield* emitEvent({
-        type: "turn-item.updated",
-        threadId: command.threadId,
-        runId,
-        nodeId: rootNodeId,
-        providerInstanceId: modelSelection.instanceId,
-        occurredAt: now,
-        payload: notificationTurnItem(
-          turnItem,
-          message,
-          yield* notificationTasks(command.threadId, message, projection.subagents),
-        ),
-      });
+      if (applicationEvent === undefined) {
+        yield* emitEvent({
+          type: "message.updated",
+          threadId: command.threadId,
+          runId,
+          nodeId: rootNodeId,
+          providerInstanceId: modelSelection.instanceId,
+          occurredAt: now,
+          payload: message,
+        });
+        yield* emitEvent({
+          type: "turn-item.updated",
+          threadId: command.threadId,
+          runId,
+          nodeId: rootNodeId,
+          providerInstanceId: modelSelection.instanceId,
+          occurredAt: now,
+          payload: notificationTurnItem(
+            turnItem,
+            message,
+            yield* notificationTasks(command.threadId, message, projection.subagents),
+          ),
+        });
+      }
       if (preparationTurnItem !== null) {
         yield* emitEvent({
           type: "turn-item.updated",
@@ -12341,6 +12460,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ...(continuedTaskId === undefined ? {} : { delegatedTaskId: continuedTaskId }),
       ...wakeWorkStartedAt(projection, command),
       ...output,
+      ...(applicationEvent === undefined ? {} : { applicationEvent }),
     };
     const attempt: OrchestrationV2RunAttempt = {
       id: attemptId,
@@ -12753,28 +12873,30 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         payload: handoffTurnItem,
       });
     }
-    yield* emitEvent({
-      type: "message.updated",
-      threadId: command.threadId,
-      runId,
-      nodeId: rootNodeId,
-      providerInstanceId: modelSelection.instanceId,
-      occurredAt: now,
-      payload: message,
-    });
-    yield* emitEvent({
-      type: "turn-item.updated",
-      threadId: command.threadId,
-      runId,
-      nodeId: rootNodeId,
-      providerInstanceId: modelSelection.instanceId,
-      occurredAt: now,
-      payload: notificationTurnItem(
-        turnItem,
-        message,
-        yield* notificationTasks(command.threadId, message, projection.subagents),
-      ),
-    });
+    if (applicationEvent === undefined) {
+      yield* emitEvent({
+        type: "message.updated",
+        threadId: command.threadId,
+        runId,
+        nodeId: rootNodeId,
+        providerInstanceId: modelSelection.instanceId,
+        occurredAt: now,
+        payload: message,
+      });
+      yield* emitEvent({
+        type: "turn-item.updated",
+        threadId: command.threadId,
+        runId,
+        nodeId: rootNodeId,
+        providerInstanceId: modelSelection.instanceId,
+        occurredAt: now,
+        payload: notificationTurnItem(
+          turnItem,
+          message,
+          yield* notificationTasks(command.threadId, message, projection.subagents),
+        ),
+      });
+    }
     const forkResolution = nativeForkResolution ?? portableForkResolution;
     if (pendingForkTransfer !== undefined && forkResolution !== null) {
       yield* emitEvent({
@@ -15463,6 +15585,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Queued run ${command.queuedRunId} is not queued.`,
       });
     }
+    // As with a send, an application turn takes no steer, and an event turn steers nothing.
+    if (projection.thread.applicationAgent !== undefined) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "Application agents accept follow-ups as separate turns.",
+      });
+    }
     const queuedRootNode =
       queuedRun.rootNodeId === null
         ? undefined
@@ -15988,6 +16118,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         commandId: command.commandId,
         commandType: command.type,
         cause: `Run ${command.runId} is not queued.`,
+      });
+    }
+    // An event turn runs as its application started it, or is cancelled.
+    if (queuedRun.applicationEvent !== undefined) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "An application event turn cannot be edited. Cancel it instead.",
       });
     }
     const queuedMessage = projection.messages.find(
@@ -20899,7 +21037,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           pendingRestartStop !== undefined ||
           isUnobservedAcknowledgement(command) ||
           // Reconnecting may confirm a binding created with the thread, or a delivered event.
-          (command.type === "thread.metadata.update" && command.applicationAgent !== undefined) ||
+          ((command.type === "thread.metadata.update" || command.type === "message.dispatch") &&
+            command.applicationAgent !== undefined) ||
           command.type === "thread.background-work.settle" ||
           command.type === "thread.message.react" ||
           command.type === "thread.message.agent-react" ||
@@ -20929,7 +21068,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           // Refusals depend on modes or an open question the user can change; a recorded rejection
           // would block the retry.
           if (
-            (command.type === "thread.metadata.update" && command.applicationAgent !== undefined) ||
+            ((command.type === "thread.metadata.update" || command.type === "message.dispatch") &&
+              command.applicationAgent !== undefined) ||
             cause._tag === "OrchestratorThreadAboveModeLimitError" ||
             cause._tag === "OrchestratorRuntimeModeAboveCeilingError" ||
             cause._tag === "OrchestratorSteerBlockedByQuestionError"

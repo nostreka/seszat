@@ -552,7 +552,10 @@ it.effect("enforces owner session auth on ApplicationAgents turnContext owner re
     );
     assert.equal(ready._tag, "Some");
     assert.isFalse(apps.hasOwnerLibrary(null));
-  }).pipe(Effect.provide(ApplicationAgents.layer)),
+  }).pipe(
+    Effect.provide(ApplicationAgents.layer),
+    Effect.provide(SqlitePersistence.layerMemory),
+  ),
 );
 
 // Application turn context must forward fresh/warm state and enforce the 2 KiB warm tail cap.

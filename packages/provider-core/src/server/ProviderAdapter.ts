@@ -704,6 +704,8 @@ export interface ProviderAdapterTurnInput {
     readonly name: string;
     readonly arguments: unknown;
   }) => Effect.Effect<Schema.Json, string>;
+  /** An application event turn: the model's text and reasoning stay out of the conversation. */
+  readonly privateReply?: true;
   readonly appThread: OrchestrationV2AppThread;
   readonly threadId: ThreadId;
   readonly runId: RunId;

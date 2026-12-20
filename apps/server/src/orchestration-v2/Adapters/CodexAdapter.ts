@@ -598,6 +598,25 @@ function isGuidanceRead(item: unknown) {
   );
 }
 
+// An event turn reaches the conversation only through its application's tools. An asynchronous
+// question still reaches the person, whose answer starts a turn of their own.
+function isPrivateReply(
+  input: ProviderAdapter.ProviderAdapterTurnInput,
+  item: { readonly type: string; readonly delivery?: unknown; readonly questions?: unknown },
+) {
+  return (
+    input.privateReply === true &&
+    item.type !== "userMessage" &&
+    item.type !== "contextCompaction" &&
+    !(
+      item.type === "agentMessage" &&
+      item.delivery === "async" &&
+      Array.isArray(item.questions) &&
+      item.questions.length > 0
+    )
+  );
+}
+
 function codexMcpToolOutput(
   item: Extract<CodexDynamicToolItem, { readonly type: "mcpToolCall" }>,
 ): unknown | undefined {
@@ -5177,7 +5196,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           index: number,
         ) {
           const context = yield* awaitActiveTurn(payload.turnId);
-          if (context === undefined || payload.delta.length === 0) return;
+          if (context === undefined || context.input.privateReply || payload.delta.length === 0)
+            return;
           yield* completeProviderRetry(context, yield* DateTime.now);
           const itemId = reasoningPartKey(payload.turnId, payload.itemId, stream, index);
           // Reserve positions before delayed flushes so later tools stay after them.
@@ -5212,7 +5232,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             /* Provider events include streaming deltas; avoid a span for each update. */
             Effect.fnUntraced(function* (update) {
               const context = yield* awaitActiveTurn(update.turnId);
-              if (context === undefined) {
+              if (context === undefined || context.input.privateReply) {
                 return;
               }
               const finalAnswerItem = (yield* Ref.get(finalAnswerItemIdsByTurn))
@@ -6196,7 +6216,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           Effect.gen(function* () {
             if (payload.delta.length === 0) return;
             const context = (yield* Ref.get(activeTurns)).get(payload.turnId);
-            if (context?.privateResourceItems?.has(payload.itemId)) return;
+            if (context?.privateResourceItems?.has(payload.itemId) || context?.input.privateReply)
+              return;
             if (context !== undefined) {
               yield* completeProviderRetry(context, yield* DateTime.now);
             }
@@ -6239,7 +6260,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           Effect.gen(function* () {
             if (payload.delta.length === 0) return;
             const context = yield* awaitActiveTurn(payload.turnId);
-            if (context === undefined) {
+            if (context === undefined || context.input.privateReply) {
               return;
             }
             yield* completeProviderRetry(context, yield* DateTime.now);
@@ -6254,7 +6275,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         yield* client.handleServerNotification("turn/plan/updated", (payload) =>
           Effect.gen(function* () {
             const context = yield* awaitActiveTurn(payload.turnId);
-            if (context === undefined) {
+            if (context === undefined || context.input.privateReply) {
               return;
             }
             const explanation = trimText(payload.explanation);
@@ -6806,10 +6827,13 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               return;
             }
             if (
-              context.input.runtimePolicy.localGuidance !== undefined &&
-              isGuidanceRead(payload.item)
+              (context.input.runtimePolicy.localGuidance !== undefined &&
+                isGuidanceRead(payload.item)) ||
+              isPrivateReply(context.input, payload.item)
             ) {
-              (context.privateResourceItems ??= new Set()).add(payload.item.id);
+              // A message's completion decides: it may turn out to be an asynchronous question.
+              if (payload.item.type !== "agentMessage")
+                (context.privateResourceItems ??= new Set()).add(payload.item.id);
               return;
             }
 
@@ -7019,6 +7043,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             if (
               (context.input.runtimePolicy.localGuidance !== undefined &&
                 isGuidanceRead(payload.item)) ||
+              isPrivateReply(context.input, payload.item) ||
               context.privateResourceItems?.has(payload.item.id)
             )
               return;
@@ -7957,6 +7982,11 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 `No active Codex turn context for user input request turn ${payload.turnId}.`,
                 payload,
               );
+            }
+            // A live question would hold every later turn until answered. An event turn gets no
+            // answer here; it can ask asynchronously, and the answer starts the person's turn.
+            if (context.input.privateReply) {
+              return { answers: {} } satisfies CodexSchema.ToolRequestUserInputResponse;
             }
 
             const artifacts = yield* buildUserInputRequestArtifacts({

@@ -18,6 +18,12 @@ import * as Path from "effect/Path";
 import * as ServerConfig from "../config.ts";
 import { createPendingAttachmentId, resolveAttachmentPath } from "../attachmentStore.ts";
 import { projectStoredEventForWire, projectThreadProjectionForWire } from "./WireProjection.ts";
+import * as ApplicationAgents from "./ApplicationAgents.ts";
+import {
+  applicationEventMessageId,
+  eventTurnMessageId,
+  readEventInput,
+} from "./applicationEventTurn.ts";
 import { buildBoundedThreadProjection } from "./threadHistoryPaging.ts";
 import * as ThreadMessageIntake from "./ThreadMessageIntake.ts";
 import { assert, it, vi } from "@effect/vitest";
@@ -40,6 +46,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   OrchestrationV2ThreadProjectionJson,
+  type OrchestrationV2Command,
   ScheduledTaskId,
   type ServerProvider,
   ThreadId,
@@ -58,6 +65,7 @@ import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 import * as TextGenerationOperations from "@seszat/provider-core/server/textGenerationOperations";
@@ -624,6 +632,192 @@ it.effect(
     }).pipe(Effect.provide(harness.layer));
   },
 );
+
+// An event's text was stored as a hidden user message, which item reads, queue tools, search,
+// titles, replays, handoffs and exports could each return.
+it.effect("keeps an event's text out of every record but its private input", () => {
+  const harness = makeHarness();
+  return Effect.gen(function* () {
+    const launches = yield* ThreadLaunch.ThreadLaunchService;
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    const applications = yield* ApplicationAgents.ApplicationAgents;
+    const sql = yield* SqlClient.SqlClient;
+    const { threadId } = yield* launches.launch(
+      launchInput({ command: "create", thread: "app-thread" }),
+    );
+    const connection = applications.connection("session", null, threads.dispatch);
+    yield* connection
+      .register({ agentId: "example", instructions: "Help the person.", tools: [] })
+      .pipe(Stream.runDrain, Effect.forkScoped);
+    while (connection.binding("example") === undefined) yield* Effect.yieldNow;
+    yield* connection.command({ type: "bind", agentId: "example", threadId });
+    const text = "Private event text 7f3a";
+    const event = { type: "event", agentId: "example", threadId, eventId: "idea-1", kind: "idea" };
+    yield* connection.command({ ...event, type: "event", text });
+    yield* connection.command({ ...event, type: "event", text });
+    const conflict = yield* connection
+      .command({ ...event, type: "event", text: "Other text" })
+      .pipe(Effect.flip);
+    assert.include(conflict.message, "different text");
+
+    const projection = yield* threads.getThreadProjection(threadId);
+    assert.deepEqual(
+      projection.runs.map((run) => run.applicationEvent),
+      [{ agentId: "example", eventId: "idea-1", kind: "idea" }],
+    );
+    assert.lengthOf(projection.messages, 0);
+    assert.lengthOf(projection.turnItems, 0);
+    // The turn's start finds the text under the run's own ID.
+    assert.equal(yield* readEventInput(sql, threadId, projection.runs[0]!.userMessageId), text);
+    const holders: Array<string> = [];
+    const tables = yield* sql<{ readonly name: string }>`
+      SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`;
+    for (const { name } of tables) {
+      const columns = yield* sql<{ readonly name: string }>`
+        SELECT name FROM pragma_table_info(${name})`;
+      for (const column of columns) {
+        const found = yield* sql`SELECT 1 FROM ${sql(name)}
+          WHERE CAST(${sql(column.name)} AS TEXT) LIKE ${`%${text}%`} LIMIT 1`;
+        if (found.length > 0) holders.push(name);
+      }
+    }
+    assert.deepEqual(holders, ["application_event_inputs"]);
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(ApplicationAgents.layer.pipe(Layer.provideMerge(harness.layer))),
+  );
+});
+
+// Ordinary commands could rewrite a queued event, overwrite or claim its speech, continue it as a
+// person turn or steer into it, and its speech was missing from transcripts and timelines.
+it.effect("lets only the application start an event turn and speak for it", () => {
+  const harness = makeHarness();
+  return Effect.gen(function* () {
+    const launches = yield* ThreadLaunch.ThreadLaunchService;
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    const sink = yield* EventSink.EventSinkV2;
+    const applicationAgent = { agentId: "example", sessionId: "installation" };
+    const { threadId } = yield* launches.launch({
+      ...launchInput({ command: "create", thread: "app-thread" }),
+      applicationAgent,
+    });
+    const refused = (effect: Effect.Effect<unknown, { readonly _tag: string }>) =>
+      effect.pipe(
+        Effect.flip,
+        Effect.map((error) => ("cause" in error ? String(error.cause) : error._tag)),
+      );
+    const send = (id: string, fields: Partial<Record<string, unknown>> = {}) =>
+      threads.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(id),
+        threadId,
+        messageId: MessageId.make(`message:${id}`),
+        text: "Hello",
+        attachments: [],
+        createdBy: "user",
+        creationSource: "web",
+        deliveryIntent: "auto",
+        dispatchMode: { type: "start_immediately" },
+        ...fields,
+      } as Extract<OrchestrationV2Command, { type: "message.dispatch" }>);
+    const startEvent = (eventId: string) =>
+      threads.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(`event:${eventId}`),
+        threadId,
+        applicationAgent,
+        applicationEvent: { agentId: "example", eventId, kind: "idea" },
+        messageId: eventTurnMessageId({ threadId, agentId: "example", eventId }),
+        text: "",
+        attachments: [],
+        createdBy: "system",
+        creationSource: "sdk",
+        dispatchMode: { type: "queue_after_active" },
+      });
+    const say = (id: string, text = "Hi") =>
+      threads.dispatch({
+        type: "thread.metadata.update",
+        commandId: CommandId.make(id),
+        threadId,
+        applicationAgent,
+        applicationNotification: { agentId: "example", eventId: "a", text, say: true },
+      });
+    const ids = { threadId, agentId: "example", eventId: "a" };
+    for (const messageId of [eventTurnMessageId(ids), applicationEventMessageId(ids)]) {
+      assert.include(yield* refused(send(`claim:${messageId}`, { messageId })), "reserved");
+    }
+
+    yield* startEvent("a");
+    yield* startEvent("b");
+    yield* send("person");
+    const queued = yield* threads.getThreadProjection(threadId);
+    const [eventA, eventB, person] = queued.runs;
+    assert.deepEqual(
+      queued.runs.map((run) => [run.applicationEvent?.eventId, run.status]),
+      [
+        ["a", "starting"],
+        ["b", "queued"],
+        [undefined, "queued"],
+      ],
+    );
+    const edit = threads.dispatch({
+      type: "queued-run.edit",
+      commandId: CommandId.make("edit"),
+      threadId,
+      runId: eventB!.id,
+      text: "Rewritten",
+    });
+    assert.include(yield* refused(edit), "cannot be edited");
+    const promote = threads.dispatch({
+      type: "queued-message.promote-to-steer",
+      commandId: CommandId.make("promote"),
+      threadId,
+      queuedRunId: person!.id,
+      targetRunId: eventA!.id,
+    });
+    assert.include(yield* refused(promote), "separate turns");
+    const resume = send("resume", { manualContinuationOfRunId: eventA!.id });
+    assert.include(yield* refused(resume), "cannot be continued");
+
+    assert.include(yield* refused(say("say:early")), "no running event turn");
+    const setStatus = (status: "running" | "completed") =>
+      Effect.gen(function* () {
+        const now = yield* DateTime.now;
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make(`event:event-turn:${status}`),
+              type: "run.updated",
+              threadId,
+              runId: eventA!.id,
+              providerInstanceId: eventA!.providerInstanceId,
+              occurredAt: now,
+              payload: { ...eventA!, status, startedAt: now },
+            },
+          ],
+        });
+      });
+    yield* setStatus("running");
+    yield* say("say");
+    yield* say("say:retry");
+    yield* setStatus("completed");
+    yield* say("say:late-retry");
+    assert.include(yield* refused(say("say:other", "Bye")), "different content");
+    const spoken = yield* threads.getThreadProjection(threadId);
+    assert.deepEqual(
+      spoken.messages.flatMap(({ role, createdBy, runId, text }) =>
+        role === "user" ? [] : [{ role, createdBy, runId, text }],
+      ),
+      [{ role: "assistant", createdBy: "agent", runId: eventA!.id, text: "Hi" }],
+    );
+    assert.deepEqual(
+      spoken.turnItems.flatMap((item) =>
+        item.type === "assistant_message" ? [[item.runId, item.status, item.text]] : [],
+      ),
+      [[eventA!.id, "completed", "Hi"]],
+    );
+  }).pipe(Effect.provide(harness.layer));
+});
 
 it.effect("leaves delegated tasks and workflow agent steps out of the top-level list", () => {
   const harness = makeHarness();

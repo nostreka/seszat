@@ -1192,6 +1192,26 @@ export interface ApplicationAgentRegistration {
     threadId: ThreadId,
     event: { readonly eventId: string; readonly text: string },
   ) => Promise<void>;
+  /**
+   * Starts an event turn on a bound thread. The model gets `text`; the conversation gets no
+   * message, and the turn's own text, reasoning and tool activity are never kept. The turn waits
+   * for a running turn, and a message sent meanwhile waits for it. Every callback of the turn
+   * carries `event`. The same event ID starts nothing new; different text for it fails. `kind`
+   * is the application's label (up to 64 letters, digits, `_` or `-`).
+   */
+  readonly startEventTurn: (
+    threadId: ThreadId,
+    event: { readonly eventId: string; readonly kind: string; readonly text: string },
+  ) => Promise<void>;
+  /**
+   * Posts the agent's assistant message for the event, from a tool call of that event's running
+   * turn. One message per event, shared with `notify`. The same text again succeeds without
+   * posting, even after the turn ended; different text always fails.
+   */
+  readonly say: (
+    threadId: ThreadId,
+    message: { readonly eventId: string; readonly text: string },
+  ) => Promise<void>;
   readonly close: () => Promise<void>;
 }
 
@@ -1265,6 +1285,8 @@ export interface SeszatClient {
      * and sessionState ("fresh" | "warm"). Return a string or `{ context?, messageTail? }` for
      * application context (warm tails are capped at 2 KiB), or work entries and on-demand
      * seszat_read_skill results. Set `idleTimeoutMs` to configure the warm in-memory session lifetime.
+     * A call with `event` belongs to an event turn (see `startEventTurn`); without it, to a
+     * person's message.
      */
     readonly register: (
       agent: ApplicationAgent & { readonly installationKey?: string },
@@ -1669,6 +1691,10 @@ export function createSeszatClient(options: SeszatClientOptions): SeszatClient {
       bind: (threadId) => command({ type: "bind", agentId, threadId }),
       notify: (threadId, { eventId, text }) =>
         command({ type: "notify", agentId, threadId, eventId, text }),
+      startEventTurn: (threadId, { eventId, kind, text }) =>
+        command({ type: "event", agentId, threadId, eventId, kind, text }),
+      say: (threadId, { eventId, text }) =>
+        command({ type: "say", agentId, threadId, eventId, text }),
       close: async () => {
         controller.abort();
         await settled;
