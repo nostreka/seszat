@@ -213,6 +213,8 @@ export type ReadMessageContextInput = SdkRpcInput<
 
 export interface RespondToRequestInput {
   readonly requestId: RuntimeRequestId;
+  /** Start a message-mode answer in a new provider session, as on send. Live replies keep their turn. */
+  readonly freshContext?: boolean;
   readonly decision?: ProviderApprovalDecision;
   readonly feedback?: string;
   readonly answers?: ProviderUserInputAnswers;
@@ -869,6 +871,7 @@ export const makeSeszatEffectClient = Effect.fn("SeszatSdk.makeSeszatEffectClien
               commandId,
               threadId,
               requestId: input.requestId,
+              ...(input.freshContext === true ? { freshContext: true } : {}),
               ...(input.decision === undefined ? {} : { decision: input.decision }),
               ...(input.feedback === undefined ? {} : { feedback: input.feedback }),
               ...(input.answers === undefined ? {} : { answers: input.answers }),

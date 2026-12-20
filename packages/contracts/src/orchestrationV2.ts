@@ -4517,6 +4517,8 @@ export const OrchestrationV2Command = Schema.Union([
     answers: Schema.optional(ProviderUserInputAnswers),
     /** Applies only when a message-mode answer starts a turn on an idle thread. */
     modelSelection: Schema.optional(ModelSelection),
+    /** Start a message-mode answer in a new provider session. */
+    freshContext: Schema.optional(Schema.Boolean),
     attachmentsByQuestionId: Schema.optional(UserInputAttachments),
     /** Who answered, stamped by the server. Absent when the responder is unknown. */
     createdBy: Schema.optional(OrchestrationV2Actor),

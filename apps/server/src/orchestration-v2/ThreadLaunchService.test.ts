@@ -3012,9 +3012,10 @@ it.effect("creates a strong provider-thread mapping for an imported native sessi
 });
 
 // A live file used to put the provider's local path in the public answer and every later read.
-it.effect.each([true, false])(
-  "keeps live question attachments provider-only (isolated %s)",
-  (isolated) => {
+it.effect.each(["isolated", "ordinary", "message"])(
+  "keeps live files provider-only and starts fresh message answers with their question (%s)",
+  (mode) => {
+    const isolated = mode !== "ordinary";
     const harness = makeHarness();
     const respondToRuntimeRequest: ProviderAdapter.ProviderAdapterSessionRuntime["respondToRuntimeRequest"] =
       vi.fn(() => Effect.void);
@@ -3074,7 +3075,8 @@ it.effect.each([true, false])(
           status: "pending",
           nativeRequestRef: null,
           providerTurnId: null,
-          responseCapability: { type: "live", providerSessionId },
+          responseCapability:
+            mode === "message" ? { type: "message" } : { type: "live", providerSessionId },
           createdAt: now,
           resolvedAt: null,
         },
@@ -3122,10 +3124,11 @@ it.effect.each([true, false])(
         requestId,
         commandId: CommandId.make("reply"),
         answers: { card: "This one" },
+        freshContext: true,
         createdBy: "user",
         attachmentsByQuestionId: { card: [attachment] },
       } as const;
-      if (isolated) {
+      if (mode === "isolated") {
         // Invalid UTF-8 must leave the question open for a corrected answer.
         yield* fs.writeFile(pending, new Uint8Array(bytes.length).fill(255));
         const error = yield* dispatchIntakeCommand(command).pipe(Effect.flip);
@@ -3145,6 +3148,12 @@ it.effect.each([true, false])(
       assert.deepEqual(question?.questionAnswer?.answers, command.answers);
       assert.deepEqual(projection.runtimeRequests[0]?.answers, command.answers);
       assert.equal(projection.messages[0]?.text, "Which card?\nThis one");
+      if (mode === "message") {
+        // A message answer could reuse a session that changed while the question was open.
+        assert.isTrue(projection.runs[0]?.freshContext);
+        assert.equal(projection.runs[0]?.userMessageId, projection.messages[0]?.id);
+        return;
+      }
       const [effect] = yield* (yield* EffectOutbox.EffectOutboxV2).listByCommandId(
         command.commandId,
       );
