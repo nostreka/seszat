@@ -96,45 +96,58 @@ export function makeGeckoTransfer<E>(
   write: (data: Uint8Array | string) => Effect.Effect<void, E>,
   disconnectSlowViewer: Effect.Effect<never>,
 ) {
-  // Only a single reply is in flight. Control changes bypass this queue.
+  // A click can reach Firefox while the previous frame travels. Keep one
+  // result ahead at most, and never interleave headers, bytes or ACKs.
   type GeckoReply = Extract<ServerBrowser.ServerBrowserViewerOutput, { _tag: "gecko" }>;
   let reply: GeckoReply | undefined;
+  let prepared: GeckoReply | undefined;
   let offset = 0;
+  let running = false;
   const waiting: unknown[] = [];
-  let busy = false;
   const startCommand = (message: unknown) =>
     viewer.input(message).pipe(Effect.ignore, Effect.forkScoped, Effect.asVoid);
-  const finish = Effect.suspend(() => {
-    reply = undefined;
-    offset = 0;
-    if (waiting.length) return startCommand(waiting.shift());
-    busy = false;
-    return Effect.void;
+  const dispatch = Effect.suspend(() => {
+    if (running || prepared || !waiting.length) return Effect.void;
+    running = true;
+    return startCommand(waiting.shift());
   });
-  const expire = (id: number) =>
-    Effect.andThen(write(JSON.stringify({ type: "gecko", id, error: "expired" })), finish);
-  const nextChunk = Effect.suspend(() => {
-    if (!reply) return Effect.void;
-    if (offset === reply.data.length) return finish;
-    // Drain the outstanding ACK before advancing. An ACK has no request ID.
-    if (!reply.valid()) return expire(reply.id);
-    const part = reply.data.subarray(offset, offset + 512 * 1024);
-    offset += part.length;
-    return write(part);
+
+  const advance = Effect.gen(function* () {
+    // An ACK has no ID. Retire a revoked packet only after its last
+    // outstanding chunk is acknowledged.
+    while (reply || prepared) {
+      if (!reply) {
+        reply = prepared!;
+        prepared = undefined;
+        offset = 0;
+      }
+      const { id, data, valid } = reply;
+      if (offset < data.length) {
+        if (valid()) {
+          if (!offset) yield* write(JSON.stringify({ type: "gecko", id, bytes: data.length }));
+          if (valid()) {
+            const part = data.subarray(offset, offset + 512 * 1024);
+            offset += part.length;
+            yield* write(part);
+            break;
+          }
+        }
+        yield* write(JSON.stringify({ type: "gecko", id, error: "expired" }));
+      }
+      reply = undefined;
+    }
+    yield* dispatch;
   });
 
   const send = (output: GeckoReply) => {
-    if (reply) return disconnectSlowViewer;
-    if (!output.valid()) return expire(output.id);
-    reply = output;
-    return Effect.andThen(
-      write(JSON.stringify({ type: "gecko", id: output.id, bytes: output.data.length })),
-      nextChunk,
-    );
+    if (prepared) return disconnectSlowViewer;
+    running = false;
+    prepared = output;
+    return reply ? Effect.void : advance;
   };
 
   const receive = Effect.fnUntraced(function* (message: unknown, size: number) {
-    if (isAck(message)) return yield* nextChunk;
+    if (isAck(message)) return yield* advance;
     if (!message || typeof message !== "object" || !("type" in message)) return;
     if (message.type === "gecko") {
       if (
@@ -149,12 +162,8 @@ export function makeGeckoTransfer<E>(
       const command = "command" in message ? message.command : null;
       const op = command && typeof command === "object" && "op" in command ? command.op : null;
       const tagged = { ...message, receivedGeneration: viewer.geckoGeneration!(op) };
-      if (busy) {
-        waiting.push(tagged);
-        return;
-      }
-      busy = true;
-      return yield* startCommand(tagged);
+      waiting.push(tagged);
+      return yield* dispatch;
     }
     if (canOperate && (message.type === "takeControl" || message.type === "releaseControl"))
       return yield* startCommand(message);
@@ -354,6 +363,7 @@ const makeHandler = Effect.fnUntraced(function* (
               const { _tag: type, ...data } = output;
               return write(JSON.stringify({ type, ...data }));
             }
+            case "geckoRefresh":
             case "viewport":
             case "clipboard":
             case "element":

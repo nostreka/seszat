@@ -165,12 +165,22 @@ it.effect("uses one bound Firefox tab across broker, catalog and viewer handoff"
       renderer: "gecko-v1",
       loginScope: "thread",
     });
+    // A watcher must learn about agent input immediately, without a new frame or a new grant.
+    yield* invoke("scroll", { deltaY: 10 }, tabId);
+    expect(yield* Queue.take(viewer.output)).toEqual({ _tag: "geckoRefresh" });
     const watch = yield* browser.attachViewer({ ...params, canOperate: false });
     const send = (id: number, command: unknown) => watch.input({ type: "gecko", id, command });
     yield* send(1, { op: "attach", thread: "another" });
-    expect(commands.at(-1)).toEqual({ op: "attach", jxl: false });
+    expect(commands.at(-1)).toEqual({ op: "attach", jxl: false, viewportOnly: true });
     yield* send(7, { op: "sync", scroll: false, rev: 9, y: 0, frame: 0, metadataOnly: true });
-    expect(commands.at(-1)).toEqual({ op: "sync", scroll: false, rev: 9, y: 0, frame: 0 });
+    expect(commands.at(-1)).toEqual({
+      op: "sync",
+      scroll: false,
+      rev: 9,
+      y: 0,
+      frame: 0,
+      viewportOnly: true,
+    });
     const count = commands.length;
     yield* send(2, { op: "close" });
     yield* send(3, { op: "sync", scroll: true });
@@ -200,7 +210,7 @@ it.effect("uses one bound Firefox tab across broker, catalog and viewer handoff"
     loseReply = true;
     yield* Effect.flip(invoke("status", {}, tabId));
     yield* send(8, { op: "attach", metadataOnly: true });
-    expect(commands.at(-1)).toEqual({ op: "attach", jxl: false });
+    expect(commands.at(-1)).toEqual({ op: "attach", jxl: false, viewportOnly: true });
     loseReply = true;
     yield* Effect.flip(invoke("status", {}, tabId));
     yield* invoke("close", {}, tabId);
@@ -256,19 +266,21 @@ it.effect("paces Gecko replies per ACK while allowing control events through", (
     yield* transfer.send({ _tag: "gecko", id: 1, data, valid: () => true });
     expect(sent[0]).toBe(JSON.stringify({ type: "gecko", id: 1, bytes: data.length }));
     expect(sent[1]?.length).toBe(512 * 1024);
-    expect(sent.length).toBe(2);
-    yield* transfer.receive({ type: "releaseControl" }, 24);
-    yield* Effect.yieldNow;
-    expect(inputs).toMatchObject([{ id: 1 }, { type: "releaseControl" }]);
-    yield* transfer.receive({ type: "ack" }, 14);
-    expect(sent[2]?.length).toBe(15);
-    expect(inputs).toHaveLength(2);
-    yield* transfer.receive({ type: "ack" }, 14);
     yield* Effect.yieldNow;
     expect(inputs.at(-1)).toMatchObject({ id: 2, receivedGeneration: 3 });
     let current = true;
     yield* transfer.send({ _tag: "gecko", id: 2, data, valid: () => current });
     yield* submit(3);
+    expect(sent.length).toBe(2);
+    yield* transfer.receive({ type: "releaseControl" }, 24);
+    yield* Effect.yieldNow;
+    expect(inputs).toMatchObject([{ id: 1 }, { id: 2 }, { type: "releaseControl" }]);
+    yield* transfer.receive({ type: "ack" }, 14);
+    expect(sent[2]?.length).toBe(15);
+    expect(inputs).toHaveLength(3);
+    yield* transfer.receive({ type: "ack" }, 14);
+    expect(sent[3]).toBe(JSON.stringify({ type: "gecko", id: 2, bytes: data.length }));
+    expect(sent[4]?.length).toBe(512 * 1024);
     current = false;
     yield* transfer.receive({ type: "ack" }, 14);
     expect(sent.at(-1)).toBe(JSON.stringify({ type: "gecko", id: 2, error: "expired" }));

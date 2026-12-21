@@ -533,6 +533,10 @@ export const makeGeckoBrowser = Effect.fn("GeckoBrowser.make")(function* (
       )
         throw changed();
       const result = await t.action(req, deadline);
+      // Wake watchers without forcing the agent to capture or wait for pixels.
+      if (operation !== "status" && operation !== "snapshot") {
+        for (const viewer of t.viewers) viewer.push({ _tag: "geckoRefresh" });
+      }
       if (open && reveal !== false) {
         t.hidden = false;
         await run(manager.requestReveal({ ...t.ids, force: reveal === true }));
@@ -694,6 +698,7 @@ export const makeGeckoBrowser = Effect.fn("GeckoBrowser.make")(function* (
       const command = viewerCommand(m.command, controlled);
       let data: Buffer = refused;
       if (command && visible()) {
+        if (!controlled) command.viewportOnly = true;
         const work = async () => {
           if (!visible()) throw changed();
           return (await t.send(command)).packet;

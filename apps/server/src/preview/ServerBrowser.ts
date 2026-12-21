@@ -365,6 +365,7 @@ export class ServerBrowserLaunchError extends Schema.TaggedError<ServerBrowserLa
 }
 
 export type ServerBrowserViewerOutput =
+  | { readonly _tag: "geckoRefresh" }
   | {
       readonly _tag: "gecko";
       readonly id: number;
