@@ -3564,12 +3564,13 @@ export const layerWsRpc = (
         [WS_METHODS.closeBrowserDevServer]: devServers.close,
         [WS_METHODS.browserTabCheckpoint]: ({ proof, connectionId, threadId, runId }) =>
           Effect.gen(function* () {
-            const broker = yield* browserFor(proof);
-            const next = yield* broker.checkpoint(
-              browserClientId,
-              connectionId,
-              threadId && runId ? { threadId, runId } : undefined,
-            );
+            const next = browserSession
+              ? yield* browserSession.checkpoint(proof, connectionId, threadId, runId)
+              : yield* (yield* browserFor(proof)).checkpoint(
+                  browserClientId,
+                  connectionId,
+                  threadId && runId ? { threadId, runId } : undefined,
+                );
             if (next === undefined)
               return yield* rpcAuthorizationError(AuthOrchestrationOperateScope);
             return next;

@@ -234,6 +234,24 @@ export function browserTabSession(
           );
         }),
       ),
+    checkpoint: (
+      proof: string,
+      connectionId: string,
+      threadId: string | undefined,
+      runId: string | undefined,
+    ) =>
+      Effect.gen(function* () {
+        const grant = active.get(proof);
+        if (
+          !grant ||
+          grant.connectionId !== connectionId ||
+          grant.scope.threadId !== threadId ||
+          grant.scope.runId !== runId ||
+          !(yield* current(grant.scope))
+        )
+          return yield* denied();
+        return yield* broker.checkpoint(clientId(grant.scope), connectionId, grant.scope);
+      }),
     respond: (
       proof: string,
       scope: BrowserTabScope,

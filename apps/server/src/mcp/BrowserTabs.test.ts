@@ -154,11 +154,11 @@ it.effect("pins the approved run to a one-use browser even with a preferred serv
     const next = socket(
       approval(key, createHash("sha256").update(nextProof).digest("hex"), "watch"),
     );
-    const connected = yield* Deferred.make<void>();
+    const connected = yield* Deferred.make<string>();
     const client = yield* next.subscribe(nextProof, scope).pipe(
       Stream.runForEach((event) =>
         event.type === "connected"
-          ? Deferred.succeed(connected, undefined).pipe(Effect.asVoid)
+          ? Deferred.succeed(connected, event.connectionId).pipe(Effect.asVoid)
           : next.respond(nextProof, scope, {
               connectionId: event.connectionId,
               requestId: event.request.requestId,
@@ -168,7 +168,11 @@ it.effect("pins the approved run to a one-use browser even with a preferred serv
       ),
       Effect.forkScoped,
     );
-    yield* Deferred.await(connected);
+    const connection = yield* Deferred.await(connected);
+    // Adding a second tab must notify only the same active conversation on this socket.
+    const mark = (id: string) => next.checkpoint(nextProof, connection, id, scope.runId);
+    expect((yield* Effect.flip(mark("other")))._tag).toBe("EnvironmentAuthorizationError");
+    expect(yield* mark(threadId)).toBeTypeOf("number");
     expect(yield* invoke(threadId)).toBe("watch");
     expect(yield* invoke(threadId, "waitFor")).toBe("watch");
     expect(yield* Effect.flip(invoke(threadId, "evaluate"))).toMatchObject({

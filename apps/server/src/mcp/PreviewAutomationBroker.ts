@@ -907,9 +907,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
           connectionId: args.connection.connectionId,
           request: {
             requestId: finalRequestId,
-            ...(!targetIsServer &&
-              args.connection.authorize &&
-              args.connection.threadId === undefined && { sequence: finalRequestSequence }),
+            ...(!targetIsServer && args.connection.authorize && { sequence: finalRequestSequence }),
             threadId: effectiveThreadId,
             ...(!targetIsServer && executor && { runId: executor.runId }),
             tabId: finalRequestContext.tabId,
