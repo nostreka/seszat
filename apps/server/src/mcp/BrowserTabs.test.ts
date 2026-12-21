@@ -13,9 +13,59 @@ import {
   WsRpcGroup,
 } from "@seszat/contracts";
 import { Deferred, Effect, Fiber, Stream } from "effect";
+import { PreviewTunnelDisabledError } from "../preview/PreviewTunnel.ts";
+import { browserDevServers } from "./BrowserDevServers.ts";
 import { authorizeOwnerBrowser, browserTabSession, makeBrowserVerifier } from "./BrowserTabs.ts";
 import { liveThreadShell } from "./McpToolAccess.testkit.ts";
 import { make } from "./PreviewAutomationBroker.ts";
+
+// A turn ending must preserve just the confirmed tab, without forwarding pending or detached ports.
+it.effect("only a confirmed tab can keep its own port between turns", () =>
+  Effect.gen(function* () {
+    const threadId = ThreadId.make("one");
+    const dialed: number[] = [];
+    const routes = browserDevServers(
+      {
+        watchTurnedOff: Effect.succeed(Effect.never),
+        connect: ({ port }) => {
+          dialed.push(port);
+          return Effect.fail(new PreviewTunnelDisabledError());
+        },
+      },
+      undefined,
+    );
+    const opens = [8080, 8081].map((port) => ({
+      type: "request" as const,
+      connectionId: "socket",
+      request: {
+        threadId,
+        requestId: String(port),
+        operation: "open" as const,
+        input: { target: { kind: "environment-port", port } },
+        timeoutMs: 1000,
+      },
+    }));
+    yield* routes.track(Stream.fromIterable(opens)).pipe(
+      Stream.tap((event) =>
+        Effect.sync(() => {
+          if (event.type === "request" && event.request.requestId === "8080") routes.retain("8080");
+        }),
+      ),
+      Stream.runDrain,
+    );
+    const probe = (requestId: string, thread: string = threadId) =>
+      routes
+        .subscribe({ requestId, threadId: thread, streamId: "viewer" })
+        .pipe(Stream.runDrain, Effect.flip);
+    yield* probe("8081");
+    yield* probe("8080", "two");
+    expect(dialed).toEqual([]);
+    yield* probe("8080");
+    yield* routes.close({ threadId, requestId: "8080" });
+    yield* probe("8080");
+    expect(dialed).toEqual([8080]);
+  }),
+);
 
 // Catches a scoped browser inheriting a conversation grant or falling back to the server after disconnect.
 it.effect("pins the approved run to a one-use browser even with a preferred server online", () =>
@@ -85,6 +135,7 @@ it.effect("pins the approved run to a one-use browser even with a preferred serv
           thread: {
             threadId: id,
             providerSessionId: "ps",
+            previewExecutor: { id: "turn", runId: scope.runId, isCurrent: Effect.succeed(true) },
             providerInstanceId: shell.providerInstanceId,
           },
           client: undefined,
@@ -103,11 +154,11 @@ it.effect("pins the approved run to a one-use browser even with a preferred serv
     const next = socket(
       approval(key, createHash("sha256").update(nextProof).digest("hex"), "watch"),
     );
-    const connected = yield* Deferred.make<void>();
+    const connected = yield* Deferred.make<string>();
     const client = yield* next.subscribe(nextProof, scope).pipe(
       Stream.runForEach((event) =>
         event.type === "connected"
-          ? Deferred.succeed(connected, undefined).pipe(Effect.asVoid)
+          ? Deferred.succeed(connected, event.connectionId).pipe(Effect.asVoid)
           : next.respond(nextProof, scope, {
               connectionId: event.connectionId,
               requestId: event.request.requestId,
@@ -117,7 +168,11 @@ it.effect("pins the approved run to a one-use browser even with a preferred serv
       ),
       Effect.forkScoped,
     );
-    yield* Deferred.await(connected);
+    const connection = yield* Deferred.await(connected);
+    // Adding a second tab must notify only the same active conversation on this socket.
+    const mark = (id: string) => next.checkpoint(nextProof, connection, id, scope.runId);
+    expect((yield* Effect.flip(mark("other")))._tag).toBe("EnvironmentAuthorizationError");
+    expect(yield* mark(threadId)).toBeTypeOf("number");
     expect(yield* invoke(threadId)).toBe("watch");
     expect(yield* invoke(threadId, "waitFor")).toBe("watch");
     expect(yield* Effect.flip(invoke(threadId, "evaluate"))).toMatchObject({
@@ -170,19 +225,22 @@ it.effect(
         Effect.forkScoped,
       );
       const connection = yield* Deferred.await(ready);
-      const open = broker.invoke<number>({
-        scope: {
-          environmentId,
-          thread: {
-            threadId,
-            providerSessionId: "ps",
-            providerInstanceId: liveThreadShell(threadId).providerInstanceId,
-          },
-          client: undefined,
-          issuedAt: 1,
-          requestNamespace: "test",
-          capabilities: new Set(["preview"] as const),
+      const runId = RunId.make("local-run");
+      const scope = {
+        environmentId,
+        thread: {
+          threadId,
+          providerSessionId: "ps",
+          previewExecutor: { id: "local", runId, isCurrent: Effect.succeed(true) },
+          providerInstanceId: liveThreadShell(threadId).providerInstanceId,
         },
+        client: undefined,
+        issuedAt: 1,
+        requestNamespace: "test",
+        capabilities: new Set(["preview"] as const),
+      };
+      const open = broker.invoke<number>({
+        scope,
         operation: "open",
         input: {},
       });
@@ -190,7 +248,9 @@ it.effect(
       yield* Deferred.await(started);
       expect(yield* broker.checkpoint("local", "stale")).toBeUndefined();
       expect(yield* broker.checkpoint("other", connection)).toBeUndefined();
-      const firstAllowed = yield* broker.checkpoint("local", connection);
+      const firstAllowed = yield* broker.checkpoint("local", connection, { threadId, runId });
+      expect(yield* broker.takeTabChange(scope)).toBe(true);
+      expect(yield* broker.takeTabChange(scope)).toBe(false);
       yield* Deferred.succeed(allow, true);
       expect(firstAllowed).toBeGreaterThan(yield* Fiber.join(delayed));
       expect(yield* open).toBe(firstAllowed);
@@ -601,6 +661,7 @@ it.effect(
           threadId,
           providerSessionId: "ps",
           providerInstanceId: currentShell.providerInstanceId,
+          previewExecutor: { id: "turn", runId: scope.runId, isCurrent: Effect.succeed(true) },
         },
         client: undefined,
         issuedAt: 1,

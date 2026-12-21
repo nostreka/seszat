@@ -1177,6 +1177,9 @@ const withToolResultCapture = Effect.fn("McpHttpServer.withToolResultCapture")(f
 ) {
   const server = yield* McpServer.McpServer;
   const mcpSessions = yield* Effect.serviceOption(McpProviderSessions.McpProviderSessions);
+  const previewBroker = Option.getOrUndefined(
+    yield* Effect.serviceOption(PreviewAutomationBroker.PreviewAutomationBroker),
+  );
   if (Option.isNone(mcpSessions)) {
     return yield* registration;
   }
@@ -1195,12 +1198,13 @@ const withToolResultCapture = Effect.fn("McpHttpServer.withToolResultCapture")(f
           const scopeOption = yield* Effect.serviceOption(
             McpInvocationContext.McpInvocationContext,
           );
-          const thread = Option.getOrUndefined(scopeOption)?.thread;
+          const scope = Option.getOrUndefined(scopeOption);
+          const thread = scope?.thread;
           const epoch =
             thread === undefined
               ? undefined
               : yield* mcpSessions.value.toolResultEpoch(thread.threadId);
-          return yield* options.handle(payload).pipe(
+          const result = yield* options.handle(payload).pipe(
             Effect.onExit(
               Effect.fnUntraced(function* (exit) {
                 if (thread === undefined) return;
@@ -1231,6 +1235,26 @@ const withToolResultCapture = Effect.fn("McpHttpServer.withToolResultCapture")(f
               }),
             ),
           );
+          if (
+            scope &&
+            thread?.previewExecutor &&
+            previewBroker &&
+            !isInputRequired(result) &&
+            (yield* previewBroker.takeTabChange({ ...scope, thread })) &&
+            toolName !== "preview_status"
+          ) {
+            return new McpSchema.CallToolResult({
+              ...result,
+              content: [
+                ...result.content,
+                {
+                  type: "text",
+                  text: "The browser connection for this thread changed. Call preview_status for current tabs and access before using them.",
+                },
+              ],
+            });
+          }
+          return result;
         }),
       });
     }),

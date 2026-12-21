@@ -899,6 +899,7 @@ export const layerWithOptions = (
       const prepareMcpSession = (
         threadId: ThreadId,
         providerInstanceId: ProviderInstanceId,
+        runtimeSessionId: ProviderSessionId,
       ): Effect.Effect<PreparedMcpCredential> =>
         mcpPrepareLock.withLock(
           threadId,
@@ -908,7 +909,7 @@ export const layerWithOptions = (
               yield* clearMcpSession(threadId);
               return { mcpCredentialId: undefined, issued: false };
             }
-            // Live providers build MCP clients once; reuse credentials across workspace handoffs.
+            // A live runtime keeps its MCP client across workspace handoffs. A replacement gets a fresh credential.
             const {
               mcpProject,
               browser: browserToolsAvailable,
@@ -951,6 +952,7 @@ export const layerWithOptions = (
                 resolved !== undefined &&
                 resolved.thread.threadId === threadId &&
                 resolved.thread.providerInstanceId === providerInstanceId &&
+                resolved.thread.runtimeSessionId === runtimeSessionId &&
                 resolved.capabilities.has("preview") === browserToolsAvailable &&
                 resolved.capabilities.has("device") === deviceToolsAvailable &&
                 // A failed capability read cannot tell that the live credential is wrong.
@@ -999,6 +1001,7 @@ export const layerWithOptions = (
             const credential = yield* mcpSessionRegistry.issue({
               threadId,
               providerInstanceId,
+              runtimeSessionId,
               browserToolsAvailable,
               capabilities,
               subagent,
@@ -2354,7 +2357,11 @@ export const layerWithOptions = (
               Effect.uninterruptible,
             );
             if (attached !== undefined) {
-              const prepared = yield* prepareMcpSession(input.threadId, input.providerInstanceId);
+              const prepared = yield* prepareMcpSession(
+                input.threadId,
+                input.providerInstanceId,
+                input.providerSessionId,
+              );
               preparedForCleanup = prepared;
               if (prepared.mcpCredentialId !== undefined) {
                 const mcpCredentialId = prepared.mcpCredentialId;
@@ -4010,6 +4017,7 @@ export const layerWithOptions = (
               const prepared = yield* prepareMcpSession(
                 input.threadId,
                 input.modelSelection.instanceId,
+                input.providerSessionId,
               );
               const mcpCredentialId = prepared.mcpCredentialId;
               let reservationDropped = mcpCredentialId === undefined;

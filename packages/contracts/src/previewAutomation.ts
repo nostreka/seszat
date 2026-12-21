@@ -1,6 +1,12 @@
 import { Schema } from "effect";
 
-import { EnvironmentId, NonBlankString, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import {
+  EnvironmentId,
+  NonBlankString,
+  RunId,
+  ThreadId,
+  TrimmedNonEmptyString,
+} from "./baseSchemas.ts";
 import {
   EnvironmentPortTarget,
   PREVIEW_VIEWPORT_MAX_AREA,
@@ -64,6 +70,7 @@ export const PreviewAutomationTabTargetInput = Schema.Struct(PreviewAutomationTa
 export type PreviewAutomationTabTargetInput = typeof PreviewAutomationTabTargetInput.Type;
 
 export const PreviewAutomationTabOwner = Schema.Literals(["agent", "human", "unclaimed"]);
+const BrowserAccess = Schema.Literals(["watch", "control"]);
 
 export const PreviewAutomationProfile = Schema.Struct({
   id: BrowserProfileId,
@@ -86,7 +93,7 @@ export type PreviewAutomationLoadError = typeof PreviewAutomationLoadError.Type;
 export const PreviewAutomationStatus = Schema.Struct({
   available: Schema.Boolean,
   browser: Schema.optional(TrimmedNonEmptyString),
-  browserAccess: Schema.optional(Schema.Literals(["watch", "control"])),
+  browserAccess: Schema.optional(BrowserAccess),
   visible: Schema.Boolean.annotate({ description: VISIBLE_DESCRIPTION }),
   /** Set when `visible` is false for an open tab, so an agent can tell the user where to find it. */
   notVisibleReason: Schema.optional(Schema.String),
@@ -138,6 +145,7 @@ export const PreviewAutomationStatus = Schema.Struct({
         url: Schema.NullOr(Schema.String),
         openerTabId: Schema.optional(PreviewTabId),
         owner: Schema.optional(PreviewAutomationTabOwner),
+        browserAccess: Schema.optional(BrowserAccess),
         ownedByCaller: Schema.optional(Schema.Boolean),
         visible: Schema.optional(Schema.Boolean.annotate({ description: VISIBLE_DESCRIPTION })),
         profileId: Schema.optional(BrowserProfileId),
@@ -534,6 +542,8 @@ export const PreviewAutomationActionEvent = Schema.Struct({
 export type PreviewAutomationActionEvent = typeof PreviewAutomationActionEvent.Type;
 
 export const PreviewAutomationSnapshot = Schema.Struct({
+  tabId: Schema.optional(PreviewTabId),
+  browserAccess: Schema.optional(BrowserAccess),
   url: Schema.String,
   title: Schema.String,
   loading: Schema.Boolean,
@@ -630,6 +640,8 @@ export const PreviewAutomationRequest = Schema.Struct({
   requestId: TrimmedNonEmptyString,
   /** Local browser queue position before delivery to the native host. */
   sequence: Schema.optionalKey(Schema.Int),
+  /** The authenticated executor's turn, including on a long-lived local channel. */
+  runId: Schema.optionalKey(RunId),
   threadId: ThreadId,
   tabId: Schema.optional(PreviewTabId),
   tabIdExplicit: Schema.optional(Schema.Boolean),
@@ -788,8 +800,8 @@ export class PreviewAutomationTabNotFoundError extends Schema.TaggedError<Previe
 ) {
   override get message(): string {
     return this.tabId
-      ? `Preview tab ${this.tabId} was not found for ${this.operation}. Omit tabId to use the current tab, or call preview_open.`
-      : `No active preview tab was found for ${this.operation}. Call preview_open first.`;
+      ? `Preview tab ${this.tabId} was not found for ${this.operation}. Refresh preview_status and verify the intended page before continuing.`
+      : `No active preview tab was found for ${this.operation}. Refresh preview_status first.`;
   }
 }
 

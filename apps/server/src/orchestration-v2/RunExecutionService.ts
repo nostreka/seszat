@@ -47,6 +47,8 @@ import * as SqlError from "effect/sql/SqlError";
 import * as Stream from "effect/Stream";
 
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
+import { PreviewAutomationBroker } from "../mcp/PreviewAutomationBroker.ts";
+import { previewTurnContext } from "../mcp/BrowserTabs.ts";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as PreviewAgentActivity from "../preview/PreviewAgentActivity.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -784,6 +786,7 @@ export const layer: Layer.Layer<
   RunExecutionServiceV2,
   never,
   | SourceRecordingService
+  | McpSessionRegistry.McpSessionRegistry
   | DelegateLaunches.DelegateLaunches
   | CheckpointService.CheckpointServiceV2
   | ThreadViewers
@@ -815,6 +818,10 @@ export const layer: Layer.Layer<
       Effect.orElseSucceed(() => true),
     );
     const mcpAppModelContext = yield* McpAppModelContext.McpAppModelContext;
+    const mcpRegistry = yield* McpSessionRegistry.McpSessionRegistry;
+    const previewBroker = Option.getOrUndefined(
+      yield* Effect.serviceOption(PreviewAutomationBroker),
+    );
     const previewAgentActivity = yield* PreviewAgentActivity.PreviewAgentActivity;
     const turnItemPositions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
     const finalizationObserver = yield* RunFinalizationService.RunFinalizationObserver;
@@ -2566,22 +2573,26 @@ export const layer: Layer.Layer<
         // A provider turn is a sign that the session is still alive. Keep
         // its already-issued MCP credential valid even when the agent goes
         // a long time between browser-tool calls.
-        const touchMcpCredential = McpSessionRegistry.touchActiveMcpThread(input.run.threadId).pipe(
-          Effect.ignoreCause({
-            log: true,
-            message: "Failed to refresh MCP credential liveness.",
-          }),
-        );
+        const touchMcpCredential = (start = false) =>
+          mcpRegistry.touch(
+            input.run.threadId,
+            input.session.providerSessionId,
+            start ? input.run.id : undefined,
+          );
         // Install the consumer's finalizers before Stop can interrupt startup. Once we
         // submit the turn, the consumer must outlive the startup worker.
         const prepared = yield* Effect.acquireUseRelease(
           Effect.forkDetach(consumeEvents, { startImmediately: true }),
           (providerEventFiber) =>
             Effect.gen(function* () {
-              yield* touchMcpCredential;
-              const appContext = input.application
+              const executor = yield* touchMcpCredential(true);
+              const notes = input.application
                 ? []
                 : yield* McpAppModelContext.forProvider(mcpAppModelContext, input.run.threadId);
+              const appContext =
+                !input.application && executor && previewBroker
+                  ? [...notes, ...(yield* previewTurnContext(previewBroker, executor))]
+                  : notes;
               // Ingestion can settle the run during the context read. A failed
               // ownership read fails the start below.
               const shouldStart =
@@ -2713,7 +2724,7 @@ export const layer: Layer.Layer<
           // on the already-detached ingestion fiber.
           Effect.tap(() =>
             Fiber.await(providerEventFiber).pipe(
-              Effect.raceFirst(touchMcpCredential.pipe(Effect.delay("1 hour"), Effect.forever)),
+              Effect.raceFirst(touchMcpCredential().pipe(Effect.delay("1 hour"), Effect.forever)),
               Effect.forkDetach,
             ),
           ),

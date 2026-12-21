@@ -5,10 +5,12 @@ import {
   OrchestratorMcpFailure,
   PreviewAutomationUnavailableError,
   type ProviderInstanceId,
+  type ProviderSessionId,
   type ProviderInteractionMode,
   type OrchestrationV2LinkedSender,
   type OrchestrationV2ThreadShell,
   type RuntimeMode,
+  type RunId,
   type ThreadId,
 } from "@seszat/contracts";
 import * as Context from "effect/Context";
@@ -35,9 +37,17 @@ export type McpCapability = (typeof ALL_MCP_CAPABILITIES)[number];
 export interface McpThreadCaller {
   readonly threadId: ThreadId;
   readonly providerSessionId: string;
+  /** The provider runtime holding this MCP credential, distinct from its credential id above. */
+  readonly runtimeSessionId?: ProviderSessionId;
   readonly providerInstanceId: ProviderInstanceId;
   /** A delegated child task; its parent owns the work it hands back. */
   readonly subagent?: boolean;
+  /** Captured at authentication. A provider can reuse its MCP connection across turns. */
+  readonly previewExecutor?: {
+    readonly id: string;
+    readonly runId: RunId;
+    readonly isCurrent: Effect.Effect<boolean>;
+  };
 }
 
 export interface McpClientCaller {
