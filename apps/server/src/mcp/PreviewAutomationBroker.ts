@@ -1187,7 +1187,9 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
         // Routine preview_open defaults to the server browser, even alongside a scoped personal tab.
         connection = serverConnection;
         allowAssignedTab = !reuseDisabled;
-      } else if (assignedIsServer && supportsRequest(assignedConnection)) {
+      } else if (assignedIsServer) {
+        // A server tab may only support a subset. Never redirect its action to a desktop tab.
+        if (!supportsRequest(assignedConnection)) return reject("unsupported");
         // Follow-up calls without tabId stay on the server tab this session just opened/used.
         connection = assignedConnection;
         allowAssignedTab = true;

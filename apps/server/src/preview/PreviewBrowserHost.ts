@@ -7,6 +7,9 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 export const SETUP_SUBCOMMAND = "browser setup";
 
+export const geckoSocket = (env: Readonly<Record<string, string | undefined>>) =>
+  env.SESZAT_GECKO_SOCKET ?? env.NOSTREKA_GECKO_RELAY;
+
 export const NO_SANDBOX_SIGNATURE = "No usable sandbox";
 /** What chrome-headless-shell prints itself when started sandboxed as root. */
 const ROOT_SANDBOX_SIGNATURE = "Running as root without --no-sandbox";

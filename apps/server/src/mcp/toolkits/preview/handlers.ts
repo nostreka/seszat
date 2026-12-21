@@ -1,3 +1,4 @@
+import * as HostProcess from "@seszat/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Record from "effect/Record";
@@ -32,6 +33,7 @@ import {
 import { resolveAttachmentRelativePath } from "../../../attachmentPaths.ts";
 import * as ServerConfig from "../../../config.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
+import { geckoSocket } from "../../../preview/PreviewBrowserHost.ts";
 import { resolveSharedPreviewThreadId } from "../../../preview/SharedThreadScope.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
@@ -212,6 +214,18 @@ const handlers = {
   // Models often pass a dev server as both `url` and `target`; the target knows the environment.
   preview_open: McpToolAccess.actsAsCaller(({ target, url, ...input }) =>
     Effect.gen(function* () {
+      // Gecko must reject a dev-server target before creating a blank catalog entry.
+      if (
+        target &&
+        input.profileId !== "agent" &&
+        input.profileId !== "shared" &&
+        geckoSocket(yield* HostProcess.Environment) !== undefined
+      ) {
+        return yield* invokeTargeted<PreviewAutomationStatus>("open", {
+          ...normalizePreviewOpenInput(input),
+          target,
+        });
+      }
       const opened = yield* invokeTargeted<PreviewAutomationStatus>(
         "open",
         normalizePreviewOpenInput(

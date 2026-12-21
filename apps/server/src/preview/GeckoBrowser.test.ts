@@ -1,0 +1,295 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off - A socket peer exercises the actual binary channel.
+import { createServer } from "node:net";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import { expect, it } from "@effect/vitest";
+import {
+  EnvironmentId,
+  ThreadId,
+  type PreviewAutomationOperation,
+  type PreviewAutomationStatus,
+  type PreviewAutomationSnapshot,
+} from "@seszat/contracts";
+import { Effect, Queue } from "effect";
+import { liveThreadsLayer, liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
+import * as Broker from "../mcp/PreviewAutomationBroker.ts";
+import * as Manager from "./Manager.ts";
+import { makeGeckoTransfer } from "./ServerBrowserStream.ts";
+import { makeGeckoBrowser } from "./GeckoBrowser.ts";
+
+// Catches a second browser opening for the viewer, stale actions after takeover and leaking private pixels.
+it.effect("uses one bound Firefox tab across broker, catalog and viewer handoff", () =>
+  Effect.gen(function* () {
+    const path = `/tmp/gecko-${crypto.randomUUID()}.sock`;
+    const commands: Record<string, unknown>[] = [];
+    let loseReply = false;
+    const url = "https://example.org/";
+    const host = createServer((socket) => {
+      let pending = "";
+      socket.setEncoding("utf8").on("data", (chunk) => {
+        pending += chunk;
+        while (pending.includes("\n")) {
+          const index = pending.indexOf("\n");
+          const q = JSON.parse(pending.slice(0, index));
+          pending = pending.slice(index + 1);
+          commands.push(q);
+          if (q.op === "bind") continue;
+          if (loseReply) {
+            loseReply = false;
+            socket.destroy();
+            return;
+          }
+          const meta = Buffer.from(
+            JSON.stringify(
+              q.op === "close"
+                ? { closed: true }
+                : {
+                    url,
+                    title: "Example",
+                    rev: 9,
+                    y: 0,
+                    text: "Page",
+                    controls: [
+                      { id: 7, name: "Go", x: 12, v: 45 },
+                      { id: 8, name: "Search", field: true, x: 15, v: 16 },
+                    ],
+                    ...(q.op === "point" && q.id === 8
+                      ? { focus: { id: 8, value: "old", start: 3, end: 3 } }
+                      : {}),
+                    loginScope: "thread",
+                    newTabScope: "thread",
+                  },
+            ),
+          );
+          const pixels =
+            q.op === "snapshot"
+              ? Buffer.from("89504e470d0a1a0a0000000d494844520000050000000320", "hex")
+              : Buffer.alloc(0);
+          const header = Buffer.alloc(8);
+          header.writeUInt32BE(4 + meta.length + pixels.length);
+          header.writeUInt32BE(meta.length, 4);
+          socket.write(header.subarray(0, 3));
+          socket.write(Buffer.concat([header.subarray(3), meta, pixels]));
+        }
+      });
+    });
+    yield* Effect.acquireRelease(
+      Effect.promise(
+        () =>
+          new Promise<void>((resolve, reject) => host.once("error", reject).listen(path, resolve)),
+      ),
+      () =>
+        Effect.sync(() => {
+          host.close();
+        }),
+    );
+    const environmentId = EnvironmentId.make("host");
+    const threadId = ThreadId.make("thread");
+    const broker = yield* Broker.make;
+    const manager = yield* Manager.make;
+    const browser = yield* makeGeckoBrowser(environmentId, path).pipe(
+      Effect.provideService(Broker.PreviewAutomationBroker, broker),
+      Effect.provideService(Manager.PreviewManager, manager),
+    );
+    const shell = liveThreadShell(threadId);
+    const scope = {
+      environmentId,
+      thread: {
+        threadId,
+        providerSessionId: "ps",
+        providerInstanceId: shell.providerInstanceId,
+        previewExecutor: { id: "turn", runId: shell.activeRunId!, isCurrent: Effect.succeed(true) },
+      },
+      client: undefined,
+      issuedAt: 1,
+      requestNamespace: "test",
+      capabilities: new Set(["preview"] as const),
+    };
+    const invoke = <A = PreviewAutomationStatus>(
+      operation: PreviewAutomationOperation,
+      input: unknown = {},
+      tabId?: string,
+    ) =>
+      broker.invoke<A>({
+        scope,
+        sharedThreadId: threadId,
+        operation,
+        input,
+        ...(tabId ? { tabId } : {}),
+      });
+    expect(
+      (yield* Effect.flip(invoke("open", { target: { kind: "environment-port", port: 8080 } })))
+        ._tag,
+    ).toBe("PreviewAutomationUnsupportedClientError");
+    expect(commands).toHaveLength(0);
+    const { tabId } = yield* invoke("open", { url });
+    expect(tabId).toBeTruthy();
+    if (!tabId) return;
+    expect(commands.slice(0, 2)).toEqual([
+      { op: "bind", environment: environmentId, thread: threadId, tab: tabId },
+      { op: "go", url, jxl: false, thread: true, metadataOnly: true },
+    ]);
+    expect((yield* manager.list({ threadId })).sessions.map((s) => s.tabId)).toEqual([tabId]);
+    expect((yield* invoke("status")).tabs?.[0]).toMatchObject({ tabId, ownedByCaller: true, url });
+    yield* Effect.flip(invoke("evaluate", { script: "1" }));
+    const snap = yield* invoke<PreviewAutomationSnapshot>("snapshot", {}, tabId);
+    expect(snap.screenshot.width).toBe(1280);
+    expect(snap.accessibilityTree).toContain("[ref=t3-1-e7]");
+    const click = invoke("click", { locator: "aria-ref=t3-1-e7" }, tabId);
+    yield* click;
+    expect(commands.at(-1)).toMatchObject({
+      op: "point",
+      id: 7,
+      rev: 9,
+      x: 12,
+      v: 45,
+      metadataOnly: true,
+    });
+    yield* invoke("type", { locator: "aria-ref=t3-1-e8", text: "hello", clear: true }, tabId);
+    expect(commands.at(-1)).toMatchObject({ op: "edit", id: 8, value: "hello", start: 5, end: 5 });
+    yield* invoke("press", { key: "Enter" }, tabId);
+    expect(commands.at(-1)).toMatchObject({ op: "key", id: 8, key: "Enter", metadataOnly: true });
+    yield* invoke("scroll", { deltaY: 10 }, tabId);
+    expect(commands.at(-1)).toMatchObject({ op: "sync", metadataOnly: true });
+    const params = {
+      threadId,
+      tabId,
+      gecko: true,
+      canOperate: true,
+      maxWidth: 1280,
+      maxHeight: 800,
+      quality: 90,
+    };
+    const viewer = yield* browser.attachViewer(params);
+    expect(yield* Queue.take(viewer.output)).toMatchObject({
+      _tag: "control",
+      renderer: "gecko-v1",
+      loginScope: "thread",
+    });
+    // A watcher must learn about agent input immediately, without a new frame or a new grant.
+    yield* invoke("scroll", { deltaY: 10 }, tabId);
+    expect(yield* Queue.take(viewer.output)).toEqual({ _tag: "geckoRefresh" });
+    const watch = yield* browser.attachViewer({ ...params, canOperate: false });
+    const send = (id: number, command: unknown) => watch.input({ type: "gecko", id, command });
+    yield* send(1, { op: "attach", thread: "another" });
+    expect(commands.at(-1)).toEqual({ op: "attach", jxl: false, viewportOnly: true });
+    yield* send(7, { op: "sync", scroll: false, rev: 9, y: 0, frame: 0, metadataOnly: true });
+    expect(commands.at(-1)).toEqual({
+      op: "sync",
+      scroll: false,
+      rev: 9,
+      y: 0,
+      frame: 0,
+      viewportOnly: true,
+    });
+    const count = commands.length;
+    yield* send(2, { op: "close" });
+    yield* send(3, { op: "sync", scroll: true });
+    yield* viewer.input({ type: "takeControl", private: true });
+    yield* send(4, { op: "attach" });
+    // Even a read queued before takeover must not run under the new private grant.
+    yield* viewer.input({ type: "gecko", id: 6, receivedGeneration: 0, command: { op: "attach" } });
+    yield* Effect.flip(invoke("snapshot", {}, tabId));
+    yield* Effect.flip(click);
+    expect(commands).toHaveLength(count);
+    yield* viewer.input({
+      type: "gecko",
+      id: 5,
+      command: { op: "profile", scope: "shared", thread: "another" },
+    });
+    expect(commands.at(-1)).toEqual({ op: "profile", scope: "shared" });
+    yield* viewer.input({ type: "releaseControl" });
+    yield* Effect.flip(click);
+    // A lost write may already have taken effect. Recovery only observes the existing tab.
+    const start = commands.length;
+    loseReply = true;
+    yield* Effect.flip(invoke("navigate", { url }, tabId));
+    yield* Effect.flip(invoke("navigate", { url }, tabId));
+    yield* invoke("status", {}, tabId);
+    expect(commands.slice(start).map((c) => c.op)).toEqual(["go", "bind", "inspect"]);
+    expect(commands[start + 1]).toEqual(commands[0]);
+    loseReply = true;
+    yield* Effect.flip(invoke("status", {}, tabId));
+    yield* send(8, { op: "attach", metadataOnly: true });
+    expect(commands.at(-1)).toEqual({ op: "attach", jxl: false, viewportOnly: true });
+    loseReply = true;
+    yield* Effect.flip(invoke("status", {}, tabId));
+    yield* invoke("close", {}, tabId);
+    expect(commands.at(-2)).toEqual(commands[0]);
+    expect(commands.at(-1)).toEqual({ op: "close" });
+    expect((yield* manager.list({ threadId })).sessions).toHaveLength(0);
+    const manual = yield* manager.open({ threadId, runtime: "server", url });
+    const owner = yield* browser.attachViewer({ ...params, tabId: manual.tabId });
+    expect(yield* Queue.take(owner.output)).toMatchObject({ controller: "you" });
+    yield* manager.close({ threadId, tabId: manual.tabId });
+    expect(commands.slice(-3).map((c) => c.op)).toEqual(["bind", "go", "close"]);
+    expect(commands.at(-2)?.metadataOnly).toBe(true);
+    loseReply = true;
+    yield* Effect.flip(invoke("open", { url, reuseExistingTab: false }));
+    const recovered = yield* invoke("status");
+    expect(commands.slice(-4).map((c) => c.op)).toEqual(["bind", "go", "bind", "inspect"]);
+    expect(commands.at(-2)).toEqual(commands.at(-4));
+    expect(recovered.tabId).toBe(commands.at(-2)?.tab);
+    yield* invoke("close", {}, recovered.tabId!);
+  }).pipe(Effect.provide(liveThreadsLayer), Effect.provide(NodeCrypto.layer)),
+);
+
+// Catches interleaved chunks, unpaced delivery, or ownership changes blocked behind a large reply.
+it.effect("paces Gecko replies per ACK while allowing control events through", () =>
+  Effect.gen(function* () {
+    const output = yield* Queue.make<never>();
+    const sent: (Uint8Array | string)[] = [];
+    const inputs: unknown[] = [];
+    const transfer = makeGeckoTransfer(
+      {
+        output,
+        geckoGeneration: () => 3,
+        input: (m) =>
+          Effect.sync(() => {
+            inputs.push(m);
+          }),
+        setPaused: () => Effect.void,
+        setFrameCap: () => Effect.void,
+      },
+      true,
+      (data) =>
+        Effect.sync(() => {
+          sent.push(data);
+        }),
+      Effect.die("unexpected disconnect"),
+    );
+    const submit = (id: number) =>
+      transfer.receive({ type: "gecko", id, command: { op: "attach" } }, 64);
+    yield* submit(1);
+    yield* submit(2);
+    yield* Effect.yieldNow;
+    const data = Buffer.alloc(512 * 1024 + 15, 42);
+    yield* transfer.send({ _tag: "gecko", id: 1, data, valid: () => true });
+    expect(sent[0]).toBe(JSON.stringify({ type: "gecko", id: 1, bytes: data.length }));
+    expect(sent[1]?.length).toBe(512 * 1024);
+    yield* Effect.yieldNow;
+    expect(inputs.at(-1)).toMatchObject({ id: 2, receivedGeneration: 3 });
+    let current = true;
+    yield* transfer.send({ _tag: "gecko", id: 2, data, valid: () => current });
+    yield* submit(3);
+    expect(sent.length).toBe(2);
+    yield* transfer.receive({ type: "releaseControl" }, 24);
+    yield* Effect.yieldNow;
+    expect(inputs).toMatchObject([{ id: 1 }, { id: 2 }, { type: "releaseControl" }]);
+    yield* transfer.receive({ type: "ack" }, 14);
+    expect(sent[2]?.length).toBe(15);
+    expect(inputs).toHaveLength(3);
+    yield* transfer.receive({ type: "ack" }, 14);
+    expect(sent[3]).toBe(JSON.stringify({ type: "gecko", id: 2, bytes: data.length }));
+    expect(sent[4]?.length).toBe(512 * 1024);
+    current = false;
+    yield* transfer.receive({ type: "ack" }, 14);
+    expect(sent.at(-1)).toBe(JSON.stringify({ type: "gecko", id: 2, error: "expired" }));
+    yield* Effect.yieldNow;
+    expect(inputs.at(-1)).toMatchObject({ id: 3 });
+    yield* transfer.send({ _tag: "gecko", id: 3, data, valid: () => false });
+    expect(sent.at(-1)).toBe(JSON.stringify({ type: "gecko", id: 3, error: "expired" }));
+    yield* submit(4);
+    yield* transfer.send({ _tag: "gecko", id: 4, data, valid: () => true });
+    expect(sent.at(-1)?.length).toBe(512 * 1024);
+  }),
+);

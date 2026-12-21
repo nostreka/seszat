@@ -104,6 +104,7 @@ import * as PreviewBrowserHost from "./PreviewBrowserHost.ts";
 import { presentAsChrome, ServerBrowserContexts } from "./ServerBrowserContexts.ts";
 import { BrowserControlInterrupted, SessionControl } from "./SessionControl.ts";
 import { installPdfDocumentNavigation, isPdfAssetUrl } from "./PdfDocumentNavigation.ts";
+import { makeGeckoBrowser } from "./GeckoBrowser.ts";
 import { sharedServerBrowserAgentId } from "./SharedThreadScope.ts";
 
 type ServerBrowserContextsLike = Pick<
@@ -364,6 +365,13 @@ export class ServerBrowserLaunchError extends Schema.TaggedError<ServerBrowserLa
 }
 
 export type ServerBrowserViewerOutput =
+  | { readonly _tag: "geckoRefresh" }
+  | {
+      readonly _tag: "gecko";
+      readonly id: number;
+      readonly data: Uint8Array;
+      readonly valid: () => boolean;
+    }
   | {
       readonly _tag: "frame";
       readonly data: Uint8Array;
@@ -373,6 +381,9 @@ export type ServerBrowserViewerOutput =
   | { readonly _tag: "viewport"; readonly width: number; readonly height: number }
   | {
       readonly _tag: "control";
+      readonly renderer?: "gecko-v1";
+      readonly loginScope?: string | undefined;
+      readonly newTabScope?: string | undefined;
       readonly canOperate: boolean;
       readonly controller: "agent" | "you" | "another-viewer" | "unclaimed";
       readonly private: boolean;
@@ -439,6 +450,7 @@ export type ServerBrowserViewerOutput =
   | { readonly _tag: "reconnect" };
 
 export interface ServerBrowserViewer {
+  readonly geckoGeneration?: (op: unknown) => number;
   readonly output: Queue.Dequeue<ServerBrowserViewerOutput>;
   readonly input: (
     message: unknown,
@@ -481,6 +493,7 @@ export class ServerBrowser extends Context.Service<
       readonly quality: number;
       readonly canOperate: boolean;
       readonly paused?: boolean;
+      readonly gecko?: boolean;
     }) => Effect.Effect<
       ServerBrowserViewer,
       ServerBrowserTabNotFoundError | ServerBrowserLaunchError,
@@ -4919,6 +4932,12 @@ export const layer = Layer.effect(
     const config = yield* ServerConfig.ServerConfig;
     const environment = yield* ServerEnvironment.ServerEnvironment;
     const environmentId = yield* environment.getEnvironmentId;
+    const path = PreviewBrowserHost.geckoSocket(yield* HostProcess.Environment);
+    if (path !== undefined) {
+      if (!NodePath.isAbsolute(path))
+        return yield* Effect.die(new Error("The Gecko socket must be an absolute path."));
+      return yield* makeGeckoBrowser(environmentId, path);
+    }
     return yield* make({ ...config, environmentId });
   }),
 );
