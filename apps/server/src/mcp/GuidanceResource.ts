@@ -1,4 +1,4 @@
-import { isDelegatedAppThread, OrchestratorMcpFailure } from "@seszat/contracts";
+import { type GuidanceForRoles, isDelegatedAppThread, OrchestratorMcpFailure } from "@seszat/contracts";
 import type { ProviderAdapterTurnInput } from "@seszat/provider-core/server/ProviderAdapter";
 import type { McpProviderSessionConfig } from "@seszat/provider-core/server/mcpSession";
 import { McpProviderSessions } from "@seszat/provider-core/server/McpProviderSessions";
@@ -224,6 +224,7 @@ export const editGuidanceForCaller = Effect.fn("GuidanceResource.editGuidanceFor
     readonly name?: string | undefined;
     readonly purpose?: string | undefined;
     readonly instructions?: string | undefined;
+    readonly forRoles?: GuidanceForRoles | undefined;
     readonly reason?: string | undefined;
   },
 ) {
@@ -241,6 +242,7 @@ export const editGuidanceForCaller = Effect.fn("GuidanceResource.editGuidanceFor
       ...(input.name === undefined ? {} : { name: input.name }),
       ...(input.purpose === undefined ? {} : { purpose: input.purpose }),
       ...(input.instructions === undefined ? {} : { instructions: input.instructions }),
+      ...(input.forRoles === undefined ? {} : { forRoles: input.forRoles }),
       ...(input.reason === undefined ? {} : { reason: input.reason }),
     })
     .pipe(

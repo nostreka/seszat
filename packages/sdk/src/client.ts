@@ -38,6 +38,7 @@ import {
   type UserInputAttachments,
   WS_METHODS,
   isListedThreadLineage,
+  type GuidanceForRoles,
 } from "@seszat/contracts";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
@@ -1242,6 +1243,7 @@ export interface OwnerLibraryEditRequest {
   readonly name?: string;
   readonly purpose?: string;
   readonly instructions?: string;
+  readonly forRoles?: GuidanceForRoles;
   readonly reason?: string;
   readonly threadId: ThreadId;
   readonly runId: string;
@@ -1810,6 +1812,7 @@ export function createSeszatClient(options: SeszatClientOptions): SeszatClient {
             ...(typeof args.name === "string" ? { name: args.name } : {}),
             ...(typeof args.purpose === "string" ? { purpose: args.purpose } : {}),
             ...(typeof args.instructions === "string" ? { instructions: args.instructions } : {}),
+            ...(args.forRoles === undefined ? {} : { forRoles: args.forRoles as GuidanceForRoles }),
             ...(typeof args.reason === "string" ? { reason: args.reason } : {}),
             threadId: call.threadId,
             runId: call.runId,

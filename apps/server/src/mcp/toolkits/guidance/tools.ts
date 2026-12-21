@@ -1,4 +1,4 @@
-import { OrchestratorMcpFailure, TrimmedNonEmptyString } from "@seszat/contracts";
+import { GuidanceForRoles, OrchestratorMcpFailure, TrimmedNonEmptyString } from "@seszat/contracts";
 import * as Schema from "effect/Schema";
 import { McpSchema, Tool, Toolkit } from "effect/ai";
 import { McpProviderSessions } from "@seszat/provider-core/server/McpProviderSessions";
@@ -72,6 +72,12 @@ export const EditGuidanceTool = Tool.make("edit_guidance", {
     instructions: Schema.optional(
       Schema.String.check(Schema.isMaxLength(64_000)).annotate({
         description: "Full rule text or skill Markdown body (required for 'save').",
+      }),
+    ),
+    forRoles: Schema.optional(
+      GuidanceForRoles.annotate({
+        description:
+          "Who receives the entry on 'save': 'tet' (only Tet), 'work' (only coding/work agents), 'all' (both), or per-role delivery such as {\"tet\":\"always\",\"work\":false} where each role is 'always', 'skill' (on demand) or false. Omit to keep the current setting; new entries default to 'all'. 'list' shows each entry's forRoles.",
       }),
     ),
     reason: Schema.optional(
