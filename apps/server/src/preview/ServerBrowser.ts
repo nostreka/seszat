@@ -4932,10 +4932,10 @@ export const layer = Layer.effect(
     const config = yield* ServerConfig.ServerConfig;
     const environment = yield* ServerEnvironment.ServerEnvironment;
     const environmentId = yield* environment.getEnvironmentId;
-    const path = (yield* HostProcess.Environment).SESZAT_GECKO_SOCKET;
+    const path = PreviewBrowserHost.geckoSocket(yield* HostProcess.Environment);
     if (path !== undefined) {
       if (!NodePath.isAbsolute(path))
-        return yield* Effect.die(new Error("SESZAT_GECKO_SOCKET must be an absolute path."));
+        return yield* Effect.die(new Error("The Gecko socket must be an absolute path."));
       return yield* makeGeckoBrowser(environmentId, path);
     }
     return yield* make({ ...config, environmentId });

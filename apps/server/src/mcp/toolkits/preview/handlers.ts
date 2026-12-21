@@ -33,6 +33,7 @@ import {
 import { resolveAttachmentRelativePath } from "../../../attachmentPaths.ts";
 import * as ServerConfig from "../../../config.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
+import { geckoSocket } from "../../../preview/PreviewBrowserHost.ts";
 import { resolveSharedPreviewThreadId } from "../../../preview/SharedThreadScope.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
@@ -218,7 +219,7 @@ const handlers = {
         target &&
         input.profileId !== "agent" &&
         input.profileId !== "shared" &&
-        (yield* HostProcess.Environment).SESZAT_GECKO_SOCKET !== undefined
+        geckoSocket(yield* HostProcess.Environment) !== undefined
       ) {
         return yield* invokeTargeted<PreviewAutomationStatus>("open", {
           ...normalizePreviewOpenInput(input),
