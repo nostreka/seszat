@@ -92,7 +92,7 @@ export const makeGeckoBrowser = Effect.fn("GeckoBrowser.make")(function* (
   }
   function create(s: PreviewSessionSnapshot) {
     const ids = { threadId: ThreadId.make(s.threadId), tabId: s.tabId };
-    const socket = connectGecko(path, environmentId, s.threadId, s.tabId);
+    const socket = connectGecko(path, environmentId, s.threadId, s.tabId, invalidate);
     const viewers = new Set<Viewer>();
     const scene: Partial<Scene> = {};
     let serial = 0;
@@ -109,6 +109,8 @@ export const makeGeckoBrowser = Effect.fn("GeckoBrowser.make")(function* (
       invalidate,
       sharedServerBrowserAgentId(environmentId, ids.threadId),
     );
+    // Include transport loss in the stamp used by queued media commands.
+    const generation = () => control.generation + socket.generation;
     function broadcast() {
       for (const v of viewers) {
         const own = control.controller === v.id;
@@ -135,9 +137,9 @@ export const makeGeckoBrowser = Effect.fn("GeckoBrowser.make")(function* (
     }
     let reported = "";
     async function send(command: Command, deadline = Infinity) {
-      const epoch = control.generation;
+      const epoch = generation();
       const check = () => {
-        if (control.signal.aborted || control.generation !== epoch) throw changed();
+        if (control.signal.aborted || generation() !== epoch) throw changed();
         if (performance.now() >= deadline)
           throw new DOMException("Gecko command timed out.", "TimeoutError");
       };
@@ -192,6 +194,7 @@ export const makeGeckoBrowser = Effect.fn("GeckoBrowser.make")(function* (
     async function action(req: Request, deadline: number) {
       const input = req.input as Record<string, unknown>;
       const call = async (command: Command) => {
+        if (["go", "point", "key", "sync"].includes(command.op)) command.metadataOnly = true;
         const reply = await send(command, deadline);
         if (reply.meta.refused) {
           invalidate();
@@ -336,6 +339,7 @@ export const makeGeckoBrowser = Effect.fn("GeckoBrowser.make")(function* (
     }
     return {
       ids,
+      generation,
       viewers,
       control,
       scene,
@@ -357,7 +361,7 @@ export const makeGeckoBrowser = Effect.fn("GeckoBrowser.make")(function* (
     if (!s.automationOwner) {
       const command: Command =
         s.navStatus._tag === "Loading"
-          ? { op: "go", url: s.navStatus.url, thread: true, jxl: false }
+          ? { op: "go", url: s.navStatus.url, thread: true, jxl: false, metadataOnly: true }
           : { op: "inspect" };
       tab.initialized = tab
         .send(command)
@@ -365,7 +369,8 @@ export const makeGeckoBrowser = Effect.fn("GeckoBrowser.make")(function* (
           if (meta.refused) throw missing();
         })
         .catch(() => {
-          if (!tab.control.signal.aborted) return run(manager.close(tab.ids).pipe(Effect.ignore));
+          if (!tab.control.signal.aborted && !tab.socket.lostBinding)
+            return run(manager.close(tab.ids).pipe(Effect.ignore));
         });
     }
     return tab;
@@ -461,6 +466,10 @@ export const makeGeckoBrowser = Effect.fn("GeckoBrowser.make")(function* (
     const input = req.input as Record<string, unknown>;
     const open = operation === "open";
     if (open && input.profileId !== undefined) throw unsupported();
+    if ((open || operation === "navigate") && input.target !== undefined) {
+      const target = input.target as { kind?: string; url?: string } | null;
+      if (target?.kind !== "url" || typeof target.url !== "string") throw unsupported();
+    }
     const matching = [...tabs.values()].filter(
       (t) => t.ids.threadId === threadId && t.control.agentMayRead(agent),
     );
@@ -503,6 +512,8 @@ export const makeGeckoBrowser = Effect.fn("GeckoBrowser.make")(function* (
       if (!tab) throw missing();
     }
     const t = tab;
+    const submitted = t.socket.generation;
+    const offline = t.socket.disconnected;
     await t.initialized;
     if (operation === "close") {
       if (!t.control.agentId || !t.control.agentCanActNow(agent) || req.pageGuard)
@@ -515,6 +526,12 @@ export const makeGeckoBrowser = Effect.fn("GeckoBrowser.make")(function* (
       return {};
     }
     const act = async () => {
+      if (
+        operation !== "status" &&
+        operation !== "snapshot" &&
+        (offline || submitted !== t.socket.generation)
+      )
+        throw changed();
       const result = await t.action(req, deadline);
       if (open && reveal !== false) {
         t.hidden = false;
@@ -529,7 +546,13 @@ export const makeGeckoBrowser = Effect.fn("GeckoBrowser.make")(function* (
         ? t.control.observeAsAgent(agent, act)
         : t.control.agent(agent, act, deadline));
     } catch (error) {
-      if (fresh && t.control.agentCanActNow(agent) && !t.control.signal.aborted)
+      // A first go may have committed even if the socket died before its reply.
+      if (
+        fresh &&
+        !t.socket.lostBinding &&
+        t.control.agentCanActNow(agent) &&
+        !t.control.signal.aborted
+      )
         await run(manager.close(t.ids));
       throw error;
     }
@@ -664,8 +687,8 @@ export const makeGeckoBrowser = Effect.fn("GeckoBrowser.make")(function* (
         m.id <= 0
       )
         return;
-      const generation = m.receivedGeneration ?? control.generation;
-      const valid = () => live() && generation === control.generation;
+      const generation = m.receivedGeneration ?? t.generation();
+      const valid = () => live() && generation === t.generation();
       const visible = () => valid() && (!control.isPrivate || control.controller === id);
       const controlled = input.canOperate && control.controller === id;
       const command = viewerCommand(m.command, controlled);
@@ -690,7 +713,7 @@ export const makeGeckoBrowser = Effect.fn("GeckoBrowser.make")(function* (
     };
     return {
       output,
-      geckoGeneration: () => control.generation,
+      geckoGeneration: (op) => (t.socket.disconnected && op !== "attach" ? -1 : t.generation()),
       input: (raw: unknown) =>
         Effect.tryPromise({ try: () => handle(raw), catch: toOperationError }),
       setPaused: () => Effect.void,

@@ -32,13 +32,26 @@ export type Reply = { meta: Partial<Scene>; packet: Buffer; pixels: Buffer };
 
 // There are no wire request IDs. Never retry a write or let a late response
 // become the response to a different command.
-export function connectGecko(path: string, environment: string, thread: string, tab: string) {
+function bind(path: string, binding: string, onLost: () => void) {
   const socket = createConnection({ path });
+  let connected = false;
+  socket.once("connect", () => {
+    connected = true;
+  });
   const input = socket.iterator();
   let buffered = Buffer.alloc(0) as Buffer;
-  socket.on("error", () => socket.destroy());
-  socket.on("timeout", () => socket.destroy());
-  socket.write(JSON.stringify({ op: "bind", environment, thread, tab }) + "\n");
+  const lost = () => {
+    socket.destroy();
+    onLost();
+  };
+  socket.on("error", lost);
+  socket.on("end", lost);
+  socket.on("timeout", lost);
+  // Let an idle FIN reach the end handler while the iterator waits between requests.
+  socket.on("readable", () => {
+    if (socket.readableLength === 0) socket.read(0);
+  });
+  socket.write(binding);
   async function read(size: number) {
     const result = Buffer.allocUnsafe(size);
     for (let offset = 0; offset < size;) {
@@ -68,20 +81,70 @@ export function connectGecko(path: string, environment: string, thread: string, 
         throw new Error("Invalid Gecko reply.");
       return { packet, meta, pixels: packet.subarray(end) };
     } catch {
-      socket.destroy();
+      lost();
       throw new Error("Gecko host unavailable.");
     } finally {
       socket.setTimeout(0);
     }
   }
+  return {
+    exchange,
+    get connected() {
+      return connected;
+    },
+    destroy: () => socket.destroy(),
+  };
+}
+
+export function connectGecko(
+  path: string,
+  environment: string,
+  thread: string,
+  tab: string,
+  invalidate: () => void,
+) {
+  const binding = JSON.stringify({ op: "bind", environment, thread, tab }) + "\n";
+  let generation = 0;
+  let destroyed = false;
+  let lostBinding = false;
+  function open() {
+    const channel = bind(path, binding, () => {
+      if (current !== channel) return;
+      lostBinding = channel.connected;
+      current = undefined;
+      generation++;
+      invalidate();
+    });
+    return channel;
+  }
+  let current: ReturnType<typeof bind> | undefined = open();
   let tail = Promise.resolve();
   return {
+    get generation() {
+      return generation;
+    },
+    get disconnected() {
+      return !current;
+    },
+    get lostBinding() {
+      return !current && lostBinding;
+    },
     send(command: Command, check: () => void) {
+      const submitted = current;
       const line = JSON.stringify(command) + "\n";
       if (Buffer.byteLength(line) > 128 * 1024) throw new Error("Gecko command too large.");
       const result = tail.then(() => {
         check();
-        return exchange(line);
+        if (destroyed) throw new Error("Firefox tab closed.");
+        // Only a new observation or an explicit close can recover a lost binding.
+        // Never let a queued mutation cross over to the replacement connection.
+        if (
+          !["attach", "inspect", "snapshot", "close"].includes(command.op) &&
+          (!submitted || submitted !== current)
+        )
+          throw new Error("Gecko disconnected. Refresh the snapshot.");
+        current ??= open();
+        return current.exchange(line);
       });
       tail = result.then(
         () => {},
@@ -89,7 +152,11 @@ export function connectGecko(path: string, environment: string, thread: string, 
       );
       return result;
     },
-    destroy: () => socket.destroy(),
+    destroy: () => {
+      destroyed = true;
+      current?.destroy();
+      current = undefined;
+    },
   };
 }
 

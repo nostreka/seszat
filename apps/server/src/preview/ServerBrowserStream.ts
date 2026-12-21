@@ -146,7 +146,9 @@ export function makeGeckoTransfer<E>(
         size > 128 * 1024
       )
         return yield* disconnectSlowViewer;
-      const tagged = { ...message, receivedGeneration: viewer.geckoGeneration!() };
+      const command = "command" in message ? message.command : null;
+      const op = command && typeof command === "object" && "op" in command ? command.op : null;
+      const tagged = { ...message, receivedGeneration: viewer.geckoGeneration!(op) };
       if (busy) {
         waiting.push(tagged);
         return;

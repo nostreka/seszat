@@ -21,6 +21,7 @@ it.effect("uses one bound Firefox tab across broker, catalog and viewer handoff"
   Effect.gen(function* () {
     const path = `/tmp/gecko-${crypto.randomUUID()}.sock`;
     const commands: Record<string, unknown>[] = [];
+    let loseReply = false;
     const url = "https://example.org/";
     const host = createServer((socket) => {
       let pending = "";
@@ -32,6 +33,11 @@ it.effect("uses one bound Firefox tab across broker, catalog and viewer handoff"
           pending = pending.slice(index + 1);
           commands.push(q);
           if (q.op === "bind") continue;
+          if (loseReply) {
+            loseReply = false;
+            socket.destroy();
+            return;
+          }
           const meta = Buffer.from(
             JSON.stringify(
               q.op === "close"
@@ -110,12 +116,17 @@ it.effect("uses one bound Firefox tab across broker, catalog and viewer handoff"
         input,
         ...(tabId ? { tabId } : {}),
       });
+    expect(
+      (yield* Effect.flip(invoke("open", { target: { kind: "environment-port", port: 8080 } })))
+        ._tag,
+    ).toBe("PreviewAutomationUnsupportedClientError");
+    expect(commands).toHaveLength(0);
     const { tabId } = yield* invoke("open", { url });
     expect(tabId).toBeTruthy();
     if (!tabId) return;
     expect(commands.slice(0, 2)).toEqual([
       { op: "bind", environment: environmentId, thread: threadId, tab: tabId },
-      { op: "go", url, jxl: false, thread: true },
+      { op: "go", url, jxl: false, thread: true, metadataOnly: true },
     ]);
     expect((yield* manager.list({ threadId })).sessions.map((s) => s.tabId)).toEqual([tabId]);
     expect((yield* invoke("status")).tabs?.[0]).toMatchObject({ tabId, ownedByCaller: true, url });
@@ -125,11 +136,20 @@ it.effect("uses one bound Firefox tab across broker, catalog and viewer handoff"
     expect(snap.accessibilityTree).toContain("[ref=t3-1-e7]");
     const click = invoke("click", { locator: "aria-ref=t3-1-e7" }, tabId);
     yield* click;
-    expect(commands.at(-1)).toMatchObject({ op: "point", id: 7, rev: 9, x: 12, v: 45 });
+    expect(commands.at(-1)).toMatchObject({
+      op: "point",
+      id: 7,
+      rev: 9,
+      x: 12,
+      v: 45,
+      metadataOnly: true,
+    });
     yield* invoke("type", { locator: "aria-ref=t3-1-e8", text: "hello", clear: true }, tabId);
     expect(commands.at(-1)).toMatchObject({ op: "edit", id: 8, value: "hello", start: 5, end: 5 });
     yield* invoke("press", { key: "Enter" }, tabId);
-    expect(commands.at(-1)).toMatchObject({ op: "key", id: 8, key: "Enter" });
+    expect(commands.at(-1)).toMatchObject({ op: "key", id: 8, key: "Enter", metadataOnly: true });
+    yield* invoke("scroll", { deltaY: 10 }, tabId);
+    expect(commands.at(-1)).toMatchObject({ op: "sync", metadataOnly: true });
     const params = {
       threadId,
       tabId,
@@ -149,6 +169,8 @@ it.effect("uses one bound Firefox tab across broker, catalog and viewer handoff"
     const send = (id: number, command: unknown) => watch.input({ type: "gecko", id, command });
     yield* send(1, { op: "attach", thread: "another" });
     expect(commands.at(-1)).toEqual({ op: "attach", jxl: false });
+    yield* send(7, { op: "sync", scroll: false, rev: 9, y: 0, frame: 0, metadataOnly: true });
+    expect(commands.at(-1)).toEqual({ op: "sync", scroll: false, rev: 9, y: 0, frame: 0 });
     const count = commands.length;
     yield* send(2, { op: "close" });
     yield* send(3, { op: "sync", scroll: true });
@@ -167,7 +189,22 @@ it.effect("uses one bound Firefox tab across broker, catalog and viewer handoff"
     expect(commands.at(-1)).toEqual({ op: "profile", scope: "shared" });
     yield* viewer.input({ type: "releaseControl" });
     yield* Effect.flip(click);
+    // A lost write may already have taken effect. Recovery only observes the existing tab.
+    const start = commands.length;
+    loseReply = true;
+    yield* Effect.flip(invoke("navigate", { url }, tabId));
+    yield* Effect.flip(invoke("navigate", { url }, tabId));
+    yield* invoke("status", {}, tabId);
+    expect(commands.slice(start).map((c) => c.op)).toEqual(["go", "bind", "inspect"]);
+    expect(commands[start + 1]).toEqual(commands[0]);
+    loseReply = true;
+    yield* Effect.flip(invoke("status", {}, tabId));
+    yield* send(8, { op: "attach", metadataOnly: true });
+    expect(commands.at(-1)).toEqual({ op: "attach", jxl: false });
+    loseReply = true;
+    yield* Effect.flip(invoke("status", {}, tabId));
     yield* invoke("close", {}, tabId);
+    expect(commands.at(-2)).toEqual(commands[0]);
     expect(commands.at(-1)).toEqual({ op: "close" });
     expect((yield* manager.list({ threadId })).sessions).toHaveLength(0);
     const manual = yield* manager.open({ threadId, runtime: "server", url });
@@ -175,6 +212,14 @@ it.effect("uses one bound Firefox tab across broker, catalog and viewer handoff"
     expect(yield* Queue.take(owner.output)).toMatchObject({ controller: "you" });
     yield* manager.close({ threadId, tabId: manual.tabId });
     expect(commands.slice(-3).map((c) => c.op)).toEqual(["bind", "go", "close"]);
+    expect(commands.at(-2)?.metadataOnly).toBe(true);
+    loseReply = true;
+    yield* Effect.flip(invoke("open", { url, reuseExistingTab: false }));
+    const recovered = yield* invoke("status");
+    expect(commands.slice(-4).map((c) => c.op)).toEqual(["bind", "go", "bind", "inspect"]);
+    expect(commands.at(-2)).toEqual(commands.at(-4));
+    expect(recovered.tabId).toBe(commands.at(-2)?.tab);
+    yield* invoke("close", {}, recovered.tabId!);
   }).pipe(Effect.provide(liveThreadsLayer), Effect.provide(NodeCrypto.layer)),
 );
 

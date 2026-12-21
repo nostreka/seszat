@@ -449,7 +449,7 @@ export type ServerBrowserViewerOutput =
   | { readonly _tag: "reconnect" };
 
 export interface ServerBrowserViewer {
-  readonly geckoGeneration?: () => number;
+  readonly geckoGeneration?: (op: unknown) => number;
   readonly output: Queue.Dequeue<ServerBrowserViewerOutput>;
   readonly input: (
     message: unknown,
