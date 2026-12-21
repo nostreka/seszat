@@ -1,6 +1,6 @@
 {
   "name": "@seszat/effect-codex-app-server",
-  "version": "1.2.29",
+  "version": "1.2.30",
   "private": true,
   "type": "module",
   "license": "MIT",
