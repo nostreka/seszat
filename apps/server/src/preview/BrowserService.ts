@@ -1,0 +1,436 @@
+import {
+  SERVER_BROWSER_AUTOMATION_CLIENT_ID as clientId,
+  type EnvironmentId,
+  type PreviewAutomationRequest as Request,
+  type PreviewAutomationStatus,
+  type RunId,
+  type ThreadId,
+} from "@seszat/contracts";
+import { normalizePreviewUrl } from "@seszat/shared/preview";
+import { Effect, Stream } from "effect";
+import { authorizeOwnerBrowser } from "../mcp/BrowserTabs.ts";
+import { PreviewAutomationBroker } from "../mcp/PreviewAutomationBroker.ts";
+import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
+import { browserCatalog, controls, origin, navStatus, type Tab } from "./BrowserCatalog.ts";
+import { BrowserRefused, connectBrowser, LostReply } from "./BrowserConnection.ts";
+import {
+  changed,
+  geckoAutomation,
+  geckoFeatures,
+  missing,
+  serveGeckoAutomation,
+  unsupported,
+  viewport,
+} from "./GeckoAutomation.ts";
+import { PreviewManager } from "./Manager.ts";
+import { type ServerBrowser, ServerBrowserTabNotFoundError } from "./ServerBrowser.ts";
+import { BrowserControlInterrupted } from "./SessionControl.ts";
+import { resolveSharedPreviewThreadId } from "./SharedThreadScope.ts";
+
+type Channel = ReturnType<typeof connectBrowser>;
+type Binding = { run: RunId; channel: Channel };
+const offline = () => new Error("Browser is offline. Reconnect and check preview_status.");
+const inactive = () => new BrowserControlInterrupted({ reason: "interrupted" });
+const held = () => new BrowserControlInterrupted({ reason: "humanControl" });
+
+function status(tabs: Tab[], selected?: Tab): PreviewAutomationStatus {
+  const entry = (t: Tab) => ({
+    tabId: t.descriptor.tab,
+    visible: false,
+    url: t.record && !t.record.private ? (t.automation?.scene.url ?? origin(t)) : null,
+    ownedByCaller: controls(t),
+    owner: controls(t) ? ("agent" as const) : ("human" as const),
+  });
+  return {
+    available: true,
+    visible: false,
+    viewport,
+    tabId: selected?.descriptor.tab ?? null,
+    url: selected ? entry(selected).url : null,
+    title:
+      selected?.record && !selected.record.private
+        ? (selected.automation?.scene.title ?? selected.record.title)
+        : null,
+    loading: !!selected?.automation?.scene.loading || selected?.state === "opening",
+    ...(selected?.record
+      ? {
+          control: {
+            owner: entry(selected).owner,
+            ownedByCaller: controls(selected),
+            generation: selected.record.generation,
+          },
+        }
+      : {}),
+    tabs: tabs.filter((t) => t.record).map(entry),
+  };
+}
+
+export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
+  environment: EnvironmentId,
+  path: string,
+  dir: string,
+) {
+  const broker = yield* PreviewAutomationBroker;
+  const manager = yield* PreviewManager;
+  const threads = yield* ThreadManagementService;
+  const run = Effect.runPromiseWith(yield* Effect.context<never>());
+  const catalog = yield* Effect.promise(() => browserCatalog(dir, environment));
+  let channel: Channel | undefined;
+  let connectionId: string;
+  let stopped = false;
+  const active = new Map<ThreadId, Binding>();
+  const cancelling = new Map<ThreadId, Promise<void>>();
+  const queue = new Map<ThreadId, Promise<void>>();
+
+  const projected = new Set<ThreadId>();
+  async function project(thread: ThreadId) {
+    if (catalog.owned(thread).length) projected.add(thread);
+    else projected.delete(thread);
+    const threadId = await run(resolveSharedPreviewThreadId(thread, threads.getThreadShell));
+    for (const tab of catalog.owned(thread)) {
+      await run(
+        manager.projectRemote({
+          threadId,
+          remoteBrowser: tab.descriptor,
+          remoteBrowserState: tab.state,
+          remoteController: tab.record?.controller,
+          navStatus: navStatus(tab),
+        }),
+      );
+    }
+    await run(
+      broker.focusHost({
+        clientId,
+        environmentId: environment,
+        connectionId,
+        focused: true,
+        liveTabs: Array.from(catalog.tabs.values(), ({ descriptor: d }) => ({
+          threadId: d.thread,
+          tabId: d.tab,
+          visible: false,
+        })),
+      }),
+    );
+    return threadId;
+  }
+  const knownThreads = () => new Set(Array.from(catalog.tabs.values(), (t) => t.descriptor.thread));
+  function connect(thread: ThreadId, run: RunId | null) {
+    if (stopped) throw offline();
+    if (!channel)
+      channel = connectBrowser(path, environment, { thread, run }, () => {
+        channel = undefined;
+        active.clear();
+        catalog.offline();
+        if (!stopped) for (const id of projected) void project(id).catch(() => {});
+      });
+    return channel;
+  }
+
+  // Retire authority immediately, independently of any in-flight Gecko command.
+  // A successor waits for the host's ordered cancellation or a dead channel.
+  function end(thread: ThreadId, previousRun?: RunId) {
+    const binding = active.get(thread);
+    if (!binding || (previousRun && binding.run !== previousRun)) return cancelling.get(thread);
+    active.delete(thread);
+    for (const t of catalog.owned(thread)) t.automation = undefined;
+    const pending = binding.channel
+      .send({ op: "run", thread, run: null, previousRun: binding.run })
+      .then(
+        () => {},
+        () => binding.channel.close(),
+      )
+      .finally(() => cancelling.delete(thread));
+    cancelling.set(thread, pending);
+    return pending;
+  }
+  yield* threads.streamDomainEvents.pipe(
+    Stream.runForEach((event) =>
+      Effect.sync(() => {
+        if (
+          event.type === "run.updated" &&
+          ["completed", "failed", "cancelled", "interrupted", "rolled_back"].includes(
+            event.payload.status,
+          )
+        )
+          void end(event.threadId, event.payload.id);
+        if (
+          event.type === "thread.deleted" ||
+          event.type === "thread.archived" ||
+          event.type === "thread.settled"
+        )
+          void end(event.threadId);
+      }),
+    ),
+    Effect.catch(() =>
+      Effect.sync(() => {
+        stopped = true;
+        channel?.close();
+      }),
+    ),
+    Effect.forkScoped,
+  );
+  yield* Effect.addFinalizer(() =>
+    Effect.sync(() => {
+      stopped = true;
+      channel?.close();
+    }),
+  );
+
+  let queued = 0;
+  function enqueue<A>(thread: ThreadId, task: () => Promise<A>) {
+    if (queued >= 64) return Promise.reject<A>(new Error("Browser is busy."));
+    queued++;
+    const operation = (queue.get(thread) ?? Promise.resolve()).then(task);
+    const tail = operation
+      .then(
+        () => {},
+        () => {},
+      )
+      .finally(() => {
+        queued--;
+        if (queue.get(thread) === tail) queue.delete(thread);
+      });
+    queue.set(thread, tail);
+    return operation;
+  }
+  async function check(req: Request) {
+    if (stopped || !(await run(broker.isBrowserRequestCurrent(req.requestId)))) throw inactive();
+  }
+  async function bind(req: Request) {
+    const { threadId: thread, runId: run } = req;
+    if (!run) throw inactive();
+    await check(req);
+    const old = active.get(thread);
+    if (old?.run === run) return old;
+    await end(thread);
+    const socket = connect(thread, run);
+    await socket.ready;
+    await check(req);
+    const binding = { run, channel: socket };
+    active.set(thread, binding);
+    try {
+      await socket.send({ op: "run", thread, run });
+    } catch (error) {
+      if (active.get(thread) === binding) active.delete(thread);
+      throw error;
+    }
+    return binding;
+  }
+
+  async function execute(req: Request) {
+    const { operation, threadId: thread } = req;
+    const deadline = performance.now() + req.timeoutMs;
+    const input = req.input as Record<string, unknown>;
+    const open = operation === "open";
+    const read = operation === "status" || operation === "snapshot";
+    if (open && input.profileId !== undefined) throw unsupported();
+    const target = input.target as { kind?: string; url?: string } | undefined;
+    if (
+      (open || operation === "navigate") &&
+      target !== undefined &&
+      (target?.kind !== "url" || typeof target.url !== "string")
+    )
+      throw unsupported();
+    const requestedUrl = target?.url ?? input.url;
+    const url = typeof requestedUrl === "string" ? normalizePreviewUrl(requestedUrl) : undefined;
+    if (url && URL.parse(url)?.protocol !== "https:") throw unsupported();
+    const submitted = channel;
+    const previouslyAvailable = catalog.owned(thread).filter((t) => t.state !== "expired");
+    const prior = req.tabId
+      ? previouslyAvailable.find((t) => t.descriptor.tab === req.tabId)
+      : previouslyAvailable.length === 1 && !(open && input.reuseExistingTab === false)
+        ? previouslyAvailable[0]
+        : undefined;
+    const generation = prior?.record?.generation;
+    return enqueue(thread, async () => {
+      const binding = await bind(req);
+      const { channel: socket, run: runId } = binding;
+      const scope = { thread, run: runId };
+      const current = async () => {
+        await check(req);
+        if (active.get(thread) !== binding || socket !== channel) throw inactive();
+      };
+      const send = async (request: Omit<Parameters<Channel["send"]>[0], "thread" | "run">) => {
+        await current();
+        const reply = await socket.send({ ...request, ...scope }, deadline - performance.now());
+        await current();
+        return reply;
+      };
+      try {
+        const { meta } = await send({ op: "catalog" });
+        const online = catalog.reconcile(thread, meta);
+        const group = await project(thread);
+        await catalog.flush();
+        const all = catalog.owned(thread);
+        const available = all.filter((t) => t.state !== "expired");
+        let tab = req.tabId ? all.find((t) => t.descriptor.tab === req.tabId) : undefined;
+        if (req.tabId && (!tab || tab.state === "expired")) throw missing();
+        if (!req.tabId && (!open || input.reuseExistingTab !== false)) {
+          if (available.length > 1 && operation !== "status")
+            throw new BrowserControlInterrupted({ reason: "tabRequired" });
+          tab = available.find(controls) ?? available.find((t) => t.record) ?? available[0];
+        }
+        if (tab?.state === "offline") throw offline();
+        if (!tab) {
+          if (operation === "status") return { ...status(all), available: online };
+          if (!open || req.pageGuard) throw missing();
+          if (prior || (submitted && submitted !== socket)) throw changed();
+          const reply = await send({ op: "open", ...(url ? { url } : {}) });
+          tab = catalog.accept(thread, reply.meta.record);
+          await catalog.flush();
+          if (controls(tab)) {
+            tab.automation = geckoAutomation(tab.descriptor.tab, crypto.randomUUID() + "-");
+            tab.automation.update({ op: "go" }, reply.meta);
+          }
+        } else {
+          const t = tab;
+          if (
+            !read &&
+            (submitted !== socket || !prior || prior !== t || t.record?.generation !== generation)
+          )
+            throw changed();
+          if (t.state === "opening" && operation !== "status")
+            throw new Error("Browser tab is opening.");
+          if (!controls(t) && (operation !== "status" || req.pageGuard)) throw held();
+          const { browser, worker, tab: tabId } = t.descriptor;
+          const identity = { browser, worker, tab: tabId, generation: t.record!.generation };
+          if (operation === "close") {
+            if (req.pageGuard) throw unsupported();
+            const { meta } = await send({ op: "close", ...identity });
+            if (meta.closed !== true || meta.tab !== tabId)
+              throw new Error("Browser did not confirm closure.");
+            catalog.discard(t);
+            await catalog.flush();
+            await run(manager.close({ threadId: group, tabId }));
+            await project(thread);
+            return {};
+          }
+          if (controls(t)) {
+            const automation = (t.automation ??= geckoAutomation(tabId, crypto.randomUUID() + "-"));
+            const result = await automation.action(
+              operation === "snapshot"
+                ? { ...req, input: { ...input, pixelsRequired: input.pixelsRequired === true } }
+                : req,
+              async (command) => {
+                const reply = await send({ op: "command", ...identity, command });
+                catalog.accept(thread, reply.meta.record, t);
+                if (!controls(t) || t.record?.generation !== identity.generation) {
+                  await project(thread);
+                  throw inactive();
+                }
+                automation.update(command, reply.meta);
+                return reply;
+              },
+            );
+            if (!open && operation !== "navigate" && operation !== "status") {
+              await project(thread);
+              await current();
+              return result;
+            }
+          }
+        }
+        await project(thread);
+        await current();
+        if (open && (input.open ?? input.show) !== false)
+          await run(
+            manager.requestReveal({
+              threadId: group,
+              tabId: tab.descriptor.tab,
+              force: (input.open ?? input.show) === true,
+            }),
+          );
+        return status(catalog.owned(thread), tab);
+      } catch (error) {
+        if (prior) prior.automation = undefined;
+        if (error instanceof BrowserRefused) {
+          catalog.offline(thread);
+          await project(thread);
+        }
+        if (error instanceof LostReply) {
+          // Recover disposition only. An unknown write is never retried.
+          const replacement = await bind(req).catch(() => undefined);
+          if (!replacement || replacement !== active.get(thread)) throw error;
+          const outcome = await replacement.channel
+            .send({
+              ...scope,
+              op: "outcome",
+              ref: error.id,
+              ...(prior
+                ? {
+                    browser: prior.descriptor.browser,
+                    worker: prior.descriptor.worker,
+                    tab: prior.descriptor.tab,
+                  }
+                : {}),
+            })
+            .catch(() => undefined);
+          await check(req);
+          if (replacement !== active.get(thread)) throw error;
+          const snapshot = await replacement.channel
+            .send({ ...scope, op: "catalog" })
+            .catch(() => undefined);
+          if (!snapshot || replacement !== active.get(thread)) throw error;
+          await check(req);
+          catalog.reconcile(thread, snapshot.meta);
+          await catalog.flush();
+          await project(thread);
+          if (outcome?.meta.disposition === "completed")
+            throw new Error(
+              "Browser dispatched the request but its reply was lost. Inspect the page before trying again.",
+            );
+        }
+        throw error;
+      }
+    });
+  }
+
+  yield* serveGeckoAutomation(
+    environment,
+    { personalBrowser: true, authorize: authorizeOwnerBrowser(threads.getThreadShell, "browser") },
+    execute,
+    (id) => {
+      connectionId = id;
+    },
+  );
+
+  // The host currently has no push events. Refresh owner rows without capturing a frame.
+  async function refresh(thread: ThreadId) {
+    const shell = await run(threads.getThreadShell(thread));
+    if (
+      !shell ||
+      shell.deletedAt !== null ||
+      shell.ownerSubject != null ||
+      shell.linkOrigin !== undefined
+    )
+      return;
+    let binding = active.get(thread);
+    if (
+      binding &&
+      (binding.run !== shell.activeRunId || shell.settledAt !== null || shell.archivedAt !== null)
+    ) {
+      await end(thread);
+      binding = undefined;
+    }
+    const runId = binding?.run ?? null;
+    const socket = connect(thread, runId);
+    try {
+      await socket.ready;
+      const { meta } = await socket.send({ op: "catalog", thread, run: runId });
+      if (socket !== channel || binding !== active.get(thread)) return;
+      catalog.reconcile(thread, meta);
+      await catalog.flush();
+    } catch {
+      catalog.offline(thread);
+    }
+    await project(thread);
+  }
+  yield* Effect.promise(async () => {
+    for (const thread of knownThreads())
+      if (!queue.has(thread) && catalog.owned(thread).some((t) => t.state !== "expired"))
+        await enqueue(thread, () => refresh(thread)).catch(() => {});
+  }).pipe(Effect.andThen(Effect.sleep("15 seconds")), Effect.forever, Effect.forkScoped);
+  return {
+    ...geckoFeatures,
+    attachViewer: (input) => Effect.fail(new ServerBrowserTabNotFoundError(input)),
+  } satisfies ServerBrowser["Service"];
+});

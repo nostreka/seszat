@@ -128,7 +128,7 @@ export const browserOperations = [
 export const authorizeOwnerBrowser =
   (
     getThread: ThreadManagementService["Service"]["getThreadShell"],
-    host: "server" | "native" = "server",
+    host: "server" | "native" | "browser" = "server",
   ): NonNullable<PreviewAutomationConnectOptions["authorize"]> =>
   ({ thread, client, capabilities }) =>
     getThread(thread.threadId).pipe(
@@ -137,11 +137,12 @@ export const authorizeOwnerBrowser =
           client === undefined &&
           capabilities.has("preview") &&
           shell !== null &&
-          (host !== "native" ||
+          (host === "server" ||
             (thread.previewExecutor?.runId === shell.activeRunId &&
               shell.settledAt === null &&
-              thread.subagent !== true &&
-              shell.lineage.relationshipToParent !== "subagent")) &&
+              (host === "browser" ||
+                (thread.subagent !== true &&
+                  shell.lineage.relationshipToParent !== "subagent")))) &&
           shell.ownerSubject == null &&
           shell.linkOrigin === undefined &&
           shell.deletedAt === null &&

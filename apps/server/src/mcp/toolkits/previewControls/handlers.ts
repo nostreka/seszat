@@ -31,9 +31,10 @@ export const layer = McpToolAccess.toLayer(PreviewControlsToolkit, {
       const callerOwner = sharedServerBrowserAgentId(scope.environmentId, scope.thread.threadId);
       const isRoot = sharedThreadId === scope.thread.threadId;
       // Subagents only see tabs they own; root sees the full conversation tab list.
-      const visible = isRoot
-        ? result.sessions
-        : result.sessions.filter((session) => session.automationOwner === callerOwner);
+      // Browser descriptors belong to the owner client. preview_status authenticates live runs.
+      const visible = result.sessions.filter(
+        (session) => !session.remoteBrowser && (isRoot || session.automationOwner === callerOwner),
+      );
       const start = input.cursor ?? 0;
       const end = start + (input.limit ?? 20);
       return {

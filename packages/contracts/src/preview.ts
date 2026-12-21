@@ -205,6 +205,16 @@ export const PREVIEW_STREAM_HOST_SETUP_CLOSE_CODE = 4503;
 /** The server's browser cannot start (not installed, still installing, unsupported). Preceded by an `unavailable` message with its reason. */
 export const PREVIEW_STREAM_UNAVAILABLE_CLOSE_CODE = 4500;
 
+/** Owner clients attach over their own Browser route. The sidebar thread can be a group. */
+export const RemoteBrowserDescriptor = Schema.Struct({
+  browser: TrimmedNonEmptyString,
+  worker: TrimmedNonEmptyString,
+  peer: TrimmedNonEmptyString,
+  thread: ThreadId,
+  tab: PreviewTabId,
+});
+export type RemoteBrowserDescriptor = typeof RemoteBrowserDescriptor.Type;
+
 export const PreviewSessionSnapshot = Schema.Struct({
   threadId: TrimmedNonEmptyString,
   tabId: PreviewTabId,
@@ -219,6 +229,9 @@ export const PreviewSessionSnapshot = Schema.Struct({
   runtime: Schema.optional(PreviewRuntime),
   /** The server runs this tab in headless Chromium, so the desktop streams it like other clients. */
   headless: Schema.optional(Schema.Boolean),
+  remoteBrowser: Schema.optional(RemoteBrowserDescriptor),
+  remoteBrowserState: Schema.optional(Schema.Literals(["opening", "live", "offline", "expired"])),
+  remoteController: Schema.optional(Schema.Literals(["owner", "executor"])),
   automationOwner: Schema.optional(Schema.String),
   reveal: Schema.optional(Schema.Boolean),
   revealRequest: Schema.optional(Schema.Struct({ id: Schema.String, force: Schema.Boolean })),

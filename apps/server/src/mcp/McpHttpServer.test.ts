@@ -230,12 +230,12 @@ const snapshotResult = {
   },
 };
 
-const serveSnapshots = (clientId: string, result: unknown) =>
+const serveSnapshots = (clientId: string, result: unknown, personalBrowser = false) =>
   Effect.gen(function* () {
     const broker = yield* PreviewAutomationBroker.PreviewAutomationBroker;
     const connected = yield* Deferred.make<void>();
     const inputs: Array<unknown> = [];
-    const events = yield* broker.connect({ clientId, environmentId });
+    const events = yield* broker.connect({ clientId, environmentId }, { personalBrowser });
     yield* Stream.runForEach(events, (event) => {
       if (event.type === "connected") return Deferred.succeed(connected, undefined);
       inputs.push(event.request.input);
@@ -283,6 +283,37 @@ const callTool = (name: string, args: Record<string, unknown>) =>
   });
 
 const callSnapshot = (args: Record<string, unknown>) => callTool("preview_snapshot", args);
+
+// Catches development ports or personal shares accidentally reaching Browser via preview_open.
+it.effect("keeps development tunnels and explicit desktop opens off the Browser service", () =>
+  Effect.gen(function* () {
+    const base = { available: true, visible: false, loading: false, title: null, url: null };
+    const remote = yield* serveSnapshots(
+      SERVER_BROWSER_AUTOMATION_CLIENT_ID,
+      { ...base, tabId: "remote" },
+      true,
+    );
+    const native = yield* serveSnapshots("native", { ...base, tabId: "local" });
+    const target = { kind: "environment-port", port: 8080 };
+    expect((yield* callTool("preview_open", { target })).structuredContent).toMatchObject({
+      tabId: "local",
+    });
+    expect(
+      (yield* callTool("preview_open", { profileId: "shared", url: "https://example.test/" }))
+        .structuredContent,
+    ).toMatchObject({ tabId: "local" });
+    expect(native).toMatchObject([
+      { profileId: "agent", reuseExistingTab: false },
+      { target },
+      { profileId: "shared" },
+    ]);
+    expect(remote).toEqual([]);
+    expect(
+      (yield* callTool("preview_open", { url: "https://example.test/" })).structuredContent,
+    ).toMatchObject({ tabId: "remote" });
+    expect(remote).toEqual([{ url: "https://example.test/", reuseExistingTab: true }]);
+  }).pipe(Effect.provide(layerTest)),
+);
 
 // Catches MCP dropping per-tab access, hiding a mid-turn attachment or reusing an old executor.
 it.effect("refreshes native tabs alongside server tabs across authenticated turns", () =>
