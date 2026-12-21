@@ -77,7 +77,7 @@ export const EditGuidanceTool = Tool.make("edit_guidance", {
     forRoles: Schema.optional(
       GuidanceForRoles.annotate({
         description:
-          "Who receives the entry on 'save': 'tet' (only Tet), 'work' (only coding/work agents), 'all' (both), or per-role delivery such as {\"tet\":\"always\",\"work\":false} where each role is 'always', 'skill' (on demand) or false. Omit to keep the current setting; new rules default to 'all', new skills to 'work'. 'list' shows each entry's forRoles.",
+          "Who receives the entry on 'save': 'tet' (only Tet), 'work' (only coding/work agents), 'all' (both), or per-role delivery such as {\"tet\":\"always\",\"work\":false} where each role is 'always', 'skill' (on demand) or false. Omit to keep the current setting; new entries default to 'all'. 'list' shows each entry's forRoles.",
       }),
     ),
     reason: Schema.optional(
