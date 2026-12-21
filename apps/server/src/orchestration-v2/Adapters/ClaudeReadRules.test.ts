@@ -40,6 +40,7 @@ it("refuses only the paths Claude's Read rules refuse, erring toward refusal", (
     "/work/app/notes/a.key",
     "/notes/b.key",
     "/home/k/.claude/notes/c.key",
+    "/work/notes/d.key",
     "/work/shared/x",
   ])
     expect(refuses(path), path).toBe(true);
@@ -53,10 +54,10 @@ it("refuses only the paths Claude's Read rules refuse, erring toward refusal", (
     expect(refuses(path), path).toBe(false);
   for (const rule of ["Read", "Read()", "Read(!x)", "*", "NotebookRead"])
     expect(claudeReadRulePattern(rule), rule).toBeNull();
-  const everything = claudeReadRuleMatcher(["./", "~/[a-z]*/{x,y}"], {
-    cwd: ["/w"],
-    home: ["/h"],
-    settings: [],
-  });
-  expect(everything("/any/file")).toBe(true);
+  const bases = { cwd: ["/w"], home: ["/h"], settings: [] };
+  expect(claudeReadRuleMatcher(["./"], bases)("/any/file")).toBe(true);
+  const classes = claudeReadRuleMatcher(["~/[a-z]*/{x,y}.pem"], bases);
+  expect(classes("/h/k9/x.pem")).toBe(true);
+  expect(classes("/h/b/z/y.pem")).toBe(true);
+  expect(classes("/w/b/x.pem")).toBe(false);
 });

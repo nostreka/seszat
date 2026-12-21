@@ -4,7 +4,7 @@
  * agrees, it refuses more, never less: `*` and `?` match dotfiles, case is ignored, a bracket or
  * brace expression matches anything, a pattern also covers everything inside a matching
  * directory, a pattern without a slash or with `..` matches in any directory, and `/path` is
- * tried from the project, the settings folder and the filesystem root.
+ * tried from the thread's folder, every folder above it and the settings folder.
  */
 
 /** A rule's path pattern, `null` when the rule refuses every read, `undefined` for other tools. */
@@ -80,7 +80,11 @@ export function claudeReadRuleMatcher(
       prefix = under(bases.home);
       body = glob.slice(2);
     } else if (glob.startsWith("/")) {
-      prefix = "(?:" + under([...bases.cwd, ...bases.settings]) + "|/)";
+      // The project root can be any folder above the thread's, up to `/`.
+      const above = bases.cwd.flatMap((folder) =>
+        folder.split("/").map((_, index, parts) => parts.slice(0, index + 1).join("/")),
+      );
+      prefix = under([...new Set([...above, ...bases.settings])]);
       body = glob.slice(1);
     } else {
       body = glob.replace(/^(?:\.\/)+/, "");
