@@ -42,6 +42,9 @@ it("refuses only the paths Claude's Read rules refuse, erring toward refusal", (
     "/home/k/.claude/notes/c.key",
     "/work/notes/d.key",
     "/work/shared/x",
+    "/work/app/secrets/a\nb",
+    "/work/app/dir\u2028x/.env",
+    "/home/k/.ssh/id_dir/a\rb",
   ])
     expect(refuses(path), path).toBe(true);
   for (const path of [

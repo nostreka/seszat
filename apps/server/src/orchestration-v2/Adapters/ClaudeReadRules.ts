@@ -92,7 +92,8 @@ export function claudeReadRuleMatcher(
     }
     // A pattern naming only its folder covers all of it.
     if (body === "" || body === ".") body = "**";
-    return new RegExp("^" + prefix + globSource(body) + "(?:/.*)?$", "i");
+    // `s`: a file name can hold line breaks, which `.` must match too.
+    return new RegExp("^" + prefix + globSource(body) + "(?:/.*)?$", "is");
   });
   return (absolutePath) => expressions.some((expression) => expression.test(absolutePath));
 }
