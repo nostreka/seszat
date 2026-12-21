@@ -664,15 +664,10 @@ export const makeGeckoBrowser = Effect.fn("GeckoBrowser.make")(function* (
         m.id <= 0
       )
         return;
-      const epoch = control.privacyGeneration;
-      const visible = () =>
-        live() &&
-        epoch === control.privacyGeneration &&
-        (!control.isPrivate || control.controller === id);
-      const controlled =
-        input.canOperate &&
-        control.controller === id &&
-        (m.receivedGeneration === undefined || m.receivedGeneration === control.generation);
+      const generation = m.receivedGeneration ?? control.generation;
+      const valid = () => live() && generation === control.generation;
+      const visible = () => valid() && (!control.isPrivate || control.controller === id);
+      const controlled = input.canOperate && control.controller === id;
       const command = viewerCommand(m.command, controlled);
       let data: Buffer = refused;
       if (command && visible()) {
@@ -690,7 +685,7 @@ export const makeGeckoBrowser = Effect.fn("GeckoBrowser.make")(function* (
         _tag: "gecko",
         id: m.id,
         data: visible() ? data : refused,
-        valid: () => live() && epoch === control.privacyGeneration,
+        valid,
       });
     };
     return {

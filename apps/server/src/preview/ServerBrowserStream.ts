@@ -104,23 +104,28 @@ export function makeGeckoTransfer<E>(
   let busy = false;
   const startCommand = (message: unknown) =>
     viewer.input(message).pipe(Effect.ignore, Effect.forkScoped, Effect.asVoid);
+  const finish = Effect.suspend(() => {
+    reply = undefined;
+    offset = 0;
+    if (waiting.length) return startCommand(waiting.shift());
+    busy = false;
+    return Effect.void;
+  });
+  const expire = (id: number) =>
+    Effect.andThen(write(JSON.stringify({ type: "gecko", id, error: "expired" })), finish);
   const nextChunk = Effect.suspend(() => {
     if (!reply) return Effect.void;
-    if (!reply.valid()) return disconnectSlowViewer;
-    if (offset === reply.data.length) {
-      reply = undefined;
-      offset = 0;
-      if (waiting.length) return startCommand(waiting.shift());
-      busy = false;
-      return Effect.void;
-    }
+    if (offset === reply.data.length) return finish;
+    // Drain the outstanding ACK before advancing. An ACK has no request ID.
+    if (!reply.valid()) return expire(reply.id);
     const part = reply.data.subarray(offset, offset + 512 * 1024);
     offset += part.length;
     return write(part);
   });
 
   const send = (output: GeckoReply) => {
-    if (reply || !output.valid()) return disconnectSlowViewer;
+    if (reply) return disconnectSlowViewer;
+    if (!output.valid()) return expire(output.id);
     reply = output;
     return Effect.andThen(
       write(JSON.stringify({ type: "gecko", id: output.id, bytes: output.data.length })),

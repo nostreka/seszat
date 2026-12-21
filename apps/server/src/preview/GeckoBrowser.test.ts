@@ -154,6 +154,8 @@ it.effect("uses one bound Firefox tab across broker, catalog and viewer handoff"
     yield* send(3, { op: "sync", scroll: true });
     yield* viewer.input({ type: "takeControl", private: true });
     yield* send(4, { op: "attach" });
+    // Even a read queued before takeover must not run under the new private grant.
+    yield* viewer.input({ type: "gecko", id: 6, receivedGeneration: 0, command: { op: "attach" } });
     yield* Effect.flip(invoke("snapshot", {}, tabId));
     yield* Effect.flip(click);
     expect(commands).toHaveLength(count);
@@ -219,5 +221,18 @@ it.effect("paces Gecko replies per ACK while allowing control events through", (
     yield* transfer.receive({ type: "ack" }, 14);
     yield* Effect.yieldNow;
     expect(inputs.at(-1)).toMatchObject({ id: 2, receivedGeneration: 3 });
+    let current = true;
+    yield* transfer.send({ _tag: "gecko", id: 2, data, valid: () => current });
+    yield* submit(3);
+    current = false;
+    yield* transfer.receive({ type: "ack" }, 14);
+    expect(sent.at(-1)).toBe(JSON.stringify({ type: "gecko", id: 2, error: "expired" }));
+    yield* Effect.yieldNow;
+    expect(inputs.at(-1)).toMatchObject({ id: 3 });
+    yield* transfer.send({ _tag: "gecko", id: 3, data, valid: () => false });
+    expect(sent.at(-1)).toBe(JSON.stringify({ type: "gecko", id: 3, error: "expired" }));
+    yield* submit(4);
+    yield* transfer.send({ _tag: "gecko", id: 4, data, valid: () => true });
+    expect(sent.at(-1)?.length).toBe(512 * 1024);
   }),
 );
