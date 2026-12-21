@@ -1365,6 +1365,11 @@ export const AntigravityDriver: ProviderDriver<
       orchestrationAdapter,
       textGeneration,
       auth: authFlow.controller,
+      // Seszat approves agy's requests from this policy, and full access approves every one.
+      threadReadScope: (policy) =>
+        Effect.succeed({
+          roots: policy.runtimeMode === "full-access" ? ("host" as const) : ("workspace" as const),
+        }),
       invalidateCaches: installation.invalidateUpdateCheck,
       refreshModels,
     } satisfies ProviderInstance;
