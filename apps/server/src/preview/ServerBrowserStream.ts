@@ -90,6 +90,72 @@ const parseMessage = (chunk: Uint8Array | string): unknown => {
   }
 };
 
+export function makeGeckoTransfer<E>(
+  viewer: ServerBrowser.ServerBrowserViewer,
+  canOperate: boolean,
+  write: (data: Uint8Array | string) => Effect.Effect<void, E>,
+  disconnectSlowViewer: Effect.Effect<never>,
+) {
+  // Only a single reply is in flight. Control changes bypass this queue.
+  type GeckoReply = Extract<ServerBrowser.ServerBrowserViewerOutput, { _tag: "gecko" }>;
+  let reply: GeckoReply | undefined;
+  let offset = 0;
+  const waiting: unknown[] = [];
+  let busy = false;
+  const startCommand = (message: unknown) =>
+    viewer.input(message).pipe(Effect.ignore, Effect.forkScoped, Effect.asVoid);
+  const nextChunk = Effect.suspend(() => {
+    if (!reply) return Effect.void;
+    if (!reply.valid()) return disconnectSlowViewer;
+    if (offset === reply.data.length) {
+      reply = undefined;
+      offset = 0;
+      if (waiting.length) return startCommand(waiting.shift());
+      busy = false;
+      return Effect.void;
+    }
+    const part = reply.data.subarray(offset, offset + 512 * 1024);
+    offset += part.length;
+    return write(part);
+  });
+
+  const send = (output: GeckoReply) => {
+    if (reply || !output.valid()) return disconnectSlowViewer;
+    reply = output;
+    return Effect.andThen(
+      write(JSON.stringify({ type: "gecko", id: output.id, bytes: output.data.length })),
+      nextChunk,
+    );
+  };
+
+  const receive = Effect.fnUntraced(function* (message: unknown, size: number) {
+    if (isAck(message)) return yield* nextChunk;
+    if (!message || typeof message !== "object" || !("type" in message)) return;
+    if (message.type === "gecko") {
+      if (
+        !("id" in message) ||
+        typeof message.id !== "number" ||
+        !Number.isSafeInteger(message.id) ||
+        message.id <= 0 ||
+        waiting.length >= 4 ||
+        size > 128 * 1024
+      )
+        return yield* disconnectSlowViewer;
+      const tagged = { ...message, receivedGeneration: viewer.geckoGeneration!() };
+      if (busy) {
+        waiting.push(tagged);
+        return;
+      }
+      busy = true;
+      return yield* startCommand(tagged);
+    }
+    if (canOperate && (message.type === "takeControl" || message.type === "releaseControl"))
+      return yield* startCommand(message);
+    return;
+  });
+  return { send, receive };
+}
+
 const resolveStreamThreadId = (
   threads: Option.Option<ThreadManagementService.ThreadManagementService["Service"]>,
   threadId: string,
@@ -135,6 +201,7 @@ const makeHandler = Effect.fnUntraced(function* (
   const stream = Effect.scoped(
     Effect.gen(function* () {
       const attachInput = {
+        gecko: params.get("render") === "gecko-v1",
         tabId,
         canOperate,
         maxWidth: intParam(params, "maxWidth", 1280, MAX_FRAME_WIDTH),
@@ -227,7 +294,10 @@ const makeHandler = Effect.fnUntraced(function* (
         });
       const write = (data: Uint8Array | string) => writeAll([data]);
       // Clients older servers never told this keep reconnecting to change the cap.
-      yield* write(FRAME_CAP_SUPPORTED);
+      if (!viewer.geckoGeneration) yield* write(FRAME_CAP_SUPPORTED);
+      const transfer = viewer.geckoGeneration
+        ? makeGeckoTransfer(viewer, canOperate, write, disconnectSlowViewer)
+        : undefined;
       // Frames are frequent and share the session span.
       const sendFrame = Effect.fnUntraced(function* (frame: Frame, now: number) {
         // Viewers ack every binary message and cannot decode an empty one, so it paints
@@ -256,6 +326,8 @@ const makeHandler = Effect.fnUntraced(function* (
       const sendOutput = Effect.zip(Queue.take(viewer.output), Clock.currentTimeMillis).pipe(
         Effect.flatMap(([output, now]) => {
           switch (output._tag) {
+            case "gecko":
+              return transfer ? transfer.send(output) : disconnectSlowViewer;
             case "frame": {
               if (streamPaused) {
                 return Effect.forkScoped(output.ack).pipe(Effect.asVoid);
@@ -301,6 +373,7 @@ const makeHandler = Effect.fnUntraced(function* (
       // Incoming messages share the session span; frame acknowledgements are frequent.
       const receive = Effect.fnUntraced(function* (chunk: Uint8Array | string) {
         const message = parseMessage(chunk);
+        if (transfer) return yield* transfer.receive(message, chunk.length);
         if (isPause(message) || isResume(message)) {
           const nextPaused = isPause(message);
           streamPaused = nextPaused;
