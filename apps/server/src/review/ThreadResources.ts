@@ -18,7 +18,7 @@ import { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
 import { RuntimePolicyV2 } from "../orchestration-v2/RuntimePolicy.ts";
 import { ProviderInstanceRegistry } from "../provider/ProviderInstanceRegistry.ts";
 import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
-import { WorkspaceFileSystem } from "../workspace/WorkspaceFileSystem.ts";
+import { WorkspaceFileSystem, type WorkspaceReadLimits } from "../workspace/WorkspaceFileSystem.ts";
 import { ConversationChangesService } from "./ConversationChangesService.ts";
 import { ReviewService } from "./ReviewService.ts";
 
@@ -80,11 +80,15 @@ export const makeThreadReader = Effect.gen(function* () {
     if (!scope || !policy.cwd || policy.applicationAgent) return yield* denied();
     const cwd = policy.cwd;
     const roots =
-      scope === "workspace"
+      scope.roots === "workspace"
         ? yield* Effect.forEach([cwd, ...(policy.workspace?.extraRoots ?? [])], (root) =>
             fs.realPath(root),
           )
         : undefined;
+    const limits: WorkspaceReadLimits = {
+      ...(roots ? { roots } : {}),
+      ...(scope.refused ? { refuses: scope.refused.matches } : {}),
+    };
     const revision = JSON.stringify([
       run?.id,
       attempt?.id,
@@ -97,15 +101,17 @@ export const makeThreadReader = Effect.gen(function* () {
       modelSelection.instanceId,
       cwd,
       roots,
+      scope.refused?.rules,
     ]);
-    return { instance, cwd, roots, revision };
+    return { instance, cwd, limits, revision };
   });
 
   const read = Effect.fnUntraced(function* (
     input: ThreadReadResourceInput,
     cwd: string,
-    roots?: readonly string[],
+    limits: WorkspaceReadLimits,
   ): Effect.fn.Return<ThreadReadResourceResult, unknown> {
+    const { roots, refuses } = limits;
     if (input.kind === "file" || input.kind === "image") {
       // Resolve links such as ../notes.md on the host. The actual target is
       // checked against the agent's roots after resolving symbolic links.
@@ -116,7 +122,7 @@ export const makeThreadReader = Effect.gen(function* () {
           ? cwd + path.sep + input.path
           : input.path;
       if (input.kind === "image") {
-        let within = roots;
+        let within = limits;
         if (input.inline) {
           // Only browser captures can load before a click. A symlink cannot expand the scope.
           if (
@@ -126,7 +132,7 @@ export const makeThreadReader = Effect.gen(function* () {
             return yield* denied();
           const dir = yield* fs.realPath(browserArtifactsDir);
           if (roots && !roots.some((root) => isWithinRoot(path, dir, root))) return yield* denied();
-          within = [dir];
+          within = { ...limits, roots: [dir] };
         }
         const file = yield* files.readBytes({ cwd, relativePath }, within).pipe(Effect.result);
         if (file._tag === "Failure" || file.success.exists === false)
@@ -143,7 +149,7 @@ export const makeThreadReader = Effect.gen(function* () {
           base64: bytes.toString("base64"),
         };
       }
-      const file = yield* files.readFile({ cwd, relativePath }, roots).pipe(Effect.result);
+      const file = yield* files.readFile({ cwd, relativePath }, limits).pipe(Effect.result);
       if (file._tag === "Failure")
         return {
           kind: "unavailable",
@@ -237,12 +243,44 @@ export const makeThreadReader = Effect.gen(function* () {
     });
     const patch = yield* preview();
     if (!patch) return { kind: "unavailable", reason: "no-repository" };
-    if (!input.path) return { kind: "diff", ...patch };
+    const sourceRoots = [
+      source.cwd,
+      yield* fs.realPath(source.cwd).pipe(Effect.orElseSucceed(() => source.cwd)),
+    ];
+    const hidden = (file: ReviewDiffFileStat) =>
+      !!refuses &&
+      [file.path, file.previousPath].some(
+        (name) => name !== null && sourceRoots.some((root) => refuses(path.resolve(root, name))),
+      );
+    if (!input.path) {
+      if (!refuses) return { kind: "diff", ...patch };
+      // Keep the text only when each section is a listed file the rules allow. Otherwise
+      // list the allowed files, which load one by one, as in a large comparison.
+      const files = patch.files.filter((file) => !hidden(file));
+      const headers = new Set(
+        files.map((file) => `diff --git a/${file.previousPath ?? file.path} b/${file.path}`),
+      );
+      const exact =
+        files.length === patch.files.length &&
+        (patch.diff === "" ||
+          patch.diff
+            .split(/(?=^diff --git )/m)
+            .every((section) => headers.has(section.split("\n", 1)[0]!)));
+      return exact
+        ? { kind: "diff", ...patch }
+        : { kind: "diff", diff: "", truncated: true, files };
+    }
     // A large comparison can omit a whole file. Only forward paths and
     // rename pairs confirmed by Git for this comparison.
     const file = patch.files.find((item) => item.path === input.path);
+    if (file && hidden(file)) return { kind: "unavailable", reason: "changed" };
     const single = file && (yield* preview(file));
-    if (!single || single.files.length !== 1 || single.files[0]?.path !== input.path)
+    if (
+      !single ||
+      single.files.length !== 1 ||
+      single.files[0]?.path !== input.path ||
+      hidden(single.files[0])
+    )
       return { kind: "unavailable", reason: "changed" };
     return { kind: "diff", ...single };
   });
@@ -254,7 +292,7 @@ export const makeThreadReader = Effect.gen(function* () {
     Effect.gen(function* () {
       yield* authorize;
       const before = yield* access(input.threadId);
-      const result = yield* read(input, before.cwd, before.roots);
+      const result = yield* read(input, before.cwd, before.limits);
       const after = yield* access(input.threadId);
       yield* authorize;
       if (before.instance !== after.instance || before.revision !== after.revision)

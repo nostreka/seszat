@@ -458,21 +458,41 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       invalidateCaches: Cache.invalidateAll(capabilitiesProbeCache),
       workspaceRescans: Stream.fromQueue(workspaceRescans),
       threadReadScope: (policy) => {
-        if (!policy.cwd || policy.sandboxPolicy !== undefined) return Effect.succeed(undefined);
-        return Effect.all([
-          availabilityFor(policy.cwd),
-          Effect.promise(() => import("../../orchestration-v2/Adapters/ClaudeAdapter.ts")),
-        ]).pipe(
-          Effect.map(([available, { claudeRuntimeQueryPolicyForRuntimePolicy }]) =>
-            available.restrictedReads
-              ? undefined
-              : claudeRuntimeQueryPolicyForRuntimePolicy(policy, available).permissionMode ===
-                  "bypassPermissions"
-                ? ("host" as const)
-                : ("workspace" as const),
-          ),
-          Effect.orElseSucceed(() => undefined),
-        );
+        const cwd = policy.cwd;
+        if (!cwd || policy.sandboxPolicy !== undefined) return Effect.succeed(undefined);
+        // A path counts as written and resolved, so each folder a rule names counts both ways.
+        const folders = (folder: string) =>
+          fileSystem.realPath(folder).pipe(
+            Effect.map((real) => [...new Set([folder, real])]),
+            Effect.orElseSucceed(() => [folder]),
+          );
+        return Effect.gen(function* () {
+          const available = yield* availabilityFor(cwd);
+          const { claudeRuntimeQueryPolicyForRuntimePolicy } = yield* Effect.promise(
+            () => import("../../orchestration-v2/Adapters/ClaudeAdapter.ts"),
+          );
+          const rules = available.readRules ?? [];
+          // Claude writes Windows paths in its rules differently, so they are not checked there.
+          if (available.restrictedReads || (rules.length > 0 && path.sep !== "/")) return undefined;
+          const roots =
+            claudeRuntimeQueryPolicyForRuntimePolicy(policy, available).permissionMode ===
+            "bypassPermissions"
+              ? ("host" as const)
+              : ("workspace" as const);
+          if (rules.length === 0) return { roots };
+          const { claudeReadRuleMatcher } = yield* Effect.promise(
+            () => import("../../orchestration-v2/Adapters/ClaudeReadRules.ts"),
+          );
+          const bases = {
+            cwd: yield* folders(cwd),
+            home: yield* folders(homeDirectory),
+            settings: [
+              ...(yield* folders(configDir)),
+              ...(yield* folders(path.join(cwd, ".claude"))),
+            ],
+          };
+          return { roots, refused: { rules, matches: claudeReadRuleMatcher(rules, bases) } };
+        }).pipe(Effect.orElseSucceed(() => undefined));
       },
       // Unreadable settings report no limit; the thread's own notice covers a refused mode.
       runtimeModeLimitsForCwd: (cwd: string) =>

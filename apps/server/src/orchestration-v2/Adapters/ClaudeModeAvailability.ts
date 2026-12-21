@@ -8,6 +8,7 @@ import type * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import { claudeLaunchArgParseOptions } from "../../provider/Drivers/ClaudeSkills.ts";
+import { claudeReadRulePattern } from "./ClaudeReadRules.ts";
 import {
   ClaudeAgentSdkQueryRunnerError,
   readClaudeLaunchArgSettings,
@@ -16,7 +17,10 @@ import {
 export interface ClaudeBypassAvailability {
   readonly bypassDisabled: boolean;
   readonly autoDisabled: boolean;
+  /** Claude's settings refuse reads the operator cannot check path by path. */
   readonly restrictedReads?: boolean;
+  /** Path patterns of the Read rules that deny or ask. */
+  readonly readRules?: ReadonlyArray<string>;
   /** The settings that turn auto mode off; the broadest one when several do. */
   readonly autoDisabledBy?: ProviderRuntimeModeLimitReason;
 }
@@ -126,24 +130,25 @@ export const resolveClaudeModeAvailability = Effect.fn("ClaudeAdapter.resolveMod
     const launch = yield* decodeClaudeLaunchArgBypassSettings(launchArgSettings ?? {});
     const settings = [resolved.effective, home, remote, launch];
     const sources = settings.map(claudeBypassAvailability);
-    // The operator cannot reproduce Claude's glob matching or tool approval prompts.
+    // The operator cannot answer Claude's approval prompts, so a Read rule that asks refuses too.
+    // Tool lists, sandbox paths and rules without a path pattern refuse every read.
     const flags = parseCliArgs(input.settings.launchArgs, claudeLaunchArgParseOptions).flags;
-    const restrictedReads =
-      ["tools", "disallowedTools", "disallowed-tools"].some((key) => key in flags) ||
-      settings.some((value: typeof ClaudeBypassSettings.Type) => {
-        const sandbox = value.sandbox;
-        if (sandbox && typeof sandbox === "object" && "filesystem" in sandbox) return true;
-        return [value.permissions?.deny, value.permissions?.ask].some(
-          (rules) =>
-            rules !== undefined &&
-            (!Array.isArray(rules) ||
-              rules.some(
-                (rule) =>
-                  typeof rule !== "string" ||
-                  /^(?:Read|NotebookRead|\*)(?:\(|$)/i.test(rule.trim()),
-              )),
-        );
-      });
+    const readRules: string[] = [];
+    let restrictedReads = ["tools", "disallowedTools", "disallowed-tools"].some(
+      (key) => key in flags,
+    );
+    for (const value of settings as ReadonlyArray<typeof ClaudeBypassSettings.Type>) {
+      const sandbox = value.sandbox;
+      if (sandbox && typeof sandbox === "object" && "filesystem" in sandbox) restrictedReads = true;
+      for (const rules of [value.permissions?.deny, value.permissions?.ask]) {
+        if (rules === undefined) continue;
+        for (const rule of Array.isArray(rules) ? rules : [undefined]) {
+          const pattern = typeof rule === "string" ? claudeReadRulePattern(rule) : null;
+          if (pattern === null) restrictedReads = true;
+          else if (pattern !== undefined) readRules.push(pattern);
+        }
+      }
+    }
     const autoDisabledBy = new Set<ProviderRuntimeModeLimitReason>();
     if (claudeBypassAvailability(remote).autoDisabled) autoDisabledBy.add("managed-settings");
     // Seszat's own launch arguments and a custom Claude home are the person's, like user settings.
@@ -166,6 +171,7 @@ export const resolveClaudeModeAvailability = Effect.fn("ClaudeAdapter.resolveMod
     return {
       bypassDisabled: sources.some((source) => source.bypassDisabled),
       ...(restrictedReads ? { restrictedReads } : {}),
+      ...(readRules.length ? { readRules } : {}),
       autoDisabled,
       ...(autoDisabled
         ? {

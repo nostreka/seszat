@@ -610,10 +610,10 @@ export const CodexDriver: ProviderDriver<
           Effect.map(({ sandboxPolicy }) => {
             switch (sandboxPolicy?.type) {
               case "dangerFullAccess":
-                return "host" as const;
+                return { roots: "host" as const };
               case "workspaceWrite":
               case "readOnly":
-                return "workspace" as const;
+                return { roots: "workspace" as const };
               default:
                 // An external sandbox can run in a different filesystem namespace.
                 return undefined;

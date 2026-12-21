@@ -43,6 +43,18 @@ export type ProviderWorkspaceSnapshot = ServerProvider &
     readonly workspaceModelsPending?: boolean;
   };
 
+/** What the operator may read for a thread, like the thread's agent without prompting. */
+export interface ThreadReadScope {
+  /** `host` reads any host file; `workspace` only the thread's folders. */
+  readonly roots: "host" | "workspace";
+  /** The agent's own read rules. The operator refuses an absolute path they refuse. */
+  readonly refused?: {
+    /** Identifies the rules, so a read refuses when they change during it. */
+    readonly rules: ReadonlyArray<string>;
+    readonly matches: (absolutePath: string) => boolean;
+  };
+}
+
 export interface ProviderInstance {
   readonly instanceId: ProviderInstanceId;
   readonly driverKind: ProviderDriverKind;
@@ -54,7 +66,7 @@ export interface ProviderInstance {
   /** Reads the operator can perform without prompting, using this instance's effective policy. */
   readonly threadReadScope?: (
     policy: ProviderAdapter.ProviderAdapterRuntimePolicy,
-  ) => Effect.Effect<"host" | "workspace" | undefined>;
+  ) => Effect.Effect<ThreadReadScope | undefined>;
   readonly snapshotForCwd?: (
     cwd: string,
   ) => Effect.Effect<ProviderWorkspaceSnapshot, ProviderDriverError>;

@@ -147,6 +147,14 @@ export const WorkspaceFileSystemError = Schema.Union([
 ]);
 export type WorkspaceFileSystemError = typeof WorkspaceFileSystemError.Type;
 
+/** Limits a provider's policy puts on a read. Never taken from an RPC payload. */
+export interface WorkspaceReadLimits {
+  /** Canonical roots imposed by a provider sandbox. */
+  readonly roots?: readonly string[];
+  /** Refuses an absolute path, checked as requested and as resolved. */
+  readonly refuses?: (absolutePath: string) => boolean;
+}
+
 export class WorkspaceFileSystem extends Context.Service<
   WorkspaceFileSystem,
   {
@@ -156,15 +164,14 @@ export class WorkspaceFileSystem extends Context.Service<
 
     readonly readFile: (
       input: ProjectReadFileInput,
-      /** Canonical roots imposed by a provider sandbox. Never taken from an RPC payload. */
-      within?: readonly string[],
+      limits?: WorkspaceReadLimits,
     ) => Effect.Effect<
       ProjectReadFileResult,
       WorkspaceFileSystemError | WorkspacePaths.WorkspacePathOutsideRootError
     >;
     readonly readBytes: (
       input: ProjectReadFileInput,
-      within?: readonly string[],
+      limits?: WorkspaceReadLimits,
     ) => Effect.Effect<
       { relativePath: string; bytes: Buffer; truncated: boolean; exists?: boolean },
       WorkspaceFileSystemError | WorkspacePaths.WorkspacePathOutsideRootError
@@ -358,7 +365,12 @@ export const make = Effect.gen(function* () {
           () => Effect.succeed(null),
         ),
       );
-      return { relativePath: requestedPath, realTargetPath, outsideRoot: false };
+      return {
+        relativePath: requestedPath,
+        requestedPath: path.resolve(absolutePath),
+        realTargetPath,
+        outsideRoot: false,
+      };
     }
 
     const target = yield* workspacePaths.resolveRelativePathWithinRoot({
@@ -386,7 +398,12 @@ export const make = Effect.gen(function* () {
       ),
     );
     if (realWorkspaceRoot === null) {
-      return { relativePath: target.relativePath, realTargetPath: null, outsideRoot: false };
+      return {
+        relativePath: target.relativePath,
+        requestedPath: target.absolutePath,
+        realTargetPath: null,
+        outsideRoot: false,
+      };
     }
     const resolved = yield* Effect.tryPromise({
       try: async () => {
@@ -440,6 +457,7 @@ export const make = Effect.gen(function* () {
     }
     return {
       relativePath: target.relativePath,
+      requestedPath: target.absolutePath,
       realTargetPath: resolved.exists ? resolved.realTargetPath : null,
       outsideRoot,
     };
@@ -447,7 +465,7 @@ export const make = Effect.gen(function* () {
 
   const readBytes = Effect.fn("WorkspaceFileSystem.readBytes")(function* (
     input: ProjectReadFileInput,
-    within?: readonly string[],
+    limits?: WorkspaceReadLimits,
   ) {
     const target = yield* resolveReadTarget(input);
     const absentResult = {
@@ -461,8 +479,10 @@ export const make = Effect.gen(function* () {
     };
     const realTargetPath = target.realTargetPath;
     if (realTargetPath === null) return absentResult;
+    const { roots, refuses } = limits ?? {};
     if (
-      (within && !within.some((root) => isInsideRealRoot(root, realTargetPath))) ||
+      (roots && !roots.some((root) => isInsideRealRoot(root, realTargetPath))) ||
+      (refuses && (refuses(target.requestedPath) || refuses(realTargetPath))) ||
       (yield* isServerInternalPath(realTargetPath))
     ) {
       return yield* new WorkspacePaths.WorkspacePathOutsideRootError({
@@ -535,7 +555,7 @@ export const make = Effect.gen(function* () {
             });
           }
 
-          if (within) {
+          if (roots || refuses) {
             // A parent directory may have changed between realpath and open.
             const sameFile = yield* Effect.promise(async () => {
               const current = await realpathWithFallback(realTargetPath).catch(() => null);
@@ -614,8 +634,8 @@ export const make = Effect.gen(function* () {
 
   const readFile: WorkspaceFileSystem["Service"]["readFile"] = Effect.fn(
     "WorkspaceFileSystem.readFile",
-  )(function* (input, within) {
-    const { bytes, resolvedPath, ...file } = yield* readBytes(input, within);
+  )(function* (input, limits) {
+    const { bytes, resolvedPath, ...file } = yield* readBytes(input, limits);
     if ("exists" in file) return { ...file, contents: "" };
     const binaryFileError = () =>
       new WorkspaceBinaryFileError({
@@ -626,7 +646,8 @@ export const make = Effect.gen(function* () {
     if (bytes.includes(0)) return yield* binaryFileError();
     // Streaming drops a partial character at the size limit. Invalid UTF-8 would corrupt a save.
     const contents = yield* Effect.try({
-      try: () => new TextDecoder("utf-8", { fatal: true }).decode(bytes, { stream: file.truncated }),
+      try: () =>
+        new TextDecoder("utf-8", { fatal: true }).decode(bytes, { stream: file.truncated }),
       catch: binaryFileError,
     });
     return {
