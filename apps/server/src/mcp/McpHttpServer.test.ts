@@ -3,6 +3,8 @@ import { NodeHttpServer } from "@effect/platform-node";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  AuthPersonClientScopes,
+  AuthSessionId,
   DeviceId,
   EnvironmentId,
   EventId,
@@ -11,7 +13,10 @@ import {
   ProjectId,
   ProviderInstanceId,
   ProviderInteractionMode,
+  ProviderSessionId,
+  RunId,
   RuntimeMode,
+  SERVER_BROWSER_AUTOMATION_CLIENT_ID,
   ThreadId,
 } from "@seszat/contracts";
 import * as McpProviderSessions from "@seszat/provider-core/server/McpProviderSessions";
@@ -66,6 +71,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
 import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
+import { browserTabSession, previewTurnContext } from "./BrowserTabs.ts";
 import * as McpClientInput from "./McpClientInput.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
@@ -277,6 +283,169 @@ const callTool = (name: string, args: Record<string, unknown>) =>
   });
 
 const callSnapshot = (args: Record<string, unknown>) => callTool("preview_snapshot", args);
+
+// Catches MCP dropping per-tab access, hiding a mid-turn attachment or reusing an old executor.
+it.effect("refreshes native tabs alongside server tabs across authenticated turns", () =>
+  Effect.gen(function* () {
+    const registry = yield* McpSessionRegistry.McpSessionRegistry;
+    const broker = yield* PreviewAutomationBroker.PreviewAutomationBroker;
+    const runtimeSessionId = ProviderSessionId.make("executor");
+    const { config } = yield* registry.issue({
+      threadId,
+      runtimeSessionId,
+      providerInstanceId: invocation.thread.providerInstanceId,
+    });
+    const runId = RunId.make("run:mcp-test");
+    expect(yield* registry.touch(threadId, ProviderSessionId.make("other"), runId)).toBeUndefined();
+    const first = (yield* registry.touch(threadId, runtimeSessionId, runId))!;
+    const serverTab = { tabId: "server-page", url: "https://server.example" };
+    const base = { available: true, visible: false, title: null, loading: false };
+    yield* serveSnapshots(SERVER_BROWSER_AUTOMATION_CLIENT_ID, {
+      ...base,
+      ...serverTab,
+      tabs: [serverTab],
+    });
+    const transport = McpHttpServer.layerMcpTransport(McpHttpServer.layerPreviewToolkit).pipe(
+      Layer.provide(ServerSettings.layerTest()),
+      Layer.provide(McpProviderSessions.layer),
+      Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
+      Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "mcp-browser-turn-" })),
+    );
+    yield* HttpRouter.serve(transport, { disableListenLog: true, disableLogger: true }).pipe(
+      Layer.build,
+    );
+    const http = yield* HttpClient.HttpClient;
+    const call = (name: string, args: object = {}) =>
+      http
+        .post("/mcp", {
+          headers: {
+            authorization: config.authorizationHeader,
+            accept: "application/json, text/event-stream",
+            "mcp-method": "tools/call",
+            "mcp-name": name,
+            "mcp-protocol-version": "2026-07-28",
+          },
+          body: HttpBody.text(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "tools/call",
+              params: {
+                name,
+                arguments: args,
+                _meta: {
+                  "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                  "io.modelcontextprotocol/clientCapabilities": {},
+                  "io.modelcontextprotocol/clientInfo": { name: "test", version: "1" },
+                },
+              },
+            }),
+            "application/json",
+          ),
+        })
+        .pipe(
+          Effect.flatMap((response) => response.json),
+          Effect.map((body) => (body as { result: McpSchema.CallToolResult }).result),
+        );
+    expect((yield* call("preview_status")).structuredContent).toMatchObject({ tabs: [serverTab] });
+    let activeRunId = runId;
+    let tab = { tabId: "attached-page", url: "https://example.test/", browserAccess: "watch" };
+    const requests: string[] = [];
+    const attach = (access: "watch" | "control") =>
+      Effect.gen(function* () {
+        const connected = yield* Deferred.make<void>();
+        const session = browserTabSession(
+          broker,
+          {
+            sessionId: AuthSessionId.make("browser"),
+            method: "bearer-access-token",
+            subject: "owner",
+            scopes: AuthPersonClientScopes,
+          },
+          { selfSubject: "owner", environmentOwnerSubject: "owner" },
+          environmentId,
+          (id) => Effect.succeed(McpToolAccessTestkit.liveThreadShell(id, { activeRunId })),
+          () => true,
+        );
+        const proof = "a".repeat(64);
+        const grant = { threadId, runId: activeRunId, access };
+        yield* Stream.runForEach(session.subscribe(proof, grant), (event) => {
+          if (event.type === "connected") return Deferred.succeed(connected, undefined);
+          expect(event.request.runId).toBe(grant.runId);
+          requests.push(event.request.agentSessionId!);
+          const request = event.request;
+          const ok = request.tabId === undefined || request.tabId === tab.tabId;
+          return session.respond(proof, grant, {
+            connectionId: event.connectionId,
+            requestId: request.requestId,
+            ok,
+            ...(ok
+              ? {
+                  result:
+                    request.operation === "status" || request.operation === "open"
+                      ? { ...base, ...tab, tabs: [tab] }
+                      : { ...snapshotResult, ...tab, visibleText: "unsaved draft" },
+                }
+              : { error: { _tag: "PreviewAutomationTabNotFoundError", message: "detached" } }),
+          });
+        }).pipe(Effect.forkScoped);
+        yield* Deferred.await(connected);
+      });
+    yield* attach("watch");
+    const snapshot = yield* call("preview_snapshot", { tabId: tab.tabId });
+    expect(snapshot.structuredContent).toMatchObject({ ...tab, visibleText: "unsaved draft" });
+    expect(snapshot.content.at(-1)).toMatchObject({
+      type: "text",
+      text: expect.stringContaining("preview_status"),
+    });
+    const old = tab.tabId;
+    tab = { ...tab, tabId: "new-handle" };
+    expect((yield* call("preview_status")).structuredContent).toMatchObject({
+      tabs: [tab, serverTab],
+    });
+    expect((yield* call("preview_snapshot", { tabId: old })).isError).toBe(true);
+    activeRunId = RunId.make("next");
+    const next = (yield* registry.touch(threadId, runtimeSessionId, activeRunId))!;
+    tab = { ...tab, tabId: "next-turn-handle", browserAccess: "control" };
+    yield* attach("control");
+    expect(yield* first.thread.previewExecutor!.isCurrent).toBe(false);
+    const before = requests.length;
+    yield* Effect.flip(
+      broker.invoke({ scope: first, operation: "snapshot", tabId: tab.tabId, input: {} }),
+    );
+    yield* Effect.flip(
+      broker.invoke({
+        scope: { ...next, thread: { ...next.thread, subagent: true } },
+        operation: "snapshot",
+        tabId: tab.tabId,
+        input: {},
+      }),
+    );
+    expect(requests).toHaveLength(before);
+    const context = yield* previewTurnContext(broker, next);
+    expect(context).toEqual([
+      {
+        key: "preview_tabs",
+        text: JSON.stringify([
+          { tabId: tab.tabId, browserAccess: "control" },
+          { tabId: serverTab.tabId },
+        ]),
+      },
+    ]);
+    expect(requests.at(-1)).not.toBe(requests[0]);
+    expect(
+      (yield* call("preview_open", { profileId: "shared", url: tab.url })).structuredContent,
+    ).toMatchObject({ tabs: [tab] });
+    expect((yield* call("preview_snapshot", { tabId: tab.tabId })).structuredContent).toMatchObject(
+      { ...tab, visibleText: "unsaved draft" },
+    );
+    yield* registry.revokeProviderSession(config.providerSessionId);
+    expect(yield* next.thread.previewExecutor!.isCurrent).toBe(false);
+  }).pipe(
+    Effect.provide(Layer.mergeAll(layerSessionRegistry, PreviewAutomationBroker.layer)),
+    Effect.provide(Layer.mergeAll(NodeHttpServer.layerTest, NodeServices.layer, NodeCrypto.layer)),
+  ),
+);
 
 const layerRecordingTools = (calls: Array<unknown>) => {
   const RecordingToolkit = Toolkit.make(

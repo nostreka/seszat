@@ -848,6 +848,7 @@ const layerRuntimeCoreDependencies = layerWithProviderInfrastructure.pipe(
 );
 
 const layerRuntimeDependencies = layerRuntimeCoreDependencies.pipe(
+  Layer.provideMerge(PreviewAutomationBroker.layer),
   Layer.provideMerge(layerUsage),
   Layer.provideMerge(layerBackground),
   // The same layer the event sink uses; memoized, subscriptions and batch ranking share it.
@@ -1003,7 +1004,6 @@ const layerMakeRoutes = (host: HostLayers | undefined) =>
       ),
     ),
     Layer.provide(layerServerSettings),
-    Layer.provide(PreviewAutomationBroker.layer),
     Layer.provide(PeerConnections.layer),
     Layer.provide(OidcAuth.layer),
     Layer.provide(ProviderMaintenanceRunner.layer),

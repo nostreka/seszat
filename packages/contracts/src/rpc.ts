@@ -2365,7 +2365,12 @@ const WsSubscribeBrowserTabsRpc = Rpc.make(WS_METHODS.subscribeBrowserTabs, {
 });
 
 const WsBrowserTabCheckpointRpc = Rpc.make(WS_METHODS.browserTabCheckpoint, {
-  payload: Schema.Struct({ proof: Schema.String, connectionId: PreviewAutomationConnectionId }),
+  payload: Schema.Struct({
+    proof: Schema.String,
+    connectionId: PreviewAutomationConnectionId,
+    threadId: Schema.optionalKey(ThreadId),
+    runId: Schema.optionalKey(RunId),
+  }),
   success: Schema.Int,
   error: EnvironmentAuthorizationError,
 });

@@ -28,6 +28,8 @@ import {
   type PreviewAutomationRequest,
   type PreviewAutomationResponse,
   type PreviewAutomationStreamEvent,
+  type RunId,
+  type ThreadId,
 } from "@seszat/contracts";
 import * as Context from "effect/Context";
 import type * as Cause from "effect/Cause";
@@ -37,6 +39,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SynchronizedRef from "effect/SynchronizedRef";
@@ -65,6 +68,7 @@ export interface PreviewAutomationInvokeInput {
 export interface PreviewAutomationConnectOptions {
   readonly preferred?: boolean;
   readonly threadId?: PreviewAutomationRequest["threadId"];
+  readonly runId?: RunId;
   readonly isScopeActive?: () => Effect.Effect<boolean>;
   readonly authorize?: (
     scope: McpInvocationContext.McpThreadInvocationScope,
@@ -81,8 +85,12 @@ export class PreviewAutomationBroker extends Context.Service<
     readonly checkpoint: (
       clientId: string,
       connectionId: string,
+      change?: { threadId: ThreadId; runId: RunId },
     ) => Effect.Effect<number | undefined>;
     readonly focusHost: (host: PreviewAutomationHostFocus) => Effect.Effect<void>;
+    readonly takeTabChange: (
+      scope: McpInvocationContext.McpThreadInvocationScope,
+    ) => Effect.Effect<boolean>;
     readonly respond: (
       response: PreviewAutomationResponse,
     ) => Effect.Effect<void, PreviewAutomationError>;
@@ -93,6 +101,7 @@ export class PreviewAutomationBroker extends Context.Service<
 >()("@seszat/server/mcp/PreviewAutomationBroker") {}
 
 interface ClientConnection {
+  readonly tabChanges: ReadonlyMap<ThreadId, RunId>;
   readonly threadId: PreviewAutomationConnectOptions["threadId"];
   readonly isScopeActive: PreviewAutomationConnectOptions["isScopeActive"];
   readonly authorize: PreviewAutomationConnectOptions["authorize"];
@@ -127,6 +136,7 @@ interface PendingRequest {
 
 /** A lease belongs to this exact connectionId/queue; replacing the host invalidates it. */
 interface HostAssignment extends TabRoute {
+  readonly executorId?: string | undefined;
   readonly tabId?: PreviewTabId;
   readonly tabSequence?: number;
 }
@@ -590,6 +600,9 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
     yield* Queue.offer(queue, { type: "connected", connectionId });
     const connection: ClientConnection = {
       clientId,
+      tabChanges: new Map(
+        options?.threadId && options.runId ? [[options.threadId, options.runId]] : [],
+      ),
       connectionId,
       environmentId: host.environmentId,
       supportedOperations: new Set(host.supportedOperations ?? PREVIEW_AUTOMATION_V1_OPERATIONS),
@@ -645,13 +658,50 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
     ),
   );
 
+  // An attachment or handover can arrive while a tool runs. Tell that executor once,
+  // without interrupting the provider or creating a message on an idle thread.
+  const takeTabChange: PreviewAutomationBroker["Service"]["takeTabChange"] = (scope) =>
+    Effect.gen(function* () {
+      const { thread } = scope;
+      const executor = thread.previewExecutor;
+      if (
+        !executor ||
+        thread.subagent ||
+        scope.client ||
+        !scope.capabilities.has("preview") ||
+        !(yield* executor.isCurrent)
+      )
+        return false;
+      return yield* SynchronizedRef.modify(state, (current) => {
+        for (const host of current.clients.values()) {
+          if (
+            host.environmentId !== scope.environmentId ||
+            host.tabChanges.get(thread.threadId) !== executor.runId
+          )
+            continue;
+          const tabChanges = new Map(host.tabChanges);
+          tabChanges.delete(thread.threadId);
+          const clients = new Map(current.clients).set(host.clientId, { ...host, tabChanges });
+          return [true, { ...current, clients }] as const;
+        }
+        return [false, current] as const;
+      });
+    });
+
   // Take the boundary at dispatch, before asynchronous authorization or delivery.
-  const checkpoint: PreviewAutomationBroker["Service"]["checkpoint"] = (clientId, connectionId) =>
-    SynchronizedRef.get(state).pipe(
-      Effect.map(({ clients, requestSequence }) =>
-        clients.get(clientId)?.connectionId === connectionId ? requestSequence : undefined,
-      ),
-    );
+  const checkpoint: PreviewAutomationBroker["Service"]["checkpoint"] = (
+    clientId,
+    connectionId,
+    change,
+  ) =>
+    SynchronizedRef.modify(state, (current) => {
+      const host = current.clients.get(clientId);
+      if (host?.connectionId !== connectionId) return [undefined, current] as const;
+      if (!change) return [current.requestSequence, current] as const;
+      const tabChanges = new Map(host.tabChanges).set(change.threadId, change.runId);
+      const clients = new Map(current.clients).set(clientId, { ...host, tabChanges });
+      return [current.requestSequence, { ...current, clients }] as const;
+    });
 
   const focusHost: PreviewAutomationBroker["Service"]["focusHost"] = Effect.fn(
     "PreviewAutomationBroker.focusHost",
@@ -722,16 +772,8 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
           for (const tabId of tabIds) {
             const key = tabRouteKey(environmentId, threadId, tabId);
             const existing = tabRoutes.get(key);
-            if (existing && isServerClient(existing.clientId) !== targetIsServer) {
-              const live = current.clients.get(existing.clientId);
-              if (
-                live &&
-                live.connectionId === existing.connectionId &&
-                live.queue === existing.queue
-              ) {
-                continue;
-              }
-            }
+            // A disconnected tab cannot be claimed by an unrelated host with the same id.
+            if (existing && existing.clientId !== connection.clientId) continue;
             tabRoutes.set(key, {
               clientId: connection.clientId,
               connectionId: connection.connectionId,
@@ -748,12 +790,12 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
     environmentId: string,
     threadId: string,
     tabId: PreviewTabId,
-    clientId: string,
+    connection: ClientConnection,
   ) =>
     SynchronizedRef.update(state, (current) => {
       const key = tabRouteKey(environmentId, threadId, tabId);
       const existing = current.tabRoutes.get(key);
-      if (!existing || existing.clientId !== clientId) return current;
+      if (!existing || existing.queue !== connection.queue) return current;
       const tabRoutes = new Map(current.tabRoutes);
       tabRoutes.delete(key);
       return { ...current, tabRoutes };
@@ -782,9 +824,10 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
     const callerThreadId = args.scope.thread.threadId;
     const targetIsServer = isServerClient(args.connection.clientId);
     const effectiveThreadId = targetIsServer ? args.sharedThreadId : callerThreadId;
+    const executor = args.scope.thread.previewExecutor;
     const effectiveAgentSessionId = targetIsServer
       ? sharedServerBrowserAgentId(args.scope.environmentId, callerThreadId)
-      : hostAssignmentKey(args.scope);
+      : (executor?.id ?? hostAssignmentKey(args.scope));
     const deferred = args.deferred ?? (yield* Deferred.make<unknown, PreviewAutomationError>());
     let requestId = args.requestId;
     let requestSequence = args.requestSequence;
@@ -842,7 +885,10 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
       return { ...next, pending };
     });
     const awaitResponse = Effect.fn("PreviewAutomationBroker.awaitResponse")(function* () {
-      if (args.connection.authorize && !(yield* args.connection.authorize(args.scope))) {
+      if (
+        (args.connection.authorize && !(yield* args.connection.authorize(args.scope))) ||
+        (executor && !(yield* executor.isCurrent))
+      ) {
         return yield* new PreviewAutomationNoAvailableHostError({
           ...finalRequestContext,
           ...(args.unauthorizedReason ? { browserReason: "unauthorized" as const } : {}),
@@ -865,6 +911,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
               args.connection.authorize &&
               args.connection.threadId === undefined && { sequence: finalRequestSequence }),
             threadId: effectiveThreadId,
+            ...(!targetIsServer && executor && { runId: executor.runId }),
             tabId: finalRequestContext.tabId,
             tabIdExplicit: args.tabIdExplicit,
             agentSessionId: effectiveAgentSessionId,
@@ -907,18 +954,18 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
       SynchronizedRef.update(state, (current) => {
         const assignment = current.assignments.get(assignmentKey);
         if (
-          !assignment ||
-          assignment.connectionId !== args.connection.connectionId ||
-          assignment.queue !== args.connection.queue ||
-          (assignment.tabSequence ?? -1) > finalRequestSequence ||
-          (replacing !== undefined && assignment.tabId !== replacing)
+          current.clients.get(args.connection.clientId)?.queue !== args.connection.queue ||
+          (assignment?.tabSequence ?? -1) > finalRequestSequence ||
+          (replacing !== undefined && assignment?.tabId !== replacing)
         ) {
           return current;
         }
-        const { tabId: _tabId, ...withoutTabId } = assignment;
         const assignments = new Map(current.assignments);
         assignments.set(assignmentKey, {
-          ...withoutTabId,
+          executorId: executor?.id,
+          clientId: args.connection.clientId,
+          connectionId: args.connection.connectionId,
+          queue: args.connection.queue,
           ...(tabId === null ? {} : { tabId }),
           tabSequence: finalRequestSequence,
         });
@@ -929,33 +976,53 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
       Effect.catchTags({
         PreviewAutomationTabNotFoundError: (error) => {
           if (args.tabIdExplicit || error.tabId === undefined) return Effect.fail(error);
-          // The tab came from the assignment, so neither name it nor keep targeting it.
+          // Keep the stale target pinned until an explicit choice or a fresh inventory.
           const { tabId: _tabId, ...fields } = error;
           const implicitError = new PreviewAutomationTabNotFoundError({
             ...fields,
             cause: error.cause,
           });
-          return args.updateCurrentTab === false
-            ? Effect.fail(implicitError)
-            : rememberCurrentTab(null, error.tabId).pipe(
-                Effect.andThen(Effect.fail(implicitError)),
-              );
+          return Effect.fail(implicitError);
         },
       }),
     );
+    if (
+      executor &&
+      (!(yield* executor.isCurrent) ||
+        (!targetIsServer &&
+          args.connection.authorize &&
+          !(yield* args.connection.authorize(args.scope))))
+    ) {
+      return yield* new PreviewAutomationClientDisconnectedError(finalRequestContext);
+    }
+    // JavaScript can return arbitrary objects, including a forged tabId or tabs list.
+    if (args.operation === "evaluate") {
+      if (args.updateCurrentTab !== false && args.tabIdExplicit && args.tabId)
+        yield* rememberCurrentTab(args.tabId);
+      return result;
+    }
     if (args.operation === "close") {
       if (finalRequestContext.tabId !== undefined) {
         yield* clearTabRoute(
           args.scope.environmentId,
           effectiveThreadId,
           finalRequestContext.tabId,
-          args.connection.clientId,
+          args.connection,
         );
         if (args.updateCurrentTab !== false) {
           yield* rememberCurrentTab(null, finalRequestContext.tabId);
         }
       }
       return result;
+    }
+    const responseTabId = readResultTabId(result);
+    if (
+      args.tabId &&
+      responseTabId !== undefined &&
+      responseTabId !== args.tabId &&
+      args.operation !== "open"
+    ) {
+      return yield* new PreviewAutomationMalformedResponseError(finalRequestContext);
     }
     const discoveredTabIds = readResultTabIds(result);
     if (discoveredTabIds.length > 0) {
@@ -967,7 +1034,6 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
       );
     }
     if (args.updateCurrentTab === false) return result;
-    const responseTabId = readResultTabId(result);
     const resultTabId =
       responseTabId === undefined ? (args.tabIdExplicit ? args.tabId : undefined) : responseTabId;
     if (resultTabId !== undefined) yield* rememberCurrentTab(resultTabId);
@@ -978,6 +1044,8 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
     input: Parameters<PreviewAutomationBroker["Service"]["invoke"]>[0],
   ): Effect.fn.Return<A, PreviewAutomationError> {
     const callerThreadId = input.scope.thread.threadId;
+    const executor = input.scope.thread.previewExecutor;
+    const inventory = input.operation === "status" && input.tabId === undefined;
     const sharedThreadId = input.sharedThreadId ?? callerThreadId;
     const threadHostKey = threadKey(input.scope.environmentId, callerThreadId);
     const currentThreadHost = (yield* SynchronizedRef.get(state)).threadHosts.get(threadHostKey);
@@ -999,7 +1067,8 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
     const reuseDisabled = input.operation === "open" && isReuseDisabled(input.input);
     const route = yield* SynchronizedRef.modify(state, (current) => {
       const assignmentKey = hostAssignmentKey(input.scope);
-      const assigned = current.assignments.get(assignmentKey);
+      const previous = current.assignments.get(assignmentKey);
+      const assigned = previous?.executorId === executor?.id ? previous : undefined;
       const selectedEntry = current.threadHosts.get(threadHostKey);
       const selected =
         selectedEntry === undefined ? undefined : current.clients.get(selectedEntry.clientId);
@@ -1124,6 +1193,21 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
         // Follow-up calls without tabId stay on the server tab this session just opened/used.
         connection = assignedConnection;
         allowAssignedTab = true;
+      } else if (
+        inventory &&
+        !selectedLive &&
+        serverConnection &&
+        supportsRequest(serverConnection)
+      ) {
+        connection = serverConnection;
+      } else if (
+        !inventory &&
+        input.operation !== "open" &&
+        previous &&
+        !isServerClient(previous.clientId) &&
+        !hasLiveAssignment
+      ) {
+        return reject("disconnected");
       } else if (selectedEntry !== undefined) {
         if (!selectedLive) return reject("disconnected");
         if (!supportsRequest(selected)) return reject("unsupported");
@@ -1138,25 +1222,12 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
         } else if (!hasLiveAssignment) {
           connection = defaultEnvHost;
         }
-      } else if (
-        input.operation === "status" &&
-        serverConnection &&
-        supportsRequest(serverConnection)
-      ) {
-        connection = serverConnection;
-        allowAssignedTab = true;
       } else if (hasLiveAssignment) {
         if (!supportsRequest(assignedConnection)) {
           return reject(!isServerClient(assignedConnection.clientId) ? "unsupported" : undefined);
         }
         connection = assignedConnection;
         allowAssignedTab = true;
-      } else if (
-        assigned !== undefined &&
-        !isServerClient(assigned.clientId) &&
-        input.operation !== "status"
-      ) {
-        return reject("disconnected");
       } else {
         connection = defaultEnvHost;
         allowAssignedTab = true;
@@ -1171,23 +1242,11 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
       const timeoutMs =
         input.timeoutMs ?? (input.operation === "open" && connection.preferred ? 660_000 : 15_000);
       const canReuseAssignedTab =
+        !inventory &&
         allowAssignedTab &&
         assigned != null &&
         assigned.connectionId === connection.connectionId &&
         assigned.queue === connection.queue;
-      const assignments = new Map(current.assignments);
-      if (input.updateCurrentTab !== false) {
-        assignments.set(assignmentKey, {
-          clientId: connection.clientId,
-          connectionId: connection.connectionId,
-          queue: connection.queue,
-          ...(canReuseAssignedTab && assigned.tabId !== undefined ? { tabId: assigned.tabId } : {}),
-          ...(canReuseAssignedTab && assigned.tabSequence !== undefined
-            ? { tabSequence: assigned.tabSequence }
-            : {}),
-        });
-      }
-
       const requestSequence = current.requestSequence;
       const requestId = `preview-${requestSequence}`;
       const tabId = input.tabId ?? (canReuseAssignedTab ? assigned.tabId : undefined);
@@ -1207,18 +1266,15 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
       };
       const pending = new Map(current.pending);
       pending.set(requestId, { queue: connection.queue, deferred, context });
-      const secondaryStatusHost =
-        input.operation === "status" &&
-        input.tabId === undefined &&
-        input.updateCurrentTab !== false
-          ? isServerClient(connection.clientId)
-            ? secondaryDesktop && supportsOperation(secondaryDesktop, "status")
-              ? secondaryDesktop
-              : undefined
-            : serverConnection && supportsOperation(serverConnection, "status")
-              ? serverConnection
-              : undefined
-          : undefined;
+      const secondaryStatusHost = inventory
+        ? isServerClient(connection.clientId)
+          ? secondaryDesktop && supportsOperation(secondaryDesktop, "status")
+            ? secondaryDesktop
+            : undefined
+          : serverConnection && supportsOperation(serverConnection, "status")
+            ? serverConnection
+            : undefined
+        : undefined;
       return [
         {
           connection,
@@ -1228,7 +1284,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
           explicitTabRoute,
           secondaryStatusHost,
         },
-        { ...current, assignments, pending, requestSequence: current.requestSequence + 1 },
+        { ...current, pending, requestSequence: current.requestSequence + 1 },
       ] as const;
     });
     if (!route) {
@@ -1241,7 +1297,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
         providerInstanceId: input.scope.thread.providerInstanceId,
       });
     }
-    const primary = yield* dispatchToConnection<A>({
+    const request = dispatchToConnection<A>({
       scope: input.scope,
       sharedThreadId,
       connection: route.connection,
@@ -1260,8 +1316,9 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
       requestContext: route.requestContext,
       deferred,
     });
-    if (!route.secondaryStatusHost || !isStatusRecord(primary)) return primary;
-    const secondary = yield* dispatchToConnection<unknown>({
+    if (!route.secondaryStatusHost) return yield* request;
+    // Only an untargeted inventory fans out. One unavailable host must not hide the other.
+    const other = dispatchToConnection<unknown>({
       scope: input.scope,
       sharedThreadId,
       connection: route.secondaryStatusHost,
@@ -1274,17 +1331,29 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
       updateCurrentTab: false,
       unauthorizedReason: false,
     }).pipe(Effect.orElseSucceed(() => null));
-    if (!isStatusRecord(secondary)) return primary;
-    if (primary.tabId === null && secondary.tabId !== null) {
+    const [outcome, secondary] = yield* Effect.all([Effect.result(request), other], {
+      concurrency: 2,
+    });
+    if (Result.isFailure(outcome)) {
+      if (isStatusRecord(secondary)) return secondary as A;
+      return yield* outcome.failure;
+    }
+    const primary = outcome.success;
+    if (!isStatusRecord(primary) || !isStatusRecord(secondary)) return primary;
+    if (input.updateCurrentTab !== false && primary.tabId === null && secondary.tabId !== null) {
       const assignmentKey = hostAssignmentKey(input.scope);
       const secondaryHost = route.secondaryStatusHost;
       const secondaryTabId = secondary.tabId;
       yield* SynchronizedRef.update(state, (current) => {
-        if (current.clients.get(secondaryHost.clientId)?.queue !== secondaryHost.queue) {
+        if (
+          current.clients.get(secondaryHost.clientId)?.queue !== secondaryHost.queue ||
+          (current.assignments.get(assignmentKey)?.tabSequence ?? -1) > route.requestSequence
+        ) {
           return current;
         }
         const assignments = new Map(current.assignments);
         assignments.set(assignmentKey, {
+          executorId: executor?.id,
           clientId: secondaryHost.clientId,
           connectionId: secondaryHost.connectionId,
           queue: secondaryHost.queue,
@@ -1301,6 +1370,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
     connect,
     checkpoint,
     focusHost,
+    takeTabChange,
     respond,
     invoke,
   });

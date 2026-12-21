@@ -59,7 +59,7 @@ const readonlyBrowserTool = <T extends Tool.Any>(tool: T): T =>
 
 const PreviewStatusTool = Tool.make("preview_status", {
   description:
-    "List tabs, their owner, URL and loading state. Use `preview_open` if no tab is available. On a native browser, watch allows only `preview_status`, `preview_snapshot` and `preview_wait_for`. Interact only when ownedByCaller is true. Stop on takeover. After the user returns control, get fresh tab IDs and a new snapshot.",
+    "Omit tabId to refresh all attached native and server tabs, including tabs shared during this turn. Use each tab's browserAccess and ownedByCaller. Watch allows only preview_status, preview_snapshot and preview_wait_for. After a handover or reconnect, refresh the list and take a new snapshot before acting.",
   parameters: PreviewAutomationTabTargetInput,
   success: PreviewAutomationStatus,
   failure: PreviewToolFailure,

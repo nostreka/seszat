@@ -3554,7 +3554,7 @@ export const layerWsRpc = (
                     environmentId: yield* serverEnvironment.getEnvironmentId,
                     supportedOperations: browserOperations,
                   },
-                  { authorize: authorizeOwnerBrowser(threadManagement.getThreadShell) },
+                  { authorize: authorizeOwnerBrowser(threadManagement.getThreadShell, "native") },
                 ),
               );
             }),
@@ -3562,10 +3562,14 @@ export const layerWsRpc = (
         [WS_METHODS.subscribeBrowserDevServer]: devServers.subscribe,
         [WS_METHODS.writeBrowserDevServer]: devServers.write,
         [WS_METHODS.closeBrowserDevServer]: devServers.close,
-        [WS_METHODS.browserTabCheckpoint]: ({ proof, connectionId }) =>
+        [WS_METHODS.browserTabCheckpoint]: ({ proof, connectionId, threadId, runId }) =>
           Effect.gen(function* () {
             const broker = yield* browserFor(proof);
-            const next = yield* broker.checkpoint(browserClientId, connectionId);
+            const next = yield* broker.checkpoint(
+              browserClientId,
+              connectionId,
+              threadId && runId ? { threadId, runId } : undefined,
+            );
             if (next === undefined)
               return yield* rpcAuthorizationError(AuthOrchestrationOperateScope);
             return next;

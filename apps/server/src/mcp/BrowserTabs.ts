@@ -7,8 +7,10 @@ import {
   type EnvironmentId,
   type EnvironmentPeople,
   type PreviewAutomationResponse,
+  PreviewAutomationStatus,
 } from "@seszat/contracts";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import type { AuthenticatedSession } from "../auth/EnvironmentAuth.ts";
 import type { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
@@ -17,6 +19,37 @@ import type {
   PreviewAutomationConnectOptions,
 } from "./PreviewAutomationBroker.ts";
 import { isLiveCallerShell } from "./threadAccess.ts";
+import type { McpThreadInvocationScope } from "./McpInvocationContext.ts";
+
+/** Give the new turn tab handles and access only. Page content, URLs and profiles stay on demand. */
+export const previewTurnContext = Effect.fn("BrowserTabs.previewTurnContext")(function* (
+  broker: PreviewAutomationBroker["Service"],
+  scope: McpThreadInvocationScope,
+) {
+  if (!scope.thread.previewExecutor || scope.thread.subagent || !scope.capabilities.has("preview"))
+    return [];
+  const status = yield* broker
+    .invoke({
+      scope,
+      operation: "status",
+      input: {},
+      updateCurrentTab: false,
+      timeoutMs: 500,
+    })
+    .pipe(
+      Effect.flatMap(Schema.decodeUnknownEffect(PreviewAutomationStatus)),
+      Effect.timeout(600),
+      Effect.orElseSucceed(() => undefined),
+    );
+  if (!status?.tabs?.length) return [];
+  const tabs = status.tabs.slice(0, 32).map(({ tabId, browserAccess, owner, ownedByCaller }) => ({
+    tabId,
+    browserAccess,
+    owner,
+    ownedByCaller,
+  }));
+  return [{ key: "preview_tabs", text: JSON.stringify(tabs) }];
+});
 
 interface BrowserClaim extends BrowserTabScope {
   readonly browserId: string;
@@ -95,6 +128,7 @@ export const browserOperations = [
 export const authorizeOwnerBrowser =
   (
     getThread: ThreadManagementService["Service"]["getThreadShell"],
+    host: "server" | "native" = "server",
   ): NonNullable<PreviewAutomationConnectOptions["authorize"]> =>
   ({ thread, client, capabilities }) =>
     getThread(thread.threadId).pipe(
@@ -103,6 +137,11 @@ export const authorizeOwnerBrowser =
           client === undefined &&
           capabilities.has("preview") &&
           shell !== null &&
+          (host !== "native" ||
+            (thread.previewExecutor?.runId === shell.activeRunId &&
+              shell.settledAt === null &&
+              thread.subagent !== true &&
+              shell.lineage.relationshipToParent !== "subagent")) &&
           shell.ownerSubject == null &&
           shell.linkOrigin === undefined &&
           shell.deletedAt === null &&
@@ -123,7 +162,7 @@ export function browserTabSession(
   getThread: ThreadManagementService["Service"]["getThreadShell"],
   approve?: BrowserApproval,
 ) {
-  const active = new Map<string, BrowserTabScope>();
+  const active = new Map<string, { scope: BrowserTabScope; connectionId: string }>();
   const clientId = (scope: BrowserTabScope) =>
     "thread-browser:" + digest(JSON.stringify([environmentId, scope.threadId]));
   const current = (scope: BrowserTabScope) =>
@@ -168,6 +207,7 @@ export function browserTabSession(
             },
             {
               threadId: scope.threadId,
+              runId: scope.runId,
               isScopeActive: () => current(scope).pipe(Effect.map((shell) => shell !== null)),
               authorize: ({ thread, client, capabilities }) =>
                 current(scope).pipe(
@@ -175,14 +215,23 @@ export function browserTabSession(
                     (shell) =>
                       client === undefined &&
                       thread.threadId === scope.threadId &&
+                      thread.previewExecutor?.runId === scope.runId &&
+                      thread.subagent !== true &&
+                      shell?.lineage.relationshipToParent !== "subagent" &&
                       capabilities.has("preview") &&
                       isLiveCallerShell(shell, thread.providerInstanceId),
                   ),
                 ),
             },
           );
-          active.set(proof, scope);
-          return events.pipe(Stream.ensuring(Effect.sync(() => active.delete(proof))));
+          return events.pipe(
+            Stream.map((event) => {
+              if (event.type === "connected")
+                active.set(proof, { scope, connectionId: event.connectionId });
+              return event;
+            }),
+            Stream.ensuring(Effect.sync(() => active.delete(proof))),
+          );
         }),
       ),
     respond: (
@@ -192,7 +241,13 @@ export function browserTabSession(
     ) =>
       Effect.gen(function* () {
         const grant = active.get(proof);
-        if (!grant || !sameScope(grant, scope) || !(yield* current(scope))) return yield* denied();
+        if (
+          !grant ||
+          grant.connectionId !== response.connectionId ||
+          !sameScope(grant.scope, scope) ||
+          !(yield* current(scope))
+        )
+          return yield* denied();
         return yield* broker.respond({ ...response, clientId: clientId(scope) });
       }),
   };

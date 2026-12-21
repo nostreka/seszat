@@ -85,6 +85,7 @@ it.effect("pins the approved run to a one-use browser even with a preferred serv
           thread: {
             threadId: id,
             providerSessionId: "ps",
+            previewExecutor: { id: "turn", runId: scope.runId, isCurrent: Effect.succeed(true) },
             providerInstanceId: shell.providerInstanceId,
           },
           client: undefined,
@@ -170,19 +171,22 @@ it.effect(
         Effect.forkScoped,
       );
       const connection = yield* Deferred.await(ready);
-      const open = broker.invoke<number>({
-        scope: {
-          environmentId,
-          thread: {
-            threadId,
-            providerSessionId: "ps",
-            providerInstanceId: liveThreadShell(threadId).providerInstanceId,
-          },
-          client: undefined,
-          issuedAt: 1,
-          requestNamespace: "test",
-          capabilities: new Set(["preview"] as const),
+      const runId = RunId.make("local-run");
+      const scope = {
+        environmentId,
+        thread: {
+          threadId,
+          providerSessionId: "ps",
+          previewExecutor: { id: "local", runId, isCurrent: Effect.succeed(true) },
+          providerInstanceId: liveThreadShell(threadId).providerInstanceId,
         },
+        client: undefined,
+        issuedAt: 1,
+        requestNamespace: "test",
+        capabilities: new Set(["preview"] as const),
+      };
+      const open = broker.invoke<number>({
+        scope,
         operation: "open",
         input: {},
       });
@@ -190,7 +194,9 @@ it.effect(
       yield* Deferred.await(started);
       expect(yield* broker.checkpoint("local", "stale")).toBeUndefined();
       expect(yield* broker.checkpoint("other", connection)).toBeUndefined();
-      const firstAllowed = yield* broker.checkpoint("local", connection);
+      const firstAllowed = yield* broker.checkpoint("local", connection, { threadId, runId });
+      expect(yield* broker.takeTabChange(scope)).toBe(true);
+      expect(yield* broker.takeTabChange(scope)).toBe(false);
       yield* Deferred.succeed(allow, true);
       expect(firstAllowed).toBeGreaterThan(yield* Fiber.join(delayed));
       expect(yield* open).toBe(firstAllowed);
@@ -601,6 +607,7 @@ it.effect(
           threadId,
           providerSessionId: "ps",
           providerInstanceId: currentShell.providerInstanceId,
+          previewExecutor: { id: "turn", runId: scope.runId, isCurrent: Effect.succeed(true) },
         },
         client: undefined,
         issuedAt: 1,
