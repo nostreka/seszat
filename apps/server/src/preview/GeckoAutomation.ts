@@ -1,0 +1,293 @@
+import {
+  PreviewClearProfileError,
+  SERVER_BROWSER_AUTOMATION_CLIENT_ID as clientId,
+  type EnvironmentId,
+  type PreviewAutomationRequest as Request,
+  type PreviewAutomationSnapshotMetadata,
+} from "@seszat/contracts";
+import { normalizePreviewUrl } from "@seszat/shared/preview";
+import { Deferred, Effect, Option, Stream } from "effect";
+import {
+  PreviewAutomationBroker,
+  type PreviewAutomationConnectOptions,
+} from "../mcp/PreviewAutomationBroker.ts";
+import { ServerBrowserOperationError, toOperationError } from "./ServerBrowserPage.ts";
+import { BrowserControlInterrupted } from "./SessionControl.ts";
+import type { Command, Reply, Scene, Target } from "./GeckoConnection.ts";
+import type { ServerBrowser } from "./ServerBrowser.ts";
+export const unsupported = () =>
+  new ServerBrowserOperationError({
+    tag: "PreviewAutomationUnsupportedClientError",
+    message:
+      "Unsupported by remote Firefox. Use a public HTTPS URL and aria-ref from the latest viewport snapshot.",
+  });
+export const missing = () =>
+  new ServerBrowserOperationError({
+    tag: "PreviewAutomationTabNotFoundError",
+    message: "Firefox tab no longer available.",
+  });
+export const changed = () =>
+  new BrowserControlInterrupted({
+    reason: "targetChanged",
+    message: "Firefox target changed. Take a fresh snapshot.",
+  });
+export const viewport = { width: 1280, height: 800 };
+
+// A fresh namespace prevents a stale locator from aliasing a new tab or run.
+export function geckoAutomation(tabId: string, namespace = "") {
+  const scene: Partial<Scene> = {};
+  let serial = 0;
+  const refs = new Map<string, Target>();
+  let focus: Scene["focus"];
+  let keyTarget: number | undefined;
+  function invalidate() {
+    refs.clear();
+    focus = undefined;
+    keyTarget = undefined;
+  }
+
+  function update(command: Command, m: Partial<Scene>) {
+    if (
+      (m.rev !== undefined && scene.rev !== m.rev) ||
+      (m.y !== undefined && scene.y !== m.y) ||
+      (m.url !== undefined && scene.url !== m.url) ||
+      command.op === "go"
+    )
+      invalidate();
+    for (const field of [
+      "url",
+      "title",
+      "rev",
+      "height",
+      "y",
+      "loading",
+      "back",
+      "forward",
+      "loginScope",
+      "newTabScope",
+    ] as const)
+      if (m[field] !== undefined) Object.assign(scene, { [field]: m[field] });
+  }
+  async function action(
+    req: Request,
+    send: (command: Command) => Promise<Pick<Reply, "meta" | "pixels">>,
+  ) {
+    const input = req.input as Record<string, unknown>;
+    const call = async (command: Command) => {
+      if (["go", "point", "key", "sync"].includes(command.op)) command.metadataOnly = true;
+      const reply = await send(command);
+      if (reply.meta.refused) {
+        invalidate();
+        throw new Error(
+          `Firefox refused the action (${reply.meta.refused}). Refresh the snapshot.`,
+        );
+      }
+      return reply;
+    };
+    if (req.pageGuard) {
+      const { meta } = await call({ op: "inspect" });
+      const { url, origin } = req.pageGuard;
+      if (
+        !meta.url ||
+        (url !== undefined && url !== meta.url) ||
+        (origin !== undefined && URL.parse(meta.url)?.origin !== origin)
+      )
+        throw changed();
+    }
+    switch (req.operation) {
+      case "status":
+        if (!req.pageGuard) await call({ op: "inspect" });
+        return;
+      case "open":
+      case "navigate": {
+        const target = input.target as { kind: string; url?: string } | undefined;
+        const url = target?.kind === "url" ? target.url : input.url;
+        if (req.operation === "navigate" && typeof url !== "string") throw unsupported();
+        if (typeof url === "string")
+          await call({ op: "go", url: normalizePreviewUrl(url), thread: true, jxl: false });
+        else await call({ op: "inspect" });
+        return;
+      }
+      case "snapshot": {
+        const image = input.pixelsRequired !== false;
+        const { meta, pixels } = await call({ op: image ? "snapshot" : "inspect" });
+        refs.clear();
+        const snapshot = ++serial;
+        const accessibilityTree = (meta.controls ?? [])
+          .map((t) => {
+            const ref = `t3-${namespace}${snapshot}-e${t.id}`;
+            refs.set(`aria-ref=${ref}`, t);
+            return `- ${t.field ? "textbox" : t.link ? "link" : "button"} ${JSON.stringify(t.name)} [ref=${ref}]`;
+          })
+          .join("\n");
+        const info: PreviewAutomationSnapshotMetadata = {
+          tabId: tabId,
+          url: meta.url ?? "",
+          title: meta.title ?? "",
+          loading: !!meta.loading,
+          visibleText: meta.text ?? "",
+          accessibilityTree,
+          consoleEntries: [],
+          networkEntries: [],
+          actionTimeline: [],
+          screenshot: viewport,
+        };
+        if (!image) return info;
+        if (pixels.length < 24 || pixels.readUInt32BE() !== 0x89504e47)
+          throw new Error("Missing Firefox screenshot.");
+        return {
+          ...info,
+          screenshot: {
+            mimeType: "image/png",
+            data: pixels.toString("base64"),
+            width: pixels.readUInt32BE(16),
+            height: pixels.readUInt32BE(20),
+          },
+        };
+      }
+      case "scroll": {
+        if (input.deltaX || input.selector || input.locator || typeof input.deltaY !== "number")
+          throw unsupported();
+        const { meta } = await call({ op: "inspect" });
+        const y = Math.max(
+          0,
+          Math.min((meta.height ?? 0) - viewport.height, (meta.y ?? 0) + input.deltaY),
+        );
+        await call({ op: "sync", rev: meta.rev, y, frame: 0, scroll: true });
+        return;
+      }
+      case "press": {
+        const modifiers = input.modifiers as string[] | undefined;
+        if (
+          modifiers?.length &&
+          !(input.key === "Tab" && modifiers.length === 1 && modifiers[0] === "Shift")
+        )
+          throw unsupported();
+        const { meta } = await call({
+          op: "key",
+          rev: scene.rev,
+          key: input.key,
+          shift: !!modifiers?.length,
+          id: input.key === "Tab" ? undefined : keyTarget,
+          frame: 0,
+        });
+        focus = meta.focus;
+        keyTarget = focus?.id ?? meta.tabstop?.id;
+        return;
+      }
+      case "type":
+      case "hover":
+      case "click": {
+        if (
+          input.selector ||
+          input.x !== undefined ||
+          (input.button && input.button !== "left") ||
+          (input.clickCount && input.clickCount !== 1)
+        )
+          throw unsupported();
+        if (req.operation !== "type" || input.locator !== undefined) {
+          const target = refs.get(String(input.locator));
+          if (!target) throw changed();
+          const { id, x, v } = target;
+          if (req.operation === "type" && !target.field) throw unsupported();
+          const { meta } = await call({
+            op: req.operation === "hover" ? "hover" : "point",
+            rev: scene.rev,
+            id,
+            x,
+            v,
+            y: scene.y,
+            frame: 0,
+          });
+          if (req.operation === "hover") return;
+          focus = meta.focus;
+          keyTarget = focus?.id ?? meta.tabstop?.id;
+          if (req.operation === "click") return;
+          if (focus?.id !== id) throw changed();
+        }
+        if (!focus || typeof input.text !== "string") throw changed();
+        const prefix = input.clear ? "" : focus.value.slice(0, focus.start);
+        const value = prefix + input.text + (input.clear ? "" : focus.value.slice(focus.end));
+        const end = prefix.length + input.text.length;
+        await call({ op: "edit", rev: scene.rev, id: focus.id, value, start: end, end });
+        focus = { ...focus, value, start: end, end };
+        return;
+      }
+      default:
+        throw unsupported();
+    }
+  }
+
+  return { scene, update, invalidate, action };
+}
+export const serveGeckoAutomation = Effect.fn("GeckoAutomation.serve")(function* (
+  environmentId: EnvironmentId,
+  options: PreviewAutomationConnectOptions,
+  execute: (req: Request) => Promise<unknown>,
+  connected: (id: string) => void,
+) {
+  const broker = yield* PreviewAutomationBroker;
+  const ready = yield* Deferred.make<void>();
+  const session = yield* broker.connect(
+    {
+      clientId,
+      environmentId,
+      supportedOperations: [
+        "open",
+        "status",
+        "navigate",
+        "snapshot",
+        "click",
+        "hover",
+        "scroll",
+        "type",
+        "press",
+        "close",
+      ],
+    },
+    { preferred: true, ...options },
+  );
+  yield* session.pipe(
+    Stream.runForEach((event) => {
+      if (event.type === "connected") {
+        connected(event.connectionId);
+        return Deferred.succeed(ready, undefined).pipe(Effect.asVoid);
+      }
+      const { request } = event;
+      return Effect.tryPromise({ try: () => execute(request), catch: toOperationError }).pipe(
+        Effect.match({
+          onSuccess: (result) => ({ ok: true as const, result }),
+          onFailure: (e) => ({
+            ok: false as const,
+            error: {
+              _tag: e.tag,
+              message: e.message,
+              ...(e.detail === undefined ? {} : { detail: e.detail }),
+            },
+          }),
+        }),
+        Effect.flatMap((outcome) =>
+          broker.respond({
+            clientId,
+            connectionId: event.connectionId,
+            requestId: request.requestId,
+            ...outcome,
+          }),
+        ),
+        Effect.ignore,
+        Effect.forkScoped,
+        Effect.asVoid,
+      );
+    }),
+    Effect.forkScoped,
+  );
+  yield* Deferred.await(ready);
+});
+export const geckoFeatures = {
+  answerFileChooser: () => Effect.succeed(false),
+  openDownload: () => Effect.succeed(Option.none()),
+  downloadLink: () => Effect.fail(unsupported()),
+  clearProfile: (profileId: string) =>
+    Effect.fail(new PreviewClearProfileError({ profileId, cause: unsupported() })),
+  profileReporter: Effect.succeed(() => Effect.void),
+} satisfies Omit<ServerBrowser["Service"], "attachViewer">;
