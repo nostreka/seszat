@@ -299,12 +299,14 @@ it.effect("enforces manifest, path traversal, revocation, subagent ownership and
       kind: "instruction",
       name: "Go tests",
       instructions: "Run with -race.",
+      forRoles: "work",
     }).pipe(
       Effect.provideService(McpInvocationContext, callerScope(parentSession)),
       Effect.provide(layers),
     );
     assert.deepEqual(editResult, { status: "saved", name: "Go tests" });
     assert.equal(edited.length, 1);
+    assert.equal((edited[0] as { forRoles?: unknown }).forRoles, "work");
 
     // Per-turn 256 KB read cap triggers on the 5th 60 KB read (300 KB > 256 KB).
     for (let i = 0; i < 4; i++) {

@@ -41,6 +41,7 @@ import {
   type ServerProviderAuth,
   ThreadId,
   TurnItemId,
+  type GuidanceForRoles,
 } from "@seszat/contracts";
 import * as Context from "effect/Context";
 import * as Redacted from "effect/Redacted";
@@ -105,6 +106,7 @@ export const ProviderAdapterRuntimePolicy = Schema.Struct({
             readonly name?: string;
             readonly purpose?: string;
             readonly instructions?: string;
+            readonly forRoles?: GuidanceForRoles;
             readonly reason?: string;
           }) => Effect.Effect<Schema.Json, string> => typeof value === "function",
         ),

@@ -9,6 +9,17 @@ const identity = {
 const purpose = TrimmedString.check(Schema.isMaxLength(320));
 const instructions = NonBlankString.check(Schema.isMaxLength(4_000));
 
+/** Which agents receive a Rules & Skills entry: Tet, work agents, or both, optionally with per-role delivery. */
+export const GuidanceRoleMode = Schema.Literals(["always", "skill", false]);
+export const GuidanceForRoles = Schema.Union([
+  Schema.Literals(["tet", "work", "all"]),
+  Schema.Struct({
+    tet: Schema.optionalKey(GuidanceRoleMode),
+    work: Schema.optionalKey(GuidanceRoleMode),
+  }),
+]);
+export type GuidanceForRoles = typeof GuidanceForRoles.Type;
+
 export const GuidanceEntry = Schema.Struct({ ...identity, purpose, instructions });
 export type GuidanceEntry = typeof GuidanceEntry.Type;
 

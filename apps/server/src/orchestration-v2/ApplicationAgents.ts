@@ -13,6 +13,7 @@ import {
   type ApplicationAgentCommand,
   type ApplicationAgentEvent,
   type ApplicationBinding,
+  type GuidanceForRoles,
   type OrchestrationV2Run,
 } from "@seszat/contracts";
 import { randomUuidV4 } from "@seszat/provider-core/server/randomUuid";
@@ -556,6 +557,7 @@ const make = Effect.gen(function* () {
       readonly name?: string;
       readonly purpose?: string;
       readonly instructions?: string;
+      readonly forRoles?: GuidanceForRoles;
       readonly reason?: string;
       readonly userMessageText: string;
     }) {
@@ -567,6 +569,7 @@ const make = Effect.gen(function* () {
           ...(input.name === undefined ? {} : { name: input.name }),
           ...(input.purpose === undefined ? {} : { purpose: input.purpose }),
           ...(input.instructions === undefined ? {} : { instructions: input.instructions }),
+          ...(input.forRoles === undefined ? {} : { forRoles: input.forRoles }),
           ...(input.reason === undefined ? {} : { reason: input.reason }),
           userMessageText: input.userMessageText,
         },
