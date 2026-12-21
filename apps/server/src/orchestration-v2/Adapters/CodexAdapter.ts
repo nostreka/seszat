@@ -1565,6 +1565,8 @@ interface ActiveCodexTurnContext extends CodexSteerState {
   promptPending?: boolean;
   modelOutputSinceLateInterrupt?: true;
   hookStopReason?: string;
+  lastSampleInput?: number;
+  pendingCompactionId?: string;
   appliedServiceTier?: string;
   turnRetryAttempts?: Partial<Record<"capacity" | "lateInterrupt", number>>;
   turnRetryPending?: Deferred.Deferred<ActiveCodexTurnContext | undefined>;
@@ -6368,11 +6370,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
 
         yield* client.handleServerNotification("thread/tokenUsage/updated", (payload) =>
           Effect.gen(function* () {
-            accumulateCodexTurnTokenUsage(
-              usageStateForThread(payload.threadId),
-              payload.turnId,
-              payload.tokenUsage,
-            );
+            const usage = usageStateForThread(payload.threadId);
+            const previousTotal = usage.baseline?.inputTokens ?? 0;
+            accumulateCodexTurnTokenUsage(usage, payload.turnId, payload.tokenUsage);
             const context = yield* awaitActiveTurn(payload.turnId);
             if (context === undefined) {
               return;
@@ -6402,6 +6402,27 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 ),
               },
             });
+
+            // Compaction estimates and repeated snapshots do not bill another request.
+            const { last, total } = payload.tokenUsage;
+            if (total.inputTokens <= previousTotal || last.inputTokens <= 0) return;
+            const before = context.lastSampleInput;
+            const itemId = context.pendingCompactionId;
+            context.lastSampleInput = last.inputTokens;
+            delete context.pendingCompactionId;
+            if (itemId === undefined || before === undefined || last.inputTokens < before) return;
+
+            const reason = "Context compaction had no effect";
+            yield* emitCompactionItem(context, itemId, "failed", now, reason);
+            const interrupt = yield* finalizeCodexTurn({
+              context,
+              nativeTurnId: payload.turnId,
+              status: "failed",
+              completedAt: now,
+              failureMessage: `${reason}. The next request used ${last.inputTokens} input tokens (previously ${before}). Stopped to prevent a compaction loop.`,
+              interrupt: true,
+            });
+            if (interrupt !== undefined) yield* interrupt.pipe(Effect.forkIn(scope));
           }).pipe(Effect.orDie),
         );
 
@@ -6725,6 +6746,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           nativeItemId: string,
           status: "running" | "completed" | "failed" | "interrupted" | "cancelled",
           updatedAt: DateTime.Utc,
+          failureTitle?: string,
         ) {
           const { ordinal, startedAt } = yield* resolveItemPosition(
             context,
@@ -6758,7 +6780,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                   : status === "completed"
                     ? "Context compacted"
                     : status === "failed"
-                      ? "Context compaction failed"
+                      ? (failureTitle ?? "Context compaction failed")
                       : "Context compaction stopped",
               startedAt,
               completedAt: status === "running" ? null : updatedAt,
@@ -7065,6 +7087,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             }
 
             if (payload.item.type === "contextCompaction") {
+              context.pendingCompactionId = payload.item.id;
               yield* emitCompactionItem(
                 context,
                 payload.item.id,
@@ -8483,7 +8506,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           state.saved.clear();
         });
 
-        const interruptStalledRetry = Effect.fn("CodexAdapter.interruptStalledRetry")(function* (
+        const interruptOrphanTurn = Effect.fn("CodexAdapter.interruptOrphanTurn")(function* (
           nativeThreadId: string,
           nativeTurnId: string,
         ) {
@@ -8492,7 +8515,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             .pipe(
               Effect.timeout("10 seconds"),
               Effect.catch((cause) =>
-                Effect.logWarning("orchestration-v2.codex-stalled-retry-interrupt-failed", {
+                Effect.logWarning("orchestration-v2.codex-orphan-interrupt-failed", {
                   nativeThreadId,
                   nativeTurnId,
                   cause,
@@ -8511,6 +8534,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           readonly failureErrorInfo?: CodexErrorInfo;
           readonly continueRun?: boolean;
           readonly reportedAgentItemIds?: ReadonlySet<string>;
+          readonly interrupt?: true;
           readonly stalledRetry?: {
             readonly state: ActiveCodexProviderRetry;
             readonly failure: NonNullable<ActiveCodexTurnContext["latestProviderFailure"]>;
@@ -8533,8 +8557,11 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                   (yield* Ref.get(interruptingNativeTurns)).has(input.nativeTurnId)
                 )
                   return;
+                input.context.latestProviderFailure ??= input.stalledRetry.failure;
+              }
+              if (input.interrupt || input.stalledRetry !== undefined) {
                 if (nativeThreadId != null) {
-                  const interrupt = interruptStalledRetry(nativeThreadId, input.nativeTurnId);
+                  const interrupt = interruptOrphanTurn(nativeThreadId, input.nativeTurnId);
                   // The next prompt must wait for turn/completed, even when we can interrupt now.
                   const queued =
                     input.context.nativeStartReady !== undefined &&
@@ -8546,7 +8573,6 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                   });
                   if (!queued) interruptAfterFinalize = interrupt;
                 }
-                input.context.latestProviderFailure ??= input.stalledRetry.failure;
               }
               input.context.fileChangeKindsByItem.clear();
               const providerRetry = yield* Ref.modify(providerRetries, (current) => {

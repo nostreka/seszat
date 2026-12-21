@@ -14,6 +14,7 @@ import * as IdAllocator from "@seszat/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@seszat/provider-core/server/McpProviderSessions";
 import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
+import * as Stream from "effect/Stream";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import { NodeServices } from "@effect/platform-node";
@@ -54,152 +55,251 @@ it("keeps web lookups and default-mode questions opt-in for isolated application
   assert.equal(thread.developerInstructions, agent.instructions);
 });
 
+const testLayer = Layer.mergeAll(
+  Digest.layerWebCrypto,
+  IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom)),
+  McpProviderSessions.layer,
+  ServerConfig.layerTest("/tmp", "/tmp"),
+  ServerSettings.layerTest(),
+).pipe(Layer.provideMerge(NodeServices.layer));
+
+const startApplicationTurn = Effect.gen(function* () {
+  const interrupts: unknown[] = [];
+  let threadCounter = 0;
+  let turnCounter = 0;
+  const threadStarts: Array<unknown> = [];
+  const unsubscribes: Array<string> = [];
+  const turnStarts: Array<Record<string, unknown>> = [];
+  const notifHandlers = new Map<string, (payload: unknown) => Effect.Effect<void, unknown>>();
+
+  const clientFactory: CodexAppServerClientFactoryShape = {
+    open: () =>
+      Effect.succeed({
+        raw: {} as never,
+        awaitTermination: Effect.never,
+        notify: () => Effect.void,
+        handleServerRequest: () => Effect.void,
+        handleServerNotification: (method, handler) =>
+          Effect.sync(() => {
+            notifHandlers.set(method, handler as never);
+          }),
+        handleUnknownServerRequest: () => Effect.void,
+        handleUnknownServerNotification: () => Effect.void,
+        request: ((method: string, params: Record<string, unknown>) =>
+          Effect.gen(function* () {
+            if (method === "turn/interrupt") interrupts.push(params);
+            if (method === "initialize") {
+              return {
+                userAgent: "seszat/0.177.4",
+                codexHome: "/tmp",
+                platformFamily: "unix",
+                platformOs: "linux",
+              };
+            }
+            if (method === "config/read") return { config: {} };
+            if (method === "plugin/installed") return { marketplaces: [] };
+            if (method === "thread/start") {
+              threadStarts.push(params);
+              return {
+                thread: { id: `native-app-${++threadCounter}`, preview: "", ephemeral: true },
+                instructionSources: [],
+              };
+            }
+            if (method === "thread/unsubscribe") {
+              unsubscribes.push(String(params.threadId));
+              return { status: "unsubscribed" };
+            }
+            if (method === "turn/start") {
+              turnStarts.push(params);
+              return {
+                turn: {
+                  id: `turn-${++turnCounter}`,
+                  status: "inProgress",
+                  startedAt: 1,
+                  items: [],
+                },
+              };
+            }
+            return {};
+          })) as never,
+      }),
+  };
+
+  const instanceId = ProviderInstanceId.make("codex-app");
+  const threadId = ThreadId.make("thread-tet");
+  const agent: ApplicationAgent = {
+    agentId: "tet",
+    turnContext: "application",
+    idleTimeoutMs: 45 * 60 * 1_000,
+    instructions: "You are Tet.",
+    tools: [],
+  };
+  const providerSessionId = ProviderSessionId.make("provider-session:app:codex-app:sess");
+  const modelSelection = { instanceId, model: "gpt-6.3-astra" };
+  const runtimePolicy = {
+    cwd: null,
+    runtimeMode: "approval-required" as const,
+    interactionMode: "default" as const,
+    applicationAgent: agent,
+  };
+  const adapter = yield* makeCodexAdapter({
+    sampleUsage: { record: () => Effect.void },
+    instanceId,
+    settings: {
+      enabled: true,
+      setupMode: "existing",
+      binaryPath: "codex",
+      homePath: "",
+      shadowHomePath: "",
+      launchArgs: "",
+      customModels: [],
+    },
+    environment: {},
+    clientFactory,
+    digest: yield* Digest.Digest,
+    fileSystem: yield* FileSystem.FileSystem,
+    idAllocator: yield* IdAllocator.IdAllocatorV2,
+    serverConfig: yield* ServerConfig,
+  });
+  const session = yield* adapter.openSession({
+    threadId,
+    providerSessionId,
+    modelSelection,
+    runtimePolicy,
+  });
+  assert.equal(session.idleTimeoutMs, 45 * 60 * 1_000);
+
+  const appThread = { id: threadId, title: "Tet" } as OrchestrationV2AppThread;
+
+  const t1 = yield* session.ensureThread({
+    threadId,
+    title: "Tet",
+    modelSelection,
+    runtimePolicy,
+    providerSessionId,
+  });
+  assert.equal(t1.nativeThreadRef?.nativeId, "native-app-1");
+  yield* session.startTurn({
+    threadId,
+    appThread,
+    providerThread: t1,
+    runId: RunId.make("run-1"),
+    attemptId: RunAttemptId.make("att-1"),
+    rootNodeId: NodeId.make("node-1"),
+    runOrdinal: 1,
+    providerTurnOrdinal: 1,
+    message: {
+      messageId: MessageId.make("msg-1"),
+      text: "Pierwsze pytanie",
+      attachments: [],
+      createdBy: "user",
+      creationSource: "sdk",
+    },
+    modelSelection,
+    runtimePolicy: {
+      ...runtimePolicy,
+      localGuidance: {
+        revision: "application",
+        preview: "fresh-prefix",
+        skills: [],
+        readSkill: () => undefined,
+      },
+    },
+  });
+  return {
+    session,
+    notifHandlers,
+    interrupts,
+    threadId,
+    modelSelection,
+    runtimePolicy,
+    providerSessionId,
+    t1,
+    threadStarts,
+    appThread,
+    turnStarts,
+    agent,
+    unsubscribes,
+  };
+});
+
+// A compaction estimate must not hide a full-size next request or let the turn compact forever.
+it.effect("stops only when the first sample after compaction has not shrunk", () =>
+  Effect.gen(function* () {
+    const { session, notifHandlers, interrupts } = yield* startApplicationTurn;
+    const turn = { threadId: "native-app-1", turnId: "turn-1" };
+    const compact = (id: string) =>
+      notifHandlers.get("item/completed")!({
+        ...turn,
+        item: { type: "contextCompaction", id },
+        completedAtMs: 2000,
+      });
+    let cumulative = 0;
+    const sample = (inputTokens: number, estimate = false) => {
+      if (!estimate) cumulative += inputTokens;
+      const last = {
+        inputTokens,
+        cachedInputTokens: 0,
+        outputTokens: estimate ? 0 : 10,
+        reasoningOutputTokens: 0,
+        totalTokens: inputTokens + (estimate ? 0 : 10),
+      };
+      return notifHandlers.get("thread/tokenUsage/updated")!({
+        ...turn,
+        tokenUsage: {
+          last,
+          total: { ...last, inputTokens: cumulative },
+          modelContextWindow: 258_400,
+        },
+      });
+    };
+    yield* sample(246_238);
+    yield* compact("good");
+    yield* sample(49_000);
+    yield* sample(246_238);
+    yield* compact("bad");
+    yield* sample(49_000, true);
+    yield* sample(250_248);
+    const events = yield* session.events.pipe(
+      Stream.takeUntil((event) => event.type === "turn.terminal"),
+      Stream.runCollect,
+    );
+    yield* Effect.yieldNow;
+    assert.deepEqual(interrupts, [turn]);
+    const items = events.flatMap((event) =>
+      event.type === "turn_item.updated" ? [event.turnItem] : [],
+    );
+    assert.deepEqual(
+      items.map((item) => item.status),
+      ["completed", "completed", "failed"],
+    );
+    assert.equal(items[1]?.id, items[2]?.id);
+    assert.equal(items[2]?.title, "Context compaction had no effect");
+    const terminal = events.find((event) => event.type === "turn.terminal");
+    assert.equal(terminal?.status, "failed");
+    assert.include(terminal?.failure?.message, "250248");
+  }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
+
 // Warm application sessions must reuse one in-memory ephemeral thread across turns and rotate on forceNewNativeThread or manifest change.
 it.effect(
   "reuses one ephemeral Codex thread across application turns and rotates on freshContext or manifest change",
   () =>
     Effect.gen(function* () {
-      let threadCounter = 0;
-      let turnCounter = 0;
-      const threadStarts: Array<unknown> = [];
-      const unsubscribes: Array<string> = [];
-      const turnStarts: Array<Record<string, unknown>> = [];
-      const notifHandlers = new Map<string, (payload: unknown) => Effect.Effect<void, unknown>>();
-
-      const clientFactory: CodexAppServerClientFactoryShape = {
-        open: () =>
-          Effect.succeed({
-            raw: {} as never,
-            awaitTermination: Effect.never,
-            notify: () => Effect.void,
-            handleServerRequest: () => Effect.void,
-            handleServerNotification: (method, handler) =>
-              Effect.sync(() => {
-                notifHandlers.set(method, handler as never);
-              }),
-            handleUnknownServerRequest: () => Effect.void,
-            handleUnknownServerNotification: () => Effect.void,
-            request: ((method: string, params: Record<string, unknown>) =>
-              Effect.gen(function* () {
-                if (method === "initialize") {
-                  return {
-                    userAgent: "seszat/0.177.4",
-                    codexHome: "/tmp",
-                    platformFamily: "unix",
-                    platformOs: "linux",
-                  };
-                }
-                if (method === "config/read") return { config: {} };
-                if (method === "plugin/installed") return { marketplaces: [] };
-                if (method === "thread/start") {
-                  threadStarts.push(params);
-                  return {
-                    thread: { id: `native-app-${++threadCounter}`, preview: "", ephemeral: true },
-                    instructionSources: [],
-                  };
-                }
-                if (method === "thread/unsubscribe") {
-                  unsubscribes.push(String(params.threadId));
-                  return { status: "unsubscribed" };
-                }
-                if (method === "turn/start") {
-                  turnStarts.push(params);
-                  return {
-                    turn: {
-                      id: `turn-${++turnCounter}`,
-                      status: "inProgress",
-                      startedAt: 1,
-                      items: [],
-                    },
-                  };
-                }
-                return {};
-              })) as never,
-          }),
-      };
-
-      const instanceId = ProviderInstanceId.make("codex-app");
-      const threadId = ThreadId.make("thread-tet");
-      const agent: ApplicationAgent = {
-        agentId: "tet",
-        turnContext: "application",
-        idleTimeoutMs: 45 * 60 * 1_000,
-        instructions: "You are Tet.",
-        tools: [],
-      };
-      const providerSessionId = ProviderSessionId.make("provider-session:app:codex-app:sess");
-      const modelSelection = { instanceId, model: "gpt-6.3-astra" };
-      const runtimePolicy = {
-        cwd: null,
-        runtimeMode: "approval-required" as const,
-        interactionMode: "default" as const,
-        applicationAgent: agent,
-      };
-      const adapter = yield* makeCodexAdapter({
-        sampleUsage: { record: () => Effect.void },
-        instanceId,
-        settings: {
-          enabled: true,
-          setupMode: "existing",
-          binaryPath: "codex",
-          homePath: "",
-          shadowHomePath: "",
-          launchArgs: "",
-          customModels: [],
-        },
-        environment: {},
-        clientFactory,
-        digest: yield* Digest.Digest,
-        fileSystem: yield* FileSystem.FileSystem,
-        idAllocator: yield* IdAllocator.IdAllocatorV2,
-        serverConfig: yield* ServerConfig,
-      });
-      const session = yield* adapter.openSession({
+      const {
+        session,
+        notifHandlers,
         threadId,
-        providerSessionId,
-        modelSelection,
-        runtimePolicy,
-      });
-      assert.equal(session.idleTimeoutMs, 45 * 60 * 1_000);
-
-      const appThread = { id: threadId, title: "Tet" } as OrchestrationV2AppThread;
-
-      // Turn 1: starts fresh ephemeral native thread and completes it so Turn 2 can reuse it.
-      const t1 = yield* session.ensureThread({
-        threadId,
-        title: "Tet",
         modelSelection,
         runtimePolicy,
         providerSessionId,
-      });
-      assert.equal(t1.nativeThreadRef?.nativeId, "native-app-1");
-      yield* session.startTurn({
-        threadId,
+        t1,
+        threadStarts,
         appThread,
-        providerThread: t1,
-        runId: RunId.make("run-1"),
-        attemptId: RunAttemptId.make("att-1"),
-        rootNodeId: NodeId.make("node-1"),
-        runOrdinal: 1,
-        providerTurnOrdinal: 1,
-        message: {
-          messageId: MessageId.make("msg-1"),
-          text: "Pierwsze pytanie",
-          attachments: [],
-          createdBy: "user",
-          creationSource: "sdk",
-        },
-        modelSelection,
-        runtimePolicy: {
-          ...runtimePolicy,
-          localGuidance: {
-            revision: "application",
-            preview: "fresh-prefix",
-            skills: [],
-            readSkill: () => undefined,
-          },
-        },
-      });
+        turnStarts,
+        agent,
+        unsubscribes,
+      } = yield* startApplicationTurn;
       const onCompleted = notifHandlers.get("turn/completed")!;
       yield* onCompleted({
         threadId: "native-app-1",
@@ -280,16 +380,5 @@ it.effect(
       });
       assert.equal(t4.nativeThreadRef?.nativeId, "native-app-3");
       assert.deepEqual(unsubscribes, ["native-app-1", "native-app-2"]);
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(
-        Layer.mergeAll(
-          Digest.layerWebCrypto,
-          IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom)),
-          McpProviderSessions.layer,
-          ServerConfig.layerTest("/tmp", "/tmp"),
-          ServerSettings.layerTest(),
-        ).pipe(Layer.provideMerge(NodeServices.layer)),
-      ),
-    ),
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
 );
