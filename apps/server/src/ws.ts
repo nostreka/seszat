@@ -3577,11 +3577,15 @@ export const layerWsRpc = (
         [WS_METHODS.respondBrowserTab]: ({ proof, scope, ...response }) =>
           scope
             ? browserSession
-              ? browserSession.respond(proof, scope, response)
+              ? browserSession.respond(proof, scope, response).pipe(
+                  Effect.map((accepted) => {
+                    if (accepted && response.ok) devServers.retain(response.requestId);
+                  }),
+                )
               : Effect.fail(rpcAuthorizationError(AuthOrchestrationOperateScope))
             : browserFor(proof).pipe(
                 Effect.flatMap((broker) =>
-                  broker.respond({ ...response, clientId: browserClientId }),
+                  broker.respond({ ...response, clientId: browserClientId }).pipe(Effect.asVoid),
                 ),
               ),
         [WS_METHODS.subscribePreviewEvents]: (_input) => previewManager.events,

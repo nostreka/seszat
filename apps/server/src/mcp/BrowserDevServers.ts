@@ -14,7 +14,7 @@ import type { PreviewTunnel } from "../preview/PreviewTunnel.ts";
 type Target = { readonly threadId: string; readonly requestId: string };
 type Connection = Target & { readonly streamId: string };
 type Route = {
-  readonly owner: symbol;
+  owner: symbol | undefined;
   readonly threadId: string;
   readonly port: number;
   readonly closed: Deferred.Deferred<void>;
@@ -40,6 +40,12 @@ export function browserDevServers(
     if (route?.threadId !== threadId) return;
     routes.delete(requestId);
     Deferred.doneUnsafe(route.closed, Effect.void);
+  };
+  // A confirmed page belongs to this socket until the tab closes. Only the
+  // automation stream expires with the run. Pending opens still die with it.
+  const retain = (requestId: string) => {
+    const route = routes.get(requestId);
+    if (route) route.owner = undefined;
   };
   function track<E>(source: Stream.Stream<PreviewAutomationStreamEvent, E>) {
     const owner = Symbol();
@@ -123,5 +129,11 @@ export function browserDevServers(
     if (!writer || route?.threadId !== threadId) return yield* denied();
     yield* writer.write(data).pipe(Effect.mapError(denied));
   });
-  return { track, subscribe, write, close: (target: Target) => Effect.sync(() => close(target)) };
+  return {
+    track,
+    retain,
+    subscribe,
+    write,
+    close: (target: Target) => Effect.sync(() => close(target)),
+  };
 }

@@ -13,9 +13,59 @@ import {
   WsRpcGroup,
 } from "@seszat/contracts";
 import { Deferred, Effect, Fiber, Stream } from "effect";
+import { PreviewTunnelDisabledError } from "../preview/PreviewTunnel.ts";
+import { browserDevServers } from "./BrowserDevServers.ts";
 import { authorizeOwnerBrowser, browserTabSession, makeBrowserVerifier } from "./BrowserTabs.ts";
 import { liveThreadShell } from "./McpToolAccess.testkit.ts";
 import { make } from "./PreviewAutomationBroker.ts";
+
+// A turn ending must preserve just the confirmed tab, without forwarding pending or detached ports.
+it.effect("only a confirmed tab can keep its own port between turns", () =>
+  Effect.gen(function* () {
+    const threadId = ThreadId.make("one");
+    const dialed: number[] = [];
+    const routes = browserDevServers(
+      {
+        watchTurnedOff: Effect.succeed(Effect.never),
+        connect: ({ port }) => {
+          dialed.push(port);
+          return Effect.fail(new PreviewTunnelDisabledError());
+        },
+      },
+      undefined,
+    );
+    const opens = [8080, 8081].map((port) => ({
+      type: "request" as const,
+      connectionId: "socket",
+      request: {
+        threadId,
+        requestId: String(port),
+        operation: "open" as const,
+        input: { target: { kind: "environment-port", port } },
+        timeoutMs: 1000,
+      },
+    }));
+    yield* routes.track(Stream.fromIterable(opens)).pipe(
+      Stream.tap((event) =>
+        Effect.sync(() => {
+          if (event.type === "request" && event.request.requestId === "8080") routes.retain("8080");
+        }),
+      ),
+      Stream.runDrain,
+    );
+    const probe = (requestId: string, thread: string = threadId) =>
+      routes
+        .subscribe({ requestId, threadId: thread, streamId: "viewer" })
+        .pipe(Stream.runDrain, Effect.flip);
+    yield* probe("8081");
+    yield* probe("8080", "two");
+    expect(dialed).toEqual([]);
+    yield* probe("8080");
+    yield* routes.close({ threadId, requestId: "8080" });
+    yield* probe("8080");
+    expect(dialed).toEqual([8080]);
+  }),
+);
 
 // Catches a scoped browser inheriting a conversation grant or falling back to the server after disconnect.
 it.effect("pins the approved run to a one-use browser even with a preferred server online", () =>

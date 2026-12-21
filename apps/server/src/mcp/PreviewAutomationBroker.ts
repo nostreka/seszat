@@ -93,7 +93,7 @@ export class PreviewAutomationBroker extends Context.Service<
     ) => Effect.Effect<boolean>;
     readonly respond: (
       response: PreviewAutomationResponse,
-    ) => Effect.Effect<void, PreviewAutomationError>;
+    ) => Effect.Effect<boolean, PreviewAutomationError>;
     readonly invoke: <A = unknown>(
       request: PreviewAutomationInvokeInput,
     ) => Effect.Effect<A, PreviewAutomationError>;
@@ -743,11 +743,11 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
       next.delete(response.requestId);
       return [entry, { ...current, pending: next }] as const;
     });
-    if (!pending) return;
+    if (!pending) return false;
     if (response.ok) {
-      yield* Deferred.succeed(pending.deferred, response.result);
+      return yield* Deferred.succeed(pending.deferred, response.result);
     } else {
-      yield* Deferred.fail(
+      return yield* Deferred.fail(
         pending.deferred,
         response.error
           ? classifyResponseError(pending.context, response.error)
