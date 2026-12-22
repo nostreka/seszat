@@ -194,7 +194,7 @@ interface PoolWindowRow {
 const WINDOW_KINDS = new Set<string>(["session", "weekly", "monthly", "other"]);
 
 /** A kind the proxy publishes that this build does not know ranks as `other`, never as a long window. */
-function windowKind(value: string): ModelRoutingWindowKind {
+export function windowKind(value: string): ModelRoutingWindowKind {
   return WINDOW_KINDS.has(value) ? (value as ModelRoutingWindowKind) : "other";
 }
 
