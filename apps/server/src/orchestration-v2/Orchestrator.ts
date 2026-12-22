@@ -1,4 +1,5 @@
 import * as KeyedLock from "@seszat/shared/KeyedLock";
+import { waitsForBackgroundWork } from "./BackgroundWorkWait.ts";
 import { updateRunLifecycle } from "./RunUpdates.ts";
 import { SourceLocationRegistry } from "../sourceRecording/SourceLocationRegistry.ts";
 import { SourceLocationStore } from "../sourceRecording/SourceLocationStore.ts";
@@ -1277,9 +1278,13 @@ function worktreeSetupPending(
 
 function nextQueuedRun(
   projection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "messages">,
+  skipBackgroundWaits = false,
 ): OrchestrationV2Run | undefined {
   return queuedRunsInDeliveryOrder(projection).find(
-    (run) => run.queueHeld !== true && !pullRequestWatchWakeAwaitsRead(projection, run),
+    (run) =>
+      run.queueHeld !== true &&
+      !(skipBackgroundWaits && waitsForBackgroundWork(run)) &&
+      !pullRequestWatchWakeAwaitsRead(projection, run),
   );
 }
 
@@ -3612,6 +3617,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         /** Treat the latest executed run as the one that just ended, as its run-end handler would. */
         readonly latestRunEnded?: boolean;
         readonly userStarted?: boolean;
+        /** Leave runs that wait for background work queued; the work is still running. */
+        readonly skipBackgroundWaits?: boolean;
       },
     ) {
       const preferredRunId = options?.preferredRunId;
@@ -3647,7 +3654,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const selectedRunId = options?.queuedRunId ?? preferredRunId;
       let storedQueuedRun =
         selectedRunId === undefined
-          ? nextQueuedRun(projection)
+          ? nextQueuedRun(projection, options?.skipBackgroundWaits)
           : projection.runs.find((run) => run.id === selectedRunId && run.status === "queued");
       while (
         storedQueuedRun !== undefined &&
@@ -3657,7 +3664,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           queuedRunCancellationEvents(projection, storedQueuedRun, yield* DateTime.now),
         );
         projection = yield* readCommandProjection(threadId, recentRuns);
-        storedQueuedRun = nextQueuedRun(projection);
+        storedQueuedRun = nextQueuedRun(projection, options?.skipBackgroundWaits);
       }
       // A wake that outlived some of its pull requests tells only the current ones.
       const currentWake =
@@ -4254,6 +4261,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         status: "starting",
         queuePosition: null,
         startedAt: null,
+        ...(waitsForBackgroundWork(queuedRun) ? { resourceWaitReason: null } : {}),
         contextHandoffId: activeHandoff?.id ?? null,
         ...wakeWorkStartedAt(
           projection,
@@ -17436,7 +17444,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         );
         continue;
       }
-      if (run.queueHeld === true) continue;
+      // Stop ends the background work this run waits for, so it starts instead of being held.
+      if (run.queueHeld === true || waitsForBackgroundWork(run)) continue;
       yield* emitEvent({
         type: "run.updated",
         threadId: thread.id,
@@ -21871,6 +21880,65 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       withoutParentSpan,
       Effect.forkScoped,
     );
+
+  // A run waiting for background work starts when a run ends, usually the wake that work caused.
+  // Work can also end without a wake, or just before the run was queued again.
+  const backgroundWaits = new Set<ThreadId>();
+  const startAfterBackgroundWork = Effect.fn("Orchestrator.startAfterBackgroundWork")(
+    function* (threadId: ThreadId) {
+      const {
+        runs,
+        providerSessions: sessions,
+        providerThreads,
+      } = yield* projectionStore.getThreadRecords(
+        threadId,
+        ["runs", "providerSessions", "providerThreads"],
+        { runStatuses: ["queued"] },
+      );
+      if (!runs.some(waitsForBackgroundWork)) {
+        backgroundWaits.delete(threadId);
+        return;
+      }
+      let busy = false;
+      for (const session of sessions) {
+        busy ||= yield* sessionHasBackgroundWork(session, providerThreads);
+      }
+      yield* startNextQueuedRun(threadId, { skipBackgroundWaits: busy });
+    },
+    (effect, threadId) =>
+      threadDispatch.withLock(threadId, effect).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Failed to start a run that waited for background work", {
+            threadId,
+            cause,
+          }),
+        ),
+      ),
+  );
+  yield* Stream.merge(
+    eventSink.stream({ afterSequence: terminalEventsAfterSequence, eventType: "run.updated" }).pipe(
+      Stream.filter(
+        ({ event }) => event.type === "run.updated" && waitsForBackgroundWork(event.payload),
+      ),
+      Stream.tap(({ event }) => Effect.sync(() => backgroundWaits.add(event.threadId))),
+    ),
+    eventSink
+      .stream({ afterSequence: terminalEventsAfterSequence, eventType: "provider-thread.updated" })
+      .pipe(
+        Stream.filter(
+          ({ event }) =>
+            event.type === "provider-thread.updated" &&
+            backgroundWaits.has(event.threadId) &&
+            (event.payload.pendingBackgroundTasks?.length ?? 0) === 0,
+        ),
+      ),
+  ).pipe(
+    Stream.runForEach(({ event }) =>
+      threadReactions.run(event.threadId, startAfterBackgroundWork(event.threadId)),
+    ),
+    withoutParentSpan,
+    Effect.forkScoped,
+  );
 
   yield* Stream.merge(
     eventSink.stream({

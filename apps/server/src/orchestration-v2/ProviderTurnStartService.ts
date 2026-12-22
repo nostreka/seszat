@@ -84,6 +84,7 @@ import {
   type PreparedBackgroundCompaction,
 } from "./BackgroundCompaction.ts";
 import * as BackgroundCompactionService from "./BackgroundCompactionService.ts";
+import { BACKGROUND_WORK_WAIT_REASON } from "./BackgroundWorkWait.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
 import { canForkBusySourceNatively, isActiveRun } from "./CommandPolicy.ts";
 import { contextBoundaryOrdinal, isScheduledFreshRun } from "./contextBoundary.ts";
@@ -3974,6 +3975,87 @@ export const layer: Layer.Layer<
               }),
         ),
       );
+      const returnToQueue = Effect.fn("ProviderTurnStartService.returnToQueue")(function* (
+        currentThread: OrchestrationV2ProviderThread,
+      ) {
+        const updatedAt = yield* DateTime.now;
+        const prompt = yield* projectionStore.getTurnItem({
+          threadId: projection.thread.id,
+          itemId: idAllocator.derive.userTurnItem({ messageId: message.id }),
+        });
+        const written = yield* eventSink.writeIfRunCurrent({
+          threadId: projection.thread.id,
+          runId: run.id,
+          activeAttemptId: attempt.id,
+          expectedStatus: "running",
+          unlessInterruptRequested: {
+            requestId: idAllocator.derive.runSignalTurnItem({
+              runId: run.id,
+              signal: "interrupt-request",
+            }),
+            resultId: idAllocator.derive.runSignalTurnItem({
+              runId: run.id,
+              signal: "interrupt-result",
+            }),
+          },
+          keepStoredContextUsage: true,
+          events: yield* Effect.forEach(
+            [
+              {
+                type: "run-attempt.updated" as const,
+                payload: { ...runningAttempt, status: "pending" as const, startedAt: null },
+              },
+              {
+                type: "node.updated" as const,
+                payload: { ...runningRootNode, status: "pending" as const, startedAt: null },
+              },
+              // Hidden while the run is queued; its next start shows it again.
+              ...(prompt?.type === "user_message"
+                ? [
+                    {
+                      type: "turn-item.updated" as const,
+                      payload: {
+                        ...prompt,
+                        inputIntent: "queued_turn" as const,
+                        status: "pending" as const,
+                        startedAt: null,
+                        completedAt: null,
+                        updatedAt,
+                      },
+                    },
+                  ]
+                : []),
+              {
+                type: "provider-thread.updated" as const,
+                payload: { ...currentThread, status: "idle" as const, updatedAt },
+              },
+              {
+                type: "run.updated" as const,
+                payload: updateRunLifecycle(runningRun, {
+                  status: "queued",
+                  startedAt: null,
+                  resourceWaitReason: BACKGROUND_WORK_WAIT_REASON,
+                }),
+              },
+            ],
+            (event) =>
+              Effect.map(
+                idAllocator.allocate.event({ threadId: projection.thread.id }),
+                (id): OrchestrationV2DomainEvent => ({
+                  id,
+                  threadId: projection.thread.id,
+                  runId: run.id,
+                  nodeId: rootNode.id,
+                  driver: session.driver,
+                  providerInstanceId: run.providerInstanceId,
+                  occurredAt: updatedAt,
+                  ...event,
+                }),
+              ),
+          ),
+        });
+        return written.committed;
+      });
       const deliverySession =
         !application && (carriesPendingContext || locationContext !== null)
           ? makeDeliverySession(session, startWithHandoffs)
@@ -4039,6 +4121,7 @@ export const layer: Layer.Layer<
         attemptId: attempt.id,
         baseline,
         ...(application ? { application } : work ? {} : { recoverLostNativeSession }),
+        ...(application ? {} : { returnToQueue }),
         loadInheritedBackgroundTurnItems: runControls.loadInheritedBackgroundTurnItems,
         relatedThreadIds: routableSubagents.flatMap((subagent) =>
           subagent.childThreadId === null ? [] : [subagent.childThreadId],
