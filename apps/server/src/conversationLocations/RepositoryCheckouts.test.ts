@@ -123,6 +123,8 @@ it.effect(
           yield* checkouts.locate("git.example.com/team/app"),
           path.join(root, "repos", "git.example.com", "team", "app"),
         );
+        // Private forges reject an HTTPS clone without credentials, and only SSH falls back.
+        assert.equal(clones[1], "ssh://git@git.example.com/team/app");
         for (const name of ["app", "../a/b", "https://github.com/../b/c"])
           assert.include((yield* Effect.flip(checkouts.locate(name))).message, "not a repository");
       }).pipe(

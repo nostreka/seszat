@@ -39,7 +39,10 @@ export class RepositoryCheckouts extends Context.Service<
   }
 >()("@seszat/server/conversationLocations/RepositoryCheckouts") {}
 
-/** `owner/name` means GitHub; other hosts are named, as in `git.example.com/team/app`. */
+/**
+ * `owner/name` means GitHub; other hosts are named, as in `git.example.com/team/app`. Those are
+ * usually private, and a rejected SSH clone falls back to HTTPS while the reverse is GitHub-only.
+ */
 function repositoryCloneUrl(repository: string): string | null {
   const value = repository.trim();
   // The name also becomes a folder path.
@@ -49,7 +52,9 @@ function repositoryCloneUrl(repository: string): string | null {
   const segments = value.split("/");
   const url =
     segments.length > 2 && segments[0]!.includes(".")
-      ? `https://${value}`
+      ? value.toLowerCase().startsWith("github.com/")
+        ? `https://${value}`
+        : `ssh://git@${value}`
       : segments.length === 2
         ? `https://github.com/${value}`
         : null;
