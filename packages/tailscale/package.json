@@ -1,6 +1,6 @@
 {
   "name": "@seszat/tailscale",
-  "version": "1.2.39",
+  "version": "1.2.40",
   "private": true,
   "type": "module",
   "license": "MIT",
