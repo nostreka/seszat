@@ -1,0 +1,169 @@
+import { execFileSync } from "node:child_process";
+
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { assert, it } from "@effect/vitest";
+import { EnvironmentId, LocationId, type SourceLocation } from "@seszat/contracts";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
+
+import { layerTest as configLayer } from "../config.ts";
+import { GitWorkflowService } from "../git/GitWorkflowService.ts";
+import { ProjectStoreV2 } from "../orchestration-v2/ProjectStore.ts";
+import {
+  layer as repositoryIdentityLayer,
+  RepositoryIdentityResolver,
+} from "../project/RepositoryIdentityResolver.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import { SourceControlRepositoryService } from "../sourceControl/SourceControlRepositoryService.ts";
+import { SourceLocationStore } from "../sourceRecording/SourceLocationStore.ts";
+import { GitVcsDriver, layer as gitLayer } from "../vcs/GitVcsDriver.ts";
+import { layer, RepositoryCheckouts } from "./RepositoryCheckouts.ts";
+
+const git = (cwd: string, ...args: Array<string>) =>
+  execFileSync(
+    "git",
+    ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...args],
+    { cwd, encoding: "utf8" },
+  ).trim();
+
+it.effect(
+  "moves a referenced checkout only with automatic pull on and reports its age otherwise",
+  () =>
+    // Catches: agents reading outdated files and AGENTS.md without knowing, or an attach that moves
+    // a checkout whose owner left automatic pull off.
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+      const upstream = path.join(root, "upstream");
+      const cwd = path.join(root, "checkout");
+      yield* fs.makeDirectory(upstream);
+      git(upstream, "init", "-q", "-b", "main");
+      git(upstream, "commit", "-q", "--allow-empty", "-m", "one");
+      git(root, "clone", "-q", upstream, cwd);
+      git(upstream, "commit", "-q", "--allow-empty", "-m", "two");
+      const location: SourceLocation = {
+        id: LocationId.make("checkout"),
+        environmentId: EnvironmentId.make("test"),
+        cwd,
+        directoryIdentity: "1",
+        kind: "git-worktree",
+        gitDirectory: path.join(cwd, ".git"),
+        gitCommonDirectory: path.join(cwd, ".git"),
+        gitCommonDirectoryIdentity: "1",
+        registeredAt: "2026-12-22T00:00:00.000Z",
+      };
+      const check = (defaultAutoPull: boolean) =>
+        Effect.gen(function* () {
+          const checkouts = yield* RepositoryCheckouts;
+          yield* checkouts.refresh(location);
+          return yield* checkouts.notice(location);
+        }).pipe(
+          Effect.provide(
+            layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  Layer.effect(
+                    GitWorkflowService,
+                    Effect.map(GitVcsDriver, (driver) =>
+                      GitWorkflowService.of({
+                        autoPullDefaultBranch: driver.pullCurrentBranch,
+                      } as unknown as GitWorkflowService["Service"]),
+                    ),
+                  ),
+                  Layer.mock(ProjectStoreV2)({
+                    findActiveByWorkspaceRoot: () => Effect.succeed(Option.none()),
+                  }),
+                  ServerSettings.layerTest({ defaultAutoPull }),
+                  Layer.mock(SourceLocationStore)({}),
+                  Layer.mock(RepositoryIdentityResolver)({}),
+                  Layer.mock(SourceControlRepositoryService)({}),
+                ),
+              ),
+              Layer.provide(gitLayer),
+              Layer.provide(configLayer(process.cwd(), { prefix: "checkouts-" })),
+            ),
+          ),
+        );
+      assert.include(yield* check(false), "it lacks 1 commit(s) of origin/main");
+      assert.equal(git(cwd, "log", "-1", "--format=%s"), "one");
+      assert.isNull(yield* check(true));
+      assert.equal(git(cwd, "log", "-1", "--format=%s"), "two");
+      yield* fs.rename(upstream, `${upstream}-gone`);
+      assert.include(yield* check(true), "origin could not be fetched");
+    }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect(
+  "finds a repository by name and clones it once, outside folders that get cleaned up",
+  () =>
+    // Catches: every agent cloning its own copy, or work resting on a scratch clone.
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+      const clone = (cwd: string, url: string) => {
+        git(root, "init", "-q", "-b", "main", cwd);
+        git(cwd, "remote", "add", "origin", url);
+      };
+      const scratch = path.join(root, "scratch");
+      clone(scratch, "https://github.com/Team/App.git");
+      const clones: Array<string> = [];
+      yield* Effect.gen(function* () {
+        const checkouts = yield* RepositoryCheckouts;
+        const expected = path.join(root, "repos", "github.com", "team", "app");
+        const names = ["team/app", "git@github.com:Team/App.git", "https://github.com/team/app"];
+        for (const name of names) assert.equal(yield* checkouts.locate(name), expected);
+        assert.deepEqual(clones, ["https://github.com/team/app"]);
+        assert.equal(
+          yield* checkouts.locate("git.example.com/team/app"),
+          path.join(root, "repos", "git.example.com", "team", "app"),
+        );
+        for (const name of ["app", "../a/b", "https://github.com/../b/c"])
+          assert.include((yield* Effect.flip(checkouts.locate(name))).message, "not a repository");
+      }).pipe(
+        Effect.provide(
+          layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.mock(GitWorkflowService)({}),
+                Layer.mock(ProjectStoreV2)({}),
+                ServerSettings.layerTest({
+                  addProjectBaseDirectory: path.join(root, "repos"),
+                  ghqCloneLayout: true,
+                }),
+                Layer.mock(SourceLocationStore)({
+                  list: () =>
+                    Effect.succeed([
+                      {
+                        location: {
+                          kind: "git-worktree",
+                          gitCommonDirectory: path.join(scratch, ".git"),
+                          registeredAt: "2026-12-22T00:00:00.000Z",
+                        },
+                        health: {},
+                      } as never,
+                    ]),
+                }),
+                repositoryIdentityLayer,
+                Layer.mock(SourceControlRepositoryService)({
+                  cloneRepository: ({ remoteUrl, destinationPath }) =>
+                    Effect.sync(() => {
+                      clones.push(remoteUrl!);
+                      clone(destinationPath, remoteUrl!);
+                      return { cwd: destinationPath, remoteUrl: remoteUrl!, repository: null };
+                    }),
+                }),
+              ),
+            ),
+            Layer.provide(gitLayer),
+            Layer.provide(configLayer(process.cwd(), { prefix: "checkouts-" })),
+          ),
+        ),
+      );
+    }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+);

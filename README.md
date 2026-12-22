@@ -103,7 +103,7 @@ Use `seszat thread show <thread-id>` to read a conversation and `seszat thread s
 
 State defaults to `~/.seszat`. Select another installation with `SESZAT_HOME` or pass the same `--base-dir` to each command. Keep the data directory private. A scratch folder sets the working directory. Isolation depends on the operating system and provider configuration. Review the agent's runtime permissions before granting access to files or commands.
 
-Every six hours, the server checks idle worktrees and provider histories under its own home. It can remove expired clean worktrees while keeping branches, and reclaim old generated files in ignored build directories. Keep personal files outside build outputs and installed dependency directories. Under disk pressure the oldest idle worktrees go first. New checkouts need 15 GiB free or 15% of the volume, whichever is smaller.
+Every six hours, the server checks idle worktrees and provider histories under its own home. It can remove expired clean worktrees while keeping branches, and reclaim old generated files in ignored build directories and directories tagged with [`CACHEDIR.TAG`](https://bford.info/cachedir/). Keep personal files outside build outputs and installed dependency directories. Under disk pressure the oldest idle worktrees go first. New checkouts need 15 GiB free or 15% of the volume, whichever is smaller.
 
 ## Connect a client
 

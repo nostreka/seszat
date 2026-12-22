@@ -24,6 +24,7 @@ import {
 } from "../conversationLocations/ConversationLocationStore.ts";
 import { inheritConversationLocations } from "../conversationLocations/InheritConversationLocations.ts";
 import { LocationInstructions } from "../conversationLocations/LocationInstructions.ts";
+import { RepositoryCheckouts } from "../conversationLocations/RepositoryCheckouts.ts";
 import { ServerEnvironmentIdentity } from "../environment/ServerEnvironment.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
 import { CodexProviderCapabilities } from "../orchestration-v2/Adapters/CodexAdapterSupport.ts";
@@ -105,6 +106,7 @@ const makeTestLayer = (
         recording,
         preparation,
         Layer.mock(LocationInstructions)({ read: () => Effect.succeed([]) }),
+        Layer.mock(RepositoryCheckouts)({}),
         Layer.mock(ThreadManagementService)({}),
         layerFromAdapters([adapter]),
         outboxLayer,
@@ -300,6 +302,45 @@ it.effect("prepares a delegated worktree from the parent's unpushed branch", () 
       });
       assert.equal(prepared.branch, "child/stack");
       assert.equal(fetch.mock.calls.length, 0);
+    }),
+  ).pipe(Effect.provide(layer));
+});
+
+// Catches a worktree cut from an outdated local default branch, which quietly reverts landed work.
+it.effect("prepares a named default branch from the remote unless it has its own commits", () => {
+  const layer = makeTestLayer(() => Effect.succeed({ status: "no-script" as const }));
+  return Effect.scoped(
+    Effect.gen(function* () {
+      const service = yield* ConversationLocationService;
+      const git = yield* GitVcsDriver.GitVcsDriver;
+      const store = yield* SourceLocationStore;
+      const parentThreadId = ThreadId.make("thread:default-branch");
+      const { repo, sourceLocation } = yield* setupSourceRepoAndAttachment(
+        parentThreadId,
+        "default-branch",
+      );
+      const run = (...args: string[]) =>
+        git
+          .execute({ cwd: repo, operation: "test.git", args })
+          .pipe(Effect.map((r) => r.stdout.trim()));
+      yield* run("commit", "--allow-empty", "-m", "landed");
+      const landed = yield* run("rev-parse", "HEAD");
+      yield* run("push", "origin", "main");
+      yield* run("reset", "--hard", "HEAD~1");
+      yield* run("update-ref", "refs/remotes/origin/main", "HEAD");
+      const baseCommit = Effect.fn(function* (branch: string) {
+        const prepared = yield* service.prepareDelegatedWorkspace({
+          operationId: CommandId.make(`delegate-workspace:node:${branch}`),
+          parentThreadId,
+          sourceLocationId: sourceLocation.id,
+          baseRef: "main",
+          branch,
+        });
+        return (yield* store.baseline(prepared.baselineId!))?.baseCommit;
+      });
+      assert.equal(yield* baseCommit("from-remote"), landed);
+      yield* run("commit", "--allow-empty", "-m", "unpushed");
+      assert.equal(yield* baseCommit("from-local"), yield* run("rev-parse", "HEAD"));
     }),
   ).pipe(Effect.provide(layer));
 });

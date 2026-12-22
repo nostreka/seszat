@@ -11,6 +11,7 @@ import {
 import { layer as sourceLocationRestoreQueueLayer } from "../sourceRecording/SourceLocationRestoreQueue.ts";
 import { layer as sourceLocationStoreLayer } from "../sourceRecording/SourceLocationStore.ts";
 import { layer as conversationLocationServiceLayer } from "../conversationLocations/ConversationLocationService.ts";
+import { layer as repositoryCheckoutsLayer } from "../conversationLocations/RepositoryCheckouts.ts";
 import { layer as workingLocationPreparationLayer } from "../workspace/WorkingLocationPreparation.ts";
 import { layer as gitVcsDriverLayer } from "../vcs/GitVcsDriver.ts";
 import { layer as projectFileLoaderLayer } from "../project/T3ProjectFileLoader.ts";
@@ -378,9 +379,13 @@ const layerThreadRetentionProvided = ThreadRetentionService.layer.pipe(
     ),
   ),
 );
+const layerRepositoryCheckouts = repositoryCheckoutsLayer.pipe(
+  Layer.provide(Layer.mergeAll(ProjectStore.layer, sourceLocationStoreLayer, gitVcsDriverLayer)),
+);
 const layerConversationLocationsProvided = conversationLocationServiceLayer.pipe(
   Layer.provide(
     Layer.mergeAll(
+      layerRepositoryCheckouts,
       layerThreadManagementProvided,
       layerProviderTurnControlServiceProvided,
       layerWorkingLocationPreparation,
@@ -575,6 +580,7 @@ export const layerProduction = Layer.mergeAll(
   ConversationChangesLive,
   layerSourceLocationRestoreQueueProvided,
   layerWorkingLocationPreparation,
+  layerRepositoryCheckouts,
   layerThreadImportProvided,
   layerScheduledTaskProvided,
   layerWorkflowsProvided,

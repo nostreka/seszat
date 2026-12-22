@@ -15,6 +15,7 @@ import { Tool, Toolkit } from "effect/ai";
 import { ConversationLocationService } from "../../../conversationLocations/ConversationLocationService.ts";
 import { ThreadManagementService } from "../../../orchestration-v2/ThreadManagementService.ts";
 import { McpInvocationContext } from "../../McpInvocationContext.ts";
+import { RepositoryCheckouts } from "../../../conversationLocations/RepositoryCheckouts.ts";
 import { ConversationLocationStore } from "../../../conversationLocations/ConversationLocationStore.ts";
 
 const dependencies = [McpInvocationContext, ThreadManagementService, ConversationLocationService];
@@ -30,12 +31,31 @@ const ConversationLocationsListTool = Tool.make("t3_location_list", {
   .annotate(Tool.Readonly, true)
   .annotate(Tool.Destructive, false);
 
+const repositorySource = Schema.Struct({
+  type: Schema.Literal("repository"),
+  name: TrimmedNonEmptyString,
+});
+// Resolved to a path before the change is recorded, so clients never see this source.
+const NamedRepositoryChange = Schema.Union([
+  Schema.Struct({
+    type: Schema.Literal("attach"),
+    source: repositorySource,
+    role: Schema.Literal("reference"),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("prepare"),
+    source: repositorySource,
+    baseRef: Schema.optional(TrimmedNonEmptyString),
+    branch: Schema.optional(TrimmedNonEmptyString),
+  }),
+]);
+
 const ConversationLocationsChangeTool = Tool.make("t3_location_change", {
   description:
-    "Attach a folder, prepare a Git worktree, detach an attachment, or refresh location instructions in this conversation. To prepare directly from a repository or forge mirror, use change: { type: 'prepare', source: { type: 'path', cwd: '/absolute/repo/path' } }. You can also prepare an attached repository by sourceLocationId. Forge mirrors are reference-only. Preparation uses a local branch, tag or commit as-is and fetches `origin/<branch>` or the omitted default branch first; it pins the base, records adopted changes, and waits for setup. Calls may run in parallel and Seszat applies them one at a time per conversation. Each call waits for its result and returns the ready revision, paths, and applicable ancestor instructions within the current turn. Use the same clientRequestId to retry the same request. Paths belong to this environment. Detach leaves files and source history intact.",
+    "Attach a folder, prepare a Git worktree, detach an attachment, or refresh location instructions in this conversation. To prepare directly from a repository or forge mirror, use change: { type: 'prepare', source: { type: 'path', cwd: '/absolute/repo/path' } }. When you know the repository but not its folder, use source: { type: 'repository', name: 'owner/name' } (GitHub; otherwise 'host/owner/name' or a clone URL) with prepare or a reference attach: Seszat finds its checkout on this machine or clones it. You can also prepare an attached repository by sourceLocationId. A reference attach fetches first and says when the checkout is outdated. Forge mirrors are reference-only. Preparation uses a local branch, tag or commit as-is and fetches `origin/<branch>` or the default branch first; it pins the base, records adopted changes, and waits for setup. Calls may run in parallel and Seszat applies them one at a time per conversation. Each call waits for its result and returns the ready revision, paths, and applicable ancestor instructions within the current turn. Use the same clientRequestId to retry the same request. Paths belong to this environment. Detach leaves files and source history intact.",
   parameters: Schema.Struct({
     clientRequestId: TrimmedNonEmptyString,
-    change: ConversationLocationChange,
+    change: Schema.Union([ConversationLocationChange, NamedRepositoryChange]),
   }),
   success: Schema.Struct({
     ...ConversationLocationOperation.fields,
@@ -44,7 +64,7 @@ const ConversationLocationsChangeTool = Tool.make("t3_location_change", {
   }),
   failure: OrchestratorMcpFailure,
   failureMode: "return",
-  dependencies,
+  dependencies: [...dependencies, RepositoryCheckouts],
 })
   .annotate(Tool.Readonly, false)
   .annotate(Tool.Destructive, false);

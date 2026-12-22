@@ -51,6 +51,7 @@ import { GitVcsDriver } from "../vcs/GitVcsDriver.ts";
 import { continueAsRepository } from "./ConversationContextService.ts";
 import { ConversationLocationStore } from "./ConversationLocationStore.ts";
 import { LocationInstructions } from "./LocationInstructions.ts";
+import { RepositoryCheckouts } from "./RepositoryCheckouts.ts";
 
 const isLocationError = Schema.is(ConversationLocationError);
 
@@ -160,10 +161,11 @@ export const layer = Layer.effect(
     const scratch = yield* ManagedProjectFolders;
     const git = yield* GitVcsDriver;
     const repositories = yield* RepositoryIdentityResolver;
+    const checkouts = yield* RepositoryCheckouts;
     const delegatedState = makeDelegatedWorkspacePreparationStore({ config, fs, path });
     // A base the repository has locally (branch, tag or commit) is used as Git reads it, so a
-    // parent's unpushed branch works. Only an omitted base, `<remote>/<branch>` or a name the
-    // repository lacks starts from the fetched remote branch.
+    // parent's unpushed branch works. An omitted base, `<remote>/<branch>`, a name the repository
+    // lacks and a default branch without commits of its own start from the fetched remote branch.
     const baseRemoteName = Effect.fn("ConversationLocationService.baseRemoteName")(function* (
       cwd: string,
       baseRef: string | undefined,
@@ -182,7 +184,26 @@ export const layer = Layer.effect(
         args: ["rev-parse", "--verify", "--quiet", "--end-of-options", `${baseRef}^{commit}`],
         allowNonZeroExit: true,
       });
-      return local.exitCode === 0 ? undefined : yield* git.resolvePrimaryRemoteName(cwd);
+      if (local.exitCode !== 0) return yield* git.resolvePrimaryRemoteName(cwd);
+      const remoteName = yield* git
+        .resolvePrimaryRemoteName(cwd)
+        .pipe(Effect.orElseSucceed(() => undefined));
+      if (
+        remoteName === undefined ||
+        baseRef !== (yield* git.resolveDefaultBranchName(cwd, remoteName))
+      )
+        return undefined;
+      const own = yield* git.execute({
+        operation: "ConversationLocationService.baseRemoteName",
+        cwd,
+        args: [
+          "rev-list",
+          "--count",
+          `refs/remotes/${remoteName}/${baseRef}..refs/heads/${baseRef}`,
+        ],
+        allowNonZeroExit: true,
+      });
+      return own.exitCode === 0 && own.stdout.trim() === "0" ? remoteName : undefined;
     });
     const waiters = new Map<
       CommandId,
@@ -511,6 +532,7 @@ export const layer = Layer.effect(
                   change.source.type === "location"
                     ? yield* locationById(change.source.locationId)
                     : yield* registry.adopt({ cwd: change.source.cwd, mode: change.role });
+                if (role === "reference") yield* checkouts.refresh(sourceLocation);
                 source = {
                   type: role === "working" ? "directory" : "reference",
                   path: sourceLocation.cwd,
@@ -590,7 +612,7 @@ export const layer = Layer.effect(
                 return yield* fail(
                   "Only a prepared working directory can include other checkouts.",
                 );
-              const checkouts = yield* Effect.forEach(
+              const preparedCheckouts = yield* Effect.forEach(
                 [source, ...extra.map((path) => ({ type: "directory" as const, path }))],
                 (checkout, index) =>
                   Effect.gen(function* () {
@@ -619,7 +641,7 @@ export const layer = Layer.effect(
                   }),
                 { concurrency: 4 },
               );
-              for (const { id, prepared, location } of checkouts) {
+              for (const { id, prepared, location } of preparedCheckouts) {
                 const existing = attachments.find(
                   (entry) =>
                     entry.locationId === location.id &&
@@ -1045,9 +1067,15 @@ export const layer = Layer.effect(
                 appliedAt: DateTime.formatIso(yield* DateTime.now),
               });
             }
+            const attached = snapshot.locations.find(
+              (entry) =>
+                entry.attachmentId === operation.attachmentId && entry.role === "reference",
+            );
+            const notice = attached ? yield* checkouts.notice(attached.location) : null;
+            const context = formatConversationContext(snapshot);
             return {
               ...operation,
-              context: formatConversationContext(snapshot),
+              context: notice === null ? context : `${notice}\n\n${context}`,
               contextRevision: snapshot.revision,
             };
           }),
