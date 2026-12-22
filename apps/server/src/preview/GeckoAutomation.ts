@@ -74,7 +74,8 @@ export function geckoAutomation(tabId: string, namespace = "") {
   ) {
     const input = req.input as Record<string, unknown>;
     const call = async (command: Command) => {
-      if (["go", "point", "key", "sync"].includes(command.op)) command.metadataOnly = true;
+      if (["go", "point", "key", "sync", "select", "wheel"].includes(command.op))
+        command.metadataOnly = true;
       const reply = await send(command);
       if (reply.meta.refused) {
         invalidate();
@@ -117,7 +118,19 @@ export function geckoAutomation(tabId: string, namespace = "") {
           .map((t) => {
             const ref = `t3-${namespace}${snapshot}-e${t.id}`;
             refs.set(`aria-ref=${ref}`, t);
-            return `- ${t.field ? "textbox" : t.link ? "link" : "button"} ${JSON.stringify(t.name)} [ref=${ref}]`;
+            if (t.options) {
+              const lines = [`- combobox ${JSON.stringify(t.name)} [ref=${ref}]`];
+              for (const option of t.options) {
+                const flags =
+                  (option.selected ? " [selected]" : "") + (option.disabled ? " [disabled]" : "");
+                lines.push(
+                  `  - option ${JSON.stringify(option.label)} value=${JSON.stringify(option.value)}${flags}`,
+                );
+              }
+              if (t.truncated) lines.push("  - … (options truncated)");
+              return lines.join("\n");
+            }
+            return `- ${t.field ? "textbox" : t.link ? "link" : "button"} ${JSON.stringify(t.name)} [ref=${ref}]${t.selected ? " [selected]" : ""}`;
           })
           .join("\n");
         const info: PreviewAutomationSnapshotMetadata = {
@@ -146,8 +159,24 @@ export function geckoAutomation(tabId: string, namespace = "") {
         };
       }
       case "scroll": {
-        if (input.deltaX || input.selector || input.locator || typeof input.deltaY !== "number")
-          throw unsupported();
+        if (input.deltaX || input.selector || typeof input.deltaY !== "number") throw unsupported();
+        if (input.locator !== undefined) {
+          const target = refs.get(String(input.locator));
+          if (!target) throw changed();
+          const { id, x, v } = target;
+          await call({
+            op: "wheel",
+            rev: scene.rev,
+            id,
+            x,
+            v,
+            y: scene.y,
+            frame: 0,
+            deltaY: input.deltaY,
+          });
+          invalidate();
+          return;
+        }
         const { meta } = await call({ op: "inspect" });
         const y = Math.max(
           0,
@@ -155,6 +184,30 @@ export function geckoAutomation(tabId: string, namespace = "") {
         );
         await call({ op: "sync", rev: meta.rev, y, frame: 0, scroll: true });
         return;
+      }
+      case "select": {
+        const { values, locator } = input;
+        if (typeof locator !== "string" || !Array.isArray(values) || values.length > 1)
+          throw unsupported();
+        const target = refs.get(locator);
+        if (!target) throw changed();
+        const { id, x, v, options } = target;
+        if (!options) throw unsupported();
+        let option: number | null = null;
+        if (values.length) {
+          const [entry] = values;
+          if (typeof entry !== "string") throw unsupported();
+          // Match the existing preview_act precedence, including duplicate values.
+          const choice =
+            options.find((o) => o.value === entry) ??
+            options.find((o) => o.label === entry) ??
+            options.find((o) => o.label.trim() === entry.trim());
+          if (!choice || choice.disabled) throw new Error("Missing or disabled Firefox option.");
+          option = choice.id;
+        }
+        const { meta } = await call({ op: "select", rev: scene.rev, id, x, v, y: scene.y, option });
+        if (!meta.selected) throw changed();
+        return { selected: meta.selected };
       }
       case "press": {
         const modifiers = input.modifiers as string[] | undefined;
@@ -239,6 +292,7 @@ export const serveGeckoAutomation = Effect.fn("GeckoAutomation.serve")(function*
         "snapshot",
         "click",
         "hover",
+        "select",
         "scroll",
         "type",
         "press",

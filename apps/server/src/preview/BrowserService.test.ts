@@ -40,7 +40,7 @@ type Wire = {
   thread: string;
   run: string | null;
   tab?: string;
-  command?: { op: string };
+  command?: { op: string; includeDownloads?: boolean; offset?: number };
 };
 const fixture = Effect.gen(function* () {
   const dir = yield* Effect.acquireRelease(
@@ -58,7 +58,7 @@ const fixture = Effect.gen(function* () {
     environment: environmentId,
     partition: "partition",
     controller: "executor",
-    owner: null,
+    owner: null as string | null,
     private: false,
     generation: 2,
     state: "live",
@@ -74,6 +74,7 @@ const fixture = Effect.gen(function* () {
     protocol: 1,
     run: firstRun,
     owner: null as string | null,
+    downloads: undefined as unknown,
   };
   const held = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
@@ -92,7 +93,9 @@ const fixture = Effect.gen(function* () {
           const image =
             q.command?.op === "snapshot"
               ? Buffer.from("89504e470d0a1a0a0000000d494844520000050000000320", "hex")
-              : Buffer.alloc(0);
+              : q.command?.op === "download"
+                ? Buffer.from(q.command.offset === 0 ? "PK" : "ZIP")
+                : Buffer.alloc(0);
           const header = Buffer.alloc(8);
           header.writeUInt32BE(4 + meta.length + image.length);
           header.writeUInt32BE(meta.length, 4);
@@ -126,6 +129,7 @@ const fixture = Effect.gen(function* () {
           const respond = () =>
             reply({
               record,
+              downloads: q.command?.includeDownloads ? state.downloads : undefined,
               url: record.origin ? url : undefined,
               rev: 4,
               title: record.title,
@@ -331,6 +335,41 @@ it.effect("switches between Chromium and Browser without losing or mixing tabs",
     yield* severalChecks;
     expect((yield* view(parent, tabId))._tag).toBe("ServerBrowserTabNotFoundError");
     expect(opened).toEqual([]);
+  }).pipe(
+    Effect.provide(liveThreadsLayer),
+    Effect.provide(NodeServices.layer),
+    Effect.provide(NodeCrypto.layer),
+  ),
+);
+
+// Catches incomplete or duplicate download delivery and exposure after private takeover.
+it.effect("only publishes complete files from the controlled Browser tab", () =>
+  Effect.gen(function* () {
+    const { start, state, commands, record } = yield* fixture;
+    const { call } = yield* start;
+    yield* call("open", { url });
+    const file = {
+      id: crypto.randomUUID(),
+      fileName: "photos.zip",
+      sizeBytes: 5,
+      completedAt: new Date().toISOString(),
+      url: "https://example.test",
+    };
+    state.downloads = [file];
+    const saved = (yield* call("status", {}, tabId)).downloads?.[0];
+    expect(saved).toMatchObject({ fileName: file.fileName, sizeBytes: 5 });
+    const path = saved!.path;
+    expect(yield* Effect.promise(() => readFile(path, "utf8"))).toBe("PKZIP");
+    expect((yield* Effect.promise(() => stat(path))).mode & 0o777).toBe(0o600);
+    expect((yield* call("status", {}, tabId)).downloads).toEqual([saved]);
+    record.controller = "owner";
+    record.owner = "phone";
+    record.private = true;
+    record.generation++;
+    expect((yield* call("status", {}, tabId)).downloads).toBeUndefined();
+    expect(
+      commands.filter((q) => q.command?.op === "download").map((q) => q.command?.offset),
+    ).toEqual([0, 2]);
   }).pipe(
     Effect.provide(liveThreadsLayer),
     Effect.provide(NodeServices.layer),

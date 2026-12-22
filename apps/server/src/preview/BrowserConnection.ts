@@ -24,6 +24,7 @@ type Reply = {
     online?: unknown;
     tab?: string;
     disposition?: string;
+    downloads?: unknown;
   };
   pixels: Buffer;
 };
@@ -50,7 +51,7 @@ export function connectBrowser(
     {
       resolve: (reply: Reply) => void;
       reject: (error: Error) => void;
-      screenshot: boolean;
+      binary: boolean;
       timer: NodeJS.Timeout;
     }
   >();
@@ -89,7 +90,7 @@ export function connectBrowser(
       try {
         const meta = JSON.parse(frame.toString("utf8", 4, 4 + length)) as Reply["meta"];
         const item = pending.get(meta.id);
-        if (!item || (!item.screenshot && length + 4 !== frame.length)) return close();
+        if (!item || (!item.binary && length + 4 !== frame.length)) return close();
         pending.delete(meta.id);
         clearTimeout(item.timer);
         item.resolve({ meta, pixels: frame.subarray(4 + length) });
@@ -111,7 +112,7 @@ export function connectBrowser(
       pending.set(id, {
         resolve,
         reject,
-        screenshot: request.command?.op === "snapshot",
+        binary: request.command?.op === "snapshot" || request.command?.op === "download",
         // A short metadata deadline must not disconnect unrelated in-flight writes.
         timer: setTimeout(close, request.op === "hello" ? 5000 : 30000),
       });

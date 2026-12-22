@@ -8,6 +8,9 @@ export interface Target {
   name: string;
   link?: boolean;
   field?: boolean;
+  selected?: boolean;
+  options?: { id: number; label: string; value: string; selected: boolean; disabled: boolean }[];
+  truncated?: boolean;
 }
 export interface Scene {
   rev: number;
@@ -18,6 +21,7 @@ export interface Scene {
   loading: boolean;
   text: string;
   controls: Target[];
+  selected?: string[];
   refused?: string;
   closed?: boolean;
   back?: boolean;
