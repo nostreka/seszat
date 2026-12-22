@@ -1,6 +1,6 @@
 {
   "name": "@seszat/source-control-gitlab",
-  "version": "1.2.33",
+  "version": "1.2.34",
   "private": true,
   "type": "module",
   "license": "MIT",
