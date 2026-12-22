@@ -168,7 +168,7 @@ it.effect("managed sweep keeps personal files, unreachable commits and retained 
       const wt = (name: string) => path.join(root, "worktrees", "repo", name);
       yield* fs.makeDirectory(repo, { recursive: true });
       git(repo, "init", "-q", "-b", "main");
-      yield* fs.writeFileString(path.join(repo, ".gitignore"), ".env\nnode_modules/\n");
+      yield* fs.writeFileString(path.join(repo, ".gitignore"), ".env\nnode_modules/\n/upstream/\n");
       git(repo, "add", ".");
       git(repo, "commit", "-qm", "init");
       git(repo, "worktree", "add", "-q", "-b", "feat/env", wt("env"));
@@ -180,6 +180,12 @@ it.effect("managed sweep keeps personal files, unreachable commits and retained 
         git(repo, "worktree", "add", "-q", "-b", `feat/${name}`, wt(name));
         git(wt(name), "commit", "-q", "--allow-empty", "-m", name);
       }
+      // A tagged download folder is recreated on demand, so it must not keep an expired worktree.
+      yield* fs.makeDirectory(path.join(wt("old"), "upstream"));
+      yield* fs.writeFileString(
+        path.join(wt("old"), "upstream", "CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+      );
       const checkpointRef = "refs/t3/orchestration-v2/checkpoints/t-old/1";
       git(repo, "update-ref", checkpointRef, "feat/old");
       const scratch = (name: string) => path.join(root, "scratch", name);

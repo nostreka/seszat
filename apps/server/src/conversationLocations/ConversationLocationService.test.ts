@@ -69,6 +69,7 @@ import {
 import { ConversationLocationStore, layer as storeLayer } from "./ConversationLocationStore.ts";
 import { ConversationLocationService, layer } from "./ConversationLocationService.ts";
 import { LocationInstructions } from "./LocationInstructions.ts";
+import { RepositoryCheckouts } from "./RepositoryCheckouts.ts";
 import { McpInvocationContext } from "../mcp/McpInvocationContext.ts";
 import { ConversationLocationsHandlersLive } from "../mcp/toolkits/conversationLocations/handlers.ts";
 import { ConversationLocationsToolkit } from "../mcp/toolkits/conversationLocations/tools.ts";
@@ -321,6 +322,10 @@ function makeHarness(
             remoteUrl: "https://forge.example/team/project.git",
           },
         }),
+    }),
+    Layer.mock(RepositoryCheckouts)({
+      refresh: () => Effect.void,
+      notice: () => Effect.succeed(null),
     }),
     Layer.mock(GitVcsDriver)({
       execute: () =>
