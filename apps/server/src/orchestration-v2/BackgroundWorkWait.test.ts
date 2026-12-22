@@ -8,8 +8,10 @@ import {
 } from "@seszat/contracts";
 import * as ProviderAdapter from "@seszat/provider-core/server/ProviderAdapter";
 import * as Effect from "effect/Effect";
+import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
+import * as Stream from "effect/Stream";
 
 import {
   type CapturedTurn,
@@ -34,9 +36,17 @@ it.live("queues a turn refused for background work and starts it once that work 
     const adapter: ProviderAdapter.ProviderAdapter["Service"] = {
       ...base,
       openSession: (input) =>
-        base.openSession(input).pipe(
-          Effect.map((session) => ({
+        Effect.gen(function* () {
+          const session = yield* base.openSession(input);
+          // The fake ends a turn at once, before the server may be listening; keep its events.
+          const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
+          yield* session.events.pipe(
+            Stream.runForEach((event) => Queue.offer(events, event)),
+            Effect.forkScoped({ startImmediately: true }),
+          );
+          return {
             ...session,
+            events: Stream.fromQueue(events),
             hasPendingBackgroundWork: Effect.sync(() => busy),
             hasPendingBackgroundWorkForThread: () => Effect.sync(() => busy),
             startTurn: (turn: ProviderAdapter.ProviderAdapterTurnInput) =>
@@ -55,8 +65,8 @@ it.live("queues a turn refused for background work and starts it once that work 
                   }),
                 );
               }),
-          })),
-        ),
+          };
+        }),
     };
     yield* Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
