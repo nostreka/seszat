@@ -15,11 +15,14 @@ import {
   type OrchestrationV2DomainEvent,
 } from "@seszat/contracts";
 import { Effect, Fiber, Queue, Stream } from "effect";
+import * as TestClock from "effect/testing/TestClock";
 import { liveThreadsLayer, liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 import * as Broker from "../mcp/PreviewAutomationBroker.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
 import * as Manager from "./Manager.ts";
 import { makeBrowserService } from "./BrowserService.ts";
+import { geckoFeatures } from "./GeckoAutomation.ts";
+import { ServerBrowserTabNotFoundError, switchBrowser } from "./ServerBrowser.ts";
 
 const environmentId = EnvironmentId.make("environment");
 const parent = ThreadId.make("parent");
@@ -208,17 +211,44 @@ const fixture = Effect.gen(function* () {
   return { start, state, record, commands, events, held, release, cancelled, dir };
 });
 
-// Catches fallback to Chromium while a paired host is offline and leaking the override to child processes.
-it.effect("selects Browser on the private marker alone and consumes the host override", () =>
+// Catches an unpaired host losing Chromium, an offline Browser falling back to it, and a switch that needs a restart.
+it.effect("uses Chromium until Browser is paired and again after it is turned off", () =>
   Effect.gen(function* () {
     const { dir } = yield* fixture;
-    const env: NodeJS.ProcessEnv = {};
-    expect(yield* browserService(dir, env)).toBeUndefined();
+    const { configured, socket } = yield* browserService(dir);
+    expect(socket).toBe(dir + "/browser/agent.sock");
+    let paired = yield* configured;
+    const running: string[] = [];
+    yield* switchBrowser(
+      Effect.sync(() => paired),
+      (browser) =>
+        Effect.acquireRelease(
+          Effect.sync(() => {
+            running.push(browser ? "browser" : "chromium");
+            return {
+              ...geckoFeatures,
+              attachViewer: (input: { threadId: string; tabId: string }) =>
+                Effect.fail(new ServerBrowserTabNotFoundError(input)),
+            };
+          }),
+          () => Effect.sync(() => running.pop()),
+        ),
+    );
+    const check = Effect.gen(function* () {
+      paired = yield* configured;
+      yield* TestClock.adjust("1 second");
+    });
+    yield* check;
+    expect(running).toEqual(["chromium"]);
+    // Paired, with nothing listening on the socket.
     yield* Effect.promise(() => mkdir(dir + "/browser", { mode: 0o700 }));
-    expect((yield* browserService(dir, env))?.socket).toBe(dir + "/browser/agent.sock");
-    env.SESZAT_BROWSER_SOCKET = dir + "/agent.sock";
-    expect((yield* browserService(dir, env))?.socket).toBe(dir + "/agent.sock");
-    expect(env.SESZAT_BROWSER_SOCKET).toBeUndefined();
+    yield* check;
+    expect(running).toEqual(["browser"]);
+    yield* check;
+    expect(running).toEqual(["browser"]);
+    yield* Effect.promise(() => rm(dir + "/browser", { recursive: true }));
+    yield* check;
+    expect(running).toEqual(["chromium"]);
   }).pipe(
     Effect.provide(liveThreadsLayer),
     Effect.provide(NodeServices.layer),

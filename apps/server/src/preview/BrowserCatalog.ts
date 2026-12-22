@@ -1,5 +1,5 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Private host state next to the Browser socket.
-import { readFile, mkdir, rename, writeFile } from "node:fs/promises";
+import { readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   RemoteBrowserDescriptor,
@@ -82,7 +82,7 @@ export async function browserCatalog(dir: string, environment: EnvironmentId) {
       tabs: Array.from(tabs.values(), (t) => t.descriptor),
     });
     const write = writing.then(async () => {
-      await mkdir(dir, { recursive: true, mode: 0o700 });
+      // Creating the directory here would turn Browser back on after its access ended.
       const temp = `${path}.${crypto.randomUUID()}`;
       await writeFile(temp, data, { mode: 0o600, flag: "wx" });
       await rename(temp, path);

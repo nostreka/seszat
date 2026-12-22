@@ -146,6 +146,7 @@ const SCREENCAST_MOTION_FRAMES = 4;
 const SCREENCAST_MOTION_WINDOW_MS = 300;
 const SCREENCAST_MOTION_QUALITY = 50;
 const HOST_RECONNECT_DELAY = "1 second";
+const BROWSER_SWITCH_INTERVAL = "1 second";
 const DESKTOP_ATTACH_TIMEOUT = "10 seconds";
 // A viewer still is best-effort; a capture Chromium never answers must not hold the capture lock.
 const VIEWER_STILL_TIMEOUT_MS = 2_000;
@@ -4927,21 +4928,62 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
 
 export const makeHeadlessBrowser = make;
 
+/** Runs one browser at a time and replaces it when Browser is paired or turned off. */
+export const switchBrowser = Effect.fn("ServerBrowser.switchBrowser")(function* <R>(
+  configured: Effect.Effect<boolean>,
+  build: (configured: boolean) => Effect.Effect<ServerBrowser["Service"], never, R>,
+) {
+  const parent = yield* Effect.scope;
+  const start = Effect.fn("ServerBrowser.start")(function* (paired: boolean) {
+    const scope = yield* Scope.fork(parent);
+    const service = yield* build(paired).pipe(
+      Scope.provide(scope),
+      Effect.onError((cause) => Scope.close(scope, Exit.failCause(cause))),
+    );
+    return { paired, scope, service };
+  });
+  let current = yield* start(yield* configured);
+  yield* Effect.gen(function* () {
+    const paired = yield* configured;
+    if (paired === current.paired) return;
+    yield* Scope.close(current.scope, Exit.void);
+    current = yield* start(paired);
+  }).pipe(
+    Effect.catchCause((cause) => Effect.logWarning("Could not switch the preview browser.", cause)),
+    Effect.andThen(Effect.sleep(BROWSER_SWITCH_INTERVAL)),
+    Effect.forever,
+    Effect.forkScoped,
+  );
+  return {
+    attachViewer: (input) => Effect.suspend(() => current.service.attachViewer(input)),
+    answerFileChooser: (input) => Effect.suspend(() => current.service.answerFileChooser(input)),
+    openDownload: (input) => Effect.suspend(() => current.service.openDownload(input)),
+    downloadLink: (input) => Effect.suspend(() => current.service.downloadLink(input)),
+    clearProfile: (profileId) => Effect.suspend(() => current.service.clearProfile(profileId)),
+    profileReporter: Effect.suspend(() => current.service.profileReporter),
+  } satisfies ServerBrowser["Service"];
+});
+
 export const layer = Layer.effect(
   ServerBrowser,
   Effect.gen(function* () {
     const config = yield* ServerConfig.ServerConfig;
     const environment = yield* ServerEnvironment.ServerEnvironment;
     const environmentId = yield* environment.getEnvironmentId;
-    const env = yield* HostProcess.Environment;
-    const service = yield* PreviewBrowserHost.browserService(config.stateDir, env);
-    if (service) return yield* makeBrowserService(environmentId, service.socket, service.dir);
-    const path = PreviewBrowserHost.geckoSocket(env);
-    if (path !== undefined) {
-      if (!NodePath.isAbsolute(path))
-        return yield* Effect.die(new Error("The Gecko socket must be an absolute path."));
-      return yield* makeGeckoBrowser(environmentId, path);
-    }
-    return yield* make({ ...config, environmentId });
+    const browser = yield* PreviewBrowserHost.browserService(config.stateDir);
+    const path = PreviewBrowserHost.geckoSocket(yield* HostProcess.Environment);
+    return yield* switchBrowser(
+      browser.configured,
+      Effect.fnUntraced(function* (configured) {
+        if (configured)
+          return yield* makeBrowserService(environmentId, browser.socket, browser.dir);
+        if (path !== undefined) {
+          if (!NodePath.isAbsolute(path))
+            return yield* Effect.die(new Error("The Gecko socket must be an absolute path."));
+          return yield* makeGeckoBrowser(environmentId, path);
+        }
+        return yield* make({ ...config, environmentId });
+      }),
+    );
   }),
 );
