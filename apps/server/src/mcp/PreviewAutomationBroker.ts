@@ -66,6 +66,8 @@ export interface PreviewAutomationInvokeInput {
 }
 
 export interface PreviewAutomationConnectOptions {
+  /** Keep Browser authority on the authenticated caller, never the display group. */
+  readonly personalBrowser?: boolean;
   readonly preferred?: boolean;
   readonly threadId?: PreviewAutomationRequest["threadId"];
   readonly runId?: RunId;
@@ -78,6 +80,8 @@ export interface PreviewAutomationConnectOptions {
 export class PreviewAutomationBroker extends Context.Service<
   PreviewAutomationBroker,
   {
+    readonly isBrowserRequestCurrent: (id: string) => Effect.Effect<boolean>;
+    readonly usesBrowserService: Effect.Effect<boolean>;
     readonly connect: (
       host: PreviewAutomationHost,
       options?: PreviewAutomationConnectOptions,
@@ -101,6 +105,7 @@ export class PreviewAutomationBroker extends Context.Service<
 >()("@seszat/server/mcp/PreviewAutomationBroker") {}
 
 interface ClientConnection {
+  readonly personalBrowser: boolean;
   readonly tabChanges: ReadonlyMap<ThreadId, RunId>;
   readonly threadId: PreviewAutomationConnectOptions["threadId"];
   readonly isScopeActive: PreviewAutomationConnectOptions["isScopeActive"];
@@ -129,6 +134,7 @@ interface TabRoute {
 }
 
 interface PendingRequest {
+  readonly scope: McpInvocationContext.McpThreadInvocationScope;
   readonly queue: ClientConnection["queue"];
   readonly deferred: Deferred.Deferred<unknown, PreviewAutomationError>;
   readonly context: PreviewAutomationRequestErrorContext;
@@ -600,6 +606,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
     yield* Queue.offer(queue, { type: "connected", connectionId });
     const connection: ClientConnection = {
       clientId,
+      personalBrowser: options?.personalBrowser === true,
       tabChanges: new Map(
         options?.threadId && options.runId ? [[options.threadId, options.runId]] : [],
       ),
@@ -823,7 +830,8 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
   }): Effect.fn.Return<A, PreviewAutomationError> {
     const callerThreadId = args.scope.thread.threadId;
     const targetIsServer = isServerClient(args.connection.clientId);
-    const effectiveThreadId = targetIsServer ? args.sharedThreadId : callerThreadId;
+    const effectiveThreadId =
+      targetIsServer && !args.connection.personalBrowser ? args.sharedThreadId : callerThreadId;
     const executor = args.scope.thread.previewExecutor;
     const effectiveAgentSessionId = targetIsServer
       ? sharedServerBrowserAgentId(args.scope.environmentId, callerThreadId)
@@ -853,7 +861,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
           ...selectorDiagnosticsFromInput(args.input),
         };
         const pending = new Map(current.pending);
-        pending.set(id, { queue: args.connection.queue, deferred, context });
+        pending.set(id, { queue: args.connection.queue, deferred, context, scope: args.scope });
         return [
           { requestId: id, requestSequence: seq, requestContext: context },
           { ...current, pending, requestSequence: seq + 1 },
@@ -909,7 +917,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
             requestId: finalRequestId,
             ...(!targetIsServer && args.connection.authorize && { sequence: finalRequestSequence }),
             threadId: effectiveThreadId,
-            ...(!targetIsServer && executor && { runId: executor.runId }),
+            ...(executor && { runId: executor.runId }),
             tabId: finalRequestContext.tabId,
             tabIdExplicit: args.tabIdExplicit,
             agentSessionId: effectiveAgentSessionId,
@@ -987,7 +995,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
     if (
       executor &&
       (!(yield* executor.isCurrent) ||
-        (!targetIsServer &&
+        ((!targetIsServer || args.connection.personalBrowser) &&
           args.connection.authorize &&
           !(yield* args.connection.authorize(args.scope))))
     ) {
@@ -1044,7 +1052,6 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
     const callerThreadId = input.scope.thread.threadId;
     const executor = input.scope.thread.previewExecutor;
     const inventory = input.operation === "status" && input.tabId === undefined;
-    const sharedThreadId = input.sharedThreadId ?? callerThreadId;
     const threadHostKey = threadKey(input.scope.environmentId, callerThreadId);
     const currentThreadHost = (yield* SynchronizedRef.get(state)).threadHosts.get(threadHostKey);
     if (currentThreadHost?.isScopeActive) {
@@ -1077,6 +1084,9 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
       const serverCandidate = current.clients.get(SERVER_BROWSER_AUTOMATION_CLIENT_ID);
       const serverConnection =
         serverCandidate?.environmentId === input.scope.environmentId ? serverCandidate : undefined;
+      const sharedThreadId = serverConnection?.personalBrowser
+        ? callerThreadId
+        : (input.sharedThreadId ?? callerThreadId);
       const supportsRequest = (host: ClientConnection) =>
         (input.pageGuard === undefined || host.clientId === SERVER_BROWSER_AUTOMATION_CLIENT_ID) &&
         supportsOperation(host, input.operation);
@@ -1265,7 +1275,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
         ...selectorDiagnostics,
       };
       const pending = new Map(current.pending);
-      pending.set(requestId, { queue: connection.queue, deferred, context });
+      pending.set(requestId, { queue: connection.queue, deferred, context, scope: input.scope });
       const secondaryStatusHost = inventory
         ? isServerClient(connection.clientId)
           ? secondaryDesktop && supportsOperation(secondaryDesktop, "status")
@@ -1297,6 +1307,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
         providerInstanceId: input.scope.thread.providerInstanceId,
       });
     }
+    const sharedThreadId = input.sharedThreadId ?? callerThreadId;
     const request = dispatchToConnection<A>({
       scope: input.scope,
       sharedThreadId,
@@ -1367,6 +1378,21 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
   });
 
   return PreviewAutomationBroker.of({
+    isBrowserRequestCurrent: (id) =>
+      Effect.gen(function* () {
+        const current = yield* SynchronizedRef.get(state);
+        const pending = current.pending.get(id);
+        const host = current.clients.get(SERVER_BROWSER_AUTOMATION_CLIENT_ID);
+        if (!pending || !host?.personalBrowser || host.queue !== pending.queue || !host.authorize)
+          return false;
+        const executor = pending.scope.thread.previewExecutor;
+        return !!executor && (yield* host.authorize(pending.scope)) && (yield* executor.isCurrent);
+      }),
+    usesBrowserService: SynchronizedRef.get(state).pipe(
+      Effect.map(
+        (s) => s.clients.get(SERVER_BROWSER_AUTOMATION_CLIENT_ID)?.personalBrowser === true,
+      ),
+    ),
     connect,
     checkpoint,
     focusHost,

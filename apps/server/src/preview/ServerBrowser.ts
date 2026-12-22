@@ -105,6 +105,7 @@ import { presentAsChrome, ServerBrowserContexts } from "./ServerBrowserContexts.
 import { BrowserControlInterrupted, SessionControl } from "./SessionControl.ts";
 import { installPdfDocumentNavigation, isPdfAssetUrl } from "./PdfDocumentNavigation.ts";
 import { makeGeckoBrowser } from "./GeckoBrowser.ts";
+import { makeBrowserService } from "./BrowserService.ts";
 import { sharedServerBrowserAgentId } from "./SharedThreadScope.ts";
 
 type ServerBrowserContextsLike = Pick<
@@ -4932,7 +4933,10 @@ export const layer = Layer.effect(
     const config = yield* ServerConfig.ServerConfig;
     const environment = yield* ServerEnvironment.ServerEnvironment;
     const environmentId = yield* environment.getEnvironmentId;
-    const path = PreviewBrowserHost.geckoSocket(yield* HostProcess.Environment);
+    const env = yield* HostProcess.Environment;
+    const service = yield* PreviewBrowserHost.browserService(config.stateDir, env);
+    if (service) return yield* makeBrowserService(environmentId, service.socket, service.dir);
+    const path = PreviewBrowserHost.geckoSocket(env);
     if (path !== undefined) {
       if (!NodePath.isAbsolute(path))
         return yield* Effect.die(new Error("The Gecko socket must be an absolute path."));

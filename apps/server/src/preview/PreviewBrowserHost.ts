@@ -1,14 +1,36 @@
 import * as HostProcess from "@seszat/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 export const SETUP_SUBCOMMAND = "browser setup";
 
+/** The private directory remains present while a paired host is offline. */
+export const browserService = Effect.fn("PreviewBrowserHost.browserService")(function* (
+  stateDir: string,
+  env: NodeJS.ProcessEnv,
+) {
+  const path = yield* Path.Path;
+  const dir = path.join(stateDir, "browser");
+  const override = env.SESZAT_BROWSER_SOCKET;
+  if (
+    override === undefined &&
+    !(yield* (yield* FileSystem.FileSystem).exists(dir).pipe(Effect.orDie))
+  )
+    return;
+  // Don't inherit the host-only endpoint in provider and tool processes.
+  delete env.SESZAT_BROWSER_SOCKET;
+  const socket = override ?? path.join(dir, "agent.sock");
+  if (!path.isAbsolute(socket))
+    return yield* Effect.die(new Error("Browser requires an absolute socket path."));
+  return { dir, socket };
+});
+
 export const geckoSocket = (env: Readonly<Record<string, string | undefined>>) =>
-  env.SESZAT_GECKO_SOCKET ?? env.NOSTREKA_GECKO_RELAY;
+  env.SESZAT_GECKO_SOCKET;
 
 export const NO_SANDBOX_SIGNATURE = "No usable sandbox";
 /** What chrome-headless-shell prints itself when started sandboxed as root. */

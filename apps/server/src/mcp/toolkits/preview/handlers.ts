@@ -214,6 +214,16 @@ const handlers = {
   // Models often pass a dev server as both `url` and `target`; the target knows the environment.
   preview_open: McpToolAccess.actsAsCaller(({ target, url, ...input }) =>
     Effect.gen(function* () {
+      // Development servers use a separate isolated native tab and its existing port tunnel.
+      const service =
+        target &&
+        (yield* (yield* PreviewAutomationBroker.PreviewAutomationBroker).usesBrowserService);
+      if (service && input.profileId === undefined)
+        input = {
+          ...input,
+          profileId: "agent",
+          ...(input.tabId === undefined ? { reuseExistingTab: false } : {}),
+        };
       // Gecko must reject a dev-server target before creating a blank catalog entry.
       if (
         target &&
@@ -249,18 +259,26 @@ const handlers = {
   preview_set_appearance: McpToolAccess.actsAsCaller((input) =>
     invokeTargeted<PreviewAutomationSetColorSchemeResult>("setColorScheme", input),
   ),
-  preview_snapshot: McpToolAccess.readsAsCaller((input) => {
-    const { includeImage, save, ...operationInput } = input ?? {};
-    // The saved file is for people, so it keeps the resolution the agent's image is capped below.
-    return invokeTargeted<PreviewAutomationSnapshot | PreviewAutomationSnapshotMetadata>(
-      "snapshot",
-      {
-        ...operationInput,
-        ...(save === true ? { fullScreenshot: true } : {}),
-        ...(includeImage === true || save === true ? {} : { pixelsRequired: false }),
-      },
-    );
-  }),
+  preview_snapshot: McpToolAccess.readsAsCaller((input) =>
+    Effect.gen(function* () {
+      const { includeImage, save, ...operationInput } = input ?? {};
+      // The saved file is for people, so it keeps the resolution the agent's image is capped below.
+      const service = yield* (yield* PreviewAutomationBroker.PreviewAutomationBroker)
+        .usesBrowserService;
+      return yield* invokeTargeted<PreviewAutomationSnapshot | PreviewAutomationSnapshotMetadata>(
+        "snapshot",
+        {
+          ...operationInput,
+          ...(save === true ? { fullScreenshot: true } : {}),
+          ...(includeImage === true || save === true
+            ? service
+              ? { pixelsRequired: true }
+              : {}
+            : { pixelsRequired: false }),
+        },
+      );
+    }),
+  ),
   preview_act: McpToolAccess.actsAsCaller(({ action, ...input }) =>
     // The flat schema offers modifiers to every action; decoding would silently drop them.
     (input.modifiers !== undefined && !("modifiers" in PreviewAutomationActInputs[action].fields)

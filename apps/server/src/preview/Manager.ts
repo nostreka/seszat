@@ -40,6 +40,16 @@ export class PreviewManager extends Context.Service<
         readonly beforePublish?: (snapshot: PreviewSessionSnapshot) => void;
       },
     ) => Effect.Effect<PreviewSessionSnapshot, PreviewError>;
+    /** Project Browser's catalog without allocating or navigating a local tab. */
+    readonly projectRemote: (
+      input: Pick<
+        PreviewSessionSnapshot,
+        "remoteBrowserState" | "remoteController" | "navStatus"
+      > & {
+        readonly threadId: string;
+        readonly remoteBrowser: NonNullable<PreviewSessionSnapshot["remoteBrowser"]>;
+      },
+    ) => Effect.Effect<void>;
     readonly reportStatus: (
       input: PreviewReportStatusInput & { readonly serverControlled?: boolean },
     ) => Effect.Effect<void, PreviewError>;
@@ -240,6 +250,49 @@ export const make = Effect.gen(function* PreviewManagerMake() {
       return snapshot;
     },
   );
+
+  const projectRemote: PreviewManager["Service"]["projectRemote"] = (input) =>
+    SynchronizedRef.modifyEffect(stateRef, (state) =>
+      Effect.gen(function* () {
+        const {
+          threadId,
+          remoteBrowser: { tab: tabId },
+        } = input;
+        const key = compositeKey(threadId, tabId);
+        const previous = state.sessions.get(key)?.snapshot;
+        if (
+          previous &&
+          (!previous.remoteBrowser ||
+            (previous.remoteBrowserState === input.remoteBrowserState &&
+              previous.remoteController === input.remoteController &&
+              JSON.stringify(previous.navStatus) === JSON.stringify(input.navStatus)))
+        )
+          return [undefined, state] as const;
+        const updatedAt = yield* currentIsoTimestamp;
+        const snapshot: PreviewSessionSnapshot = {
+          tabId,
+          runtime: "server",
+          reveal: false,
+          canGoBack: false,
+          canGoForward: false,
+          ...previous,
+          ...input,
+          updatedAt,
+        };
+        const revision = state.revision + 1;
+        const sessions = new Map(state.sessions).set(key, { threadId, tabId, snapshot });
+        yield* PubSub.publish(eventsPubSub, {
+          type: previous ? "navigated" : "opened",
+          threadId,
+          tabId,
+          createdAt: updatedAt,
+          serverEpoch,
+          revision,
+          snapshot,
+        });
+        return [undefined, { sessions, revision }] as const;
+      }),
+    );
 
   const reportStatus: PreviewManager["Service"]["reportStatus"] = Effect.fn(
     "PreviewManager.reportStatus",
@@ -509,6 +562,7 @@ export const make = Effect.gen(function* PreviewManagerMake() {
 
   return PreviewManager.of({
     open,
+    projectRemote,
     requestReveal,
     reportStatus,
     markHeadless,
