@@ -88,6 +88,8 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
     else projected.delete(thread);
     const threadId = await run(resolveSharedPreviewThreadId(thread, threads.getThreadShell));
     for (const tab of catalog.owned(thread)) {
+      // Late work must not bring back tabs that a switch to Chromium has removed.
+      if (stopped) return threadId;
       await run(
         manager.projectRemote({
           threadId,
