@@ -6106,7 +6106,10 @@ interface ClaudeLiveQueryContext {
   readonly launchArgSettings: ClaudeSdkSettings | undefined;
   readonly query: ClaudeAgentSdkQuerySession;
   readonly queryPolicyKey: string;
-  readonly queryPolicyKeyWithoutWorkspace: string;
+  /** The key without what a later process may pick up: folders, owner instructions and variables. */
+  readonly queryPolicyKeyWithoutDeferred: string;
+  /** Names of the workspace variables the process started with. */
+  readonly environmentNames: ReadonlyArray<string>;
   selection: CompiledClaudeModelSelection;
   readonly locationKey: string;
   pendingSelection: CompiledClaudeModelSelection | undefined;
@@ -15452,10 +15455,11 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             turnInput.runtimePolicy.workspace,
             turnInput.runtimePolicy.ownerInstructions,
           );
-          const queryPolicyKeyWithoutWorkspace = claudeEffectiveQueryPolicyKey(queryPolicy, {
-            ...mcpOverrides,
-            environmentKey,
-          });
+          const queryPolicyKeyWithoutDeferred = claudeEffectiveQueryPolicyKey(
+            queryPolicy,
+            mcpOverrides,
+          );
+          const turnEnvironment = turnInput.runtimePolicy.environment ?? {};
           const resumeSessionAt = yield* getNativeConversationHeadId(turnInput.providerThread);
           const existing = yield* Ref.get(queryContext);
           // Continuations keep the live process regardless of selection; one the process can
@@ -15482,14 +15486,16 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             }
             return existing;
           }
-          // A changed folder list alone must not end background work, including a finished task
-          // whose notification has not arrived yet; a later process picks the folders up.
+          // Changed folders or variables, such as a rotated token, must not end background work,
+          // including a finished task whose notification has not arrived yet; a later process picks
+          // them up. A turn never runs in a process holding a variable it is not given itself.
           const queryPolicyKey =
             existing !== null &&
             existing.nativeThreadId === nativeThreadId &&
             !existing.stopping &&
             existing.queryPolicyKey !== openedQueryPolicyKey &&
-            existing.queryPolicyKeyWithoutWorkspace === queryPolicyKeyWithoutWorkspace &&
+            existing.queryPolicyKeyWithoutDeferred === queryPolicyKeyWithoutDeferred &&
+            existing.environmentNames.every((name) => Object.hasOwn(turnEnvironment, name)) &&
             ((yield* liveProcessRunsBackgroundWork(existing)) ||
               (yield* owedWakeTasksForNativeThread(nativeThreadId)).length > 0)
               ? existing.queryPolicyKey
@@ -15849,7 +15855,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             launchArgSettings,
             query: querySession,
             queryPolicyKey: openedQueryPolicyKey,
-            queryPolicyKeyWithoutWorkspace,
+            queryPolicyKeyWithoutDeferred,
+            environmentNames: Object.keys(turnEnvironment),
             selection: compiledSelection,
             locationKey: claudeQueryLocationKey(turnInput.runtimePolicy),
             pendingSelection: undefined,
