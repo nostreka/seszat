@@ -51,7 +51,19 @@ it.effect("uses one bound Firefox tab across broker, catalog and viewer handoff"
                     controls: [
                       { id: 7, name: "Go", x: 12, v: 45 },
                       { id: 8, name: "Search", field: true, x: 15, v: 16 },
+                      {
+                        id: 9,
+                        name: "Choice",
+                        x: 22,
+                        v: 50,
+                        options: [
+                          { id: 10, label: "One", value: "1", selected: true },
+                          { id: 11, label: "Two", value: "2" },
+                          { id: 12, label: "Three", value: "3", disabled: true },
+                        ],
+                      },
                     ],
+                    ...(q.op === "select" ? { selected: [q.option === 11 ? "2" : "1"] } : {}),
                     ...(q.op === "point" && q.id === 8
                       ? { focus: { id: 8, value: "old", start: 3, end: 3 } }
                       : {}),
@@ -134,6 +146,27 @@ it.effect("uses one bound Firefox tab across broker, catalog and viewer handoff"
     const snap = yield* invoke<PreviewAutomationSnapshot>("snapshot", {}, tabId);
     expect(snap.screenshot.width).toBe(1280);
     expect(snap.accessibilityTree).toContain("[ref=t3-1-e7]");
+    expect(snap.accessibilityTree).toContain('combobox "Choice" [ref=t3-1-e9]');
+    expect(snap.accessibilityTree).toContain('option "One" value="1" [selected]');
+    expect(snap.accessibilityTree).toContain('option "Three" value="3" [disabled]');
+    const select = (...values: string[]) =>
+      invoke("select", { locator: "aria-ref=t3-1-e9", values }, tabId);
+    expect(yield* select("Two")).toEqual({ selected: ["2"] });
+    expect(commands.at(-1)).toMatchObject({
+      op: "select",
+      id: 9,
+      option: 11,
+      rev: 9,
+      x: 22,
+      v: 50,
+      y: 0,
+      metadataOnly: true,
+    });
+    expect(yield* select("1")).toEqual({ selected: ["1"] });
+    const afterSelect = commands.length;
+    yield* Effect.flip(select("Three"));
+    yield* Effect.flip(select("One", "Two"));
+    expect(commands).toHaveLength(afterSelect);
     const click = invoke("click", { locator: "aria-ref=t3-1-e7" }, tabId);
     yield* click;
     expect(commands.at(-1)).toMatchObject({
@@ -189,6 +222,7 @@ it.effect("uses one bound Firefox tab across broker, catalog and viewer handoff"
     // Even a read queued before takeover must not run under the new private grant.
     yield* viewer.input({ type: "gecko", id: 6, receivedGeneration: 0, command: { op: "attach" } });
     yield* Effect.flip(invoke("snapshot", {}, tabId));
+    yield* Effect.flip(select("Two"));
     yield* Effect.flip(click);
     expect(commands).toHaveLength(count);
     yield* viewer.input({
@@ -198,6 +232,7 @@ it.effect("uses one bound Firefox tab across broker, catalog and viewer handoff"
     });
     expect(commands.at(-1)).toEqual({ op: "profile", scope: "shared" });
     yield* viewer.input({ type: "releaseControl" });
+    yield* Effect.flip(select("Two"));
     yield* Effect.flip(click);
     // A lost write may already have taken effect. Recovery only observes the existing tab.
     const start = commands.length;
