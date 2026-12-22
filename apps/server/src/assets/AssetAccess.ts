@@ -1001,6 +1001,33 @@ export const attachmentDownload = Effect.fn("AssetAccess.attachmentDownload")(fu
   );
 });
 
+/** Downloads one exact file. The caller decides who may read it and passes its real path. */
+export const fileDownload = Effect.fn("AssetAccess.fileDownload")(function* (
+  resource: Extract<AssetResource, { _tag: "media-file" }>,
+) {
+  const path = yield* Path.Path;
+  const info = yield* openMediaFile(resource.path).pipe(
+    Effect.map((file) => file?.info ?? null),
+    Effect.scoped,
+  );
+  if (!info) return null;
+  const expiresAt = (yield* Clock.currentTimeMillis) + 5 * 60_000;
+  const { relativeUrl } = yield* signAsset(
+    resource,
+    {
+      version: 1,
+      kind: "media-file-exact",
+      filePath: resource.path,
+      download: true,
+      device: info.dev.toString(),
+      inode: info.ino.toString(),
+      expiresAt,
+    },
+    path.basename(resource.path),
+  );
+  return { relativeUrl, sizeBytes: Number(info.size) };
+});
+
 const signAsset = Effect.fn("AssetAccess.signAsset")(function* (
   resource: AssetResource,
   claims: AssetClaims,

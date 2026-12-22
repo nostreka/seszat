@@ -70,6 +70,10 @@ const IGNORED_GENERATED_NAMES = new Set([
   ".vite-plus",
 ]);
 
+// Tools tag directories they can recreate: https://bford.info/cachedir/
+const CACHE_TAG_NAME = "CACHEDIR.TAG";
+const CACHE_TAG_SIGNATURE = "Signature: 8a477f597d28d172789f06886806bc55";
+
 const WorkspaceObservation = Schema.Struct({
   firstSeenAt: Schema.String,
   lastActivityAt: Schema.String,
@@ -1160,12 +1164,16 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
         const dependency = name === "node_modules" || venv;
         const cargoTarget =
           name === "target" && (yield* pathExists(path.join(path.dirname(absolute), "Cargo.toml")));
-        if (
+        const generated =
           dependency ||
           cargoTarget ||
           name === "__pycache__" ||
-          IGNORED_GENERATED_NAMES.has(name)
-        ) {
+          IGNORED_GENERATED_NAMES.has(name) ||
+          (yield* fs.readFileString(path.join(absolute, CACHE_TAG_NAME)).pipe(
+            Effect.map((tag) => tag.startsWith(CACHE_TAG_SIGNATURE)),
+            Effect.orElseSucceed(() => false),
+          ));
+        if (generated) {
           directories.push({ path: relative, dependency });
         }
       }

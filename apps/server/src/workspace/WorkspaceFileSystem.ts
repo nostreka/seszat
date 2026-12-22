@@ -176,6 +176,14 @@ export class WorkspaceFileSystem extends Context.Service<
       { relativePath: string; bytes: Buffer; truncated: boolean; exists?: boolean },
       WorkspaceFileSystemError | WorkspacePaths.WorkspacePathOutsideRootError
     >;
+    /** The real path a read would open, or null when nothing is there. */
+    readonly resolveRead: (
+      input: ProjectReadFileInput,
+      limits?: WorkspaceReadLimits,
+    ) => Effect.Effect<
+      string | null,
+      WorkspaceFileSystemError | WorkspacePaths.WorkspacePathOutsideRootError
+    >;
     /** Writes inside a known workspace only. */
     readonly writeFile: (
       input: ProjectWriteFileInput,
@@ -463,11 +471,35 @@ export const make = Effect.gen(function* () {
     };
   });
 
-  const readBytes = Effect.fn("WorkspaceFileSystem.readBytes")(function* (
+  const resolveAllowedTarget = Effect.fn("WorkspaceFileSystem.resolveAllowedTarget")(function* (
     input: ProjectReadFileInput,
     limits?: WorkspaceReadLimits,
   ) {
     const target = yield* resolveReadTarget(input);
+    const { realTargetPath } = target;
+    const { roots, refuses } = limits ?? {};
+    if (
+      realTargetPath !== null &&
+      ((roots && !roots.some((root) => isInsideRealRoot(root, realTargetPath))) ||
+        (refuses && (refuses(target.requestedPath) || refuses(realTargetPath))) ||
+        (yield* isServerInternalPath(realTargetPath)))
+    ) {
+      return yield* new WorkspacePaths.WorkspacePathOutsideRootError({
+        workspaceRoot: input.cwd,
+        relativePath: input.relativePath,
+      });
+    }
+    return target;
+  });
+
+  const resolveRead: WorkspaceFileSystem["Service"]["resolveRead"] = (input, limits) =>
+    resolveAllowedTarget(input, limits).pipe(Effect.map((target) => target.realTargetPath));
+
+  const readBytes = Effect.fn("WorkspaceFileSystem.readBytes")(function* (
+    input: ProjectReadFileInput,
+    limits?: WorkspaceReadLimits,
+  ) {
+    const target = yield* resolveAllowedTarget(input, limits);
     const absentResult = {
       relativePath: target.relativePath,
       resolvedPath: input.relativePath,
@@ -480,16 +512,6 @@ export const make = Effect.gen(function* () {
     const realTargetPath = target.realTargetPath;
     if (realTargetPath === null) return absentResult;
     const { roots, refuses } = limits ?? {};
-    if (
-      (roots && !roots.some((root) => isInsideRealRoot(root, realTargetPath))) ||
-      (refuses && (refuses(target.requestedPath) || refuses(realTargetPath))) ||
-      (yield* isServerInternalPath(realTargetPath))
-    ) {
-      return yield* new WorkspacePaths.WorkspacePathOutsideRootError({
-        workspaceRoot: input.cwd,
-        relativePath: input.relativePath,
-      });
-    }
     const readOnlyReason = (yield* forgePaths.isForgeMirror(realTargetPath).pipe(
       Effect.mapError(
         (cause) =>
@@ -829,7 +851,7 @@ export const make = Effect.gen(function* () {
     };
   });
 
-  return WorkspaceFileSystem.of({ getMetadata, readFile, readBytes, writeFile });
+  return WorkspaceFileSystem.of({ getMetadata, readFile, readBytes, resolveRead, writeFile });
 });
 
 export const layer = Layer.effect(WorkspaceFileSystem, make);
