@@ -104,6 +104,7 @@ import * as PreviewBrowserHost from "./PreviewBrowserHost.ts";
 import { presentAsChrome, ServerBrowserContexts } from "./ServerBrowserContexts.ts";
 import { BrowserControlInterrupted, SessionControl } from "./SessionControl.ts";
 import { installPdfDocumentNavigation, isPdfAssetUrl } from "./PdfDocumentNavigation.ts";
+import { geckoFeatures } from "./GeckoAutomation.ts";
 import { makeGeckoBrowser } from "./GeckoBrowser.ts";
 import { makeBrowserService } from "./BrowserService.ts";
 import { sharedServerBrowserAgentId } from "./SharedThreadScope.ts";
@@ -338,6 +339,10 @@ export class ServerBrowserTabNotFoundError extends Schema.TaggedError<ServerBrow
     return "The server preview tab does not exist.";
   }
 }
+
+/** Browser's projected tabs share the server runtime, but Chromium must never open their pages. */
+const isLocalServerTab = (session: PreviewSessionSnapshot) =>
+  session.runtime === "server" && session.remoteBrowser === undefined;
 
 const isTabNotFound = Schema.is(ServerBrowserTabNotFoundError);
 const isHostSetupError = Schema.is(
@@ -993,7 +998,7 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
       if (tab.isolatedContext) await tab.page.context().close().catch(constVoid);
       const { sessions } = await runPromise(manager.list({ threadId: tab.threadId }));
       const snapshot = sessions.find(
-        (session) => session.tabId === tab.tabId && session.runtime === "server",
+        (session) => session.tabId === tab.tabId && isLocalServerTab(session),
       );
       if (!snapshot) {
         throw new ServerBrowserTabNotFoundError({ threadId: tab.threadId, tabId: tab.tabId });
@@ -2315,7 +2320,7 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
     if (existing) return existing;
     const { sessions } = yield* manager.list({ threadId: ThreadId.make(threadId) });
     const snapshot = sessions.find(
-      (session) => session.tabId === tabId && session.runtime === "server",
+      (session) => session.tabId === tabId && isLocalServerTab(session),
     );
     if (!snapshot) return yield* new ServerBrowserTabNotFoundError({ threadId, tabId });
     return yield* Effect.tryPromise({
@@ -3920,7 +3925,7 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
 
   const mirrorManagerEvent = (event: PreviewEvent) =>
     Effect.promise(async () => {
-      if (event.type === "opened" && event.snapshot.runtime === "server") {
+      if (event.type === "opened" && isLocalServerTab(event.snapshot)) {
         const key = tabKey(event.snapshot.threadId, event.snapshot.tabId);
         if (event.snapshot.automationOwner === undefined || pendingTabs.has(key) || tabs.has(key))
           await ensureTab(event.snapshot).catch(constVoid);
@@ -4858,7 +4863,7 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
         if (tabs.has(tabKey(key.threadId, key.tabId))) return;
         const { sessions } = yield* manager.list({ threadId: ThreadId.make(key.threadId) });
         const snapshot = sessions.find(
-          (session) => session.tabId === key.tabId && session.runtime === "server",
+          (session) => session.tabId === key.tabId && isLocalServerTab(session),
         );
         if (snapshot) yield* Effect.promise(() => ensureTab(snapshot).catch(constVoid));
       }).pipe(Effect.ignore),
@@ -4928,11 +4933,20 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
 
 export const makeHeadlessBrowser = make;
 
-/** Runs one browser at a time and replaces it when Browser is paired or turned off. */
-export const switchBrowser = Effect.fn("ServerBrowser.switchBrowser")(function* <R>(
+const stoppedBrowser: ServerBrowser["Service"] = {
+  ...geckoFeatures,
+  attachViewer: (input) => Effect.fail(new ServerBrowserTabNotFoundError(input)),
+};
+
+/**
+ * Runs one browser at a time. Pairing Browser waits for open Chromium tabs, whose pages can hold
+ * unsaved work. Once Browser runs, only the end of its access brings Chromium back.
+ */
+const switchBrowser = Effect.fn("ServerBrowser.switchBrowser")(function* <R>(
   configured: Effect.Effect<boolean>,
   build: (configured: boolean) => Effect.Effect<ServerBrowser["Service"], never, R>,
 ) {
+  const manager = yield* PreviewManager.PreviewManager;
   const parent = yield* Effect.scope;
   const start = Effect.fn("ServerBrowser.start")(function* (paired: boolean) {
     const scope = yield* Scope.fork(parent);
@@ -4942,11 +4956,36 @@ export const switchBrowser = Effect.fn("ServerBrowser.switchBrowser")(function* 
     );
     return { paired, scope, service };
   });
-  let current = yield* start(yield* configured);
+  // Undefined while switching, or after a failed switch until a later attempt succeeds.
+  let current: Effect.Success<ReturnType<typeof start>> | undefined = yield* start(
+    yield* configured,
+  );
+  let waiting = false;
   yield* Effect.gen(function* () {
     const paired = yield* configured;
-    if (paired === current.paired) return;
-    yield* Scope.close(current.scope, Exit.void);
+    if (paired === current?.paired) {
+      waiting = false;
+      return;
+    }
+    const { sessions } = yield* manager.list({});
+    if (current && paired && sessions.some(isLocalServerTab)) {
+      if (!waiting)
+        yield* Effect.logInfo("Browser is paired and takes over once open Chromium tabs close.");
+      waiting = true;
+      return;
+    }
+    waiting = false;
+    const previous = current;
+    current = undefined;
+    if (previous) yield* Scope.close(previous.scope, Exit.void);
+    if (!paired) {
+      const { sessions } = yield* manager.list({});
+      for (const { threadId, tabId, remoteBrowser } of sessions)
+        if (remoteBrowser)
+          yield* manager
+            .close({ threadId: ThreadId.make(threadId), tabId })
+            .pipe(Effect.ignore);
+    }
     current = yield* start(paired);
   }).pipe(
     Effect.catchCause((cause) => Effect.logWarning("Could not switch the preview browser.", cause)),
@@ -4954,13 +4993,14 @@ export const switchBrowser = Effect.fn("ServerBrowser.switchBrowser")(function* 
     Effect.forever,
     Effect.forkScoped,
   );
+  const service = () => current?.service ?? stoppedBrowser;
   return {
-    attachViewer: (input) => Effect.suspend(() => current.service.attachViewer(input)),
-    answerFileChooser: (input) => Effect.suspend(() => current.service.answerFileChooser(input)),
-    openDownload: (input) => Effect.suspend(() => current.service.openDownload(input)),
-    downloadLink: (input) => Effect.suspend(() => current.service.downloadLink(input)),
-    clearProfile: (profileId) => Effect.suspend(() => current.service.clearProfile(profileId)),
-    profileReporter: Effect.suspend(() => current.service.profileReporter),
+    attachViewer: (input) => Effect.suspend(() => service().attachViewer(input)),
+    answerFileChooser: (input) => Effect.suspend(() => service().answerFileChooser(input)),
+    openDownload: (input) => Effect.suspend(() => service().openDownload(input)),
+    downloadLink: (input) => Effect.suspend(() => service().downloadLink(input)),
+    clearProfile: (profileId) => Effect.suspend(() => service().clearProfile(profileId)),
+    profileReporter: Effect.suspend(() => service().profileReporter),
   } satisfies ServerBrowser["Service"];
 });
 

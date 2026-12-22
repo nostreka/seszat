@@ -1,8 +1,7 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Exercise the real private socket and descriptors.
-import { mkdir, mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { browserService } from "./PreviewBrowserHost.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { expect, it } from "@effect/vitest";
 import {
@@ -14,15 +13,19 @@ import {
   type PreviewAutomationSnapshot,
   type OrchestrationV2DomainEvent,
 } from "@seszat/contracts";
-import { Effect, Fiber, Queue, Stream } from "effect";
+import { Context, Effect, Fiber, Layer, Queue, Stream } from "effect";
 import * as TestClock from "effect/testing/TestClock";
+import { layerTest } from "../config.ts";
+import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 import { liveThreadsLayer, liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 import * as Broker from "../mcp/PreviewAutomationBroker.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
 import * as Manager from "./Manager.ts";
 import { makeBrowserService } from "./BrowserService.ts";
-import { geckoFeatures } from "./GeckoAutomation.ts";
-import { ServerBrowserTabNotFoundError, switchBrowser } from "./ServerBrowser.ts";
+import * as DesktopBrowserChannel from "./DesktopBrowserChannel.ts";
+import * as PreviewAgentActivity from "./PreviewAgentActivity.ts";
+import { PreviewBrowser } from "./PreviewBrowser.ts";
+import { layer, ServerBrowser, ServerBrowserContextsProvider } from "./ServerBrowser.ts";
 
 const environmentId = EnvironmentId.make("environment");
 const parent = ThreadId.make("parent");
@@ -167,10 +170,12 @@ const fixture = Effect.gen(function* () {
         : {}),
     };
   };
-  const start = Effect.gen(function* () {
+  const startWith = Effect.fnUntraced(function* <E, R>(
+    build: Effect.Effect<ServerBrowser["Service"], E, R>,
+  ) {
     const broker = yield* Broker.make;
     const manager = yield* Manager.make;
-    const browser = yield* makeBrowserService(environmentId, path, dir).pipe(
+    const browser = yield* build.pipe(
       Effect.provideService(Broker.PreviewAutomationBroker, broker),
       Effect.provideService(Manager.PreviewManager, manager),
       Effect.provideService(ThreadManagementService, {
@@ -206,49 +211,126 @@ const fixture = Effect.gen(function* () {
         input,
         ...(tab ? { tabId: tab } : {}),
       });
-    return { call, browser, manager };
+    return { call, browser, manager, broker };
   });
-  return { start, state, record, commands, events, held, release, cancelled, dir };
+  const start = startWith(makeBrowserService(environmentId, path, dir));
+  return { start, startWith, state, record, commands, events, held, release, cancelled, dir };
 });
 
-// Catches an unpaired host losing Chromium, an offline Browser falling back to it, and a switch that needs a restart.
-it.effect("uses Chromium until Browser is paired and again after it is turned off", () =>
+// Catches an unpaired host losing Chromium, pairing that discards open pages, a dead browser serving
+// after a failed switch, an outage falling back to Chromium, and Chromium adopting Browser's tabs.
+it.effect("switches between Chromium and Browser without losing or mixing tabs", () =>
   Effect.gen(function* () {
-    const { dir } = yield* fixture;
-    const { configured, socket } = yield* browserService(dir);
-    expect(socket).toBe(dir + "/browser/agent.sock");
-    let paired = yield* configured;
-    const running: string[] = [];
-    yield* switchBrowser(
-      Effect.sync(() => paired),
-      (browser) =>
-        Effect.acquireRelease(
-          Effect.sync(() => {
-            running.push(browser ? "browser" : "chromium");
-            return {
-              ...geckoFeatures,
-              attachViewer: (input: { threadId: string; tabId: string }) =>
-                Effect.fail(new ServerBrowserTabNotFoundError(input)),
-            };
-          }),
-          () => Effect.sync(() => running.pop()),
+    const { startWith, state, dir } = yield* fixture;
+    const marker = dir + "/userdata/browser";
+    const opened: string[] = [];
+    const { call, browser, manager, broker } = yield* startWith(
+      Layer.build(layer).pipe(
+        Effect.map((services) => Context.get(services, ServerBrowser)),
+        Effect.provide(
+          Layer.mergeAll(DesktopBrowserChannel.layer, PreviewAgentActivity.layer).pipe(
+            Layer.provideMerge(layerTest(dir, dir)),
+          ),
         ),
+        Effect.provideService(PreviewBrowser, {
+          executable: Effect.die("unused"),
+          installed: Effect.succeedNone,
+        }),
+        Effect.provideService(ServerEnvironment, {
+          getEnvironmentId: Effect.succeed(environmentId),
+          getDescriptor: Effect.die("unused"),
+        }),
+        Effect.provideService(ServerBrowserContextsProvider, {
+          presentAsChrome: () => Promise.resolve(),
+          create: () => ({
+            contextFor: (profile) => {
+              opened.push(profile);
+              return Promise.reject(new Error("No Chromium in this test."));
+            },
+            scratchPage: () => Promise.reject(new Error("unused")),
+            connectDesktopPage: () => Promise.reject(new Error("unused")),
+            clearProfile: () => Promise.resolve(),
+            close: () => Promise.resolve(),
+          }),
+        }),
+      ),
     );
-    const check = Effect.gen(function* () {
-      paired = yield* configured;
-      yield* TestClock.adjust("1 second");
+    // Directory checks are real I/O, so let them settle between clock steps.
+    const checks = Effect.fnUntraced(function* (done: Effect.Effect<boolean>) {
+      for (let i = 0; i < 200 && !(yield* done); i++) {
+        yield* TestClock.adjust("1 second");
+        yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 5)));
+      }
+      expect(yield* done).toBe(true);
     });
-    yield* check;
-    expect(running).toEqual(["chromium"]);
-    // Paired, with nothing listening on the socket.
-    yield* Effect.promise(() => mkdir(dir + "/browser", { mode: 0o700 }));
-    yield* check;
-    expect(running).toEqual(["browser"]);
-    yield* check;
-    expect(running).toEqual(["browser"]);
-    yield* Effect.promise(() => rm(dir + "/browser", { recursive: true }));
-    yield* check;
-    expect(running).toEqual(["chromium"]);
+    const severalChecks = Effect.suspend(() => {
+      let left = 10;
+      return checks(Effect.sync(() => left-- <= 0));
+    });
+    const view = (threadId: ThreadId, tab: string) =>
+      Effect.flip(
+        browser.attachViewer({
+          threadId,
+          tabId: tab,
+          canOperate: true,
+          maxWidth: 1280,
+          maxHeight: 800,
+          quality: 90,
+        }),
+      );
+
+    yield* severalChecks;
+    expect(yield* call("status")).toMatchObject({ available: true, tabId: null });
+    const page = yield* manager.open({ threadId: parent, runtime: "server", url });
+    yield* checks(Effect.sync(() => opened.length > 0));
+    opened.length = 0;
+
+    // Paired with a page open and a catalog that cannot be read.
+    yield* Effect.promise(async () => {
+      await mkdir(marker, { mode: 0o700 });
+      await writeFile(marker + "/tabs.json", "{");
+    });
+    yield* severalChecks;
+    expect(yield* broker.usesBrowserService).toBe(false);
+    expect(yield* call("status")).toMatchObject({ available: true });
+    expect((yield* manager.list({})).sessions).toMatchObject([{ tabId: page.tabId }]);
+
+    // The page closes and the switch fails: neither browser may answer.
+    yield* manager.close({ threadId: parent, tabId: page.tabId });
+    yield* severalChecks;
+    yield* Effect.flip(call("status"));
+    yield* Effect.flip(browser.clearProfile("default"));
+    expect((yield* view(parent, page.tabId))._tag).toBe("ServerBrowserTabNotFoundError");
+
+    // Paired and offline, then online.
+    yield* Effect.promise(() => rm(marker + "/tabs.json"));
+    yield* checks(broker.usesBrowserService);
+    expect((yield* Effect.flip(call("open", { url }))).message).toContain("offline");
+    yield* Effect.promise(() => symlink(dir + "/agent.sock", marker + "/agent.sock"));
+    expect((yield* call("open", { url })).tabId).toBe(tabId);
+    state.online = false;
+    yield* severalChecks;
+    yield* Effect.flip(call("status", {}, tabId));
+    expect(yield* broker.usesBrowserService).toBe(true);
+    const [remote] = (yield* manager.list({})).sessions;
+    expect(remote).toMatchObject({ tabId, remoteBrowserState: "offline" });
+    expect(opened).toEqual([]);
+
+    // Turned off.
+    yield* Effect.promise(() => rm(marker, { recursive: true }));
+    yield* checks(Effect.map(broker.usesBrowserService, (used) => !used));
+    yield* severalChecks;
+    expect((yield* manager.list({})).sessions).toEqual([]);
+    expect(yield* call("status")).toMatchObject({ available: true, tabId: null });
+    yield* manager.projectRemote({
+      threadId: parent,
+      remoteBrowser: remote!.remoteBrowser!,
+      remoteBrowserState: "offline",
+      navStatus: { _tag: "Success", url, title: "" },
+    });
+    yield* severalChecks;
+    expect((yield* view(parent, tabId))._tag).toBe("ServerBrowserTabNotFoundError");
+    expect(opened).toEqual([]);
   }).pipe(
     Effect.provide(liveThreadsLayer),
     Effect.provide(NodeServices.layer),
