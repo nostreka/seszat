@@ -12,6 +12,8 @@ import {
 import { imageMimeTypeFromBytes } from "@seszat/shared/image";
 import { readImageDimensions } from "@seszat/shared/imageDimensions";
 import { Effect, FileSystem, Path, Schema } from "effect";
+import { fileDownload } from "../assets/AssetAccess.ts";
+import { AssetSigner } from "../assets/AssetSigner.ts";
 import { makeIsServerInternalPath } from "../auth/serverInternalPaths.ts";
 import { ServerConfig } from "../config.ts";
 import { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
@@ -40,6 +42,7 @@ export const makeThreadReader = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const internal = yield* makeIsServerInternalPath;
+  const signer = yield* AssetSigner;
   const { browserArtifactsDir } = yield* ServerConfig;
 
   const access = Effect.fnUntraced(function* (threadId: ThreadId) {
@@ -112,7 +115,7 @@ export const makeThreadReader = Effect.gen(function* () {
     limits: WorkspaceReadLimits,
   ): Effect.fn.Return<ThreadReadResourceResult, unknown> {
     const { roots, refuses } = limits;
-    if (input.kind === "file" || input.kind === "image") {
+    if (input.kind === "file" || input.kind === "image" || input.kind === "download") {
       // Resolve links such as ../notes.md on the host. The actual target is
       // checked against the agent's roots after resolving symbolic links.
       const relativePath =
@@ -121,6 +124,21 @@ export const makeThreadReader = Effect.gen(function* () {
         input.path.split("/").includes("..")
           ? cwd + path.sep + input.path
           : input.path;
+      if (input.kind === "download") {
+        const file = yield* files.resolveRead({ cwd, relativePath }, limits).pipe(
+          Effect.flatMap((real) =>
+            real === null
+              ? Effect.succeed(null)
+              : fileDownload({ _tag: "media-file", threadId: input.threadId, path: real }),
+          ),
+          Effect.provideService(AssetSigner, signer),
+          Effect.provideService(Path.Path, path),
+          Effect.orElseSucceed(() => null),
+        );
+        return file
+          ? { kind: "download", path: relativePath, ...file }
+          : { kind: "unavailable", reason: "missing" };
+      }
       if (input.kind === "image") {
         let within = limits;
         if (input.inline) {
