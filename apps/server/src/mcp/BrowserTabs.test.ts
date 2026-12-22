@@ -744,3 +744,89 @@ it.effect(
       expect(nextTurnStatus.tabId).toBe(serverTabId);
     }).pipe(Effect.provide(NodeCrypto.layer)),
 );
+
+// Catches a native share that ended, or was renewed for the next turn, making a live browser look disconnected.
+it.effect("keeps live browsers reachable across turns and native tab shares", () =>
+  Effect.gen(function* () {
+    const broker = yield* make;
+    const environmentId = EnvironmentId.make("host");
+    const threadId = ThreadId.make("one");
+    const seen: string[] = [];
+    // Each host answers with its own tab, as Browser and a shared native tab do.
+    const attach = Effect.fnUntraced(function* (clientId: string, tab: string, scoped: boolean) {
+      const ready = yield* Deferred.make<void>();
+      const events = yield* broker.connect(
+        { clientId, environmentId },
+        scoped
+          ? { threadId, isScopeActive: () => Effect.succeed(true) }
+          : { preferred: true, personalBrowser: true },
+      );
+      const tabId = PreviewTabId.make(tab);
+      const fiber = yield* events.pipe(
+        Stream.runForEach((event) => {
+          if (event.type === "connected") return Deferred.succeed(ready, undefined);
+          seen.push(`${tab}:${event.request.operation}`);
+          return broker.respond({
+            clientId,
+            connectionId: event.connectionId,
+            requestId: event.request.requestId,
+            ok: true,
+            result: { available: true, tabId, tabs: [{ tabId, url: null }] },
+          });
+        }),
+        Effect.forkScoped,
+      );
+      yield* Deferred.await(ready);
+      return fiber;
+    });
+    const invoke = (turn: string, operation: "open" | "snapshot" | "click", tabId?: string) =>
+      broker.invoke<{ tabId: PreviewTabId }>({
+        scope: {
+          environmentId,
+          thread: {
+            threadId,
+            providerSessionId: "ps",
+            providerInstanceId: liveThreadShell(threadId).providerInstanceId,
+            previewExecutor: { id: turn, runId: RunId.make(turn), isCurrent: Effect.succeed(true) },
+          },
+          client: undefined,
+          issuedAt: 1,
+          requestNamespace: "test",
+          capabilities: new Set(["preview"] as const),
+        },
+        operation,
+        input: {},
+        ...(tabId ? { tabId: PreviewTabId.make(tabId) } : {}),
+      });
+    const disconnected = { browserReason: "disconnected" };
+
+    const server = yield* attach(SERVER_BROWSER_AUTOMATION_CLIENT_ID, "server", false);
+    expect((yield* invoke("turn-1", "open")).tabId).toBe("server");
+
+    // The next turn continues on the server tab although a native share came and went.
+    yield* Fiber.interrupt(yield* attach("native", "native-1", true));
+    expect((yield* invoke("turn-2", "snapshot")).tabId).toBe("server");
+
+    // Once the agent used the native tab, losing it still fails instead of crossing over.
+    const shared = yield* attach("native", "native-2", true);
+    expect((yield* invoke("turn-2", "snapshot", "native-2")).tabId).toBe("native-2");
+    yield* Fiber.interrupt(shared);
+    seen.length = 0;
+    expect(yield* Effect.flip(invoke("turn-2", "click"))).toMatchObject(disconnected);
+    expect(yield* Effect.flip(invoke("turn-3", "click"))).toMatchObject(disconnected);
+
+    // A share renewed for the next turn is live; the turn that lost its tab must look again first.
+    const renewed = yield* attach("native", "native-3", true);
+    expect(yield* Effect.flip(invoke("turn-2", "click"))).toMatchObject(disconnected);
+    expect(yield* Effect.flip(invoke("turn-3", "click", "native-2"))).toMatchObject(disconnected);
+    expect(seen).toEqual([]);
+    expect((yield* invoke("turn-3", "snapshot")).tabId).toBe("native-3");
+
+    // An ordinary open needs the server browser, so its absence is not a lost native tab.
+    yield* Fiber.interrupt(renewed);
+    yield* Fiber.interrupt(server);
+    expect((yield* Effect.flip(invoke("turn-3", "open"))).message).toContain(
+      "server-owned browser",
+    );
+  }).pipe(Effect.provide(NodeCrypto.layer)),
+);

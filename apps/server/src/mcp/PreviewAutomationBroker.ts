@@ -1211,15 +1211,27 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
       ) {
         connection = serverConnection;
       } else if (
+        selectedEntry !== undefined &&
+        !selectedLive &&
+        serverConnection &&
+        previous?.queue === serverConnection.queue
+      ) {
+        // The agent last used the server browser, so a share that ended since then was not its target.
+        if (!supportsRequest(serverConnection)) return reject("unsupported");
+        connection = serverConnection;
+      } else if (
         !inventory &&
         input.operation !== "open" &&
         previous &&
         !isServerClient(previous.clientId) &&
-        !hasLiveAssignment
+        !hasLiveAssignment &&
+        // A share renewed for this turn is a new choice, not the tab an earlier turn lost.
+        !(selectedLive && previous.executorId !== executor?.id)
       ) {
         return reject("disconnected");
       } else if (selectedEntry !== undefined) {
-        if (!selectedLive) return reject("disconnected");
+        // An ordinary open wants the server browser, so its absence is not a lost native tab.
+        if (!selectedLive) return reject(input.operation === "open" ? undefined : "disconnected");
         if (!supportsRequest(selected)) return reject("unsupported");
         connection = selected;
         allowAssignedTab = true;
