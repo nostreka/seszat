@@ -268,6 +268,12 @@ export const ThreadReadResourceInput = Schema.Union([
     path: Schema.NonEmptyString.check(Schema.isMaxLength(4096)),
     inline: Schema.Boolean,
   }),
+  // Any file as a signed URL, for previews that need its bytes or exceed the inline limits.
+  Schema.Struct({
+    threadId: ThreadId,
+    kind: Schema.Literal("download"),
+    path: Schema.NonEmptyString.check(Schema.isMaxLength(4096)),
+  }),
   Schema.Struct({ threadId: ThreadId, kind: Schema.Literal("changes") }),
   Schema.Struct({
     threadId: ThreadId,
@@ -292,6 +298,12 @@ export const ThreadReadResourceResult = Schema.Union([
     path: Schema.String,
     contents: Schema.String,
     truncated: Schema.Boolean,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("download"),
+    path: Schema.String,
+    relativeUrl: Schema.String,
+    sizeBytes: NonNegativeInt,
   }),
   Schema.Struct({
     kind: Schema.Literal("changes"),
