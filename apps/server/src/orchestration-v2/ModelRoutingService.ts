@@ -24,6 +24,7 @@ import {
   ModelRoutingAllocationResponse,
   ModelRoutingErrorResponse,
   ModelRoutingPolicyResult,
+  ModelRoutingPoolBudgetsPayload,
   ModelRoutingConfirmResult,
   ModelRoutingActivityResult,
   type ModelRoutingSettlement,
@@ -65,12 +66,14 @@ import {
   ModelRoutingRequestError,
   openModelRoutingStore,
   policyRevision,
+  windowKind,
   type ModelRoutingStore,
   type ModelRoutingStorePreviewCandidate,
   type ModelRoutingStorePreviewResult,
 } from "@seszat/shared/modelRoutingStore";
 import { modelSelectionsEqual } from "@seszat/shared/model";
 import { exhaustedUsageWindow } from "@seszat/shared/usageLimits";
+import * as Cache from "effect/Cache";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Context from "effect/Context";
@@ -227,6 +230,42 @@ function localBudgetForModel(
   return applicable.length ? { checkedAt: limits.checkedAt, windows: applicable } : undefined;
 }
 
+/** What the proxy's pools serving this model still have left, read as one account's budget. */
+function poolBudgetForModel(
+  { pools }: ModelRoutingPoolBudgetsPayload,
+  model: string,
+  now: number,
+): ModelRoutingLocalBudget | undefined {
+  const readings = pools.flatMap((pool) => {
+    const served = modelRoutingPoolModel(pool.models, model);
+    if (served === null) return [];
+    return pool.windows.filter(
+      (window) =>
+        window.state !== "unknown" &&
+        (window.scope === "account" || window.models?.includes(served) === true),
+    );
+  });
+  if (readings.length === 0) return;
+  return {
+    // One stale reading makes the whole budget unknown rather than overstated.
+    checkedAt: DateTime.formatIso(
+      DateTime.makeUnsafe(
+        Math.min(
+          ...readings.map(({ observed_at }) => (observed_at ? Date.parse(observed_at) || 0 : now)),
+        ),
+      ),
+    ),
+    windows: readings.map((window) => ({
+      kind: windowKind(window.kind),
+      usedPercent: window.state === "exhausted" ? 100 : 100 - (window.remaining_percent ?? 100),
+      exhausted: window.state === "exhausted",
+      resetsAt: window.resets_at,
+      headroom: window.headroom,
+      capacityShare: window.capacity_share,
+    })),
+  };
+}
+
 // Resolve a portable harness name only among eligible local accounts. An
 // exhausted account must not mask a second one offering the same model.
 function jobProviders(
@@ -344,6 +383,33 @@ const make = Effect.gen(function* () {
         ),
         (store) => Effect.sync(() => store.close()),
       );
+
+  // A proxied provider cannot report the subscriptions behind its endpoint, but CLIProxyAPI
+  // publishes what its account pools have left. Other endpoints lack the route and stay unknown.
+  const poolBudgets = yield* Cache.make({
+    capacity: 16,
+    timeToLive: "1 minute",
+    lookup: (endpoint: string) =>
+      http.get(`${endpoint}/v0/usage/pools`).pipe(
+        Effect.flatMap(HttpClientResponse.filterStatusOk),
+        Effect.flatMap(HttpClientResponse.schemaBodyJson(ModelRoutingPoolBudgetsPayload)),
+        Effect.timeout("3 seconds"),
+      ),
+  });
+  const budgetForModel = Effect.fn("ModelRoutingService.budgetForModel")(function* (
+    provider: ServerProvider | undefined,
+    model: string,
+    now: number,
+  ) {
+    const reported = localBudgetForModel(provider, model, now);
+    const endpoint = provider?.auth.endpoint;
+    // A shared coordinator reads the proxy's pools itself.
+    if (reported || local === null || !endpoint) return reported;
+    return yield* Cache.get(poolBudgets, endpoint).pipe(
+      Effect.map((payload) => poolBudgetForModel(payload, model, now)),
+      Effect.orElseSucceed(() => undefined),
+    );
+  });
 
   // One-shot admissions never resume after a host restart.
   yield* sql`UPDATE model_routing_allocations SET release_requested = 1, settlement = 'cancelled'
@@ -616,14 +682,21 @@ const make = Effect.gen(function* () {
       document?.revision ?? ModelRoutingPolicyRevision.make(policyRevision(defaultPolicy!));
     if (input.policyRevision !== undefined && input.policyRevision !== revision)
       return yield* routingError("The routing policy changed. Refresh the prepared request.");
-    const offer = eligible.map(
-      ({ candidateId, modelFamily, localTargetRef, localBudget, selection }) => {
+    const offer = yield* Effect.forEach(
+      eligible,
+      Effect.fnUntraced(function* ({
+        candidateId,
+        modelFamily,
+        localTargetRef,
+        localBudget,
+        selection,
+      }) {
         if (local && !localBudget) {
           const provider = snapshots.find((entry) => entry.instanceId === localTargetRef);
-          localBudget = localBudgetForModel(provider, selection.model, now);
+          localBudget = yield* budgetForModel(provider, selection.model, now);
         }
         return { candidateId, modelFamily, localTargetRef, localBudget };
-      },
+      }),
     );
     return { policyRevision: revision, defaultPolicy, offer, pinCandidateId };
   });
@@ -1156,16 +1229,19 @@ const make = Effect.gen(function* () {
           locationContext: input.locationContext === true,
         },
       });
-      const enriched = offer.map((entry) => {
-        if ((local !== null || !modelRoutingUsesProxyPool(entry.harness)) && !entry.localBudget) {
-          const provider = snapshots.find((p) => p.instanceId === entry.localTargetRef);
-          return {
-            ...entry,
-            localBudget: localBudgetForModel(provider, entry.selection.model, now),
-          };
-        }
-        return entry;
-      });
+      const enriched = yield* Effect.forEach(
+        offer,
+        Effect.fnUntraced(function* (entry) {
+          if ((local !== null || !modelRoutingUsesProxyPool(entry.harness)) && !entry.localBudget) {
+            const provider = snapshots.find((p) => p.instanceId === entry.localTargetRef);
+            return {
+              ...entry,
+              localBudget: yield* budgetForModel(provider, entry.selection.model, now),
+            };
+          }
+          return entry;
+        }),
+      );
       const offerById = new Map(enriched.map((entry) => [entry.candidateId as string, entry]));
       const evaluation =
         local !== null

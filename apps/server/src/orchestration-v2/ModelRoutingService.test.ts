@@ -826,3 +826,146 @@ it.effect("previews default tiers read-only and commits pinned winners while adv
     );
   }),
 );
+
+// Catches Auto ignoring spent subscriptions behind CLIProxyAPI on a host without a coordinator,
+// and a proxy read taking models outside its pools, or on other endpoints, out of the choice.
+it.effect("ranks proxied providers by the budgets their proxy publishes", () =>
+  Effect.gen(function* () {
+    const now = Date.parse("2026-12-22T16:30:00.000Z");
+    yield* TestClock.setTime(now);
+    const at = (hours: number) => new Date(now + hours * 3_600_000).toISOString();
+    const proxied = (instanceId: string, driver: string, family: string, endpoint: string) =>
+      Schema.decodeSync(ServerProvider)({
+        ...provider,
+        instanceId,
+        driver,
+        supportsRepositoryFree: true,
+        auth: { status: "unknown", endpoint },
+        usageLimits: {
+          checkedAt: at(0),
+          windows: [],
+          unavailable: { reason: "unsupported" },
+        },
+        models: [
+          {
+            slug: `${family}-model`,
+            name: family,
+            isCustom: false,
+            isDefault: true,
+            capabilities: { modelFamily: family },
+          },
+        ],
+      });
+    const proxy = "https://proxy.test";
+    const snapshots = [
+      proxied("codex", "codex", "openai", proxy),
+      proxied("claude", "claudeAgent", "anthropic", proxy),
+      proxied("cursor", "cursor", "unpooled", proxy),
+      proxied("opencode", "opencode", "other", "https://elsewhere.test"),
+    ];
+    const settings: ServerSettings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      providerInstances: Object.fromEntries(
+        snapshots.map(({ instanceId, driver }) => [instanceId, { driver, enabled: true }]),
+      ),
+    };
+    const pool = (family: string, window: object) => ({
+      name: family,
+      declared_members: 2,
+      models: [`${family}-model`],
+      windows: [
+        {
+          id: "weekly",
+          kind: "weekly",
+          scope: "account",
+          capacity_share: 1,
+          members: 2,
+          observed_at: at(0),
+          resets_at: at(100),
+          ...window,
+        },
+      ],
+    });
+    let openai: object = { state: "known", headroom: 0.58, remaining_percent: 35 };
+    const requests: string[] = [];
+    const http = Layer.succeed(
+      HttpClient.HttpClient,
+      HttpClient.make((request) =>
+        Effect.sync(() => {
+          requests.push(request.url);
+          return HttpClientResponse.fromWeb(
+            request,
+            request.url === `${proxy}/v0/usage/pools`
+              ? Response.json({
+                  pools: [
+                    pool("openai", openai),
+                    pool("anthropic", { state: "known", headroom: 1.02, remaining_percent: 84 }),
+                  ],
+                })
+              : new Response("not found", { status: 404 }),
+          );
+        }),
+      ),
+    );
+    yield* Effect.gen(function* () {
+      const routing = yield* ModelRoutingService;
+      const preview = routing
+        .preview({ settings, projectId: null, tiers: ["standard"] })
+        .pipe(
+          Effect.map(({ tiers }) =>
+            Object.fromEntries(
+              tiers[0]!.alternatives.map(({ instanceId, available, headroom, availableAt }) => [
+                instanceId,
+                { available, headroom, availableAt },
+              ]),
+            ),
+          ),
+        );
+      const free = (headroom: number) => ({ available: true, headroom, availableAt: null });
+      expect(yield* preview).toEqual({
+        codex: free(0.58),
+        claude: free(1.02),
+        cursor: free(1),
+        opencode: free(1),
+      });
+      // Every model shares one read of its endpoint.
+      expect(requests.sort()).toEqual([
+        "https://elsewhere.test/v0/usage/pools",
+        "https://proxy.test/v0/usage/pools",
+      ]);
+
+      openai = { state: "exhausted", remaining_percent: 0 };
+      yield* TestClock.adjust("2 minutes");
+      expect((yield* preview)["codex"]).toEqual({
+        available: false,
+        headroom: null,
+        availableAt: at(100),
+      });
+      const chosen = new Set<string>();
+      for (let run = 0; run < 6; run += 1) {
+        const { selection } = yield* routing
+          .independent({ settings, projectId: null, complexity: "standard" })
+          .pipe(Effect.scoped);
+        chosen.add(selection.instanceId);
+      }
+      expect([...chosen].sort()).toEqual(["claude", "cursor", "opencode"]);
+    }).pipe(
+      Effect.provide(
+        layer.pipe(
+          Layer.provide(SqlitePersistence.layerMemory),
+          Layer.provide(configLayerTest("/test", { prefix: "seszat-pool-budgets-" })),
+          Layer.provide(
+            Layer.mock(ServerEnvironmentIdentity)({
+              getEnvironmentId: Effect.succeed(EnvironmentId.make("local-pools")),
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(ProviderRegistry)({ getProviders: Effect.sync(() => snapshots) }),
+          ),
+          Layer.provide(http),
+          Layer.provide(NodeServices.layer),
+        ),
+      ),
+    );
+  }),
+);
