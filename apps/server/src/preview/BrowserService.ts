@@ -13,6 +13,7 @@ import { PreviewAutomationBroker } from "../mcp/PreviewAutomationBroker.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
 import { browserCatalog, controls, origin, navStatus, type Tab } from "./BrowserCatalog.ts";
 import { BrowserRefused, connectBrowser, LostReply } from "./BrowserConnection.ts";
+import { browserDownloads } from "./BrowserDownloads.ts";
 import {
   changed,
   geckoAutomation,
@@ -22,6 +23,7 @@ import {
   unsupported,
   viewport,
 } from "./GeckoAutomation.ts";
+import type { Command } from "./GeckoConnection.ts";
 import { PreviewManager } from "./Manager.ts";
 import { type ServerBrowser, ServerBrowserTabNotFoundError } from "./ServerBrowser.ts";
 import { BrowserControlInterrupted } from "./SessionControl.ts";
@@ -75,6 +77,7 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
   const threads = yield* ThreadManagementService;
   const run = Effect.runPromiseWith(yield* Effect.context<never>());
   const catalog = yield* Effect.promise(() => browserCatalog(dir, environment));
+  const downloads = yield* browserDownloads;
   let channel: Channel | undefined;
   let connectionId: string;
   let stopped = false;
@@ -261,6 +264,9 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
       try {
         const { meta } = await send({ op: "catalog" });
         const online = catalog.reconcile(thread, meta);
+        for (const t of previouslyAvailable) {
+          if (t.state === "expired") await downloads.discard(t.descriptor.tab);
+        }
         const group = await project(thread);
         await catalog.flush();
         const all = catalog.owned(thread);
@@ -302,6 +308,7 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
             if (meta.closed !== true || meta.tab !== tabId)
               throw new Error("Browser did not confirm closure.");
             catalog.discard(t);
+            await downloads.discard(tabId);
             await catalog.flush();
             await run(manager.close({ threadId: group, tabId }));
             await project(thread);
@@ -309,21 +316,42 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
           }
           if (controls(t)) {
             const automation = (t.automation ??= geckoAutomation(tabId, crypto.randomUUID() + "-"));
+            const commandReply = async (command: Command) => {
+              const reply = await send({ op: "command", ...identity, command });
+              catalog.accept(thread, reply.meta.record, t);
+              if (!controls(t) || t.record?.generation !== identity.generation) {
+                await project(thread);
+                throw inactive();
+              }
+              return reply;
+            };
+            let entries: unknown;
             const result = await automation.action(
               operation === "snapshot"
                 ? { ...req, input: { ...input, pixelsRequired: input.pixelsRequired === true } }
                 : req,
               async (command) => {
-                const reply = await send({ op: "command", ...identity, command });
-                catalog.accept(thread, reply.meta.record, t);
-                if (!controls(t) || t.record?.generation !== identity.generation) {
-                  await project(thread);
-                  throw inactive();
-                }
+                const list = operation === "status" && command.op === "inspect";
+                const reply = await commandReply(
+                  list ? { ...command, includeDownloads: true } : command,
+                );
+                if (list) entries = reply.meta.downloads;
                 automation.update(command, reply.meta);
                 return reply;
               },
             );
+            if (entries !== undefined) {
+              const saved = await downloads.sync(
+                tabId,
+                entries,
+                deadline,
+                async (download, offset) =>
+                  (await commandReply({ op: "download", download, offset })).pixels,
+              );
+              await project(thread);
+              await current();
+              return { ...status(all, t), downloads: saved };
+            }
             if (!open && operation !== "navigate" && operation !== "status") {
               await project(thread);
               await current();

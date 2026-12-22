@@ -74,7 +74,8 @@ export function geckoAutomation(tabId: string, namespace = "") {
   ) {
     const input = req.input as Record<string, unknown>;
     const call = async (command: Command) => {
-      if (["go", "point", "key", "sync", "select"].includes(command.op)) command.metadataOnly = true;
+      if (["go", "point", "key", "sync", "select", "wheel"].includes(command.op))
+        command.metadataOnly = true;
       const reply = await send(command);
       if (reply.meta.refused) {
         invalidate();
@@ -129,7 +130,7 @@ export function geckoAutomation(tabId: string, namespace = "") {
               if (t.truncated) lines.push("  - … (options truncated)");
               return lines.join("\n");
             }
-            return `- ${t.field ? "textbox" : t.link ? "link" : "button"} ${JSON.stringify(t.name)} [ref=${ref}]`;
+            return `- ${t.field ? "textbox" : t.link ? "link" : "button"} ${JSON.stringify(t.name)} [ref=${ref}]${t.selected ? " [selected]" : ""}`;
           })
           .join("\n");
         const info: PreviewAutomationSnapshotMetadata = {
@@ -158,8 +159,24 @@ export function geckoAutomation(tabId: string, namespace = "") {
         };
       }
       case "scroll": {
-        if (input.deltaX || input.selector || input.locator || typeof input.deltaY !== "number")
-          throw unsupported();
+        if (input.deltaX || input.selector || typeof input.deltaY !== "number") throw unsupported();
+        if (input.locator !== undefined) {
+          const target = refs.get(String(input.locator));
+          if (!target) throw changed();
+          const { id, x, v } = target;
+          await call({
+            op: "wheel",
+            rev: scene.rev,
+            id,
+            x,
+            v,
+            y: scene.y,
+            frame: 0,
+            deltaY: input.deltaY,
+          });
+          invalidate();
+          return;
+        }
         const { meta } = await call({ op: "inspect" });
         const y = Math.max(
           0,

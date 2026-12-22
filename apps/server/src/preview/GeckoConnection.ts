@@ -8,6 +8,7 @@ export interface Target {
   name: string;
   link?: boolean;
   field?: boolean;
+  selected?: boolean;
   options?: { id: number; label: string; value: string; selected: boolean; disabled: boolean }[];
   truncated?: boolean;
 }

@@ -59,7 +59,7 @@ const readonlyBrowserTool = <T extends Tool.Any>(tool: T): T =>
 
 const PreviewStatusTool = Tool.make("preview_status", {
   description:
-    "Omit tabId to refresh all attached native and server tabs, including tabs shared during this turn. Use each tab's browserAccess and ownedByCaller. Watch allows only preview_status, preview_snapshot and preview_wait_for. After a handover or reconnect, refresh the list and take a new snapshot before acting.",
+    "Omit tabId to refresh all attached native and server tabs, including tabs shared during this turn. Use each tab's browserAccess and ownedByCaller. Watch allows only preview_status, preview_snapshot and preview_wait_for. After a handover or reconnect, refresh the list and take a new snapshot before acting. After downloading on a server tab, pass its tabId to get completed files and their local paths in downloads. Repeat for large transfers.",
   parameters: PreviewAutomationTabTargetInput,
   success: PreviewAutomationStatus,
   failure: PreviewToolFailure,
@@ -145,7 +145,7 @@ const PreviewSetAppearanceTool = safeBrowserTool(
 export const PreviewSnapshotTool = safeBrowserTool(
   Tool.make("preview_snapshot", {
     description:
-      "Use it only when the current request asks for browser work, including checking an edit in the browser. Never use it unasked to verify your own edit, or to repeat a snapshot from an earlier turn. Returns page state, elements, diagnostics and screenshot size. A native browser only supplies images and page errors for isolated agent tabs under your control. Target one element with `locator='aria-ref=<ref>'` from `accessibilityTree`. Native tabs expose the top-level page. Refs die on navigation, a new snapshot, or handoff. Text caps near 20 KB; where permitted, `preview_evaluate` reads more. To show a screenshot when asked: `save=true`, then embed ![alt](screenshotPath).",
+      "Use it only when the current request asks for browser work, including checking an edit in the browser. Never use it unasked to verify your own edit, or to repeat a snapshot from an earlier turn. Returns page state, elements, diagnostics and screenshot size. A native browser only supplies images and page errors for isolated agent tabs under your control. Target one element with `locator='aria-ref=<ref>'` from `accessibilityTree`. Shared native tabs include visible frames when supported. Refs die on navigation, a new snapshot, or handoff. Text caps near 20 KB; where permitted, `preview_evaluate` reads more. To show a screenshot when asked: `save=true`, then embed ![alt](screenshotPath).",
     parameters: Schema.Struct({
       ...PreviewAutomationTabTargetInput.fields,
       includeImage: Schema.optional(
