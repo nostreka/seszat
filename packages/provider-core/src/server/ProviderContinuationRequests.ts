@@ -18,8 +18,6 @@ export interface ProviderContinuationRequest {
   readonly providerThreadId: ProviderThreadId;
   readonly driver: ProviderDriverKind;
   readonly detail: string | null;
-  /** Null for a batch from several runs with no single sender. */
-  readonly sourceRunId?: RunId | null;
   readonly notification?: OrchestrationV2Notification;
   readonly delegatedCompletion?: {
     readonly parentRunId: RunId;

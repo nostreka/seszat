@@ -7267,11 +7267,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         const lastTurnRouteByNativeThread = yield* Ref.make(
           new Map<
             string,
-            {
-              readonly threadId: ThreadId;
-              readonly providerThreadId: ProviderThreadId;
-              readonly runId: RunId;
-            }
+            { readonly threadId: ThreadId; readonly providerThreadId: ProviderThreadId }
           >(),
         );
         const pendingBackgroundTasksByNativeThread = yield* Ref.make(
@@ -7374,12 +7370,11 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         );
         // Wake results lack task ids and can follow queued prompts; retain reports for one user turn.
         // Keep report stamps atomic with turn changes.
-        type WakeReport = BackgroundWorkReport & { readonly runId?: RunId | undefined };
         const wakeReportsByNativeThread = yield* Ref.make<{
           readonly userTurns: ReadonlyMap<string, number>;
           readonly reports: ReadonlyMap<
             string,
-            ReadonlyMap<string, { readonly report: WakeReport; readonly turn: number }>
+            ReadonlyMap<string, { readonly report: BackgroundWorkReport; readonly turn: number }>
           >;
         }>({ userTurns: new Map(), reports: new Map() });
         const backgroundedSubagentTaskIds = yield* Ref.make<ReadonlySet<string>>(new Set());
@@ -7387,7 +7382,11 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         const nestedSubagentTaskIds = yield* Ref.make<ReadonlySet<string>>(new Set());
         const isNestedSubagentTask = (taskId: string) =>
           Ref.get(nestedSubagentTaskIds).pipe(Effect.map((ids) => ids.has(taskId)));
-        const recordWakeReport = (nativeThreadId: string, taskId: string, report: WakeReport) =>
+        const recordWakeReport = (
+          nativeThreadId: string,
+          taskId: string,
+          report: BackgroundWorkReport,
+        ) =>
           Ref.update(wakeReportsByNativeThread, ({ userTurns, reports }) => ({
             userTurns,
             reports: new Map(reports).set(
@@ -7591,7 +7590,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         const opaqueTaskWakeReport = Effect.fnUntraced(function* (
           nativeThreadId: string,
           message: Extract<SDKMessage, { readonly subtype: "task_notification" }>,
-        ): Effect.fn.Return<WakeReport> {
+        ): Effect.fn.Return<BackgroundWorkReport> {
           const task =
             rosterForNativeThread(
               yield* Ref.get(pendingBackgroundTasksByNativeThread),
@@ -7605,16 +7604,15 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           });
           const outcome = claudeTaskOutcome(message.status);
           const label = task?.description;
-          const runId = task?.runId;
           switch (task?.kind) {
             case "subagent":
-              return { kind: "subagent", label, outcome, runId, childThreadId: task.childThreadId };
+              return { kind: "subagent", label, outcome, childThreadId: task.childThreadId };
             case "monitor":
             case "background_task":
-              return { kind: task.kind, label, outcome, runId };
+              return { kind: task.kind, label, outcome };
             case "command":
             case undefined:
-              return { kind: "command", label, outcome, runId };
+              return { kind: "command", label, outcome };
           }
         });
         // `end` is the offered wake's last frame once known: its result, or the last frame a user turn absorbed.
@@ -12229,7 +12227,6 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                   : undefined),
               outcome: claudeTaskOutcome(message.status),
               childThreadId: registered?.childThreadId,
-              runId: registered?.task.runId ?? undefined,
             });
           }
           if (message.type === "result") {
@@ -12329,12 +12326,11 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             return;
           }
           const reports = yield* takeWakeReports(nativeThreadId);
-          const work = [...(reports?.values() ?? [])].map((entry) => entry.report);
           const notification = backgroundWorkNotification(
-            monitorEvent ? [{ kind: "monitor", outcome: "updated" }] : work,
+            monitorEvent
+              ? [{ kind: "monitor", outcome: "updated" }]
+              : [...(reports?.values() ?? [])].map((entry) => entry.report),
           );
-          // A queued prompt may have run between a command's launch and its wake.
-          const sourceRunId = work[0]?.runId ?? route.runId;
           yield* Effect.logInfo("orchestration-v2.claude-wake-turn-detected", {
             providerSessionId: input.providerSessionId,
             threadId: route.threadId,
@@ -12347,9 +12343,6 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             threadId: route.threadId,
             providerThreadId: route.providerThreadId,
             driver: CLAUDE_PROVIDER,
-            sourceRunId: work.every((item) => (item.runId ?? route.runId) === sourceRunId)
-              ? sourceRunId
-              : null,
             detail: buffered?.detail ?? null,
             ...(notification === null ? {} : { notification }),
             clearIfCurrent: retire,
@@ -12615,7 +12608,6 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               if (task !== null) {
                 // A foreground command Claude moved to the background first appears here.
                 nextTasks.push({
-                  runId: current.get(task.taskId)?.runId ?? input.activeContext?.input.runId,
                   ...backgroundTaskLaunch(input.activeContext, task.nativeItemId),
                   ...task,
                 });
@@ -12643,7 +12635,6 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               return false;
             }
             yield* upsertPendingBackgroundTask(input.nativeThreadId, {
-              runId: input.activeContext?.input.runId,
               ...backgroundTaskLaunch(input.activeContext, message.tool_use_id),
               ...claudePendingBackgroundTask({
                 taskId: message.task_id,
@@ -13970,7 +13961,6 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                   label: registered?.task.title ?? undefined,
                   outcome: claudeTaskOutcome(message.status),
                   childThreadId: registered?.childThreadId,
-                  runId: registered?.task.runId ?? undefined,
                 });
               }
             }
@@ -15662,14 +15652,13 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           }
           // Changed folders or variables, such as a rotated token, must not end background work,
           // including a finished task whose notification has not arrived yet; a later process picks
-          // them up. Changing senders can add or remove tools, so the variable names must match.
+          // them up. A turn never runs in a process holding a variable it is not given itself.
           const queryPolicyKey =
             existing !== null &&
             existing.nativeThreadId === nativeThreadId &&
             !existing.stopping &&
             existing.queryPolicyKey !== openedQueryPolicyKey &&
             existing.queryPolicyKeyWithoutDeferred === queryPolicyKeyWithoutDeferred &&
-            existing.environmentNames.length === Object.keys(turnEnvironment).length &&
             existing.environmentNames.every((name) => Object.hasOwn(turnEnvironment, name)) &&
             ((yield* liveProcessRunsBackgroundWork(existing)) ||
               (yield* owedWakeTasksForNativeThread(nativeThreadId)).length > 0)
@@ -16302,7 +16291,6 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               const updated = new Map(current);
               updated.set(nativeThreadId, {
                 threadId: turnInput.threadId,
-                runId: turnInput.runId,
                 providerThreadId: turnInput.providerThread.id,
               });
               return updated;
