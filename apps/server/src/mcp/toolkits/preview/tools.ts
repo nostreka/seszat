@@ -59,7 +59,7 @@ const readonlyBrowserTool = <T extends Tool.Any>(tool: T): T =>
 
 const PreviewStatusTool = Tool.make("preview_status", {
   description:
-    "Omit tabId to refresh all attached native and server tabs, including tabs shared during this turn. Use each tab's browserAccess and ownedByCaller. Watch allows only preview_status, preview_snapshot and preview_wait_for. After a handover or reconnect, refresh the list and take a new snapshot before acting. After downloading on a server tab, pass its tabId to get completed files and their local paths in downloads. Repeat for large transfers.",
+    "Omit tabId to refresh all attached native and server tabs, including tabs shared during this turn. When present, `browser` names where the page runs. Use each tab's browserAccess and ownedByCaller. Watch allows only preview_status, preview_snapshot and preview_wait_for. After a handover or reconnect, refresh the list and take a new snapshot before acting. After downloading on a server tab, pass its tabId to get completed files and their local paths in downloads. Repeat for large transfers.",
   parameters: PreviewAutomationTabTargetInput,
   success: PreviewAutomationStatus,
   failure: PreviewToolFailure,
@@ -77,7 +77,7 @@ const EnvironmentPortTarget = BrowserNavigationTarget.members[1];
 const PreviewOpenTool = browserTool(
   Tool.make("preview_open", {
     description:
-      "Open a tab under this conversation. The default browser runs on the server. Use `profileId:'agent'` for an authorized isolated desktop tab or `profileId:'shared'` to ask for a personal tab. For an HTTP dev server on the agent host, pass `target:{kind:'environment-port',port}` and keep the server on loopback. Use `url` for a website. Omit `open` for a normal non-intrusive reveal, `open=false` to work in the background without requesting attention, or `open=true` to request attention. Reuses your current tab unless `tabId` or `reuseExistingTab=false` says otherwise. Parallel calls in one session must each use `reuseExistingTab=false`, then their own returned `tabId`.",
+      "Open a tab under this conversation. The default browser runs on the server. Use `profileId:'agent'` for an authorized isolated desktop tab or `profileId:'shared'` to ask for a personal tab. For an HTTP dev server on the agent host, pass `target:{kind:'environment-port',port}` and keep the server on loopback. It opens in the user's connected desktop browser or on the host. When present, `browser` in the reply names the place. Use `url` for a website. Omit `open` for a normal non-intrusive reveal, `open=false` to work in the background without requesting attention, or `open=true` to request attention. Reuses your current tab unless `tabId` or `reuseExistingTab=false` says otherwise. Parallel calls in one session must each use `reuseExistingTab=false`, then their own returned `tabId`.",
     parameters: PreviewAutomationOpenInput.mapFields(
       (fields) => ({ ...fields, target: Schema.optional(EnvironmentPortTarget) }),
       { unsafePreserveChecks: true },
