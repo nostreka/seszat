@@ -39,6 +39,7 @@ export interface Scene {
   dialog?: { id: number; type: string; origin: string | null; message: string; value?: string };
   /** The page waits for files. Absent once it has them or moved on. */
   picker?: { id: number; multiple: boolean; accept: string };
+  passkey?: { type: string; url: string };
   /** Where an unfinished upload goes on. */
   upload?: string;
   file?: number;

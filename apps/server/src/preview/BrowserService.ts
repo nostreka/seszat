@@ -58,6 +58,13 @@ function fileChooserStatus(tab?: Tab) {
   return picker ? { fileChooser: { multiple: picker.multiple, accept: picker.accept } } : {};
 }
 
+function passkeyStatus(tab?: Tab) {
+  const passkey = tab && controls(tab) ? tab.automation?.scene.passkey : undefined;
+  const message =
+    "This page waits for the owner's passkey or security key. Ask them to take over this tab in Nostreka on their computer. You cannot answer it.";
+  return passkey ? { passkey: { url: passkey.url, message } } : {};
+}
+
 function status(tabs: Tab[], selected?: Tab): PreviewAutomationStatus {
   const entry = (t: Tab) => ({
     tabId: t.descriptor.tab,
@@ -79,6 +86,7 @@ function status(tabs: Tab[], selected?: Tab): PreviewAutomationStatus {
     loading: !!selected?.automation?.scene.loading || selected?.state === "opening",
     ...dialogStatus(selected),
     ...fileChooserStatus(selected),
+    ...passkeyStatus(selected),
     ...(selected?.record
       ? {
           control: {
