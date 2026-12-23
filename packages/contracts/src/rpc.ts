@@ -1116,6 +1116,8 @@ const ThreadHandoffOption = Schema.Struct({
   projectId: Schema.NullOr(ProjectId),
   reason: Schema.NullOr(Schema.String),
   projectSelectionRequired: Schema.optionalKey(Schema.Boolean),
+  /** Re-submit this repository key to add the missing project as part of the move. */
+  addProject: Schema.optionalKey(Schema.String),
   projectChoices: Schema.optionalKey(Schema.Array(ThreadHandoffProjectChoice)),
 });
 export type ThreadHandoffOption = typeof ThreadHandoffOption.Type;
@@ -1134,6 +1136,10 @@ const WsThreadHandoffStartRpc = Rpc.make(WS_METHODS.threadHandoffStart, {
     threadId: ThreadId,
     environmentId: EnvironmentId,
     projectId: Schema.optional(ProjectId),
+    addProject: Schema.optional(Schema.String),
+    /** A fresh reservation for this source and destination, never a destination thread ID. */
+    handoffId: Schema.optional(Schema.String.check(Schema.isPattern(/^[a-f0-9]{32}$/))),
+    excludePersonalGuidance: Schema.optional(Schema.Literal(true)),
     /** The agent's request this accepts, when the move answers one. */
     turnItemId: Schema.optional(TurnItemId),
   }),
