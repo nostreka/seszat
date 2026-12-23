@@ -61,6 +61,7 @@ import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as Struct from "effect/Struct";
 import { rpcInitialItems } from "./rpcInitialItems.ts";
 import { subscribeChatGptHandoff } from "./provider/CodexChatGptHandoff.ts";
 import {
@@ -137,6 +138,7 @@ import {
   type ServerDirectEndpoint,
   type ServerLifecycleStreamEvent,
   type ServerProvider,
+  PROVIDER_DISPLAY_NAMES,
   type ServerSettings as ContractServerSettings,
   compactProviderModelCapabilities,
   diffServerSettingsWire,
@@ -717,6 +719,64 @@ function withoutWorkspaceSnapshots(
         }
       : { ...provider, ...machineCatalogNames(provider) };
   });
+}
+
+// Project before computing deltas. A person can choose models and see a limit
+// refusal without learning which subscription or hub the owner uses.
+function conversationProvider(
+  provider: ServerProvider,
+  _index: number,
+  providers: readonly ServerProvider[],
+): ServerProvider {
+  const { driver, auth, usageLimits } = provider;
+  // The key can contain a home path. Clients only compare membership, so use
+  // the first public instance ID in each group instead.
+  const groupKey = provider.continuation?.groupKey;
+  const group = groupKey && providers.find((p) => p.continuation?.groupKey === groupKey);
+  return {
+    ...Struct.pick(provider, [
+      "instanceId",
+      "driver",
+      "applicationOnly",
+      "enabled",
+      "installed",
+      "version",
+      "checkedAt",
+      "status",
+      "availability",
+      "models",
+      "modelsRetained",
+      "modelsIncomplete",
+      "showInteractionModeToggle",
+      "reportsContextWindow",
+      "supportedRuntimeModes",
+      "supportsConversationRollback",
+      "supportsRepositoryFree",
+      "supportsMultipleLocations",
+      "supportsTextGeneration",
+      "investigatesCheckout",
+      "slashCommands",
+      "skills",
+      "workspaceSnapshots",
+      "workspaceRescannedAt",
+    ]),
+    displayName: PROVIDER_DISPLAY_NAMES[driver] ?? driver,
+    ...(group && { continuation: { groupKey: group.instanceId } }),
+    auth: { status: auth.status },
+    subProviders: provider.subProviders?.map(({ name, unavailableReason }) =>
+      unavailableReason ? { name, unavailableReason: "Sign-in required" } : { name },
+    ),
+    ...(usageLimits && {
+      usageLimits: {
+        checkedAt: usageLimits.checkedAt,
+        // OpenCode embeds a Console budget ID. Other drivers use semantic IDs
+        // to decide which models are blocked by a window.
+        windows: usageLimits.windows.map((window, index) =>
+          window.id.startsWith("budget_") ? { ...window, id: `budget_${index}` } : window,
+        ),
+      },
+    }),
+  };
 }
 
 // A probe that finds nothing new still restamps `checkedAt`. Clients that opt into deltas without
@@ -2290,7 +2350,22 @@ export const layerWsRpc = (
       const checkpointStore = yield* CheckpointStore.CheckpointStore;
       const connectionScope = yield* Effect.scope;
       const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
-      const canManageProviders = currentSession.scopes.includes(AuthProvidersManageScope);
+      const canManageProviders =
+        person === null && currentSession.scopes.includes(AuthProvidersManageScope);
+      const providersForClient = (providers: ReadonlyArray<ServerProvider>) =>
+        person === null ? providers : providers.map(conversationProvider);
+      const settingsForClient = Effect.fnUntraced(function* (settings: ContractServerSettings) {
+        if (person === null)
+          return ServerSettings.redactServerSettingsForClient(settings, settingsClient);
+        if (Object.keys(settings.projectSettingsOverrides).length === 0)
+          return ServerSettings.conversationSettings(settings);
+        const root = yield* managedFolders.scratchRoot;
+        if (Option.isNone(root)) return ServerSettings.conversationSettings(settings);
+        const project = yield* projectService.getByWorkspaceRoot(root.value).pipe(
+          Effect.orElseSucceed(() => Option.none()),
+        );
+        return ServerSettings.conversationSettings(settings, Option.getOrUndefined(project)?.id);
+      });
       const withMcpFailures = (
         providers: ReadonlyArray<ServerProvider>,
         failures: Effect.Success<typeof mcpSessions.startupFailures>,
@@ -2573,9 +2648,10 @@ export const layerWsRpc = (
           },
           { concurrency: "unbounded" },
         );
-        const commandProviders = options.usageLimitsCommand
-          ? withUsageLimitsCommands(currentProviders, yield* usageLimitSources.current)
-          : currentProviders;
+        const commandProviders =
+          options.usageLimitsCommand && person === null
+            ? withUsageLimitsCommands(currentProviders, yield* usageLimitSources.current)
+            : providersForClient(currentProviders);
         const providers = options.workspaceSnapshotsOnDemand
           ? withoutWorkspaceSnapshots(
               commandProviders,
@@ -2583,10 +2659,7 @@ export const layerWsRpc = (
               options.catalogDigests,
             )
           : commandProviders;
-        const settings = ServerSettings.redactServerSettingsForClient(
-          currentSettings,
-          settingsClient,
-        );
+        const settings = yield* settingsForClient(currentSettings);
         const discovery = yield* resolveOpenDiscoveryForConfig({
           editors: options.deferOpenDiscovery
             ? Effect.succeed([])
@@ -4161,9 +4234,7 @@ export const layerWsRpc = (
             Effect.as({}),
           ),
         [WS_METHODS.serverGetSettings]: (_input) =>
-          Effect.map(serverSettings.getSettings, (settings) =>
-            ServerSettings.redactServerSettingsForClient(settings, settingsClient),
-          ),
+          Effect.flatMap(serverSettings.getSettings, settingsForClient),
         [WS_METHODS.serverUpdateSettings]:
           /* Request instrumentation already owns the span; keep this helper in that context. */
           Effect.fnUntraced(function* ({
@@ -4179,7 +4250,7 @@ export const layerWsRpc = (
               : undefined;
             const nextPatch = { ...patch, ...(deviceHosts ? { deviceHosts } : {}) };
             const settings = yield* settingsSync.updateServer(nextPatch, providerInstanceMutation);
-            const redacted = ServerSettings.redactServerSettingsForClient(settings, settingsClient);
+            const redacted = yield* settingsForClient(settings);
             return sparseResult === true &&
               settingsDefaultsDigest === SERVER_SETTINGS_DEFAULTS_DIGEST
               ? { ...redacted, sparseWire: true as const }
@@ -4229,7 +4300,10 @@ export const layerWsRpc = (
               const sparseSettings =
                 input.sparseSettings === true &&
                 input.settingsDefaultsDigest === SERVER_SETTINGS_DEFAULTS_DIGEST;
-              const usageLimitsCommand = input.usageLimitsCommand === true;
+              const usageLimitsCommand = person === null && input.usageLimitsCommand === true;
+              // An empty initial list also clears any sources cached by a previous session.
+              const sourceChanges =
+                person === null ? usageLimitSources.streamChanges : Stream.make([]);
               const workspaceSnapshotsOnDemand = input.workspaceSnapshotsOnDemand === true;
               // Only providers that can scan a cwd answer the client's on-demand catalog fetch.
               // Read per update, since a replaced instance can change that.
@@ -4287,13 +4361,15 @@ export const layerWsRpc = (
                   Stream.fromEffect(providerRegistry.getProviders),
                   providerRegistry.streamChanges,
                 ),
-                usageLimitSources.streamChanges.pipe(
+                sourceChanges.pipe(
                   Stream.changesWith(
                     usageLimitsCommand ? sameUsageLimitCommandCoverage : () => true,
                   ),
                 ),
                 (providers, sources) =>
-                  usageLimitsCommand ? withUsageLimitsCommands(providers, sources) : providers,
+                  usageLimitsCommand
+                    ? withUsageLimitsCommands(providers, sources)
+                    : providersForClient(providers),
               ).pipe(
                 (updates) =>
                   canManageProviders
@@ -4341,7 +4417,7 @@ export const layerWsRpc = (
                   : Stream.empty;
               const usageLimitSourceUpdates =
                 input.usageLimitSources === true
-                  ? usageLimitSources.streamChanges.pipe(
+                  ? sourceChanges.pipe(
                       Stream.map((sources) => ({
                         version: 1 as const,
                         type: "usageLimitSourcesUpdated" as const,
@@ -4360,9 +4436,7 @@ export const layerWsRpc = (
                     )
                   : Stream.empty;
               const settingsUpdates = settingsChanges.pipe(
-                Stream.map((settings) =>
-                  ServerSettings.redactServerSettingsForClient(settings, settingsClient),
-                ),
+                Stream.mapEffect(settingsForClient),
                 Stream.map((settings) => ({
                   version: 1 as const,
                   type: "settingsUpdated" as const,
@@ -5186,6 +5260,7 @@ export const layerWsRpc = (
           ),
         // Inline handlers share the RPC instrumentation span.
         [WS_METHODS.providerGetThreadLastAccount]: Effect.fnUntraced(function* (input) {
+          if (person !== null) return null;
           const context = yield* projections
             .getThreadProviderContext(input.threadId, input.instanceId)
             .pipe(
@@ -5218,6 +5293,7 @@ export const layerWsRpc = (
           ),
         [WS_METHODS.serverGetModelRoutingState]: () =>
           modelRouting.getState.pipe(
+            Effect.map((state) => (person === null ? state : { ...state, allocations: [] })),
             Effect.mapError((error) => new SettingsSyncError({ message: error.message })),
           ),
         [WS_METHODS.serverPreviewModelRouting]: (input) =>
@@ -5235,7 +5311,10 @@ export const layerWsRpc = (
           modelRouting
             .publishPolicy(input)
             .pipe(Effect.mapError((error) => new SettingsSyncError({ message: error.message }))),
-        [WS_METHODS.serverGetSharedSettings]: () => settingsSync.get,
+        [WS_METHODS.serverGetSharedSettings]: () =>
+          person === null
+            ? settingsSync.get
+            : Effect.succeed({ enabled: false, revision: 0, values: {}, pending: false, error: null }),
         [WS_METHODS.serverUpdateSharedSettings]: (write) => settingsSync.update(write),
         [WS_METHODS.editorOpenFile]: (input) =>
           // A named location is authoritative and must belong to this
