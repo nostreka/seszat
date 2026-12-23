@@ -14,14 +14,18 @@ import * as IdAllocator from "@seszat/provider-core/server/IdAllocator";
 import * as ProviderContinuationRequests from "@seszat/provider-core/server/ProviderContinuationRequests";
 import * as ProviderHost from "@seszat/provider-core/server/ProviderHost";
 import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@seszat/provider-core/server/runtimeInstructions";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import { TestClock } from "effect/testing";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { makeAntigravityAdapter } from "./Adapters/AntigravityAdapter.ts";
 import { makeFakeAgy } from "./Adapters/AntigravityAdapter.testkit.ts";
+import * as ApplicationAgents from "./ApplicationAgents.ts";
 import * as LocalGuidance from "./LocalGuidance.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import { OwnerInstructionsReadError } from "./OwnerInstructions.ts";
@@ -39,6 +43,7 @@ const rulesB = "## Rules\nAlways answer in English.";
  */
 const antigravityThread = (name: string) => {
   const fakeAgy = makeFakeAgy({ appendsSystemPrompt: true });
+  const missingRead = Deferred.makeUnsafe<void>();
   const rules: { current: string | undefined | OwnerInstructionsReadError } = {
     current: undefined,
   };
@@ -67,7 +72,8 @@ const antigravityThread = (name: string) => {
       ),
     ),
   );
-  const layer = Layer.merge(
+  const layer = Layer.mergeAll(
+    ApplicationAgents.layer,
     ProviderReplayHarness.layerWithRegistry({ name }, registry, {
       databaseLayer: SqlitePersistence.layerMemory,
       runContinuationWorker: true,
@@ -79,7 +85,9 @@ const antigravityThread = (name: string) => {
       ownerInstructions: {
         forOwner: () =>
           rules.current instanceof OwnerInstructionsReadError
-            ? Effect.fail(rules.current)
+            ? Deferred.succeed(missingRead, undefined).pipe(
+                Effect.andThen(Effect.fail(rules.current)),
+              )
             : Effect.succeed(rules.current),
       },
     }),
@@ -171,7 +179,15 @@ const antigravityThread = (name: string) => {
 
     const revisionOf = (nativeId: string | null | undefined) =>
       LocalGuidance.nativeRevision(sql, nativeId ?? "");
-    return { send, wake, revisionOf, dispatch, rules, orchestrator };
+    const waitingTurn = Effect.gen(function* () {
+      const turn = yield* dispatch(missingProfile).pipe(Effect.forkScoped);
+      yield* Deferred.await(missingRead);
+      yield* TestClock.adjust("60 seconds");
+      assert.equal((yield* orchestrator.getThreadProjection(threadId)).runs[0]?.status, "starting");
+      assert.isEmpty(fakeAgy.agys);
+      return turn;
+    });
+    return { send, wake, revisionOf, dispatch, rules, orchestrator, waitingTurn };
   });
   return { fakeAgy, layer, start };
 };
@@ -287,14 +303,63 @@ const missingProfile = new OwnerInstructionsReadError({
   cause: new Error("ENOENT"),
 });
 
-// A missing legacy profile must fail the turn only after dispatch accepts the message.
-it.effect("accepts a message but fails its legacy turn when the owner profile is missing", () => {
+// A late registration must start the accepted message with its own rules, never another owner's.
+it.effect("waits for the matching library when the owner profile is missing", () => {
+  const { fakeAgy, layer, start } = antigravityThread("late-owner-library");
+  return Effect.gen(function* () {
+    const { waitingTurn } = yield* start;
+    const apps = yield* ApplicationAgents.ApplicationAgents;
+    const register = Effect.fn(function* (person: string | null, rules: string) {
+      const ready = yield* Deferred.make<void>();
+      const connection = apps.connection(
+        person ?? "local",
+        person,
+        () => Effect.die("unexpected dispatch"),
+        person,
+      );
+      yield* connection
+        .register({ agentId: "library", instructions: "", turnContext: "owner", tools: [] })
+        .pipe(
+          Stream.runForEach((event) =>
+            event.type === "call"
+              ? connection.command({
+                  type: "result",
+                  agentId: "library",
+                  callId: event.callId,
+                  result: { ok: true, value: { revision: "1", rules, skills: [] } },
+                })
+              : event.type === "ready"
+                ? Deferred.succeed(ready, undefined).pipe(Effect.asVoid)
+                : Effect.void,
+          ),
+          Effect.forkScoped,
+        );
+      yield* Deferred.await(ready);
+    });
+    yield* register("other", rulesB);
+    const turn = yield* waitingTurn;
+    yield* register(null, rulesA);
+    yield* TestClock.adjust("1 second");
+    assert.equal((yield* Fiber.join(turn)).run.status, "completed");
+    assert.include(fakeAgy.agys[0]?.append ?? "", rulesA);
+    assert.notInclude(fakeAgy.agys[0]?.append ?? "", rulesB);
+  }).pipe(Effect.provide(layer));
+});
+
+// A permanently missing profile must still fail with the original error after the bounded wait.
+it.effect("fails a missing profile after two minutes without a library", () => {
   const { layer, start } = antigravityThread("missing-profile-dispatch");
   return Effect.gen(function* () {
-    const { dispatch } = yield* start;
-    const { run, message } = yield* dispatch(missingProfile);
+    const { waitingTurn } = yield* start;
+    const turn = yield* waitingTurn;
+    yield* TestClock.adjust("61 seconds");
+    const { run, message, projection } = yield* Fiber.join(turn);
     assert.equal(message?.text, "Question 1");
     assert.equal(run.status, "failed");
+    assert.equal(
+      projection.turnItems.find((item) => item.type === "error")?.failure.message,
+      missingProfile.message,
+    );
   }).pipe(Effect.provide(layer));
 });
 

@@ -81,6 +81,7 @@ export interface RuntimePolicyV2Shape {
     readonly thread: OrchestrationV2AppThread;
     readonly modelSelection: ModelSelection;
     readonly ownerGuidance?: boolean | undefined;
+    readonly ownerHasLibrary?: boolean;
     readonly suppressOwnerInstructions?: boolean | undefined;
     readonly allowLegacyLocalGuidance?: boolean | undefined;
     readonly includeWorkspace?: boolean;
@@ -211,8 +212,9 @@ export const layer: Layer.Layer<
           );
         // Registrations can change during the lifetime of the server.
         const ownerHasLibrary =
-          Option.isSome(applications) &&
-          applications.value.hasOwnerLibrary(input.thread.ownerSubject ?? null);
+          input.ownerHasLibrary ??
+          (Option.isSome(applications) &&
+            applications.value.hasOwnerLibrary(input.thread.ownerSubject ?? null));
         const owner =
           ownerHasLibrary || input.suppressOwnerInstructions
             ? undefined
