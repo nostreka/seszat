@@ -186,13 +186,26 @@ const scrollIntoView = async (locator: Locator, timeout: number) => {
   }
 };
 
+export function checkViewportPoint(
+  { x, y }: { x: number; y: number },
+  { width, height }: { width: number; height: number },
+) {
+  if (!(x >= 0 && x < width && y >= 0 && y < height))
+    throw new Error(`Point (${x}, ${y}) is outside the ${width} × ${height} CSS pixel viewport.`);
+}
+
 const targetPoint = async (
   page: Page,
   locator: Locator | null,
   input: { readonly x?: number | undefined; readonly y?: number | undefined },
   timeout: () => number,
 ) => {
-  if (locator === null) return { x: input.x ?? 0, y: input.y ?? 0 };
+  if (locator === null) {
+    const point = { x: input.x ?? 0, y: input.y ?? 0 };
+    const viewport = page.viewportSize();
+    if (viewport) checkViewportPoint(point, viewport);
+    return point;
+  }
   await scrollIntoView(locator, timeout());
   const box = await locator.boundingBox({ timeout: timeout() });
   if (box) return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
@@ -850,6 +863,7 @@ const capture = async (
     consoleEntries: [...input.consoleEntries],
     networkEntries: [...input.networkEntries],
     actionTimeline: [...input.actionTimeline],
+    viewport,
     // Reports the size the PNG path would have shrunk to.
     screenshot: metadataOnly
       ? scaledSize(jpegSize(data), scale)
@@ -1373,6 +1387,34 @@ export const drag = async (
 ) => {
   const deadline = Date.now() + (input.timeoutMs ?? DEFAULT_TIMEOUT_MS);
   const remaining = () => Math.max(1, deadline - Date.now());
+  if (typeof input.source !== "string" || typeof input.target !== "string") {
+    const viewport = page.viewportSize();
+    if (!viewport) throw new Error("Cannot measure the viewport for a mouse drag.");
+    const resolve = async (end: PreviewAutomationDragInput["source"]) => {
+      if (typeof end !== "string") return end;
+      const box = await targetLocator(page, { locator: end })!.boundingBox({
+        timeout: remaining(),
+      });
+      if (!box) throw new Error("Drag endpoint is not visible.");
+      return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+    };
+    const start = await resolve(input.source);
+    const end = await resolve(input.target);
+    checkViewportPoint(start, viewport);
+    checkViewportPoint(end, viewport);
+    if (start.x === end.x && start.y === end.y)
+      throw new Error("Choose two different drag points.");
+    await pointer(start, "move");
+    await page.mouse.move(start.x, start.y);
+    try {
+      await page.mouse.down();
+      await page.mouse.move(end.x, end.y, { steps: 10 });
+    } finally {
+      await page.mouse.up();
+    }
+    await pointer(end, "move");
+    return;
+  }
   const source = targetLocator(page, { locator: input.source })!;
   const target = targetLocator(page, { locator: input.target })!;
   await pointer(await targetPoint(page, source, {}, remaining), "move");

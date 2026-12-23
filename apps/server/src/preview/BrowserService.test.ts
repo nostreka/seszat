@@ -73,6 +73,9 @@ const fixture = Effect.gen(function* () {
     lose: false,
     refuse: false,
     hold: false,
+    hit: { id: 8 } as { id?: number; blocked?: boolean },
+    dragRefusal: undefined as string | undefined,
+    moved: false,
     protocol: 1,
     run: firstRun,
     owner: null as string | null,
@@ -135,12 +138,17 @@ const fixture = Effect.gen(function* () {
           const respond = () =>
             reply({
               record,
+              canvasInput: true,
+              clickModifiers: true,
+              shape: 3,
+              hit: q.command?.op === "hover" ? state.hit : undefined,
+              refused: q.command?.op === "mouseDrag" ? state.dragRefusal : undefined,
               downloads: q.command?.includeDownloads ? state.downloads : undefined,
               url: record.origin ? url : undefined,
               rev: 4,
               title: record.title,
               text: "Contents",
-              y: 0,
+              y: state.moved && q.command?.op === "hover" ? 5 : 0,
               controls: [{ id: 7, name: "Go", x: 10, v: 20 }],
               dialog: state.dialog,
             });
@@ -356,6 +364,62 @@ it.effect("switches between Chromium and Browser without losing or mixing tabs",
     yield* severalChecks;
     expect((yield* view(parent, tabId))._tag).toBe("ServerBrowserTabNotFoundError");
     expect(opened).toEqual([]);
+  }).pipe(
+    Effect.provide(liveThreadsLayer),
+    Effect.provide(NodeServices.layer),
+    Effect.provide(NodeCrypto.layer),
+  ),
+);
+
+it.effect("uses Firefox viewport points and refuses blocked, stale and unsupported gestures", () =>
+  Effect.gen(function* () {
+    const { start, state, commands } = yield* fixture;
+    const { call } = yield* start;
+    yield* call("open", { url });
+    const snapshot = yield* call<PreviewAutomationSnapshot>("snapshot");
+    expect(snapshot.viewport).toEqual({ width: 1280, height: 800 });
+    expect(snapshot.screenshot).toEqual({ width: 2560, height: 1600 });
+    const locator = "aria-ref=" + String(snapshot.accessibilityTree).match(/ref=([^\]]+)/)![1];
+    const source = { x: 1279, y: 799 };
+    const target = { x: 0, y: 0 };
+    const pos = { x: 1279, v: 799, rev: 4, y: 0, shape: 3, metadataOnly: true };
+    yield* call("click", { ...source, clickCount: 2, modifiers: ["Shift"] });
+    expect(commands.slice(-2).map((q) => q.command)).toEqual([
+      { op: "hover", ...pos },
+      { op: "point", ...pos, id: 8, frame: 0, clickCount: 2, shift: true },
+    ]);
+    yield* call("drag", { source, target: locator });
+    expect(commands.at(-1)?.command).toEqual({
+      op: "mouseDrag",
+      ...pos,
+      id: 8,
+      endX: 10,
+      endY: 20,
+      endId: 7,
+    });
+    yield* Effect.flip(call("drag", { source: locator, target }));
+    for (const point of [
+      { x: 1280, y: 20 },
+      { x: 0, y: -1 },
+    ]) {
+      expect((yield* Effect.flip(call("drag", { source, target: point }))).message).toContain(
+        "1280 × 800",
+      );
+    }
+    state.hit = { blocked: true };
+    expect((yield* Effect.flip(call("click", source))).message).toContain("protected");
+    expect(commands.at(-1)?.command?.op).toBe("hover");
+    state.hit = { id: 8 };
+    state.moved = true;
+    yield* Effect.flip(call("click", source));
+    expect(commands.at(-1)?.command?.op).toBe("hover");
+    state.moved = false;
+    state.dragRefusal = "request";
+    expect((yield* Effect.flip(call("drag", { source, target }))).message).toContain(
+      "Update Nostreka AI",
+    );
+    state.dragRefusal = "htmlDrag";
+    expect((yield* Effect.flip(call("drag", { source, target }))).message).toContain("HTML drag");
   }).pipe(
     Effect.provide(liveThreadsLayer),
     Effect.provide(NodeServices.layer),

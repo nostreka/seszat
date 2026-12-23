@@ -2,6 +2,7 @@ import {
   PreviewClearProfileError,
   SERVER_BROWSER_AUTOMATION_CLIENT_ID as clientId,
   type EnvironmentId,
+  type PreviewAutomationDragInput,
   type PreviewAutomationRequest as Request,
   type PreviewAutomationResizeInput,
   type PreviewAutomationResizeResult,
@@ -14,7 +15,11 @@ import {
   PreviewAutomationBroker,
   type PreviewAutomationConnectOptions,
 } from "../mcp/PreviewAutomationBroker.ts";
-import { ServerBrowserOperationError, toOperationError } from "./ServerBrowserPage.ts";
+import {
+  checkViewportPoint,
+  ServerBrowserOperationError,
+  toOperationError,
+} from "./ServerBrowserPage.ts";
 import { BrowserControlInterrupted } from "./SessionControl.ts";
 import type { Command, Reply, Scene, Target } from "./GeckoConnection.ts";
 import { answerPicker } from "./GeckoUpload.ts";
@@ -84,6 +89,8 @@ export function geckoAutomation(tabId: string, namespace = "") {
       "size",
       "pinned",
       "clickModifiers",
+      "canvasInput",
+      "shape",
     ] as const)
       if (m[field] !== undefined) Object.assign(scene, { [field]: m[field] });
     Object.assign(scene, { dialog: m.dialog, picker: m.picker, passkey: m.passkey });
@@ -95,9 +102,19 @@ export function geckoAutomation(tabId: string, namespace = "") {
     const input = req.input as Record<string, unknown>;
     const call = async (command: Command) => {
       if (
-        ["go", "point", "key", "sync", "select", "wheel", "insert", "dialog", "resize"].includes(
-          command.op,
-        )
+        [
+          "go",
+          "point",
+          "hover",
+          "mouseDrag",
+          "key",
+          "sync",
+          "select",
+          "wheel",
+          "insert",
+          "dialog",
+          "resize",
+        ].includes(command.op)
       )
         command.metadataOnly = true;
       const reply = await send(command);
@@ -106,6 +123,10 @@ export function geckoAutomation(tabId: string, namespace = "") {
         throw asking();
       if (reply.meta.refused) {
         invalidate();
+        if (reply.meta.refused === "htmlDrag")
+          throw unsupported(
+            "Firefox cancelled native HTML drag and drop. Only mouse drags are supported.",
+          );
         throw new Error(
           `Firefox refused the action (${reply.meta.refused}). Refresh the snapshot.`,
         );
@@ -122,6 +143,35 @@ export function geckoAutomation(tabId: string, namespace = "") {
       )
         throw changed();
     }
+    const requireCanvas = async () => {
+      if (scene.canvasInput === undefined) await call({ op: "inspect" });
+      if (!scene.canvasInput)
+        throw unsupported(
+          "Update Browser to click at coordinates, click more than once or drag the mouse.",
+        );
+    };
+    const position = (end: PreviewAutomationDragInput["source"]) => {
+      if (typeof end === "string") {
+        const target = refs.get(end);
+        if (!target) throw changed();
+        return target;
+      }
+      checkViewportPoint(end, viewport(scene));
+      if (!Number.isInteger(end.x) || !Number.isInteger(end.y))
+        throw new Error("Use whole CSS pixels in Firefox.");
+      return { x: end.x, v: end.y };
+    };
+    const at = async (start: { id?: number; x: number; v: number }) => {
+      const { rev, y, shape } = scene;
+      const pos = { rev, y, shape, x: start.x, v: start.v };
+      if (start.id !== undefined) return { ...pos, id: start.id };
+      const { meta } = await call({ op: "hover", ...pos });
+      if (meta.hit?.blocked)
+        throw new Error("Firefox blocked this point. It may be a protected field.");
+      if (!meta.hit?.id || rev !== scene.rev || y !== scene.y || shape !== scene.shape)
+        throw changed();
+      return { ...pos, id: meta.hit.id };
+    };
     switch (req.operation) {
       case "status":
         if (!req.pageGuard) await call({ op: "inspect" });
@@ -201,6 +251,8 @@ export function geckoAutomation(tabId: string, namespace = "") {
             return `- ${t.field || t.rich ? "textbox" : t.link ? "link" : "button"} ${JSON.stringify(t.name)} [ref=${ref}]${t.selected ? " [selected]" : ""}`;
           })
           .join("\n");
+        const { width, height } = viewport(meta);
+        const density = meta.size?.[2] ?? 2;
         const info: PreviewAutomationSnapshotMetadata = {
           tabId: tabId,
           url: meta.url ?? "",
@@ -211,7 +263,8 @@ export function geckoAutomation(tabId: string, namespace = "") {
           consoleEntries: [],
           networkEntries: [],
           actionTimeline: [],
-          screenshot: viewport(meta),
+          viewport: { width, height },
+          screenshot: { width: width * density, height: height * density },
         };
         if (!image) return info;
         if (pixels.length < 24 || pixels.readUInt32BE() !== 0x89504e47)
@@ -315,6 +368,24 @@ export function geckoAutomation(tabId: string, namespace = "") {
         focused(meta);
         return;
       }
+      case "drag": {
+        await requireCanvas();
+        const { source, target } = req.input as PreviewAutomationDragInput;
+        const start = position(source);
+        const end = position(target);
+        if (start.x === end.x && start.v === end.v)
+          throw new Error("Choose two different drag points.");
+        const pos = await at(start);
+        await call({
+          op: "mouseDrag",
+          ...pos,
+          endX: end.x,
+          endY: end.v,
+          ...("id" in end ? { endId: end.id } : {}),
+        });
+        invalidate();
+        return;
+      }
       case "type":
       case "hover":
       case "click": {
@@ -323,29 +394,32 @@ export function geckoAutomation(tabId: string, namespace = "") {
         const shift = modifiers.has("Shift");
         if (
           input.selector ||
-          input.x !== undefined ||
+          (input.x !== undefined && req.operation !== "click") ||
           (input.button && input.button !== "left") ||
-          (input.clickCount && input.clickCount !== 1) ||
           (req.operation !== "click" && modifiers.size > 0) ||
           modifiers.has("Alt")
         )
           throw unsupported();
+        const multiple =
+          req.operation === "click" && input.clickCount !== undefined && input.clickCount !== 1;
+        if (input.x !== undefined || multiple) await requireCanvas();
         if ((ctrl || shift) && !scene.clickModifiers)
           throw unsupported(
             "This Browser does not support modifier clicks. Update it to click with Control, Meta, or Shift.",
           );
         if (req.operation !== "type" || input.locator !== undefined) {
-          const target = refs.get(String(input.locator));
-          if (!target) throw changed();
-          const { id, x, v } = target;
-          if (req.operation === "type" && !target.field && !target.rich) throw unsupported();
+          const target = position(
+            input.x !== undefined
+              ? { x: input.x as number, y: input.y as number }
+              : String(input.locator),
+          );
+          if (req.operation === "type" && !("id" in target && (target.field || target.rich)))
+            throw unsupported();
+          const pos = await at(target);
           const { meta } = await call({
             op: req.operation === "hover" ? "hover" : "point",
-            rev: scene.rev,
-            id,
-            x,
-            v,
-            y: scene.y,
+            ...pos,
+            ...(multiple ? { clickCount: input.clickCount } : {}),
             frame: 0,
             ...(ctrl ? { ctrl } : {}),
             ...(shift ? { shift } : {}),
@@ -353,7 +427,7 @@ export function geckoAutomation(tabId: string, namespace = "") {
           if (req.operation === "hover") return;
           focused(meta);
           if (req.operation === "click") return;
-          if ((focus?.id ?? rich) !== id) throw changed();
+          if ((focus?.id ?? rich) !== pos.id) throw changed();
         }
         if (typeof input.text !== "string") throw changed();
         if (rich !== undefined) {
@@ -405,6 +479,7 @@ export const serveGeckoAutomation = Effect.fn("GeckoAutomation.serve")(function*
         "navigate",
         "snapshot",
         "click",
+        "drag",
         "hover",
         "select",
         "scroll",
