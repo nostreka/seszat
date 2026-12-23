@@ -1,6 +1,6 @@
 {
   "name": "@seszat/ssh",
-  "version": "1.2.56",
+  "version": "1.2.57",
   "private": true,
   "type": "module",
   "license": "MIT",
