@@ -1,10 +1,10 @@
 import {
+  RunId,
   SERVER_BROWSER_AUTOMATION_CLIENT_ID as clientId,
+  ThreadId,
   type EnvironmentId,
   type PreviewAutomationRequest as Request,
   type PreviewAutomationStatus,
-  type RunId,
-  type ThreadId,
 } from "@seszat/contracts";
 import { normalizePreviewUrl } from "@seszat/shared/preview";
 import { Effect, Stream } from "effect";
@@ -27,7 +27,11 @@ import type { Command } from "./GeckoConnection.ts";
 import { PreviewManager } from "./Manager.ts";
 import { type ServerBrowser, ServerBrowserTabNotFoundError } from "./ServerBrowser.ts";
 import { BrowserControlInterrupted } from "./SessionControl.ts";
-import { resolveSharedPreviewThreadId } from "./SharedThreadScope.ts";
+import {
+  isWalkableSubagent,
+  resolveSharedPreviewThreadId,
+  type PreviewThreadShell,
+} from "./SharedThreadScope.ts";
 
 type Channel = ReturnType<typeof connectBrowser>;
 type Binding = { run: RunId; channel: Channel };
@@ -119,15 +123,19 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
   const cancelling = new Map<ThreadId, Promise<void>>();
   const queue = new Map<ThreadId, Promise<void>>();
 
+  // The parent of a deleted subagent can no longer be looked up, so find the row by its tab.
+  async function dropRow(tabId: string) {
+    await downloads.discard(tabId);
+    const { sessions } = await run(manager.list({}));
+    const row = sessions.find((s) => s.remoteBrowser?.tab === tabId);
+    if (row) await run(manager.close({ threadId: ThreadId.make(row.threadId), tabId }));
+  }
   const projected = new Set<ThreadId>();
   async function project(thread: ThreadId) {
     if (catalog.owned(thread).length) projected.add(thread);
     else projected.delete(thread);
     const threadId = await run(resolveSharedPreviewThreadId(thread, threads.getThreadShell));
-    for (const { tab: tabId } of catalog.takeClosed(thread)) {
-      await downloads.discard(tabId);
-      await run(manager.close({ threadId, tabId }));
-    }
+    for (const { tab: tabId } of catalog.takeClosed(thread)) await dropRow(tabId);
     for (const tab of catalog.owned(thread)) {
       // Late work must not bring back tabs that a switch to Chromium has removed.
       if (stopped) return threadId;
@@ -462,20 +470,46 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
     },
   );
 
+  // A deleted thread has no shell. A subagent's tabs belong to its parent's conversation.
+  async function abandoned(shell: PreviewThreadShell | null) {
+    for (let depth = 0; depth < 16; depth++) {
+      if (!shell || shell.deletedAt !== null || shell.archivedAt !== null) return true;
+      if (!isWalkableSubagent(shell)) return false;
+      shell = await run(threads.getThreadShell(shell.lineage.parentThreadId!));
+    }
+    return false;
+  }
+  // Browser closes a tab only for a current run, and never one the owner took over.
+  async function closeTabs(thread: ThreadId, socket: Channel) {
+    const tabs = catalog.owned(thread).filter(controls);
+    if (!tabs.length) return;
+    const runId = RunId.make(`close:${crypto.randomUUID()}`);
+    await socket.send({ op: "run", thread, run: runId });
+    active.set(thread, { run: runId, channel: socket });
+    try {
+      for (const t of tabs) {
+        const { browser, worker, tab: tabId } = t.descriptor;
+        const { generation } = t.record!;
+        const identity = { browser, worker, tab: tabId, generation };
+        const { meta } = await socket.send({ op: "close", thread, run: runId, ...identity });
+        if (meta.closed !== true || meta.tab !== tabId) continue;
+        catalog.discard(t);
+        await dropRow(tabId);
+      }
+    } finally {
+      await end(thread);
+    }
+  }
+
   // The host currently has no push events. Refresh owner rows without capturing a frame.
   async function refresh(thread: ThreadId) {
     const shell = await run(threads.getThreadShell(thread));
-    if (
-      !shell ||
-      shell.deletedAt !== null ||
-      shell.ownerSubject != null ||
-      shell.linkOrigin !== undefined
-    )
-      return;
+    if (shell && (shell.ownerSubject != null || shell.linkOrigin !== undefined)) return;
+    const closing = !shell?.activeRunId && (await abandoned(shell));
     let binding = active.get(thread);
     if (
       binding &&
-      (binding.run !== shell.activeRunId || shell.settledAt !== null || shell.archivedAt !== null)
+      (binding.run !== shell?.activeRunId || shell.settledAt !== null || shell.archivedAt !== null)
     ) {
       await end(thread);
       binding = undefined;
@@ -487,11 +521,13 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
       const { meta } = await socket.send({ op: "catalog", thread, run: runId });
       if (socket !== channel || binding !== active.get(thread)) return;
       catalog.reconcile(thread, meta);
+      if (closing) await closeTabs(thread, socket);
       await catalog.flush();
     } catch {
       catalog.offline(thread);
     }
-    await project(thread);
+    if (shell) await project(thread);
+    else for (const { tab: tabId } of catalog.takeClosed(thread)) await dropRow(tabId);
   }
   yield* Effect.promise(async () => {
     for (const thread of knownThreads())
