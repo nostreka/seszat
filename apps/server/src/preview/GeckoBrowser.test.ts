@@ -51,6 +51,7 @@ it.effect("uses one bound Firefox tab across broker, catalog and viewer handoff"
                     controls: [
                       { id: 7, name: "Go", x: 12, v: 45 },
                       { id: 8, name: "Search", field: true, x: 15, v: 16 },
+                      { id: 13, name: "Message", rich: true, x: 30, v: 70 },
                       {
                         id: 9,
                         name: "Choice",
@@ -67,6 +68,7 @@ it.effect("uses one bound Firefox tab across broker, catalog and viewer handoff"
                     ...(q.op === "point" && q.id === 8
                       ? { focus: { id: 8, value: "old", start: 3, end: 3 } }
                       : {}),
+                    ...(q.id === 13 ? { rich: { id: 13 } } : {}),
                     loginScope: "thread",
                     newTabScope: "thread",
                   },
@@ -181,6 +183,20 @@ it.effect("uses one bound Firefox tab across broker, catalog and viewer handoff"
     expect(commands.at(-1)).toMatchObject({ op: "edit", id: 8, value: "hello", start: 5, end: 5 });
     yield* invoke("press", { key: "Enter" }, tabId);
     expect(commands.at(-1)).toMatchObject({ op: "key", id: 8, key: "Enter", metadataOnly: true });
+    // A rich text editor takes ordered keys and text, never a rewritten value.
+    const typed = commands.length;
+    const message = { locator: "aria-ref=t3-1-e13", text: "Dzień dobry", clear: true };
+    yield* invoke("type", message, tabId);
+    yield* invoke("press", { key: "B", modifiers: ["Meta"] }, tabId);
+    yield* invoke("press", { key: "!" }, tabId);
+    expect(commands.slice(typed)).toMatchObject([
+      { op: "point", id: 13 },
+      { op: "key", id: 13, key: "a", ctrl: true },
+      { op: "key", id: 13, key: "Delete" },
+      { op: "insert", id: 13, text: "Dzień dobry", paste: false },
+      { op: "key", id: 13, key: "b", ctrl: true, shift: false },
+      { op: "insert", id: 13, text: "!" },
+    ]);
     yield* invoke("scroll", { deltaY: 10 }, tabId);
     expect(commands.at(-1)).toMatchObject({ op: "sync", metadataOnly: true });
     const params = {
