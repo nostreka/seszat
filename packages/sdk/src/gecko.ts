@@ -176,6 +176,7 @@ export function geckoAutomation(tabId: string, namespace: string, host: GeckoHos
   let serial = 0;
   let coordinates: { rev: number; y: number; shape: number; runId: Request["runId"] } | undefined;
   const refs = new Map<string, Target>();
+  let snapshotRun: Request["runId"];
   let focus: Scene["focus"];
   let rich: number | undefined;
   let keyTarget: number | undefined;
@@ -369,6 +370,7 @@ export function geckoAutomation(tabId: string, namespace: string, host: GeckoHos
         const image = input.pixelsRequired !== false;
         const { meta, pixels } = await call({ op: image ? "snapshot" : "inspect" });
         refs.clear();
+        snapshotRun = req.runId;
         const { rev, y, shape } = meta;
         scene.canvasInput = meta.canvasInput === true;
         coordinates =
@@ -661,6 +663,12 @@ export function geckoAutomation(tabId: string, namespace: string, host: GeckoHos
     scene,
     update,
     invalidate,
+    snapshotTarget(locator: string, runId: Request["runId"]) {
+      const target = refs.get(locator);
+      const { rev, y } = scene;
+      if (!target || snapshotRun !== runId || rev === undefined || y === undefined) throw changed();
+      return { rev, y, id: target.id };
+    },
     action: (...args: Parameters<typeof action>) =>
       action(...args).catch((error: unknown) => {
         coordinates = undefined;

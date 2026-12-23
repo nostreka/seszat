@@ -1,4 +1,7 @@
 import {
+  CommandId,
+  type PreviewRequestTakeoverInput,
+  type RemoteBrowserDescriptor,
   RunId,
   SERVER_BROWSER_AUTOMATION_CLIENT_ID as clientId,
   ThreadId,
@@ -11,7 +14,14 @@ import { Effect, Stream } from "effect";
 import { authorizeOwnerBrowser } from "../mcp/BrowserTabs.ts";
 import { PreviewAutomationBroker } from "../mcp/PreviewAutomationBroker.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
-import { browserCatalog, controls, origin, navStatus, type Tab } from "./BrowserCatalog.ts";
+import {
+  browserCatalog,
+  browserOrigin,
+  controls,
+  origin,
+  navStatus,
+  type Tab,
+} from "./BrowserCatalog.ts";
 import { BrowserRefused, connectBrowser, LostReply, TabClosed } from "./BrowserConnection.ts";
 import { browserDownloads } from "./BrowserDownloads.ts";
 import {
@@ -106,8 +116,42 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
   const cancelling = new Map<ThreadId, Promise<void>>();
   const queue = new Map<ThreadId, Promise<void>>();
 
+  // A tab can outlive a provider run and even the server. Look up its question on the
+  // owning thread, never the parent where the tab happens to be displayed.
+  async function dismissPage({ thread, tab }: RemoteBrowserDescriptor) {
+    const shell = await run(threads.getThreadShell(thread));
+    if (!shell?.pendingRuntimeRequest) return;
+    const { turnItems } = await run(
+      threads.getThreadRecords(thread, ["turnItems"], {
+        turnItemTypes: ["user_input_request"],
+        turnItemStatuses: ["waiting"],
+      }),
+    );
+    for (const item of turnItems) {
+      if (item.type !== "user_input_request" || item.page?.tabId !== tab) continue;
+      await run(
+        threads
+          .dispatch({
+            type: "thread.user-input.dismiss",
+            commandId: CommandId.make(`close:${item.requestId}`),
+            threadId: thread,
+            requestId: item.requestId,
+          })
+          .pipe(
+            Effect.catch(() =>
+              Effect.logWarning("Could not dismiss a closed tab’s page request", {
+                requestId: item.requestId,
+              }),
+            ),
+          ),
+      );
+    }
+  }
+
   // The parent of a deleted subagent can no longer be looked up, so find the row by its tab.
-  async function dropRow(tabId: string) {
+  async function dropRow(descriptor: RemoteBrowserDescriptor) {
+    const { tab: tabId } = descriptor;
+    await dismissPage(descriptor);
     await downloads.discard(tabId);
     const { sessions } = await run(manager.list({}));
     const row = sessions.find((s) => s.remoteBrowser?.tab === tabId);
@@ -118,7 +162,7 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
     if (catalog.owned(thread).length) projected.add(thread);
     else projected.delete(thread);
     const threadId = await run(resolveSharedPreviewThreadId(thread, threads.getThreadShell));
-    for (const { tab: tabId } of catalog.takeClosed(thread)) await dropRow(tabId);
+    for (const descriptor of catalog.takeClosed(thread)) await dropRow(descriptor);
     for (const tab of catalog.owned(thread)) {
       // Late work must not bring back tabs that a switch to Chromium has removed.
       if (stopped) return threadId;
@@ -337,6 +381,7 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
             const { meta } = await send({ op: "close", ...identity });
             if (meta.closed !== true || meta.tab !== tabId)
               throw new Error("Browser did not confirm closure.");
+            await dismissPage(t.descriptor);
             catalog.discard(t);
             await downloads.discard(tabId);
             await catalog.flush();
@@ -355,6 +400,54 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
               }
               return reply;
             };
+            if (operation === "requestTakeover") {
+              const {
+                instruction,
+                locator,
+                kind,
+                private: privacy,
+              } = req.input as PreviewRequestTakeoverInput;
+              const target =
+                locator === undefined ? undefined : automation.snapshotTarget(locator, runId);
+              let site = origin(t);
+              let field: string | undefined;
+              if (target || kind) {
+                // A broker can hide the worker's hello. Only an unsupported command
+                // falls back to the catalog origin, without an outline.
+                try {
+                  const { meta } = await commandReply(
+                    target ? { op: "keep", ...target } : { op: "keep", kind },
+                  );
+                  site = browserOrigin(meta.origin);
+                  if (typeof meta.kept === "string" && meta.kept.trim()) field = meta.kept;
+                } catch (error) {
+                  if (!(error instanceof BrowserRefused)) throw error;
+                  if (error.code === "moved" || error.code === "changed") throw changed();
+                  if (error.code !== "request") throw error;
+                }
+              }
+              if (!site) throw unsupported("Open a public HTTPS page before asking for help.");
+              await current();
+              await run(
+                threads.dispatch({
+                  type: "page_request.record",
+                  commandId: CommandId.make(crypto.randomUUID()),
+                  threadId: thread,
+                  runId,
+                  instruction,
+                  page: {
+                    tabId,
+                    remoteBrowser: t.descriptor,
+                    origin: site,
+                    step: kind ?? (target ? "field" : "page"),
+                    ...(field && { field }),
+                    private: privacy ?? kind !== undefined,
+                  },
+                }),
+              );
+              // Do not return Browser's keep result or reveal whether a field matched.
+              return {};
+            }
             let entries: unknown;
             const result = await automation.action(
               operation === "snapshot"
@@ -479,7 +572,7 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
         const { meta } = await socket.send({ op: "close", thread, run: runId, ...identity });
         if (meta.closed !== true || meta.tab !== tabId) continue;
         catalog.discard(t);
-        await dropRow(tabId);
+        await dropRow(t.descriptor);
       }
     } finally {
       await end(thread);
@@ -512,7 +605,7 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
       catalog.offline(thread);
     }
     if (shell) await project(thread);
-    else for (const { tab: tabId } of catalog.takeClosed(thread)) await dropRow(tabId);
+    else for (const descriptor of catalog.takeClosed(thread)) await dropRow(descriptor);
   }
   yield* Effect.promise(async () => {
     for (const thread of knownThreads())
@@ -538,6 +631,7 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
         await enqueue(tab.descriptor.thread, async () => {
           await refresh(tab.descriptor.thread);
           if (tab.state !== "expired") return;
+          await dismissPage(tab.descriptor);
           catalog.discard(tab);
           await catalog.flush();
         }).catch(() => {});

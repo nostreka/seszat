@@ -51,11 +51,11 @@ export const controls = (t: Tab) =>
   t.record?.controller === "executor" &&
   t.record.owner === null &&
   !t.record.private;
-export const origin = (t: Tab) => {
-  if (!t.record || t.record.private || !t.record.origin) return null;
-  const url = URL.parse(t.record.origin);
+export const browserOrigin = (value: string | null | undefined) => {
+  const url = typeof value === "string" ? URL.parse(value) : null;
   return url?.protocol === "https:" && url.origin.length <= 2048 ? url.origin : null;
 };
+export const origin = (t: Tab) => (t.record?.private ? null : browserOrigin(t.record?.origin));
 export const navStatus = (t: Tab): PreviewSessionSnapshot["navStatus"] => {
   const url = origin(t);
   return url

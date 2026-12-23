@@ -215,6 +215,17 @@ export const RemoteBrowserDescriptor = Schema.Struct({
 });
 export type RemoteBrowserDescriptor = typeof RemoteBrowserDescriptor.Type;
 
+/** A person's route back to a Browser tab. Only Browser supplies the origin and opaque field ID. */
+export const PageRequest = Schema.Struct({
+  tabId: PreviewTabId,
+  remoteBrowser: RemoteBrowserDescriptor,
+  origin: Url,
+  step: Schema.Literals(["code", "password", "card", "field", "page"]),
+  field: Schema.optional(TrimmedNonEmptyString),
+  private: Schema.Boolean,
+});
+export type PageRequest = typeof PageRequest.Type;
+
 export const PreviewSessionSnapshot = Schema.Struct({
   threadId: TrimmedNonEmptyString,
   tabId: PreviewTabId,

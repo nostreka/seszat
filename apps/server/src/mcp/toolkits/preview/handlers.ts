@@ -101,7 +101,11 @@ const invoke = Effect.fn("PreviewToolkit.invoke")(function* <A>(
     ...(timeoutMs === undefined ? {} : { timeoutMs }),
     ...(tabId === undefined ? {} : { tabId }),
   });
-  if (["status", "open", "navigate", "snapshot", "close", "command"].includes(operation))
+  if (
+    ["status", "open", "navigate", "snapshot", "close", "command", "requestTakeover"].includes(
+      operation,
+    )
+  )
     return { result };
   const statusTabId =
     (operation !== "evaluate" && typeof result === "object" && result !== null
@@ -293,6 +297,23 @@ export const claimPreviewRecording = Effect.fn("PreviewToolkit.claimRecording")(
 
 const handlers = {
   preview_close: McpToolAccess.actsAsCaller((input) => invokeTargeted<object>("close", input)),
+  preview_request_takeover: McpToolAccess.actsAsCaller(({ tabId, ...input }) =>
+    invoke("requestTakeover", input, undefined, tabId).pipe(
+      Effect.mapError((error) =>
+        error._tag === "PreviewAutomationControlInterruptedError"
+          ? error
+          : new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message:
+                "Use a public HTTPS tab you control in this thread's Browser (remote Firefox). Check preview_status and preview_snapshot, or ask the person directly for other tabs.",
+            }),
+      ),
+      Effect.as({
+        message:
+          "The person has been asked. End your turn now. After their answer, take a fresh preview_snapshot to check the page before continuing.",
+      }),
+    ),
+  ),
   preview_dialog: McpToolAccess.actsAsCaller((input) =>
     invokeTargeted<PreviewAutomationStatus>("dialog", input),
   ),

@@ -51,7 +51,14 @@ export const serveGeckoAutomation = Effect.fn("GeckoAutomation.serve")(function*
     {
       clientId,
       environmentId,
-      supportedOperations: ["open", "status", "navigate", "close", ...geckoOperations],
+      supportedOperations: [
+        "open",
+        "status",
+        "navigate",
+        "close",
+        ...geckoOperations,
+        ...(options.personalBrowser ? (["requestTakeover"] as const) : []),
+      ],
     },
     { preferred: true, ...options },
   );

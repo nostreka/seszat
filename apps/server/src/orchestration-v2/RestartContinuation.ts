@@ -82,6 +82,18 @@ function restartContinuationBlockReason(
           turn.id === request.providerTurnId)),
   );
   if (waitingQuestion) return "runtime-request";
+  // A page request asks the agent to end its turn. If that turn was cut short,
+  // the person's answer is already its continuation.
+  if (
+    projection.turnItems.some(
+      (item) =>
+        item.runId === source.id &&
+        item.type === "user_input_request" &&
+        item.page !== undefined &&
+        item.status === "waiting",
+    )
+  )
+    return "runtime-request";
   const waitingSecret = projection.turnItems.some(
     (item) =>
       item.type === "secret_request" &&
@@ -260,7 +272,11 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
     const projection = yield* threads.getThreadRecords(
       input.threadId,
       ["messages", "runs", "providerTurns", "attempts", "runtimeRequests", "turnItems"],
-      { messageIds: [messageId], turnItemTypes: ["secret_request"] },
+      {
+        messageIds: [messageId],
+        turnItemTypes: ["secret_request", "user_input_request"],
+        turnItemRunIds: [input.sourceRunId],
+      },
     );
     if (
       !resolveProjectSettings(enabled, projection.thread.projectId).settings

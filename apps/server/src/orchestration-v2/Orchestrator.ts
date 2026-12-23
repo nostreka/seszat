@@ -907,6 +907,7 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
     case "delegated_task.completion-delivery.dispose":
     case "thread.created.record":
       return command.parentThreadId;
+    case "page_request.record":
     case "secret_request.record":
     case "link_request.record":
     case "handoff_request.record":
@@ -2004,7 +2005,7 @@ export function delegatedInputInterruptCommand(
     ): candidate is Extract<OrchestrationV2TurnItem, { readonly type: "user_input_request" }> =>
       candidate.type === "user_input_request" && candidate.requestId === requestId,
   );
-  if (request === undefined || item === undefined || item.runId === null) {
+  if (request === undefined || request.userOnly || item === undefined || item.runId === null) {
     return undefined;
   }
   const run = projection.runs.find((candidate) => candidate.id === item.runId);
@@ -2531,6 +2532,28 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ),
         );
         if (childProjection !== undefined) {
+          // A closed child cannot receive a hand-back. A coordinator cleaning up
+          // completed tasks must leave this one open. A person's own close ends the wait.
+          for (const request of childProjection.runtimeRequests) {
+            if (!request.userOnly || request.status !== "pending") continue;
+            if ((yield* DispatchModeLimit) !== undefined) {
+              return yield* new OrchestratorCommandRejectedError({
+                commandId: command.commandId,
+                commandType: command.type,
+                cause: "Leave this task open until the person answers its page request.",
+              });
+            }
+            yield* dispatchThreadUserInputDismiss(
+              {
+                type: "thread.user-input.dismiss",
+                commandId: command.commandId,
+                threadId: childThreadId,
+                requestId: request.id,
+              },
+              events,
+              effects,
+            );
+          }
           for (const childRun of childProjection.runs) {
             if (childRun.status === "queued") {
               yield* emitQueuedRunCancellation({
@@ -15130,6 +15153,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: `Runtime request ${command.requestId} is ${runtimeRequest.status}.`,
         });
       }
+      if (
+        runtimeRequest.userOnly &&
+        (command.createdBy === "agent" ||
+          command.creationSource === "mcp" ||
+          (command.decision !== "cancel" && command.createdBy !== "user"))
+      ) {
+        return yield* new OrchestratorCommandRejectedError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "Only the person can answer this request.",
+        });
+      }
       if (runtimeRequest.responseCapability.type === "not_resumable") {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
@@ -15252,8 +15287,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           })
           .pipe(mapDispatchError(command));
         yield* refuseMovedThread(command, thread.handoff);
-        // Application follow-ups always need a fresh turn, even when Codex supports steering.
-        canSteerAnswer = thread.applicationAgent === undefined && !command.freshContext;
+        // A hand-back can race the end of the asking turn. Queue a fresh turn for
+        // page requests and application follow-ups, even when the provider can steer.
+        canSteerAnswer =
+          approvalTurnItem.page === undefined &&
+          thread.applicationAgent === undefined &&
+          !command.freshContext;
         if (runs.length === 0) answerModel = command.modelSelection;
         const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
         if (
@@ -15303,6 +15342,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               commandType: command.type,
               cause: "Answer each question before sending.",
             });
+          }
+          if (approvalTurnItem.page) {
+            // The instruction came from the agent. Do not echo it as the person's words.
+            const reply = answered ? formatQuestionReplyText(question, answer) : "See attachment.";
+            replies.push(
+              `Page request for tab ${approvalTurnItem.page.tabId}\n${reply}\nTake a fresh preview_snapshot before continuing.`,
+            );
+            continue;
           }
           if (!answered) {
             replies.push(question.question);
@@ -15690,6 +15737,139 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       );
     },
   );
+
+  // Replace under the same thread lock and in the same commit as the new question. A late
+  // answer still names the cancelled request and cannot hand back a different page.
+  const dispatchPageRequestRecord = Effect.fn("Orchestrator.dispatchPageRequestRecord")(function* (
+    command: Extract<OrchestrationV2InternalCommand, { type: "page_request.record" }>,
+    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+    effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
+  ) {
+    const { threadId, runId, page } = command;
+    const projection = yield* projectionStore
+      .getThreadRecords(threadId, ["runs", "turnItems"], {
+        runIds: [runId],
+        turnItemTypes: ["user_input_request"],
+        turnItemStatuses: ["waiting"],
+      })
+      .pipe(mapDispatchError(command));
+    const { thread, runs, turnItems } = projection;
+    const run = runs[0];
+    if (
+      thread.deletedAt !== null ||
+      thread.archivedAt !== null ||
+      thread.settledAt != null ||
+      thread.ownerSubject != null ||
+      thread.linkOrigin !== undefined ||
+      !run ||
+      !isActiveRun(run) ||
+      run.rootNodeId === null ||
+      page.remoteBrowser.thread !== threadId ||
+      page.remoteBrowser.tab !== page.tabId ||
+      (yield* closedTaskForThread(thread).pipe(mapDispatchError(command))) !== undefined
+    ) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "This run can no longer ask for help on that tab.",
+      });
+    }
+    for (const item of turnItems) {
+      if (item.type !== "user_input_request" || item.page?.tabId !== page.tabId) continue;
+      yield* dispatchThreadUserInputDismiss(
+        {
+          type: "thread.user-input.dismiss",
+          commandId: command.commandId,
+          threadId,
+          requestId: item.requestId,
+        },
+        events,
+        effects,
+      );
+    }
+    const now = yield* DateTime.now;
+    const requestId = RuntimeRequestId.make(`page:${command.commandId}`);
+    const nodeId = idAllocator.derive.approvalNode({ requestId });
+    const common = {
+      threadId,
+      runId,
+      providerThreadId: run.providerThreadId,
+      providerTurnId: null,
+      nativeItemRef: null,
+      status: "waiting" as const,
+      startedAt: now,
+      completedAt: null,
+    };
+    const scope = {
+      threadId,
+      runId,
+      nodeId,
+      providerInstanceId: run.providerInstanceId,
+      occurredAt: now,
+    };
+    const emitEvent = emit(events, command);
+    yield* emitEvent({
+      ...scope,
+      type: "node.updated",
+      payload: {
+        ...common,
+        id: nodeId,
+        parentNodeId: run.rootNodeId,
+        rootNodeId: run.rootNodeId,
+        kind: "user_input_request",
+        countsForRun: false,
+        runtimeRequestId: requestId,
+        checkpointScopeId: null,
+      },
+    });
+    yield* emitEvent({
+      ...scope,
+      type: "runtime-request.updated",
+      payload: {
+        id: requestId,
+        nodeId,
+        providerTurnId: null,
+        nativeRequestRef: null,
+        kind: "user_input",
+        status: "pending",
+        userOnly: true,
+        responseCapability: { type: "message" },
+        createdAt: now,
+        resolvedAt: null,
+      },
+    });
+    yield* emitEvent({
+      ...scope,
+      type: "turn-item.updated",
+      payload: {
+        ...common,
+        id: idAllocator.derive.approvalTurnItem({ requestId }),
+        nodeId,
+        parentItemId: null,
+        ordinal: yield* nextTurnItemOrdinal(projection),
+        title: null,
+        updatedAt: now,
+        type: "user_input_request",
+        requestId,
+        responseMode: "message",
+        page,
+        questions: [
+          {
+            id: "takeover",
+            header: "Takeover",
+            question: command.instruction,
+            options: [
+              {
+                label: "The page is yours again",
+                description: "Let the agent check the page and continue.",
+              },
+            ],
+            allowCustomAnswer: true,
+          },
+        ],
+      },
+    });
+  });
 
   const dispatchQueuedMessagePromoteToSteer = Effect.fn(
     "Orchestrator.dispatchQueuedMessagePromoteToSteer",
@@ -19867,6 +20047,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ]);
     const pendingQuestions = runtimeRequests.filter(
       (request) =>
+        !request.userOnly &&
         request.status === "pending" &&
         request.kind === "user_input" &&
         request.responseCapability.type === "message",
@@ -21070,6 +21251,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         break;
       case "thread.created.record":
         yield* dispatchCreatedThreadRecord(command, events);
+        break;
+      case "page_request.record":
+        yield* dispatchPageRequestRecord(command, events, effects);
         break;
       case "secret_request.record":
         yield* dispatchSecretRequestRecord(command, events);

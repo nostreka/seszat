@@ -247,7 +247,12 @@ const serveSnapshots = (clientId: string, result: unknown, personalBrowser = fal
         clientId,
         environmentId,
         ...(clientId === SERVER_BROWSER_AUTOMATION_CLIENT_ID
-          ? { supportedOperations: PREVIEW_AUTOMATION_SERVER_OPERATIONS }
+          ? {
+              supportedOperations: [
+                ...PREVIEW_AUTOMATION_SERVER_OPERATIONS,
+                "requestTakeover" as const,
+              ],
+            }
           : {}),
       },
       { personalBrowser },
@@ -299,6 +304,36 @@ const callTool = (name: string, args: Record<string, unknown>) =>
   });
 
 const callSnapshot = (args: Record<string, unknown>) => callTool("preview_snapshot", args);
+
+it.effect("only sends page requests to the owner's Browser and returns a fixed handoff", () =>
+  Effect.gen(function* () {
+    const ask = (args: object) =>
+      callTool("preview_request_takeover", { instruction: "Sign in", ...args });
+    const chromium = yield* serveSnapshots(SERVER_BROWSER_AUTOMATION_CLIENT_ID, {});
+    const refused = yield* ask({ kind: "code" });
+    expect(refused.isError).toBe(true);
+    expect(JSON.stringify(refused.content)).toContain("remote Firefox");
+    expect(chromium).toEqual([]);
+    const inputs = yield* serveSnapshots(
+      SERVER_BROWSER_AUTOMATION_CLIENT_ID,
+      { kept: "private" },
+      true,
+    );
+    for (const invalid of [
+      { locator: "#field" },
+      { kind: "code", locator: "aria-ref=x" },
+      { kind: "other" },
+      { instruction: "" },
+    ]) {
+      expect((yield* Effect.flip(ask(invalid))).code).toBe(-32602);
+    }
+    const asked = yield* ask({ kind: "card" });
+    expect(asked.structuredContent).toEqual({
+      message: expect.stringMatching(/End your turn.*preview_snapshot/),
+    });
+    expect(inputs).toEqual([{ instruction: "Sign in", kind: "card" }]);
+  }).pipe(Effect.provide(layerTest)),
+);
 
 // Catches development ports or personal shares accidentally reaching Browser via preview_open.
 it.effect("keeps development tunnels and explicit desktop opens off the Browser service", () =>

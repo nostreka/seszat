@@ -19,6 +19,8 @@ type Reply = {
   meta: Partial<Scene> & {
     id: string;
     protocol?: number;
+    kept?: unknown;
+    origin?: string;
     tabs?: unknown;
     record?: unknown;
     online?: unknown;
@@ -28,7 +30,13 @@ type Reply = {
   };
   pixels: Buffer;
 };
-export class BrowserRefused extends Error {}
+export class BrowserRefused extends Error {
+  readonly code: string;
+  constructor(code: string) {
+    super(`Browser refused the request (${code}).`);
+    this.code = code;
+  }
+}
 /** The tab went away during a command, often because the page closed its own window. */
 export class TabClosed extends Error {
   constructor() {
@@ -149,9 +157,7 @@ export function connectBrowser(
         throw new Error(
           "Firefox cancelled native HTML drag and drop. Only mouse drags are supported.",
         );
-      throw new BrowserRefused(
-        `Browser refused the request (${/^[\w.-]{1,80}$/.test(code) ? code : "invalid response"}).`,
-      );
+      throw new BrowserRefused(/^[\w.-]{1,80}$/.test(code) ? code : "invalid response");
     }
     return reply;
   }

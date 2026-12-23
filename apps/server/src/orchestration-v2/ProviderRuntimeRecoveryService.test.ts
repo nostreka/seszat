@@ -1,9 +1,21 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Deferred from "effect/Deferred";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
+import { subagentUserWait } from "@seszat/shared/agentAwareness";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import { DispatchModeLimit } from "./DispatchModeLimit.ts";
+import * as DelegatedTaskQuestionReactor from "./DelegatedTaskQuestionReactor.ts";
 import { assert, it } from "@effect/vitest";
 import {
   CommandId,
   EventId,
   MessageId,
   NodeId,
+  OrchestrationV2TurnItemJson,
+  OrchestrationV2UserInputQuestion,
   ProjectId,
   ProviderDriverKind,
   RuntimeRequestId,
@@ -32,7 +44,11 @@ const threadId = ThreadId.make("thread:cut");
 const otherThreadId = ThreadId.make("thread:other");
 
 /** A server whose first `heldTurns` turns run until a restart cuts them; later turns end at once. */
-const restartedServer = Effect.fn(function* (heldTurns = 1) {
+const restartedServer = Effect.fn(function* (
+  heldTurns = 1,
+  databaseLayer?: ProviderReplayHarness.ProviderReplayLayerOptions["databaseLayer"],
+) {
+  const release = yield* Deferred.make<void>();
   const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
   let held = 0;
   const adapter = makeCapturingCodexAdapter(turns, {
@@ -41,7 +57,7 @@ const restartedServer = Effect.fn(function* (heldTurns = 1) {
     holdTurn: Effect.suspend(() => {
       if (held === heldTurns) return Effect.void;
       held += 1;
-      return Effect.never;
+      return Deferred.await(release);
     }),
   });
   // Runs while recovery is part-way, once it has read the given thread.
@@ -52,6 +68,7 @@ const restartedServer = Effect.fn(function* (heldTurns = 1) {
     { name: "restart-recovery" },
     ProviderAdapterRegistry.layerFromAdapters([adapter]),
     {
+      ...(databaseLayer && { databaseLayer }),
       runEffectWorker: false,
       runContinuationWorker: true,
       continueThreadsAfterServerUpdate: true,
@@ -181,6 +198,7 @@ const restartedServer = Effect.fn(function* (heldTurns = 1) {
   });
   return {
     layer,
+    release: Deferred.succeed(release, undefined),
     duringRecovery,
     turns: Ref.get(turns),
     create,
@@ -363,6 +381,220 @@ const delegate = Effect.fn(function* (server: Effect.Success<ReturnType<typeof r
   const childRun = (yield* working(childThreadId)).runs[0]!;
   return { parentRun, childThreadId, childRun };
 });
+
+it.live(
+  "a restart during the asking turn waits for the person, and archiving ends the request",
+  () =>
+    Effect.gen(function* () {
+      const server = yield* restartedServer();
+      yield* Effect.gen(function* () {
+        const engine = yield* Orchestrator.OrchestratorV2;
+        const { runs } = yield* server.cutFirstTurn;
+        const runId = runs[0]!.id;
+        const page = {
+          tabId: "tab",
+          remoteBrowser: {
+            tab: "tab",
+            thread: threadId,
+            browser: "firefox",
+            worker: "worker",
+            peer: "owner",
+          },
+          origin: "https://example.test",
+          step: "page",
+          private: false,
+        } as const;
+        const ask = {
+          type: "page_request.record",
+          commandId: CommandId.make("page"),
+          threadId,
+          runId,
+          instruction: "Complete the captcha",
+          page,
+        } as const;
+        yield* Effect.flip(
+          engine.dispatch({
+            ...ask,
+            commandId: CommandId.make("wrong-thread"),
+            page: { ...page, remoteBrowser: { ...page.remoteBrowser, thread: otherThreadId } },
+          }),
+        );
+        yield* engine.dispatch(ask);
+        yield* server.restart;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        assert.isTrue(Option.isNone(yield* outbox.get(`effect:restart-continuation:${runId}`)));
+        assert.isTrue((yield* engine.getThreadShell(threadId))?.pendingRuntimeRequest?.userOnly);
+        yield* engine.dispatch({
+          type: "thread.archive",
+          commandId: CommandId.make("archive"),
+          threadId,
+        });
+        const archived = yield* engine.getThreadProjection(threadId);
+        assert.equal(archived.runtimeRequests[0]?.status, "cancelled");
+        assert.equal(
+          archived.turnItems.find((item) => item.type === "user_input_request")?.status,
+          "cancelled",
+        );
+      }).pipe(Effect.provide(server.layer));
+    }).pipe(Effect.scoped),
+  30_000,
+);
+
+it.live(
+  "a delegated page request reaches the person and resumes the child once after reopening SQLite",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const directory = yield* fs.makeTempDirectoryScoped({ prefix: "page-restart-" });
+      const path = yield* Path.Path;
+      const database = SqlitePersistence.layerFromPath(path.join(directory, "state.sqlite")).pipe(
+        Layer.provide(NodeServices.layer),
+      );
+      const before = yield* restartedServer(2, database);
+      const { requestId, childThreadId, page } = yield* Effect.gen(function* () {
+        const engine = yield* Orchestrator.OrchestratorV2;
+        const reactor = yield* DelegatedTaskQuestionReactor.DelegatedTaskQuestionReactor;
+        yield* EffectWorker.runDaemon.pipe(Effect.forkScoped);
+        const { childThreadId, childRun } = yield* delegate(before);
+        const page = {
+          tabId: "tab",
+          remoteBrowser: {
+            tab: "tab",
+            thread: childThreadId,
+            browser: "firefox",
+            worker: "worker",
+            peer: "owner",
+          },
+          origin: "https://example.test",
+          step: "code",
+          field: "opaque",
+          private: true,
+        } as const;
+        const ask = (id: string) =>
+          engine.dispatch({
+            type: "page_request.record",
+            commandId: CommandId.make(id),
+            threadId: childThreadId,
+            runId: childRun.id,
+            instruction: "Enter the code on the page",
+            page,
+          });
+        const first = yield* ask("first-page");
+        const replacement = yield* ask("next-page");
+        for (const { event } of [...first.storedEvents, ...replacement.storedEvents])
+          yield* reactor.handle(event);
+        const projection = yield* engine.getThreadProjection(childThreadId);
+        assert.deepEqual(
+          projection.runtimeRequests.map((r) => r.status),
+          ["resolved", "pending"],
+        );
+        const requestId = projection.runtimeRequests[1]!.id;
+        assert.isUndefined(Orchestrator.delegatedInputInterruptCommand(projection, requestId));
+        assert.lengthOf((yield* engine.getThreadProjection(threadId)).messages, 1);
+        const item = projection.turnItems.find(
+          (item) => item.type === "user_input_request" && item.requestId === requestId,
+        );
+        assert(item?.type === "user_input_request");
+        assert.deepEqual(item.page, page);
+        assert.equal(item.responseMode, "message");
+        const wire = Schema.encodeSync(OrchestrationV2TurnItemJson)(item);
+        // The pre-page card schema ignores the extra key and still offers both ways to answer.
+        const legacy = Schema.Struct({
+          type: Schema.Literal("user_input_request"),
+          requestId: RuntimeRequestId,
+          questions: Schema.Array(OrchestrationV2UserInputQuestion),
+          responseMode: Schema.optional(Schema.Literal("message")),
+        });
+        const decoded = Schema.decodeUnknownSync(legacy)(wire);
+        assert.deepInclude(decoded.questions[0], {
+          header: "Takeover",
+          question: "Enter the code on the page",
+          allowCustomAnswer: true,
+        });
+        assert.equal(decoded.questions[0]!.options[0]!.label, "The page is yours again");
+        assert.notProperty(decoded, "page");
+        yield* Effect.flip(
+          engine.dispatch({
+            type: "runtime-request.respond",
+            commandId: CommandId.make("agent-answer"),
+            threadId: childThreadId,
+            requestId,
+            createdBy: "agent",
+            creationSource: "mcp",
+            answers: { takeover: "I can do it" },
+          }),
+        );
+        yield* before.release;
+        yield* before.eventually(engine.getThreadProjection(childThreadId), (p) =>
+          p.runs.some((run) => run.status === "completed" && run.checkpointId !== null),
+        );
+        const [task] = (yield* engine.getThreadProjection(threadId)).subagents;
+        const close = engine.dispatch({
+          type: "delegated_task.close",
+          commandId: CommandId.make("agent-close"),
+          parentThreadId: threadId,
+          taskId: task!.id,
+        });
+        const error = yield* close.pipe(
+          Effect.provideService(DispatchModeLimit, {
+            runtimeMode: "full-access",
+            interactionMode: "default",
+          }),
+          Effect.flip,
+        );
+        assert.equal(error._tag, "OrchestratorCommandRejectedError");
+        return { requestId, childThreadId, page };
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(DelegatedTaskQuestionReactor.layer.pipe(Layer.provideMerge(before.layer))),
+      );
+
+      const after = yield* restartedServer(0, database);
+      yield* Effect.gen(function* () {
+        const engine = yield* Orchestrator.OrchestratorV2;
+        yield* after.restart;
+        const shell = yield* engine.getThreadShell(childThreadId);
+        assert(shell);
+        assert.deepEqual(subagentUserWait(shell), { id: requestId, waitsForInput: true });
+        const pending = yield* engine.getThreadProjection(childThreadId);
+        assert.isTrue(
+          pending.turnItems.some(
+            (item) =>
+              item.type === "user_input_request" &&
+              item.status === "waiting" &&
+              item.page?.field === page.field,
+          ),
+        );
+        const answer = {
+          type: "runtime-request.respond",
+          commandId: CommandId.make("answer-page"),
+          threadId: childThreadId,
+          requestId,
+          createdBy: "user",
+          creationSource: "web",
+          answers: { takeover: "I could not find the code" },
+        } as const;
+        yield* engine.dispatch(answer);
+        assert.isTrue((yield* engine.dispatch(answer)).replayed);
+        yield* Effect.flip(
+          engine.dispatch({ ...answer, commandId: CommandId.make("other-device") }),
+        );
+        yield* after.received(childThreadId, "I could not find the code");
+        const resumed = yield* engine.getThreadProjection(childThreadId);
+        assert.lengthOf(
+          resumed.messages.filter((message) => message.id === `async-answer:${requestId}`),
+          1,
+        );
+        assert.lengthOf(resumed.runs, 2);
+        const prompts = (yield* after.turns).filter((turn) => turn.threadId === childThreadId);
+        assert.lengthOf(prompts, 1);
+        assert.include(prompts[0]!.text, "preview_snapshot");
+        assert.notInclude(prompts[0]!.text, "Enter the code on the page");
+        assert.isNull((yield* engine.getThreadShell(childThreadId))?.pendingRuntimeRequest);
+      }).pipe(Effect.scoped, Effect.provide(after.layer));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  30_000,
+);
 
 // regression: any earlier interrupt of the parent's turn counted as a Stop of the subagent, so a
 // subagent that had kept working silently ended at the next restart.
