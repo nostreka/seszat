@@ -14,6 +14,7 @@ import {
   type RuntimeMode,
   type ThreadGroup,
   type ThreadHandoffOption,
+  type ThreadHandoffNewProject,
   type ThreadHandoffProjectChoice,
   type ThreadId,
   TurnItemId,
@@ -101,7 +102,7 @@ export class ThreadHandoff extends Context.Service<
       readonly environmentId: EnvironmentId;
       readonly projectId?: ProjectId | undefined;
       readonly handoffId?: string | undefined;
-      readonly addProject?: string | undefined;
+      readonly addProject?: ThreadHandoffNewProject | undefined;
       readonly excludePersonalGuidance?: true | undefined;
       readonly turnItemId?: TurnItemId | undefined;
     }) => Effect.Effect<OrchestrationV2ThreadHandoff, ThreadHandoffError>;
@@ -330,13 +331,14 @@ const make = Effect.gen(function* () {
     environmentId: EnvironmentId,
     thread: Pick<OrchestrationV2AppThread, "projectId" | "worktreePath" | "workspaceRoot">,
   ) {
-    const root =
+    const project =
       thread.projectId === null
-        ? (thread.worktreePath ?? thread.workspaceRoot ?? undefined)
+        ? undefined
         : yield* projects.getById(thread.projectId).pipe(
-            Effect.map((project) => Option.getOrUndefined(project)?.workspaceRoot),
+            Effect.map(Option.getOrUndefined),
             Effect.orElseSucceed(() => undefined),
           );
+    const root = project?.workspaceRoot ?? thread.worktreePath ?? thread.workspaceRoot ?? undefined;
     // The project's own identity reads blank while its cache is cold.
     const key =
       root === undefined
@@ -376,7 +378,14 @@ const make = Effect.gen(function* () {
           : matches.length === 0
             ? `No project there has this repository (${key}). Add it there first.`
             : `Several projects there have this repository; pick one: ${matches.map((p) => p.title).join(", ")}.`,
-      ...(matches.length === 0 ? { missing: key ?? "" } : {}),
+      ...(matches.length === 0 && project
+        ? {
+            missing: {
+              title: project.title,
+              ...(key ? { repository: key } : {}),
+            },
+          }
+        : {}),
       projectChoices: matches.length ? matches : choices,
     } as const;
   });
@@ -387,7 +396,7 @@ const make = Effect.gen(function* () {
     environmentId: EnvironmentId,
     thread: OrchestrationV2AppThread,
     requested: ProjectId | undefined,
-    addProject?: string,
+    addProject?: ThreadHandoffNewProject,
   ) {
     if (
       thread.worktreePath !== null &&
@@ -399,7 +408,7 @@ const make = Effect.gen(function* () {
     if (requested !== undefined) return requested;
     const match = yield* inspectRemoteProject(scope, environmentId, thread);
     if (match.projectId !== null) return match.projectId;
-    if (addProject !== undefined && match.missing === addProject && thread.projectId !== null) {
+    if (addProject && match.missing && thread.projectId !== null) {
       // Use the existing link's project permissions. Neither the clone URL nor a path on
       // the other machine comes from the client. A retry finds the registered project above.
       const project = yield* projects.getById(thread.projectId).pipe(
@@ -418,7 +427,7 @@ const make = Effect.gen(function* () {
                 }),
             ),
           );
-        if ((repo?.canonicalKey ?? "") !== addProject) {
+        if (repo?.canonicalKey !== addProject.repository || project.title !== addProject.title) {
           return yield* new ThreadHandoffError({
             reason: "refused",
             message: "The repository changed. Choose again.",
@@ -1025,10 +1034,10 @@ const make = Effect.gen(function* () {
                 return {
                   ...destination,
                   ...choice,
-                  ...(missing !== undefined &&
-                  link.access === "full-access" &&
-                  records.thread.projectId !== null
-                    ? { addProject: missing }
+                  ...(missing
+                    ? link.access === "full-access"
+                      ? { addProject: missing }
+                      : { reason: "Adding a project requires a full-access link." }
                     : {}),
                 };
               }),
@@ -1234,7 +1243,6 @@ const make = Effect.gen(function* () {
       const projectHint =
         input.projectId ??
         (request?.environmentId === input.environmentId ? request.projectId : undefined);
-      // Resolved once and kept, so a restart mid-move lands in the same project.
       if (
         input.addProject !== undefined &&
         (link.access !== "full-access" || input.projectId !== undefined)

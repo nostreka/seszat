@@ -289,6 +289,13 @@ const OrchestrationV2ThreadHandoffBundle = Schema.Struct({
   snapshot: TrimmedNonEmptyString.check(Schema.isMaxLength(64)),
 });
 
+/** A Git project to add there. Without a remote the move carries the whole repository. */
+export const ThreadHandoffNewProject = Schema.Struct({
+  title: TrimmedNonEmptyString,
+  repository: Schema.optionalKey(TrimmedNonEmptyString),
+});
+export type ThreadHandoffNewProject = typeof ThreadHandoffNewProject.Type;
+
 /**
  * A thread moving to a linked environment. `pending` waits for the thread's turn to end;
  * `departing` takes no new runs; `departed` continues there as `threadId` and only reads here.
@@ -301,7 +308,7 @@ export const OrchestrationV2ThreadHandoff = Schema.Union([
     label: Schema.String,
     projectId: Schema.optional(ProjectId),
     continuationPrompt: Schema.optional(Schema.String),
-    addProject: Schema.optionalKey(Schema.String),
+    addProject: Schema.optionalKey(ThreadHandoffNewProject),
     importId: Schema.optionalKey(TrimmedNonEmptyString),
     excludePersonalGuidance: Schema.optionalKey(Schema.Literal(true)),
     /** When the user accepted, as ISO text; a message after it keeps the thread here. */
@@ -314,7 +321,7 @@ export const OrchestrationV2ThreadHandoff = Schema.Union([
     label: Schema.String,
     projectId: Schema.optional(ProjectId),
     continuationPrompt: Schema.optional(Schema.String),
-    addProject: Schema.optionalKey(Schema.String),
+    addProject: Schema.optionalKey(ThreadHandoffNewProject),
     importId: Schema.optionalKey(TrimmedNonEmptyString),
     excludePersonalGuidance: Schema.optionalKey(Schema.Literal(true)),
     confirmingImport: Schema.optionalKey(Schema.Literal(true)),
