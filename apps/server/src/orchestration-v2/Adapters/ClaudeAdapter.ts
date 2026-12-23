@@ -133,6 +133,7 @@ import {
   parseGoalCommand,
   type MessageId,
   mcpServerVariableRecord,
+  type ApplicationAgent,
   type ModelSelection,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2ExecutionNode,
@@ -275,6 +276,8 @@ import {
   mcpToolPresentation,
   normalizeMcpText,
 } from "@seszat/provider-core/server/mcpToolPresentation";
+import * as ApplicationAgents from "../ApplicationAgents.ts";
+import { modelSelectionsEqual } from "@seszat/shared/model";
 import * as McpProviderSession from "@seszat/provider-core/server/mcpSession";
 import * as McpProviderSessions from "@seszat/provider-core/server/McpProviderSessions";
 import * as IdAllocator from "@seszat/provider-core/server/IdAllocator";
@@ -1789,7 +1792,10 @@ export const makeClaudeQueryRunner = (
       );
       const protocolLogger = makeClaudeAgentSdkProtocolLogger({
         // Raw SDK frames can contain private hook attachments and Markdown tool results.
-        nativeEventLogger: revision === undefined ? nativeEventLogger : undefined,
+        nativeEventLogger:
+          revision === undefined && input.options.persistSession !== false
+            ? nativeEventLogger
+            : undefined,
         threadId: input.threadId,
         providerSessionId: input.providerSessionId,
       });
@@ -3050,6 +3056,66 @@ export function makeClaudeQueryOptions(input: {
   return input.cwd === null ? withDirectories : { ...withDirectories, cwd: input.cwd };
 }
 
+// The name an application's own tools carry in Claude: `mcp__app__<tool>`.
+const CLAUDE_APPLICATION_MCP_SERVER = "app";
+const CLAUDE_APPLICATION_TOOL_PREFIX = `mcp__${CLAUDE_APPLICATION_MCP_SERVER}__`;
+
+/** An application agent has its own tools and public web pages, but no shell and no files. */
+function claudeApplicationQueryPolicy(agent: ApplicationAgent): ClaudeRuntimeQueryPolicy {
+  const web = agent.webSearch === true ? ["WebSearch", "WebFetch"] : [];
+  return {
+    permissionMode: "default",
+    tools: [...web, ...(agent.requestUserInput === true ? ["AskUserQuestion"] : [])],
+    allowedTools: [`${CLAUDE_APPLICATION_TOOL_PREFIX}*`, ...web],
+    installPermissionCallback: true,
+  };
+}
+
+// The keys of the person's settings.json that decide how Claude signs in and reaches its API.
+const ClaudeSignInSettings = Schema.fromJsonString(
+  Schema.Struct({
+    env: Schema.optionalKey(Schema.Record(Schema.String, Schema.String)),
+    apiKeyHelper: Schema.optionalKey(Schema.String),
+    awsAuthRefresh: Schema.optionalKey(Schema.String),
+    awsCredentialExport: Schema.optionalKey(Schema.String),
+    gcpAuthRefresh: Schema.optionalKey(Schema.String),
+  }),
+);
+const decodeClaudeSignInSettings = Schema.decodeUnknownOption(ClaudeSignInSettings);
+
+/**
+ * Keeps a query's model, sign-in and tools, and drops what makes it a coding agent on this
+ * machine: the coding prompt, the person's Claude setup and the saved transcript.
+ */
+function claudeApplicationQueryOptions(
+  agent: ApplicationAgent,
+  options: ClaudeAgentSdkQueryOptions,
+  signIn: typeof ClaudeSignInSettings.Type,
+): ClaudeAgentSdkQueryOptions {
+  const {
+    hooks: _hooks,
+    plugins: _plugins,
+    additionalDirectories: _directories,
+    ...kept
+  } = options;
+  return {
+    ...kept,
+    ...(typeof options.settings === "string"
+      ? {}
+      : {
+          settings: {
+            ...signIn,
+            ...options.settings,
+            env: { ...signIn.env, ...options.settings?.env },
+          },
+        }),
+    systemPrompt: ApplicationAgents.agentInstructions(agent),
+    settingSources: [],
+    strictMcpConfig: true,
+    persistSession: false,
+  };
+}
+
 /**
  * Checks the append launch arguments the way the Claude CLI would and reads the
  * file (leading ~ expanded) relative to the thread's cwd. makeClaudeQueryOptions
@@ -3135,6 +3201,8 @@ export const CLAUDE_T3_MCP_TOOL_TIMEOUT_MS = 65 * 60 * 1_000;
 export function claudeMcpQueryOverrides(input: {
   readonly mcpSession: McpProviderSession.McpProviderSessionConfig | undefined;
   readonly readOnlySandbox: boolean;
+  /** The session opens an application's own tools instead of Seszat's. */
+  readonly application?: boolean;
   readonly allowedTools?: ReadonlyArray<string>;
 }): {
   readonly allowedTools?: ReadonlyArray<string>;
@@ -3144,6 +3212,20 @@ export function claudeMcpQueryOverrides(input: {
   const session = input.mcpSession;
   if (session === undefined) {
     return input.allowedTools === undefined ? {} : { allowedTools: input.allowedTools };
+  }
+  const seszat = {
+    type: "http" as const,
+    url: session.endpoint,
+    headers: {
+      Authorization: session.authorizationHeader,
+    },
+    timeout: CLAUDE_T3_MCP_TOOL_TIMEOUT_MS,
+  };
+  if (input.application === true) {
+    return {
+      ...(input.allowedTools === undefined ? {} : { allowedTools: input.allowedTools }),
+      mcpServers: { [CLAUDE_APPLICATION_MCP_SERVER]: seszat },
+    };
   }
   const tools = session.tools ?? McpProviderSession.EMPTY_MCP_PROVIDER_SESSION_TOOLS;
   const mcpAllowedTools = input.readOnlySandbox
@@ -3155,14 +3237,7 @@ export function claudeMcpQueryOverrides(input: {
     allowedTools: Array.from(new Set([...(input.allowedTools ?? []), ...mcpAllowedTools])),
     mcpServers: {
       ...claudeUserMcpServers(tools.servers),
-      [CLAUDE_T3_MCP_SERVER]: {
-        type: "http",
-        url: session.endpoint,
-        headers: {
-          Authorization: session.authorizationHeader,
-        },
-        timeout: CLAUDE_T3_MCP_TOOL_TIMEOUT_MS,
-      },
+      [CLAUDE_T3_MCP_SERVER]: seszat,
     },
     ...claudeToolSwitchSettings(tools),
   };
@@ -3868,6 +3943,29 @@ const withClaudeAppContext = (
       ...message.message,
       content: [
         ...contextBlocks,
+        ...(typeof content === "string" ? [{ type: "text" as const, text: content }] : content),
+      ],
+    },
+  };
+};
+
+/**
+ * Puts what an application tells its model for this turn before what the person wrote. Always sent
+ * as blocks, because Claude would run a plain-text message that opens with `/` as a command.
+ */
+const withClaudePrivateContext = (
+  message: SDKUserMessage,
+  text: string | undefined,
+): SDKUserMessage => {
+  const { content } = message.message;
+  return {
+    ...message,
+    message: {
+      ...message.message,
+      content: [
+        ...(text
+          ? [{ type: "text" as const, text: `<private_context>\n${text}\n</private_context>` }]
+          : []),
         ...(typeof content === "string" ? [{ type: "text" as const, text: content }] : content),
       ],
     },
@@ -6961,6 +7059,14 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     }),
     openSession: Effect.fn("ClaudeAdapter.openSession")(
       function* (input: ProviderAdapter.ProviderAdapterOpenSessionInput) {
+        // An application agent's session serves only its bound conversation.
+        const application = input.runtimePolicy.applicationAgent;
+        const applicationDirectory =
+          application === undefined
+            ? undefined
+            : yield* fileSystem.makeTempDirectoryScoped({ prefix: "seszat-application-" });
+        let applicationDigest: string | undefined;
+        let privateReply = false;
         const promptSuggestionsEnabled = input.promptSuggestions ?? Effect.succeed(false);
         const backgroundCompactionEnabled = input.backgroundCompaction ?? Effect.succeed(false);
         const sessionScope = yield* Effect.scope;
@@ -7044,6 +7150,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy,
           appThread: Pick<OrchestrationV2AppThread, "lineage">,
         ) {
+          if (runtimePolicy.applicationAgent !== undefined) {
+            return claudeApplicationQueryPolicy(runtimePolicy.applicationAgent);
+          }
           const delegatedLeaf = appThread.lineage.relationshipToParent === "subagent";
           if (permissionModeForClaudeRuntimePolicy(runtimePolicy) !== "bypassPermissions") {
             return claudeRuntimeQueryPolicyForRuntimePolicy(
@@ -7725,7 +7834,41 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               ),
             };
           }
-          return Queue.offer(events, event).pipe(Effect.asVoid);
+          const shown = application === undefined ? event : applicationEvent(event);
+          return shown === undefined
+            ? Effect.void
+            : Queue.offer(events, shown).pipe(Effect.asVoid);
+        };
+        // An application's tools may read or change private context, so a call keeps only its name
+        // and status. An event turn reaches the conversation only through those tools.
+        const applicationEvent = (
+          event: ProviderAdapter.ProviderAdapterEvent,
+        ): ProviderAdapter.ProviderAdapterEvent | undefined => {
+          if (privateReply) {
+            if (event.type === "message.updated" && event.message.role === "assistant") return;
+            if (
+              (event.type === "node.updated" && event.node.kind === "assistant_message") ||
+              (event.type === "turn_item.updated" &&
+                (event.turnItem.type === "assistant_message" ||
+                  event.turnItem.type === "reasoning"))
+            )
+              return;
+          }
+          if (
+            event.type !== "turn_item.updated" ||
+            event.turnItem.type !== "dynamic_tool" ||
+            !event.turnItem.toolName?.startsWith(CLAUDE_APPLICATION_TOOL_PREFIX)
+          )
+            return event;
+          const toolName = event.turnItem.toolName.slice(CLAUDE_APPLICATION_TOOL_PREFIX.length);
+          const { output, ...item } = event.turnItem;
+          return {
+            ...event,
+            turnItem:
+              application?.turnContext === undefined
+                ? { ...event.turnItem, toolName, title: toolName }
+                : { ...item, toolName, title: toolName, input: {} },
+          };
         };
 
         // `launch` describes the next turn, so an open turn (one being stopped too) never shows it.
@@ -14719,6 +14862,19 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             }
           }
 
+          // A live question would hold every later turn until answered, and an event turn gets no
+          // answer here. Everything else an application may use is already allowed.
+          if (application !== undefined && (toolName !== "AskUserQuestion" || privateReply)) {
+            return {
+              behavior: "deny",
+              message:
+                toolName === "AskUserQuestion"
+                  ? "Nobody can answer during this turn. Continue without asking."
+                  : `Tool ${toolName} is not available.`,
+              toolUseID: callbackOptions.toolUseID,
+            } satisfies PermissionResult;
+          }
+
           if (toolName === "AskUserQuestion") {
             const questions = claudeUserInputQuestions(nativeToolInput);
             const artifacts = yield* buildApprovalRequestArtifacts({
@@ -15444,6 +15600,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             );
           const mcpOverrides = claudeMcpQueryOverrides({
             mcpSession,
+            application: application !== undefined,
             readOnlySandbox:
               sandboxPolicyKindForClaudeRuntimePolicy(turnInput.runtimePolicy) === "readOnly",
             ...(queryPolicy.allowedTools === undefined
@@ -15700,15 +15857,17 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           // Idle release loses openedNativeThreads; persisted turns still require resume to avoid "already in use".
           const hasPersistedProviderTurn =
             turnInput.nativeThreadHasTurns ?? turnInput.providerTurnOrdinal > 1;
+          // An application's conversation is never saved; a new process starts it over.
           const shouldResume =
-            resumeSessionAt !== undefined || openedWithResume || hasPersistedProviderTurn;
+            application === undefined &&
+            (resumeSessionAt !== undefined || openedWithResume || hasPersistedProviderTurn);
           const sdkSettings = withThreadSkillSettings(
             launchArgSettings === undefined
               ? undefined
               : claudeSdkLaunchArgSettings(launchArgSettings),
             mcpOverrides.sdkSettings,
           );
-          const queryOptions = makeClaudeQueryOptions({
+          const baseQueryOptions = makeClaudeQueryOptions({
             modelSelection: turnInput.modelSelection,
             modelCatalog: catalog,
             ...(turnInput.runtimePolicy.locationContext === undefined
@@ -15778,6 +15937,19 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             ...(toolSearchOverride === undefined ? {} : { toolSearchOverride }),
             claudeInChrome,
           });
+          const queryOptions =
+            application === undefined
+              ? baseQueryOptions
+              : claudeApplicationQueryOptions(
+                  application,
+                  baseQueryOptions,
+                  yield* fileSystem.readFileString(path.join(homePath, "settings.json")).pipe(
+                    Effect.map((raw) =>
+                      Option.getOrElse(decodeClaudeSignInSettings(raw), () => ({})),
+                    ),
+                    Effect.orElseSucceed(() => ({})),
+                  ),
+                );
           if (shouldResume) {
             yield* adoptClaudeSessionTaskList({
               environment: adapterOptions.environment,
@@ -16071,7 +16243,15 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         });
 
         const startTurn = Effect.fn("ClaudeAdapter.startTurn")(
-          function* (turnInput: ProviderAdapter.ProviderAdapterTurnInput) {
+          function* (requestedTurn: ProviderAdapter.ProviderAdapterTurnInput) {
+            // Keep the application away from the working tree.
+            const turnInput =
+              applicationDirectory === undefined
+                ? requestedTurn
+                : {
+                    ...requestedTurn,
+                    runtimePolicy: { ...requestedTurn.runtimePolicy, cwd: applicationDirectory },
+                  };
             const turnCatalog = yield* loadModelCatalog;
             modelCatalog = turnCatalog;
             const startedAt = yield* DateTime.now;
@@ -16158,7 +16338,11 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             }
             // Plain prompts can launch Claude while skill discovery runs; promotion still needs the
             // installed names cached before the turn begins accepting steers.
-            const loadTurnSkills = userInvocableSkills(turnInput.runtimePolicy.cwd).pipe(
+            const loadTurnSkills = (
+              application === undefined
+                ? userInvocableSkills(turnInput.runtimePolicy.cwd)
+                : Effect.succeed(new Map<string, ClaudeSkillTarget>())
+            ).pipe(
               Effect.tap((loaded) =>
                 Effect.sync(() => {
                   runningTurnSkills.set(turnInput.providerThread.id, {
@@ -16231,7 +16415,12 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                           pdfReservation,
                         );
                         appContextSent = withContext !== message;
-                        return withContext;
+                        return application === undefined
+                          ? withContext
+                          : withClaudePrivateContext(
+                              withContext,
+                              turnInput.runtimePolicy.localGuidance?.preview,
+                            );
                       }),
                       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
                       Effect.provideService(Path.Path, path),
@@ -16243,11 +16432,14 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               ],
               { concurrency: "unbounded" },
             );
-            yield* applySessionTitle(
-              querySession.query,
-              querySession.nativeThreadId,
-              turnInput.appThread.title,
-            );
+            if (application === undefined) {
+              yield* applySessionTitle(
+                querySession.query,
+                querySession.nativeThreadId,
+                turnInput.appThread.title,
+              );
+            }
+            privateReply = turnInput.privateReply === true;
             const autoCompactWindow = yield* resolveAutoCompactWindow(
               querySession.settingsCwd,
               turnInput.modelSelection,
@@ -16745,6 +16937,12 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
 
         const steerTurn = Effect.fn("ClaudeAdapter.steerTurn")(
           function* (turnInput: ProviderAdapter.ProviderAdapterSteerInput) {
+            if (application !== undefined) {
+              return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+                driver: CLAUDE_PROVIDER,
+                detail: "An application agent's turn cannot be steered.",
+              });
+            }
             modelCatalog = yield* loadModelCatalog;
             const existing = yield* Ref.get(queryContext);
             if (existing === null) {
@@ -17515,6 +17713,13 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           getModelContextWindow: (selection) => claudeContextWindow(selection) ?? undefined,
           events: Stream.fromEffectRepeat(Queue.take(events)),
           backgroundTasksEndWithProcess: true,
+          ...(application === undefined
+            ? {}
+            : {
+                idleTimeoutMs:
+                  application.idleTimeoutMs ??
+                  ApplicationAgents.DEFAULT_APPLICATION_IDLE_TIMEOUT_MS,
+              }),
           hasPendingBackgroundWork: Effect.gen(function* () {
             // A wakeup can be up to an hour out, past the idle timeout, and dies with the process.
             if (
@@ -17552,6 +17757,31 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           hasPendingBackgroundWorkForThread,
           ensureThread: Effect.fn("ClaudeAdapter.ensureThread")(
             function* (threadInput: ProviderAdapter.ProviderAdapterEnsureThreadInput) {
+              const agent = threadInput.runtimePolicy.applicationAgent;
+              if (agent !== undefined) {
+                const digest = ApplicationAgents.manifestDigest(agent);
+                const existing = threadInput.existingProviderThread;
+                const live = yield* Ref.get(queryContext);
+                if (
+                  threadInput.forceNewNativeThread !== true &&
+                  digest === applicationDigest &&
+                  live !== null &&
+                  !live.stopping &&
+                  live.nativeThreadId === existing?.nativeThreadRef?.nativeId &&
+                  live.lastTurn !== null &&
+                  modelSelectionsEqual(
+                    live.lastTurn.input.modelSelection,
+                    threadInput.modelSelection,
+                  )
+                ) {
+                  return {
+                    ...existing,
+                    providerSessionId: input.providerSessionId,
+                    status: "active" as const,
+                  };
+                }
+                applicationDigest = digest;
+              }
               const createdAt = yield* DateTime.now;
               const nativeThreadId = yield* queryRunner.allocateSessionId;
               if (threadInput.title !== undefined) {

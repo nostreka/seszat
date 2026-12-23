@@ -1838,12 +1838,7 @@ export function codexApplicationThreadParams(input: {
     sandbox: "read-only",
     environments: [],
     selectedCapabilityRoots: [],
-    developerInstructions: [
-      input.agent.instructions,
-      ...(input.agent.skills ?? []).map(
-        (skill) => `## Skill: ${skill.name}\n\n${skill.instructions}`,
-      ),
-    ].join("\n\n"),
+    developerInstructions: ApplicationAgents.agentInstructions(input.agent),
     dynamicTools: input.agent.tools.map((tool) => ({
       type: "function" as const,
       name: tool.name,

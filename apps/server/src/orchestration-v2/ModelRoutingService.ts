@@ -139,7 +139,7 @@ export function isModelRoutingWaiting(error: unknown): boolean {
 }
 
 const applicationUnavailable =
-  "No application Codex instance is available. Enable one with a clean Codex home and an eligible model.";
+  "No provider reserved for application agents is available. Enable one that is signed in and has an eligible model.";
 
 interface IndependentJob {
   readonly settings: ServerSettings;
@@ -278,7 +278,7 @@ function outdatedCodex(
       ApplicationAgents.supportsIsolation(driver) &&
       resolveProjectProviderInstanceEnabled(settings, projectId, instanceId, true)
     ) {
-      const problem = ApplicationAgents.codexVersionProblem(version);
+      const problem = ApplicationAgents.versionProblem(driver, version);
       if (problem) return problem;
     }
   }
@@ -300,7 +300,7 @@ function jobProviders(
     if (
       job.applicationAgent &&
       (!ApplicationAgents.supportsIsolation(snapshot.driver) ||
-        ApplicationAgents.codexVersionProblem(snapshot.version))
+        ApplicationAgents.versionProblem(snapshot.driver, snapshot.version))
     )
       continue;
     if (pin && !options?.includeUnpinned && pin.instanceId !== id) continue;

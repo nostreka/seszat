@@ -228,20 +228,20 @@ it.effect("uses the palette for delegation but keeps the user's exact thread mod
       expect((yield* manual.pipe(Effect.flip)).retryable).toBe(false);
 
       // An application thread must reject a policy's only choice if it cannot isolate that agent.
-      const claude = { ...other, driver: ProviderDriverKind.make("claudeAgent") };
+      const antigravity = { ...other, driver: ProviderDriverKind.make("antigravity") };
       const job = {
         projectId: null,
         settings: {
           ...threadChoice.settings,
           providerInstances: {
             ...threadChoice.settings.providerInstances,
-            [claude.instanceId]: { driver: claude.driver, enabled: true },
+            [antigravity.instanceId]: { driver: antigravity.driver, enabled: true },
           },
         },
         complexity: "standard",
       } as const;
       const targets = [
-        { harness: claude.driver, model: "test-model" },
+        { harness: antigravity.driver, model: "test-model" },
         ...policy.classes.standard.targets,
       ];
       yield* routing.publishPolicy({
@@ -251,15 +251,15 @@ it.effect("uses the palette for delegation but keeps the user's exact thread mod
           classes: { ...policy.classes, standard: { enabled: true, targets } },
         }),
       });
-      snapshots = [claude];
+      snapshots = [antigravity];
       const application = routing
         .independent({ ...job, applicationAgent: true })
         .pipe(Effect.scoped);
       yield* application.pipe(Effect.flip);
       expect((yield* routing.independent(job).pipe(Effect.scoped)).selection.instanceId).toBe(
-        claude.instanceId,
+        antigravity.instanceId,
       );
-      snapshots = [claude, provider];
+      snapshots = [antigravity, provider];
       expect((yield* application).selection.instanceId).toBe(provider.instanceId);
 
       // Tet must run on any current Codex, and an outdated one must say so before the first turn.
@@ -288,7 +288,7 @@ it.effect("uses the palette for delegation but keeps the user's exact thread mod
       const refused = yield* routing
         .independent(applicationJob(false))
         .pipe(Effect.scoped, Effect.flip);
-      expect(refused.message).toContain("No application Codex instance");
+      expect(refused.message).toContain("No provider reserved for application agents");
       snapshots = [reserved];
       yield* routing.prepare(request).pipe(Effect.flip);
     }).pipe(

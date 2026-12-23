@@ -347,7 +347,7 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
   if (decodeResult._tag === "Failure") {
     const issue = decodeResult.failure;
     const detail = entry.applicationOnly
-      ? "Invalid application Codex settings."
+      ? "Invalid settings of a provider reserved for application agents."
       : (issue.message ?? String(issue));
     yield* Effect.logError("Failed to decode provider instance config", {
       instanceId: rawInstanceId,

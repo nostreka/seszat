@@ -48,6 +48,7 @@ import * as DeviceService from "../device/DeviceService.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as GitManager from "../git/GitManager.ts";
 import * as ServerHttp from "../http.ts";
+import * as ApplicationAgents from "../orchestration-v2/ApplicationAgents.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as PullRequestSyncReactor from "../orchestration-v2/PullRequestSyncReactor.ts";
@@ -316,6 +317,71 @@ it.effect("keeps development tunnels and explicit desktop opens off the Browser 
 );
 
 // Catches MCP dropping per-tab access, hiding a mid-turn attachment or reusing an old executor.
+// Tet's own model holds this credential, so it must never reach threads, browsers or files.
+it.effect("an application's credential opens only the tools of its running turn", () =>
+  Effect.gen(function* () {
+    const registry = yield* McpSessionRegistry.McpSessionRegistry;
+    const { config } = yield* registry.issue({
+      threadId,
+      providerInstanceId: invocation.thread.providerInstanceId,
+      application: true,
+    });
+    const inputSchema = { type: "object" as const, properties: {} };
+    const unused = () => {
+      throw new Error("unused");
+    };
+    const applications = Layer.succeed(ApplicationAgents.ApplicationAgents, {
+      connection: unused,
+      forRun: unused,
+      forOwner: unused,
+      hasOwnerLibrary: unused,
+      turnTools: () => ({
+        runId: "run",
+        tools: [{ name: "home", description: "Home", inputSchema }],
+        call: ({ name }) =>
+          name === "home" ? Effect.succeed("plans") : Effect.fail("This tool is not granted."),
+      }),
+    });
+    yield* HttpRouter.serve(
+      McpHttpServer.layerMcpTransport(McpHttpServer.layerPreviewToolkit).pipe(
+        Layer.provide(applications),
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(McpProviderSessions.layer),
+        Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
+        Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "mcp-application-" })),
+      ),
+      { disableListenLog: true, disableLogger: true },
+    ).pipe(Layer.build);
+    const http = yield* HttpClient.HttpClient;
+    const rpc = (method: string, params: object = {}) =>
+      http
+        .post("/mcp", {
+          headers: { authorization: config.authorizationHeader },
+          body: HttpBody.text(
+            JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+            "application/json",
+          ),
+        })
+        .pipe(
+          Effect.flatMap((response) => response.json),
+          Effect.map((body) => (body as { result: unknown }).result),
+        );
+    expect(yield* rpc("tools/list")).toEqual({
+      tools: [{ name: "home", description: "Home", inputSchema }],
+    });
+    expect(yield* rpc("tools/call", { name: "home", arguments: {} })).toMatchObject({
+      isError: false,
+      content: [{ text: '"plans"' }],
+    });
+    expect(yield* rpc("tools/call", { name: "preview_status", arguments: {} })).toMatchObject({
+      isError: true,
+    });
+  }).pipe(
+    Effect.provide(Layer.mergeAll(layerSessionRegistry, PreviewAutomationBroker.layer)),
+    Effect.provide(Layer.mergeAll(NodeHttpServer.layerTest, NodeServices.layer, NodeCrypto.layer)),
+  ),
+);
+
 it.effect("refreshes native tabs alongside server tabs across authenticated turns", () =>
   Effect.gen(function* () {
     const registry = yield* McpSessionRegistry.McpSessionRegistry;
