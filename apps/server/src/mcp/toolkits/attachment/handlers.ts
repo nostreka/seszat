@@ -199,9 +199,6 @@ export const layer = McpToolAccess.toLayer(
               commandId,
               messageId,
               ...McpInvocationContext.messageSender(scope, caller, projection.thread),
-              ...(scope.client?.personSubject == null
-                ? {}
-                : { personSubject: scope.client.personSubject }),
               text: McpInvocationContext.withPeerSenderNote(scope, input.message ?? ""),
               attachments,
               mode: "auto",

@@ -19,6 +19,7 @@ import * as ServerConfig from "../config.ts";
 import { createPendingAttachmentId, resolveAttachmentPath } from "../attachmentStore.ts";
 import { projectStoredEventForWire, projectThreadProjectionForWire } from "./WireProjection.ts";
 import * as ApplicationAgents from "./ApplicationAgents.ts";
+import { messageSender } from "../mcp/McpInvocationContext.ts";
 import {
   applicationEventMessageId,
   eventTurnMessageId,
@@ -3158,7 +3159,29 @@ it.effect.each(["isolated", "ordinary", "message"])(
         commandId: CommandId.make("reply"),
         answers: { card: "This one" },
         freshContext: true,
-        createdBy: "user",
+        ...(mode === "message"
+          ? {
+              createdBy: "agent" as const,
+              creationSource: "mcp" as const,
+              ...messageSender(
+                {
+                  environmentId: EnvironmentId.make("home"),
+                  client: {
+                    linked: true,
+                    sessionId: "peer",
+                    label: "Other",
+                    access: "full-access",
+                    senderThread: {
+                      environmentId: EnvironmentId.make("other"),
+                      threadId: ThreadId.make("source"),
+                      title: "Remote",
+                    },
+                  },
+                },
+                undefined,
+              ),
+            }
+          : { createdBy: "user" as const }),
         attachmentsByQuestionId: { card: [attachment] },
       } as const;
       if (mode === "isolated") {
@@ -3182,6 +3205,14 @@ it.effect.each(["isolated", "ordinary", "message"])(
       assert.deepEqual(projection.runtimeRequests[0]?.answers, command.answers);
       assert.equal(projection.messages[0]?.text, "Which card?\nThis one");
       if (mode === "message") {
+        // An answer by message used to lose its linked sender and arrive as the owner.
+        assert.equal(projection.messages[0]?.createdBy, "agent");
+        assert.equal(projection.messages[0]?.linkedSender?.threadId, "source");
+        assert.equal(
+          (yield* threads.getThreadProjection(threadId)).messages[0]?.context?.senderLinkId,
+          "peer",
+        );
+        assert.isUndefined(projection.messages[0]?.context?.senderLinkId);
         // A message answer could reuse a session that changed while the question was open.
         assert.isTrue(projection.runs[0]?.freshContext);
         assert.equal(projection.runs[0]?.userMessageId, projection.messages[0]?.id);

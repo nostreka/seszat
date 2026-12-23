@@ -331,6 +331,8 @@ export type GuestMessageAttribution = typeof GuestMessageAttribution.Type;
 export const OrchestrationMessageContext = Schema.Struct({
   version: Schema.Literal(1),
   guest: Schema.optional(GuestMessageAttribution),
+  /** Server-stamped peer session, independent of the optional sender-thread header. */
+  senderLinkId: Schema.optional(TrimmedNonEmptyString),
   /** A client can withhold the owner’s local guidance when sending outside a personal space. */
   excludePersonalGuidance: Schema.optional(Schema.Literal(true)),
   records: Schema.Array(Schema.Unknown)

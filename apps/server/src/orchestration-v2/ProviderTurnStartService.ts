@@ -1631,14 +1631,28 @@ export const layer: Layer.Layer<
       });
       const { isCurrentAttemptInStatus } = runControls;
       const isSubagentThread = isDelegatedAppThread(projection.thread);
-      const authority = yield* LocalGuidance.turnAuthority(
-        projection.thread,
-        message,
-        environmentId,
-        (id) =>
-          projectionStore.getThread(id).pipe(Effect.catchCause(() => Effect.succeed(undefined))),
-      );
-      const ownerLibraryEligible = authority?.ownerLibraryEligible === true;
+      const readThread = (id: ThreadId) =>
+        projectionStore.getThread(id).pipe(Effect.catchCause(() => Effect.succeed(undefined)));
+      const authority = yield* LocalGuidance.turnAuthority(projection.thread, message, readThread);
+      const ownerLibraryEligible = yield* Effect.gen(function* () {
+        if (!authority?.privateOwner) return false;
+        const parentId = projection.thread.lineage.parentThreadId;
+        const parent =
+          LocalGuidance.localSubagent(projection.thread) && parentId !== null
+            ? yield* readThread(parentId)
+            : undefined;
+        if (!LocalGuidance.eligibleOwnerThread(projection.thread, environmentId, parent))
+          return false;
+        return (
+          message.senderThreadId === undefined ||
+          (yield* LocalGuidance.eligibleSenderThread({
+            getThread: readThread,
+            targetThread: projection.thread,
+            senderThreadId: message.senderThreadId,
+            environmentId,
+          }))
+        );
+      });
       const ownerHasLibrary =
         Option.isSome(applications) &&
         applications.value.hasOwnerLibrary(projection.thread.ownerSubject ?? null);

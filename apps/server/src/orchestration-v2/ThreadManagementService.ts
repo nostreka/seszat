@@ -73,7 +73,6 @@ import * as Stream from "effect/Stream";
 import * as CommandOutputHub from "./CommandOutputHub.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import { providerTurnCapabilities } from "./CommandPolicy.ts";
-import { ownerLink } from "./LocalGuidance.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as HistoryReads from "../diagnostics/HistoryReads.ts";
@@ -112,7 +111,9 @@ export function withCreationProvenance(
         linkedSender: _untrustedLink,
         ...userCommand
       } = command;
-      return { ...userCommand, ...provenance };
+      if (!userCommand.context?.senderLinkId) return { ...userCommand, ...provenance };
+      const { senderLinkId: _session, ...context } = userCommand.context;
+      return { ...userCommand, context, ...provenance };
     }
     case "thread.create": {
       // Only the server can supply these fields when launching a thread.
@@ -126,7 +127,10 @@ export function withCreationProvenance(
       } = command;
       return { ...rest, ...provenance };
     }
-    case "runtime-request.respond":
+    case "runtime-request.respond": {
+      const { senderThreadId: _, linkedSender: _link, context: _context, ...answer } = command;
+      return { ...answer, ...provenance };
+    }
     case "thread.fork":
     case "thread.merge_back":
     case "delegated_task.routing.acknowledge":
@@ -176,7 +180,7 @@ export interface ThreadManagementSendInput {
   /** The calling agent's own thread, when one thread sends into another. */
   readonly senderThreadId?: ThreadId;
   readonly linkedSender?: OrchestrationV2LinkedSender;
-  readonly linkedWithoutThread?: true;
+  readonly context?: OrchestrationV2ConversationMessage["context"];
   readonly text: string;
   readonly attachments: ReadonlyArray<ChatAttachment>;
   readonly modelSelection?: ModelSelection;
@@ -1083,9 +1087,7 @@ const make = Effect.gen(function* () {
       ...(input.scheduledTaskId === undefined ? {} : { scheduledTaskId: input.scheduledTaskId }),
       ...(input.senderThreadId === undefined ? {} : { senderThreadId: input.senderThreadId }),
       ...(input.linkedSender === undefined ? {} : { linkedSender: input.linkedSender }),
-      ...(input.linkedWithoutThread && !ownerLink(target.thread)
-        ? { context: { version: 1 as const, records: [], excludePersonalGuidance: true as const } }
-        : {}),
+      ...(input.context === undefined ? {} : { context: input.context }),
       text: input.text,
       attachments: input.attachments,
       ...(input.modelSelection === undefined ? {} : { modelSelection: input.modelSelection }),

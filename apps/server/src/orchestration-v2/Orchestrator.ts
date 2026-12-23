@@ -279,7 +279,6 @@ import {
 } from "./ProviderSwitchService.ts";
 import { isAutomaticCompletionRun, queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 import { isRuntimePolicyAboveCeilingError, RuntimePolicyV2 } from "./RuntimePolicy.ts";
-import { ServerEnvironmentIdentity } from "../environment/ServerEnvironment.ts";
 import {
   eligibleSenderThread,
   GuidanceOwner,
@@ -2105,10 +2104,6 @@ const hasRunningDelegatedTasks = (subagents: ReadonlyArray<OrchestrationV2Subage
   );
 
 const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(function* () {
-  const environmentIdentity = yield* Effect.serviceOption(ServerEnvironmentIdentity);
-  const environmentId = Option.isSome(environmentIdentity)
-    ? yield* environmentIdentity.value.getEnvironmentId
-    : undefined;
   const scratch = yield* ManagedProjectFolders;
 
   const conversationLocations = yield* ConversationLocationStore;
@@ -8897,14 +8892,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (target?.status !== "running" || target.activeAttemptId === null) return false;
     const started = runExecution.authorityForAttempt(target.activeAttemptId);
     if (!started) return false;
-    const incoming = yield* turnAuthority(thread, message, environmentId, (id) =>
+    const incoming = yield* turnAuthority(thread, message, (id) =>
       projectionStore.getThread(id).pipe(Effect.catchCause(() => Effect.succeed(undefined))),
     );
     return (
       incoming !== undefined &&
       incoming.ownerSubject === started.ownerSubject &&
       incoming.privateOwner === started.privateOwner &&
-      incoming.ownerLibraryEligible === started.ownerLibraryEligible
+      incoming.sender === started.sender
     );
   });
 
@@ -9795,7 +9790,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
   });
 
-  const runMessageExcludesOwnerLibrary = (
+  const runExcludesOwnerAuthority = (
     sourceThreadId: ThreadId,
     sourceRunId?: RunId,
   ): Effect.Effect<boolean> =>
@@ -9818,7 +9813,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           // Closing a share cannot turn an already-running restricted sender into an owner.
           if (targetRun.activeAttemptId !== null) {
             const started = runExecution.authorityForAttempt(targetRun.activeAttemptId);
-            if (started !== undefined) return Effect.succeed(!started?.ownerLibraryEligible);
+            if (started !== undefined) return Effect.succeed(!started?.privateOwner);
           }
           return projectionStore
             .getThreadRecords(sourceThreadId, ["messages"], {
@@ -9882,14 +9877,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 .pipe(Effect.catchCause(() => Effect.succeed(undefined))),
             targetThread: projection.thread,
             senderThreadId: rawCommand.senderThreadId,
-            environmentId,
-          })) || (yield* runMessageExcludesOwnerLibrary(rawCommand.senderThreadId))
+            forAuthority: true,
+          })) || (yield* runExcludesOwnerAuthority(rawCommand.senderThreadId))
         : false;
     const inheritedExcluded =
       senderExcluded ||
       (rawCommand.context?.excludePersonalGuidance !== true &&
         rawCommand.delegatedCompletion?.parentRunId !== undefined &&
-        (yield* runMessageExcludesOwnerLibrary(
+        (yield* runExcludesOwnerAuthority(
           rawCommand.threadId,
           rawCommand.delegatedCompletion.parentRunId,
         )));
@@ -10409,7 +10404,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.deliveryIntent === "auto" &&
       command.createdBy === "agent" &&
       command.creationSource === "mcp" &&
-      (command.senderThreadId !== undefined || command.linkedSender !== undefined);
+      (command.senderThreadId !== undefined ||
+        command.linkedSender !== undefined ||
+        command.context?.senderLinkId !== undefined);
     let earlierAgentRun: OrchestrationV2Run | undefined;
     if (autoAgent) {
       const pendingRuns = queuedRunsInDeliveryOrder(projection).filter(
@@ -10436,7 +10433,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           .pipe(mapDispatchError(command));
         earlierAgentRun = queuedRuns.findLast((run) => {
           const message = queuedMessages.get(run.userMessageId);
-          if (message?.createdBy !== "agent") return false;
+          if (
+            message?.createdBy !== "agent" ||
+            message.context?.senderLinkId !== command.context?.senderLinkId
+          )
+            return false;
           if (command.linkedSender !== undefined) {
             return (
               message.linkedSender?.environmentId === command.linkedSender.environmentId &&
@@ -13413,10 +13414,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         payload: taskTurnItem,
       });
 
-      const parentExcluded = yield* runMessageExcludesOwnerLibrary(
-        command.parentThreadId,
-        parentRun.id,
-      );
+      const parentExcluded = yield* runExcludesOwnerAuthority(command.parentThreadId, parentRun.id);
       const childMessageCommand = {
         type: "message.dispatch",
         createdBy: command.createdBy,
@@ -15486,9 +15484,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           messageId: MessageId.make(`async-answer:${command.requestId}`),
           text: replies.join("\n\n"),
           attachments: Object.values(command.attachmentsByQuestionId ?? {}).flat(),
-          createdBy: "user" as const,
-          creationSource: "server" as const,
-          // The answer is the words of whoever answered.
+          createdBy: command.createdBy ?? ("user" as const),
+          creationSource: command.creationSource ?? ("server" as const),
+          ...(command.senderThreadId === undefined
+            ? {}
+            : { senderThreadId: command.senderThreadId }),
+          ...(command.linkedSender === undefined ? {} : { linkedSender: command.linkedSender }),
+          ...(command.context === undefined ? {} : { context: command.context }),
           ...(command.personSubject === undefined ? {} : { personSubject: command.personSubject }),
           ...(answerModel === undefined ? {} : { modelSelection: answerModel }),
           ...(command.freshContext === true ? { freshContext: true } : {}),
@@ -15898,7 +15900,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return;
     }
     if (!(yield* canJoinTurn(projection.thread, target, queuedMessage))) {
-      return yield* unattendedRefusal;
+      if (queuedRun.steerWhenReadyRunId !== command.targetRunId) return yield* unattendedRefusal;
+      // A refused parked steer is now an ordinary queued turn, including its age limit.
+      const { steerWhenReadyRunId: _, ...queued } = queuedRun;
+      yield* emitEvent({
+        type: "run.updated",
+        threadId: command.threadId,
+        runId: queuedRun.id,
+        nodeId: queuedRootNode.id,
+        providerInstanceId: queuedRun.providerInstanceId,
+        occurredAt: now,
+        payload: queued,
+      });
+      return;
     }
     yield* emitEvent({
       type: "run.updated",
@@ -16298,6 +16312,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     const editedAttachments =
       command.attachments === undefined ? {} : { attachments: command.attachments };
+    // An edit may change composer records, never the authenticated link that sent them.
+    const editedContext =
+      command.context === undefined
+        ? {}
+        : {
+            context: { ...command.context, senderLinkId: queuedMessage.context?.senderLinkId },
+          };
     const { followsThreadSelection: _followsThreadSelection, ...pinnedMessage } = queuedMessage;
     yield* emitEvent({
       type: "message.updated",
@@ -16314,7 +16335,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             : undefined,
         text: command.text,
         ...editedAttachments,
-        ...(command.context ? { context: command.context } : {}),
+        ...editedContext,
         updatedAt: now,
       }),
     });
@@ -16330,7 +16351,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ...queuedTurnItem,
           text: command.text,
           ...editedAttachments,
-          ...(command.context ? { context: command.context } : {}),
+          ...editedContext,
           updatedAt: now,
         }),
       });

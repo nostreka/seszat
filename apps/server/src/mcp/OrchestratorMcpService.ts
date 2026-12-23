@@ -4675,9 +4675,6 @@ const make = Effect.gen(function* () {
           }),
           threadId: input.threadId,
           ...messageSender(scope, parent?.thread, target.thread),
-          ...(scope.client?.personSubject == null
-            ? {}
-            : { personSubject: scope.client.personSubject }),
           messageId,
           text: withPeerSenderNote(scope, input.message),
           attachments: [],

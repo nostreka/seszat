@@ -432,6 +432,57 @@ it("enforces personal-threads DB membership for owner threads/subagents and bloc
       ),
     );
 
+    // An unbound parent, its child and their completion notices must keep the owner's authority
+    // in both directions, including after the host binds the parent to Personal mid-turn.
+    const parent = nonPersonal;
+    const child = subagentOfNonPersonal;
+    const owner = () =>
+      Effect.runSync(Guidance.turnAuthority(parent, { createdBy: "user" }, getThread));
+    const started = owner();
+    assert.isTrue(started?.privateOwner);
+    for (const [source, target] of [
+      [parent, child],
+      [child, parent],
+    ] as const) {
+      assert.isTrue(
+        Effect.runSync(
+          Guidance.eligibleSenderThread({
+            getThread,
+            targetThread: target,
+            senderThreadId: source.id,
+            environmentId: "home",
+            path,
+            forAuthority: true,
+          }),
+        ),
+      );
+      const report = {
+        createdBy: "agent" as const,
+        senderThreadId: source.id,
+        linkedSender: {
+          environmentId: EnvironmentId.make("home"),
+          threadId: source.id,
+          title: "Local",
+        },
+      };
+      assert.deepEqual(Effect.runSync(Guidance.turnAuthority(target, report, getThread)), started);
+    }
+    const binding = new DatabaseSync(path);
+    try {
+      binding.prepare("INSERT INTO seszat_personal_threads VALUES ('home', ?)").run(parent.id);
+    } finally {
+      binding.close();
+    }
+    assert.isTrue(Guidance.eligibleOwnerThread(parent, "home", undefined, path));
+    assert.deepEqual(owner(), started);
+    const shared = { ...parent, sharedWith: ["other"] };
+    assert.notDeepEqual(
+      Effect.runSync(
+        Guidance.turnAuthority(shared, { createdBy: "user", senderSubject: "other" }, getThread),
+      ),
+      started,
+    );
+
     // Environment owner (no senderSubject) sending into another OIDC person's thread must not pull their library.
     const dadsThread = { ownerSubject: "krzysztof" };
     assert.isTrue(
@@ -509,61 +560,35 @@ it("gives the owner library to full-access link work and same-owner thread sends
   assert.isTrue(Guidance.messageExcludesOwnerLibrary(adopted, { createdBy: "agent", linkedSender }));
 });
 
-// A peer's linked display name must not block parent/child steering or let a foreign sender join.
-it.effect("matches parent and child authority in both directions until the parent is shared", () =>
+// A fenced link may correct its own work, but another session or thread must wait.
+it.effect("scopes linked steering to the authenticated session and sender thread", () =>
   Effect.gen(function* () {
-    const parent = {
-      id: ThreadId.make("parent"),
+    const target = {
+      id: ThreadId.make("delegated"),
       deletedAt: null,
       archivedAt: null,
-      lineage: { rootThreadId: ThreadId.make("parent"), parentThreadId: null },
+      lineage: { rootThreadId: ThreadId.make("delegated"), parentThreadId: null },
+      linkOrigin: { access: "auto", label: "Other", sessionId: "link" },
     } as OrchestrationV2AppThread;
-    const child = {
-      ...parent,
-      id: ThreadId.make("child"),
-      lineage: {
-        ...parent.lineage,
-        parentThreadId: parent.id,
-        relationshipToParent: "subagent" as const,
-      },
-    };
-    const linkedSender = {
-      environmentId: EnvironmentId.make("home"),
-      threadId: child.id,
-      title: "Child",
-    };
-    const getThread = (id: ThreadId) => Effect.succeed(id === parent.id ? parent : child);
-    const owner = yield* Guidance.turnAuthority(parent, { createdBy: "user" }, "home", getThread);
-    assert.isTrue(owner?.privateOwner);
-    const report = { createdBy: "agent" as const, linkedSender, senderThreadId: child.id };
-    assert.deepEqual(yield* Guidance.turnAuthority(parent, report, "home", getThread), owner);
-    assert.deepEqual(
-      yield* Guidance.turnAuthority(
-        child,
-        { createdBy: "agent", senderThreadId: parent.id },
-        "home",
-        getThread,
-      ),
-      owner,
-    );
-    assert.isUndefined(
-      yield* Guidance.turnAuthority(
-        parent,
-        { createdBy: "agent", linkedSender },
-        "home",
-        getThread,
-      ),
-    );
-    const shared = { ...parent, sharedWith: ["other"] };
-    assert.notDeepEqual(yield* Guidance.turnAuthority(shared, report, "home", getThread), owner);
-    assert.isUndefined(
-      yield* Guidance.turnAuthority(
-        shared,
-        { createdBy: "user", senderSubject: "other" },
-        "home",
-        getThread,
-      ),
-    );
+    const from = (sessionId: string, id = "parent", title = "Remote") =>
+      Guidance.turnAuthority(
+        target,
+        {
+          createdBy: "agent",
+          linkedSender: {
+            environmentId: EnvironmentId.make("other"),
+            threadId: ThreadId.make(id),
+            title,
+          },
+          context: { version: 1, records: [], senderLinkId: sessionId },
+        },
+        () => Effect.succeed(undefined),
+      );
+    const started = yield* from("link");
+    assert.isFalse(started?.privateOwner);
+    assert.deepEqual(yield* from("link", "parent", "Renamed"), started);
+    assert.notDeepEqual(yield* from("other"), started);
+    assert.notDeepEqual(yield* from("link", "other"), started);
   }),
 );
 

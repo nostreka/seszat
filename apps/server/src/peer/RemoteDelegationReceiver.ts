@@ -160,7 +160,13 @@ export const make = Effect.gen(function* () {
                 delegatedFrom: sender,
                 createdBy: "agent",
                 creationSource: "mcp",
-                initialMessage: { messageId, text: input.task, attachments: [] },
+                initialMessage: {
+                  messageId,
+                  text: input.task,
+                  attachments: [],
+                  linkedSender: sender,
+                  context: { version: 1, records: [], senderLinkId: sessionId },
+                },
               })
               .pipe(Effect.mapError(dispatchFailure));
           }).pipe(

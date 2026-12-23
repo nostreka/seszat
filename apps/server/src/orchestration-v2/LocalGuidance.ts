@@ -79,7 +79,7 @@ export function sessionOwner(
  * session and access after the user adopts its thread and can still send there, so its work,
  * adopted or not, never gets the owner's library.
  */
-export const ownerLink = (thread: Pick<OrchestrationV2AppThread, "linkOrigin">) =>
+const ownerLink = (thread: Pick<OrchestrationV2AppThread, "linkOrigin">) =>
   thread.linkOrigin?.access === "full-access";
 
 /**
@@ -151,7 +151,8 @@ export const eligibleSenderThread = Effect.fnUntraced(function* (input: {
   ) => Effect.Effect<OrchestrationV2AppThread | undefined>;
   readonly targetThread: OrchestrationV2AppThread;
   readonly senderThreadId: ThreadId;
-  readonly environmentId: string | undefined;
+  readonly environmentId?: string | undefined;
+  readonly forAuthority?: true;
   readonly path?: string | undefined;
 }) {
   if (input.senderThreadId === input.targetThread.id) return true;
@@ -170,6 +171,9 @@ export const eligibleSenderThread = Effect.fnUntraced(function* (input: {
       senderParentId === input.targetThread.id
         ? input.targetThread
         : yield* input.getThread(senderParentId);
+  }
+  if (input.forAuthority) {
+    return eligibleForOwnerLibrary(sender) && eligibleParentForOwnerLibrary(sender, senderParent);
   }
   return eligibleOwnerThread(sender, input.environmentId, senderParent, input.path);
 });
@@ -199,9 +203,11 @@ export function messageExcludesOwnerLibrary(
   // A local sender thread is gated by `eligibleSenderThread`. Without one, the message came from
   // a linked environment, which speaks for this user only in a full-access link's work.
   if (
-    message.linkedSender !== undefined &&
+    (message.linkedSender !== undefined || message.context?.senderLinkId !== undefined) &&
     message.senderThreadId === undefined &&
-    !ownerLink(thread)
+    (!ownerLink(thread) ||
+      (message.context?.senderLinkId !== undefined &&
+        message.context.senderLinkId !== thread.linkOrigin?.sessionId))
   ) {
     return true;
   }
@@ -223,43 +229,60 @@ export function messageExcludesOwnerLibrary(
   return false;
 }
 
-/** A private owner turn can have host tools even outside the owner's personal library. */
+/** Space membership controls guidance, independently of who may join the running turn. */
 export interface TurnAuthority {
   readonly ownerSubject: string | null;
+  readonly sender: string;
   readonly privateOwner: boolean;
-  readonly ownerLibraryEligible: boolean;
 }
 
-/** Only a verified owner or same-owner peer can join a turn. Never group unrelated exclusions. */
 export const turnAuthority = Effect.fnUntraced(function* (
   thread: OrchestrationV2AppThread,
   message: Parameters<typeof messageExcludesOwnerLibrary>[1],
-  environmentId: string | undefined,
   getThread: (id: ThreadId) => Effect.Effect<OrchestrationV2AppThread | undefined>,
 ) {
-  if (thread.applicationAgent || messageExcludesOwnerLibrary(thread, message)) return;
-  const { senderThreadId } = message;
-  if (
-    senderThreadId !== undefined &&
-    !(yield* eligibleSenderThread({
-      getThread,
-      targetThread: thread,
-      senderThreadId,
-      environmentId,
-    }))
-  )
-    return;
-  let parent: OrchestrationV2AppThread | undefined;
-  if (localSubagent(thread)) {
-    if (thread.lineage.parentThreadId === null) return;
-    parent = yield* getThread(thread.lineage.parentThreadId);
-    if (!parent) return;
+  if (thread.applicationAgent || message.context?.guest) return;
+  const { senderThreadId, linkedSender, workContext, senderSubject } = message;
+  const ownerSubject = thread.ownerSubject ?? null;
+  const linkId = message.context?.senderLinkId;
+  let privateOwner =
+    eligibleForOwnerLibrary(thread) && !messageExcludesOwnerLibrary(thread, message);
+  if (privateOwner && localSubagent(thread)) {
+    const parentId = thread.lineage.parentThreadId;
+    privateOwner =
+      parentId !== null && eligibleParentForOwnerLibrary(thread, yield* getThread(parentId));
   }
-  return {
-    ownerSubject: thread.ownerSubject ?? null,
-    privateOwner: eligibleForOwnerLibrary(thread) && eligibleParentForOwnerLibrary(thread, parent),
-    ownerLibraryEligible: eligibleOwnerThread(thread, environmentId, parent),
-  } satisfies TurnAuthority;
+  let sender: string;
+  if (workContext) {
+    sender = JSON.stringify(["work", workContext.agentId, workContext.sessionId]);
+  } else if (senderThreadId !== undefined) {
+    if (privateOwner) {
+      privateOwner = yield* eligibleSenderThread({
+        getThread,
+        targetThread: thread,
+        senderThreadId,
+        forAuthority: true,
+      });
+    }
+    sender = privateOwner ? "owner" : JSON.stringify(["thread", senderThreadId]);
+  } else if (linkId !== undefined || linkedSender !== undefined) {
+    // Peer-supplied names are scoped to the authenticated link. Titles can change mid-turn.
+    sender = JSON.stringify(["link", linkId, linkedSender?.environmentId, linkedSender?.threadId]);
+  } else if (senderSubject !== undefined && senderSubject !== ownerSubject) {
+    sender = JSON.stringify(["person", senderSubject]);
+  } else if (message.context?.excludePersonalGuidance && message.createdBy !== "user") {
+    return;
+  } else {
+    sender =
+      message.createdBy === "user" &&
+      ownerSubject !== null &&
+      !senderSubject &&
+      !message.scheduledTaskId &&
+      !message.notification
+        ? "environment-owner"
+        : "owner";
+  }
+  return { ownerSubject, sender, privateOwner } satisfies TurnAuthority;
 });
 
 export const privateConversation = (thread: OrchestrationV2AppThread) =>
