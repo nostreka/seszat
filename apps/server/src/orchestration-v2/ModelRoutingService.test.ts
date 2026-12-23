@@ -345,6 +345,24 @@ it.effect("admits a one-shot run only to the host's ephemeral text model", () =>
     yield* run({ pin: { instanceId: generator, model: "other" } }).pipe(Effect.flip);
     // Cleared, it follows the text model, which cannot run tool-free here.
     yield* run({ settings: { ...settings, ephemeralModelSelection: null } }).pipe(Effect.flip);
+    // With nothing chosen, one signed-in provider is enough even if the default names another.
+    const subscription = yield* run({
+      ephemeral: new Set([provider.instanceId]),
+      settings: {
+        ...settings,
+        ephemeralModelSelection: null,
+        textGenerationModelSelection: {
+          instanceId: ProviderInstanceId.make("absent"),
+          model: "absent-model",
+        },
+        providerInstances: { [provider.instanceId]: { driver: provider.driver, enabled: true } },
+      },
+    });
+    expect(subscription.selection).toEqual({
+      instanceId: provider.instanceId,
+      model: "test-model",
+      options: [],
+    });
 
     const targeting = (model: string) =>
       decodePolicy({

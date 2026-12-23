@@ -71,7 +71,8 @@ import {
   type ModelRoutingStorePreviewCandidate,
   type ModelRoutingStorePreviewResult,
 } from "@seszat/shared/modelRoutingStore";
-import { modelSelectionsEqual } from "@seszat/shared/model";
+import { codexModelFamily, modelSelectionsEqual } from "@seszat/shared/model";
+import { fallbackTextGenerationModelSelection } from "@seszat/shared/serverSettings";
 import { exhaustedUsageWindow } from "@seszat/shared/usageLimits";
 import * as Cache from "effect/Cache";
 import * as Clock from "effect/Clock";
@@ -308,8 +309,9 @@ function jobProviders(
       (settings.providerInstances[id]?.applicationOnly === true)
     )
       continue;
-    if (!resolveProjectProviderInstanceEnabled(settings, projectId, id, job.applicationAgent))
-      continue;
+    // A tool-free run carries no coding profile, so an instance reserved for applications serves it.
+    const applicationRole = job.applicationAgent || (job.ephemeral && snapshot.applicationOnly);
+    if (!resolveProjectProviderInstanceEnabled(settings, projectId, id, applicationRole)) continue;
     if (
       runtimeMode &&
       snapshot.supportedRuntimeModes &&
@@ -377,6 +379,37 @@ function jobProviders(
     });
   }
   return allowed;
+}
+
+// The owner's choice for tool-free runs, or the text model. When nobody chose and the text model
+// cannot run here, such as with only Claude signed in, the first provider that can takes over.
+function ephemeralSelection(settings: ServerSettings, snapshots: readonly ServerProvider[]) {
+  const chosen = resolveEphemeralModelSelection(settings);
+  if (settings.ephemeralModelSelection || textGeneratorForSelection(settings, chosen.instanceId))
+    return chosen;
+  const usable = (id: ProviderInstanceId) =>
+    snapshots.find(
+      ({ instanceId, status, auth, models }) =>
+        instanceId === id &&
+        status !== "error" &&
+        auth.status !== "unauthenticated" &&
+        models.length > 0,
+    );
+  const selection = usable(chosen.instanceId)
+    ? chosen
+    : (fallbackTextGenerationModelSelection(settings.providerInstances, (id) => !!usable(id)) ??
+      chosen);
+  // The default can be a model this account does not list.
+  const models = usable(selection.instanceId)?.models ?? [];
+  const family = codexModelFamily(selection.model);
+  const model =
+    models.find(({ slug }) => slug === selection.model) ??
+    models.find(({ slug }) => codexModelFamily(slug) === family) ??
+    models.find(({ isDefault }) => isDefault) ??
+    models[0];
+  return !model || model.slug === selection.model
+    ? selection
+    : { instanceId: selection.instanceId, model: model.slug };
 }
 
 const JOB_PREFIX = "independent:";
@@ -628,7 +661,7 @@ const make = Effect.gen(function* () {
       parentSelection =
         job.pin ??
         (job.ephemeral
-          ? resolveEphemeralModelSelection(job.settings)
+          ? ephemeralSelection(job.settings, snapshots)
           : (resolveInitialThreadModel(
               job.settings,
               snapshots,

@@ -10,6 +10,7 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import {
   type CodexSettings,
   DEFAULT_TEXT_GENERATION_REASONING_EFFORT,
+  type ModelSelection,
   type ServerProvider,
   TextGenerationError,
 } from "@seszat/contracts";
@@ -20,11 +21,13 @@ import { resolveAttachmentPath } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
 import { expandHomePath } from "@seszat/provider-core/server/pathExpansion";
 import {
+  CODEX_APPLICATION_CONFIG,
   codexExecLaunchArgs,
   codexMcpListLaunchArgs,
   resolveCodexLaunchArgs,
 } from "../provider/codexLaunchArgs.ts";
 import { codexAppServerEnvironment, probeCodexCliVersion } from "../provider/CodexProvider.ts";
+import { linkApplicationCodexHome } from "../provider/Drivers/CodexHomeLayout.ts";
 import * as TextGenerationOperations from "@seszat/provider-core/server/textGenerationOperations";
 import {
   normalizeCliError,
@@ -67,7 +70,13 @@ const codexMcpServerOffFlags = (names: ReadonlyArray<string>) =>
       ? []
       : ["--config", `mcp_servers.${name}.enabled=false`],
   );
+// The same switches as an application agent's thread, for a run without any tools.
+const CODEX_TOOL_FREE_ARGS = Object.entries({
+  ...CODEX_APPLICATION_CONFIG,
+  web_search: "disabled",
+}).flatMap(([key, value]) => ["--config", `${key}=${JSON.stringify(value)}`]);
 const encodeJsonString = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
+type CodexOperation = TextGenerationOperations.Operation | "generateEphemeral";
 type CodexTextGenerationSnapshot = Pick<ServerProvider, "models" | "version" | "installedVersion">;
 // Codex's own snake_case feature names; Codex special-cases an ephemeral "thread_title".
 const CODEX_THREAD_SOURCE = {
@@ -77,11 +86,12 @@ const CODEX_THREAD_SOURCE = {
   generateBranchName: "branch_name",
   generateReviewGuide: "review_guide",
   generateTranscriptionPostProcessing: "transcription_post_processing",
-} as const satisfies Record<TextGenerationOperations.Operation, string>;
+  generateEphemeral: "ephemeral",
+} as const satisfies Record<CodexOperation, string>;
 // Without it `codex exec` tags these threads "user", like a user's own chat. Codex 0.150 added it.
 const codexThreadSourceArgs = (
   snapshot: CodexTextGenerationSnapshot,
-  operation: TextGenerationOperations.Operation,
+  operation: CodexOperation,
 ) => {
   const version =
     snapshot.installedVersion !== undefined ? snapshot.installedVersion : snapshot.version;
@@ -206,7 +216,7 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
   // No override turns every MCP server off, so a run whose servers cannot be listed would leave
   // them able to act on the prompt; it fails instead.
   const listEnabledMcpServers = Effect.fn("listEnabledMcpServers")(function* (input: {
-    readonly operation: TextGenerationOperations.Operation;
+    readonly operation: CodexOperation;
     readonly binary: string;
     readonly cwd: string;
     readonly env: NodeJS.ProcessEnv;
@@ -260,30 +270,26 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
     return servers.filter((server) => server.enabled).map((server) => server.name);
   });
 
-  const runCodexJson = Effect.fn("runCodexJson")(function* <S extends Schema.Top>({
+  /** Runs one `codex exec` and returns its last message. Without a schema it gets no tools. */
+  const runCodex = Effect.fn("runCodex")(function* ({
     operation,
     cwd,
     prompt,
-    outputSchema: outputSchemaJson,
     modelSelection,
-    attachments,
-    investigate,
-  }: TextGenerationOperations.Request<S>): Effect.fn.Return<
-    S["Type"],
-    TextGenerationError,
-    S["DecodingServices"]
-  > {
-    const imagePaths = yield* materializeImageAttachments(attachments);
-    const schemaJson = yield* encodeJsonForOperation(
-      operation,
-      toJsonSchemaObject(outputSchemaJson),
-    );
-    const schemaPath = yield* writeTempFile(operation, "codex-schema", schemaJson);
-    const outputPath = yield* writeTempFile(operation, "codex-output", "").pipe(
-      Effect.onError(() => removeTempFileDir(schemaPath)),
-    );
-
-    const runCodexCommand = Effect.fn("runCodexJson.runCodexCommand")(function* () {
+    imagePaths = [],
+    schemaPath,
+    timeoutMs = CODEX_TIMEOUT_MS,
+  }: {
+    readonly operation: CodexOperation;
+    readonly cwd: string;
+    readonly prompt: string;
+    readonly modelSelection: ModelSelection;
+    readonly imagePaths?: ReadonlyArray<string>;
+    readonly schemaPath?: string;
+    readonly timeoutMs?: number | undefined;
+  }) {
+    const outputPath = yield* writeTempFile(operation, "codex-output", "");
+    const runCodexCommand = Effect.fn("runCodex.runCodexCommand")(function* () {
       const resolved = resolveRuntime
         ? yield* resolveRuntime.pipe(
             Effect.mapError(
@@ -323,16 +329,24 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
       const serviceTier =
         resolved || fellBack ? undefined : getCodexServiceTierOptionValue(modelSelection);
       const binary = effectiveConfig.binaryPath || "codex";
+      const configuredHome = effectiveConfig.homePath
+        ? expandHomePath(effectiveConfig.homePath, yield* HostProcess.HomeDirectory)
+        : undefined;
+      const home =
+        (schemaPath === undefined
+          ? yield* linkApplicationCodexHome(
+              configuredHome ?? effectiveEnvironment.CODEX_HOME,
+            ).pipe(
+              Effect.provideService(FileSystem.FileSystem, fileSystem),
+              Effect.provideService(Path.Path, path),
+              Effect.mapError((cause) =>
+                normalizeCliError("codex", operation, cause, "Failed to prepare the Codex home"),
+              ),
+            )
+          : undefined) ?? configuredHome;
       const env = {
         ...codexAppServerEnvironment(effectiveEnvironment),
-        ...(effectiveConfig.homePath
-          ? {
-              CODEX_HOME: expandHomePath(
-                effectiveConfig.homePath,
-                yield* HostProcess.HomeDirectory,
-              ),
-            }
-          : {}),
+        ...(home ? { CODEX_HOME: home } : {}),
       };
       const enabledMcpServers = yield* listEnabledMcpServers({
         operation,
@@ -385,8 +399,7 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
           "features.hooks=false",
           ...(disableDaybreak ? ["--config", "daybreak=false"] : []),
           ...(serviceTier ? ["--config", `service_tier="${serviceTier}"`] : []),
-          "--output-schema",
-          schemaPath,
+          ...(schemaPath === undefined ? CODEX_TOOL_FREE_ARGS : ["--output-schema", schemaPath]),
           "--output-last-message",
           outputPath,
           ...imagePaths.flatMap((imagePath) => ["--image", imagePath]),
@@ -439,14 +452,10 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
       }
     });
 
-    const cleanup = Effect.all([removeTempFileDir(schemaPath), removeTempFileDir(outputPath)], {
-      concurrency: "unbounded",
-    }).pipe(Effect.asVoid);
-
     return yield* Effect.gen(function* () {
       yield* runCodexCommand().pipe(
         Effect.scoped,
-        Effect.timeoutOption(investigate?.timeoutMs ?? CODEX_TIMEOUT_MS),
+        Effect.timeoutOption(timeoutMs),
         Effect.flatMap(
           Option.match({
             onNone: () =>
@@ -458,8 +467,6 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
         ),
       );
 
-      const decodeOutput = Schema.decodeEffect(Schema.fromJsonString(outputSchemaJson));
-
       return yield* fileSystem.readFileString(outputPath).pipe(
         Effect.mapError(
           (cause) =>
@@ -469,22 +476,58 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
               cause,
             }),
         ),
-        Effect.flatMap(decodeOutput),
-        Effect.catchTags({
-          SchemaError: (cause) =>
-            Effect.fail(
-              new TextGenerationError({
-                operation,
-                detail: "Codex returned invalid structured output.",
-                cause,
-              }),
-            ),
-        }),
       );
-    }).pipe(Effect.ensuring(cleanup));
+    }).pipe(
+      Effect.ensuring(removeTempFileDir(outputPath)),
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, commandSpawner),
+    );
   });
 
-  return TextGenerationOperations.fromRunner("CodexTextGeneration", runCodexJson, {
-    enforcesOutputSchema: true,
+  const runCodexJson = Effect.fn("runCodexJson")(function* <S extends Schema.Top>({
+    operation,
+    cwd,
+    prompt,
+    outputSchema,
+    modelSelection,
+    attachments,
+    investigate,
+  }: TextGenerationOperations.Request<S>): Effect.fn.Return<
+    S["Type"],
+    TextGenerationError,
+    S["DecodingServices"]
+  > {
+    const imagePaths = yield* materializeImageAttachments(attachments);
+    const schemaJson = yield* encodeJsonForOperation(operation, toJsonSchemaObject(outputSchema));
+    const schemaPath = yield* writeTempFile(operation, "codex-schema", schemaJson);
+    return yield* runCodex({
+      operation,
+      cwd,
+      prompt,
+      modelSelection,
+      imagePaths,
+      schemaPath,
+      timeoutMs: investigate?.timeoutMs,
+    }).pipe(
+      Effect.flatMap(Schema.decodeEffect(Schema.fromJsonString(outputSchema))),
+      Effect.catchTags({
+        SchemaError: (cause) =>
+          Effect.fail(
+            new TextGenerationError({
+              operation,
+              detail: "Codex returned invalid structured output.",
+              cause,
+            }),
+          ),
+      }),
+      Effect.ensuring(removeTempFileDir(schemaPath)),
+    );
   });
+
+  return {
+    ...TextGenerationOperations.fromRunner("CodexTextGeneration", runCodexJson, {
+      enforcesOutputSchema: true,
+    }),
+    generateEphemeral: (modelSelection: ModelSelection, prompt: string, cwd: string) =>
+      runCodex({ operation: "generateEphemeral", modelSelection, prompt, cwd }),
+  };
 });
