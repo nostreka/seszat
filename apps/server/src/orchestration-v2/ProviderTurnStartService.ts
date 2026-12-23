@@ -75,6 +75,7 @@ import {
 } from "../workspace/restoreMissingWorktree.ts";
 import type * as TaskFolders from "../workspace/TaskFolders.ts";
 import * as DelegateLaunches from "./DelegateLaunches.ts";
+import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import { withMessageReferences } from "./NotificationMailbox.ts";
 import {
@@ -110,6 +111,7 @@ import { withContextHandoffCompaction } from "./ContextHandoffCompaction.ts";
 import * as ProviderAdapter from "@seszat/provider-core/server/ProviderAdapter";
 import * as IdAllocator from "@seszat/provider-core/server/IdAllocator";
 import { restartSteerPrompt } from "./restartSteerPrompt.ts";
+import { OVERTAKEN_CONTINUATION_NOTE, restartStopRequested } from "./RestartContinuation.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { unsentManualContinuationSource } from "@seszat/shared/orchestrationV2ManualContinuation";
@@ -132,6 +134,7 @@ import {
 
 import {
   isRestartNoteContinuation,
+  latestStartedRun,
   pendingRestartCancelledBackgroundWork,
   stoppedRunIdsOnProviderThread,
   pendingStoppedDelegatedTasks,
@@ -485,6 +488,7 @@ export const layer: Layer.Layer<
   never,
   | BackgroundCompactionService.BackgroundCompactions
   | DelegateLaunches.DelegateLaunches
+  | EffectOutbox.EffectOutboxV2
   | EventSink.EventSinkV2
   | ContextHandoffService.ContextHandoffServiceV2
   | IdAllocator.IdAllocatorV2
@@ -511,6 +515,7 @@ export const layer: Layer.Layer<
   ProviderTurnStartServiceV2,
   Effect.gen(function* () {
     const launches = yield* DelegateLaunches.DelegateLaunches;
+    const effectOutbox = yield* EffectOutbox.EffectOutboxV2;
     const eventSink = yield* EventSink.EventSinkV2;
     const conversationContext = yield* ConversationContextService;
     const locationStore = yield* ConversationLocationStore;
@@ -2361,7 +2366,21 @@ export const layer: Layer.Layer<
             pullRequests: projection.thread.pullRequests,
             compactionMessageIds: compactionMessageIds(),
           });
+      const cutRun = latestStartedRun(
+        projection.runs.filter((candidate) => candidate.id !== run.id),
+        run.providerThreadId,
+      );
+      // A person's own message decides what comes next, and so does a Stop.
+      const overtakesContinuation =
+        cutRun?.status === "cancelled" &&
+        run.restartContinuationOfRunId === undefined &&
+        (message.createdBy !== "user" || message.scheduledTaskId !== undefined) &&
+        !compactionMessageIds().has(run.userMessageId) &&
+        !compactionMessageIds().has(cutRun.userMessageId) &&
+        Option.isSome(yield* effectOutbox.get(`effect:restart-continuation:${cutRun.id}`)) &&
+        !(yield* restartStopRequested(projectionStore.getThreadRecords, projection.thread, cutRun));
       const turnContext = [
+        overtakesContinuation ? OVERTAKEN_CONTINUATION_NOTE : "",
         !compactionMessageIds().has(run.userMessageId) &&
         previousTurnInterruptedOnFailure({ run, runs: projection.runs, providerTurns })
           ? SERVER_FAILURE_INTERRUPT_NOTE
