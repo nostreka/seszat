@@ -15,12 +15,9 @@ import { ServerBrowserOperationError, toOperationError } from "./ServerBrowserPa
 import { BrowserControlInterrupted } from "./SessionControl.ts";
 import type { Command, Reply, Scene, Target } from "./GeckoConnection.ts";
 import type { ServerBrowser } from "./ServerBrowser.ts";
-export const unsupported = () =>
-  new ServerBrowserOperationError({
-    tag: "PreviewAutomationUnsupportedClientError",
-    message:
-      "Unsupported by remote Firefox. Use a public HTTPS URL and aria-ref from the latest viewport snapshot.",
-  });
+export const unsupported = (
+  message = "Unsupported by remote Firefox. Use a public HTTPS URL and aria-ref from the latest viewport snapshot.",
+) => new ServerBrowserOperationError({ tag: "PreviewAutomationUnsupportedClientError", message });
 export const missing = () =>
   new ServerBrowserOperationError({
     tag: "PreviewAutomationTabNotFoundError",

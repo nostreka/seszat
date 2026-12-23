@@ -770,7 +770,7 @@ export class PreviewAutomationNoAvailableHostError extends Schema.TaggedError<Pr
 ) {
   override get message(): string {
     if (this.browserReason === "disconnected")
-      return "The selected browser is not connected. Call preview_status for current tabs. For a server tab, call preview_open without profileId or tabId. To use a desktop tab, ask the user to share it again.";
+      return "The desktop browser or tab this request needs is not connected. Call preview_status for current tabs. preview_open with only a url or target opens a new tab that does not need it. To use a desktop tab, ask the user to open Nostreka and share it again.";
     if (this.browserReason === "unsupported")
       return `The selected browser does not allow ${this.operation} with its current access.`;
     if (this.browserReason === "unauthorized")
@@ -784,10 +784,13 @@ export class PreviewAutomationUnsupportedClientError extends Schema.TaggedError<
   {
     ...PreviewAutomationRequestErrorFields,
     ...PreviewAutomationRemoteDiagnosticFields,
+    reason: Schema.optional(Schema.String),
   },
 ) {
   override get message(): string {
-    return `Preview automation client ${this.clientId} does not support ${this.operation}.`;
+    return this.reason === undefined
+      ? `Preview automation client ${this.clientId} does not support ${this.operation}.`
+      : `Preview automation ${this.operation} is not supported: ${this.reason}`;
   }
 }
 

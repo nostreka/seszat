@@ -33,6 +33,10 @@ type Channel = ReturnType<typeof connectBrowser>;
 type Binding = { run: RunId; channel: Channel };
 const offline = () => new Error("Browser is offline. Reconnect and check preview_status.");
 const inactive = () => new BrowserControlInterrupted({ reason: "interrupted" });
+const publicOnly = () =>
+  unsupported(
+    "Remote Firefox opens only public HTTPS pages. For a development server on this host, call preview_open with target:{kind:'environment-port',port} and no tabId.",
+  );
 const held = () => new BrowserControlInterrupted({ reason: "humanControl" });
 
 function status(tabs: Tab[], selected?: Tab): PreviewAutomationStatus {
@@ -228,17 +232,18 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
     const input = req.input as Record<string, unknown>;
     const open = operation === "open";
     const read = operation === "status" || operation === "snapshot";
-    if (open && input.profileId !== undefined) throw unsupported();
+    if (open && input.profileId !== undefined)
+      throw unsupported("Remote Firefox has no server profiles. Omit profileId.");
     const target = input.target as { kind?: string; url?: string } | undefined;
     if (
       (open || operation === "navigate") &&
       target !== undefined &&
       (target?.kind !== "url" || typeof target.url !== "string")
     )
-      throw unsupported();
+      throw publicOnly();
     const requestedUrl = target?.url ?? input.url;
     const url = typeof requestedUrl === "string" ? normalizePreviewUrl(requestedUrl) : undefined;
-    if (url && URL.parse(url)?.protocol !== "https:") throw unsupported();
+    if (url && URL.parse(url)?.protocol !== "https:") throw publicOnly();
     const submitted = channel;
     const previouslyAvailable = catalog.owned(thread).filter((t) => t.state !== "expired");
     const prior = req.tabId

@@ -316,6 +316,47 @@ it.effect("keeps development tunnels and explicit desktop opens off the Browser 
   }).pipe(Effect.provide(layerTest)),
 );
 
+// Catches a paired host failing a loopback page while no desktop is connected, or sending any other
+// page or an explicit desktop request to host Chromium.
+it.effect("opens only loopback pages in host Chromium while no desktop is connected", () =>
+  Effect.gen(function* () {
+    const base = { available: true, visible: false, loading: false, title: null, url: null };
+    const remote = yield* serveSnapshots(
+      SERVER_BROWSER_AUTOMATION_CLIENT_ID,
+      { ...base, tabId: "remote" },
+      true,
+    );
+    const host = yield* serveSnapshots(PreviewAutomationBroker.HOST_CHROMIUM_CLIENT_ID, {
+      ...base,
+      tabId: "host",
+      browser: "Host Chromium",
+    });
+    const open = (args: Record<string, unknown>) => callTool("preview_open", args);
+    const target = { kind: "environment-port", port: 8080 };
+    const url = "http://localhost:8080/";
+    const inHost = { tabId: "host", browser: "Host Chromium" };
+    expect((yield* open({ target })).structuredContent).toMatchObject(inHost);
+    expect((yield* open({ url })).structuredContent).toMatchObject(inHost);
+    expect(host).toEqual([{ reuseExistingTab: true }, { target }, { url, reuseExistingTab: true }]);
+    expect(remote).toEqual([]);
+
+    expect((yield* open({ url: "http://192.0.2.1/" })).structuredContent).toMatchObject({
+      tabId: "remote",
+    });
+    const refused = yield* open({ target, profileId: "agent" });
+    expect(refused.isError).toBe(true);
+    expect(JSON.stringify(refused.content)).toContain("desktop browser");
+    expect(host).toHaveLength(3);
+
+    const native = yield* serveSnapshots("native", { ...base, tabId: "local" });
+    expect((yield* open({ target })).structuredContent).toMatchObject({ tabId: "local" });
+    expect(native).toEqual([{ profileId: "agent", reuseExistingTab: false }, { target }]);
+    // An explicit tab keeps its place even after a desktop connects.
+    expect((yield* open({ target, tabId: "host" })).structuredContent).toMatchObject(inHost);
+    expect(host).toHaveLength(5);
+  }).pipe(Effect.provide(layerTest)),
+);
+
 // Catches MCP dropping per-tab access, hiding a mid-turn attachment or reusing an old executor.
 // Tet's own model holds this credential, so it must never reach threads, browsers or files.
 it.effect("an application's credential opens only the tools of its running turn", () =>

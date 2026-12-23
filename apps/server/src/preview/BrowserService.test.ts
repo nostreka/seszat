@@ -194,6 +194,7 @@ const fixture = Effect.gen(function* () {
       tab?: string,
       threadId = child,
       runId = state.run,
+      loopbackInput?: unknown,
     ) =>
       broker.invoke<A>({
         scope: {
@@ -213,6 +214,7 @@ const fixture = Effect.gen(function* () {
         sharedThreadId: parent,
         operation,
         input,
+        loopbackInput,
         ...(tab ? { tabId: tab } : {}),
       });
     return { call, browser, manager, broker };
@@ -222,7 +224,8 @@ const fixture = Effect.gen(function* () {
 });
 
 // Catches an unpaired host losing Chromium, pairing that discards open pages, a dead browser serving
-// after a failed switch, an outage falling back to Chromium, and Chromium adopting Browser's tabs.
+// after a failed switch, an outage falling back to Chromium, Chromium adopting Browser's tabs, and a
+// paired host with no Chromium for development servers.
 it.effect("switches between Chromium and Browser without losing or mixing tabs", () =>
   Effect.gen(function* () {
     const { startWith, state, dir } = yield* fixture;
@@ -318,7 +321,15 @@ it.effect("switches between Chromium and Browser without losing or mixing tabs",
     expect(yield* broker.usesBrowserService).toBe(true);
     const [remote] = (yield* manager.list({})).sessions;
     expect(remote).toMatchObject({ tabId, remoteBrowserState: "offline" });
+    yield* manager.open({ threadId: parent, runtime: "server", url });
+    yield* severalChecks;
     expect(opened).toEqual([]);
+    const dev = { url: "http://localhost:5173" };
+    const failed = yield* Effect.flip(call("open", dev, undefined, child, state.run, dev));
+    expect(failed.message).toContain("No Chromium in this test.");
+    expect(opened).toEqual(["default"]);
+    opened.length = 0;
+    yield* manager.close({ threadId: parent });
 
     // Turned off.
     yield* Effect.promise(() => rm(marker, { recursive: true }));
