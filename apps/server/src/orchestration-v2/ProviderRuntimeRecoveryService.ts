@@ -265,7 +265,8 @@ export const make = Effect.gen(function* () {
       stored: ProjectionStore.ProjectionRuntimeRecoveryState,
       trigger: "startup" | "shutdown",
       continueAfterRestart: boolean,
-      stoppedThisPass: ReadonlyMap<string, RecoverySession> = new Map(),
+      stoppedThisPass: ReadonlyMap<string, RecoverySession>,
+      passStartedAt: DateTime.Utc,
     ) {
       const now = yield* DateTime.now;
       const projection = yield* rewindUnacceptedRuns(stored);
@@ -308,6 +309,9 @@ export const make = Effect.gen(function* () {
           preservedRoutedTaskIds.has(item.nodeId));
       let runs = [] as Array<OrchestrationV2ThreadProjection["runs"][number]>;
       for (const run of nonterminalRuns(projection)) {
+        // Recovery of another thread started this turn, so no restart cut it.
+        if (trigger === "startup" && DateTime.isGreaterThan(run.requestedAt, passStartedAt))
+          continue;
         if (run.status === "waiting") {
           const checkpointEffects = yield* outbox
             .listByCommandId(CommandId.make(`command:effect:checkpoint.capture:${run.id}`))
@@ -502,22 +506,21 @@ export const make = Effect.gen(function* () {
             ),
           )
         : [];
+      const stopRequested = (run: OrchestrationV2ThreadProjection["runs"][number]) =>
+        restartStopRequested(projections.getThreadRecords, projection.thread, run).pipe(
+          Effect.mapError(
+            (cause) =>
+              new ProviderRuntimeRecoveryError({
+                operation: "read-projections",
+                threadId: projection.thread.id,
+                cause,
+              }),
+          ),
+        );
       const resentRuns: Array<OrchestrationV2ThreadProjection["runs"][number]> = [];
       const resends: Array<EffectOutbox.PendingOrchestrationEffectV2> = [];
       for (const run of unattendedRuns) {
-        if (
-          restartContinuationBlocked(projection, run, now, false) ||
-          (yield* restartStopRequested(projections.getThreadRecords, projection.thread, run).pipe(
-            Effect.mapError(
-              (cause) =>
-                new ProviderRuntimeRecoveryError({
-                  operation: "read-projections",
-                  threadId: projection.thread.id,
-                  cause,
-                }),
-            ),
-          ))
-        )
+        if (restartContinuationBlocked(projection, run, now, false) || (yield* stopRequested(run)))
           continue;
         const resendCommandId = CommandId.make(`command:restart-resend:${run.id}`);
         const earlierResends = yield* outbox.listByCommandId(resendCommandId).pipe(
@@ -625,6 +628,25 @@ export const make = Effect.gen(function* () {
         });
       }
       runs = runs.filter((run) => !keptRuns.some((kept) => kept.id === run.id));
+      const continuationRun =
+        continueAfterRestart && trigger === "startup"
+          ? restartContinuationRun(
+              { ...projection, providerSessions: sessionsLiveAtStart(projection, stoppedThisPass) },
+              now,
+            )
+          : undefined;
+      // A completed continuation releases what agents queued behind the cut run. Without one, their
+      // queue stays free to start after recovery, unless a person stopped the run or still has to
+      // answer it.
+      const cutRun = runs[0];
+      const startsUnattendedQueue =
+        continueAfterRestart &&
+        trigger === "startup" &&
+        continuationRun === undefined &&
+        cutRun !== undefined &&
+        queuedRuns.length > 0 &&
+        !restartContinuationBlocked(projection, cutRun, now, true) &&
+        !(yield* stopRequested(cutRun));
       const heldRuns = [
         ...retryableRuns,
         ...queuedRunsInDeliveryOrder({ runs: queuedRuns, messages: queuedMessages }),
@@ -635,6 +657,7 @@ export const make = Effect.gen(function* () {
           continue;
         }
         if (run.queueHeld === true && retryableRuns.length === 0) continue;
+        if (startsUnattendedQueue && !retryableMessageIds.has(run.userMessageId)) continue;
         events.push({
           id: yield* allocateEventId(),
           type: "run.updated",
@@ -1084,13 +1107,6 @@ export const make = Effect.gen(function* () {
           },
         });
       }
-      const continuationRun =
-        continueAfterRestart && trigger === "startup"
-          ? restartContinuationRun(
-              { ...projection, providerSessions: sessionsLiveAtStart(projection, stoppedThisPass) },
-              now,
-            )
-          : undefined;
       let processLossCount = 1;
       // Normal upgrades must not exhaust an unfinished turn's crash allowance.
       if (
@@ -1130,27 +1146,29 @@ export const make = Effect.gen(function* () {
       const stoppedSessions = projection.providerSessions.filter(
         (candidate) => candidate.status !== "stopped" && candidate.status !== "error",
       ).length;
-      let retiredEffects: number;
+      let retiredEffects = 0;
       let cancelledEffectIds: ReadonlyArray<string> = [];
       if (events.length === 0) {
-        const retiredEffectIds = yield* outbox
-          .cancelUnsettled({
-            threadId: projection.thread.id,
-            effectTypes: EffectOutbox.PROCESS_BOUND_EFFECT_TYPES,
-            reason: detail,
-          })
-          .pipe(
-            Effect.mapError(
-              (cause) =>
-                new ProviderRuntimeRecoveryError({
-                  operation: "reconcile",
-                  threadId: projection.thread.id,
-                  cause: { detail, cause },
-                }),
-            ),
-          );
-        cancelledEffectIds = retiredEffectIds;
-        retiredEffects = retiredEffectIds.length;
+        if (trigger === "shutdown") {
+          const retiredEffectIds = yield* outbox
+            .cancelUnsettled({
+              threadId: projection.thread.id,
+              effectTypes: EffectOutbox.PROCESS_BOUND_EFFECT_TYPES,
+              reason: detail,
+            })
+            .pipe(
+              Effect.mapError(
+                (cause) =>
+                  new ProviderRuntimeRecoveryError({
+                    operation: "reconcile",
+                    threadId: projection.thread.id,
+                    cause: { detail, cause },
+                  }),
+              ),
+            );
+          cancelledEffectIds = retiredEffectIds;
+          retiredEffects = retiredEffectIds.length;
+        }
       } else {
         const result = yield* eventSink
           .commitCommand({
@@ -1162,10 +1180,15 @@ export const make = Effect.gen(function* () {
               index < cutRunEventCount ? event : { ...event, cleanup: true as const },
             ),
             effects,
-            cancelUnsettledEffects: {
-              effectTypes: EffectOutbox.PROCESS_BOUND_EFFECT_TYPES,
-              reason: detail,
-            },
+            // At startup the outbox is already drained; what is unsettled now belongs to this process.
+            ...(trigger === "startup"
+              ? {}
+              : {
+                  cancelUnsettledEffects: {
+                    effectTypes: EffectOutbox.PROCESS_BOUND_EFFECT_TYPES,
+                    reason: detail,
+                  },
+                }),
           })
           .pipe(
             Effect.mapError(
@@ -1216,6 +1239,15 @@ export const make = Effect.gen(function* () {
         });
       }
     }
+    const passStartedAt = yield* DateTime.now;
+    const drainOutbox = outbox.reconcileAfterProcessLoss.pipe(
+      Effect.mapError(
+        (cause) => new ProviderRuntimeRecoveryError({ operation: "drain-outbox", cause }),
+      ),
+    );
+    // Ending a cut run already starts new turns, such as the notice to its parent. Draining first
+    // cancels only what the previous process left, never the start of one of those turns.
+    const startupDrain = trigger === "startup" ? yield* drainOutbox : undefined;
     const continueAfterRestart = yield* settings.getSettings.pipe(Effect.orElseSucceed(() => null));
     const threadIds = yield* projections
       .getRecoveryThreadIds("runtime")
@@ -1251,7 +1283,13 @@ export const make = Effect.gen(function* () {
             continueAfterRestart !== null &&
             resolveProjectSettings(continueAfterRestart, projection.thread.projectId).settings
               .continueThreadsAfterServerUpdate;
-          const result = yield* reconcileProjection(projection, trigger, enabled, stoppedThisPass);
+          const result = yield* reconcileProjection(
+            projection,
+            trigger,
+            enabled,
+            stoppedThisPass,
+            passStartedAt,
+          );
           for (const session of projection.providerSessions) {
             if (session.status !== "stopped" && session.status !== "error") {
               stoppedThisPass.set(session.id, session);
@@ -1275,13 +1313,8 @@ export const make = Effect.gen(function* () {
       // Eventless outbox cancellations also wait for the group's durable commit.
       if (cancelledEffectIds.length > 0) yield* outbox.signalCancellations(cancelledEffectIds);
     }
-    const outboxReconciliation = yield* outbox.reconcileAfterProcessLoss.pipe(
-      Effect.mapError(
-        (cause) => new ProviderRuntimeRecoveryError({ operation: "drain-outbox", cause }),
-      ),
-    );
-    // After the drain, which cancels every unsettled provider start. A crash before this write
-    // leaves the run unstarted, so the next recovery sends it again.
+    const outboxReconciliation = startupDrain ?? (yield* drainOutbox);
+    // A crash before this write leaves the run unstarted, so the next recovery sends it again.
     if (resends.length > 0) {
       yield* eventSink
         .writeWithEffects({ events: [], effects: resends })

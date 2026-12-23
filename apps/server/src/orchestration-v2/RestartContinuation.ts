@@ -66,10 +66,11 @@ function restartContinuationBlockReason(
     (turn.status === "completed" || turn.status === "failed" || turn.status === "interrupted")
   )
     return "provider-turn-ended";
-  const waitingRequest = projection.runtimeRequests.some(
+  // A question stays answerable as a message, so it waits for the person. An approval cut before
+  // its answer was never given: the continued agent asks again if it still needs it.
+  const waitingQuestion = projection.runtimeRequests.some(
     (request) =>
-      request.kind !== "dynamic_tool_call" &&
-      request.kind !== "auth_refresh" &&
+      request.kind === "user_input" &&
       request.responseCapability.type !== "message" &&
       (request.status === "pending" ||
         ((request.status === "expired" || request.status === "cancelled") &&
@@ -77,7 +78,7 @@ function restartContinuationBlockReason(
           turn !== undefined &&
           turn.id === request.providerTurnId)),
   );
-  if (waitingRequest) return "runtime-request";
+  if (waitingQuestion) return "runtime-request";
   const waitingSecret = projection.turnItems.some(
     (item) =>
       item.type === "secret_request" &&
