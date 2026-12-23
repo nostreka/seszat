@@ -21,6 +21,7 @@ import { NodeServices } from "@effect/platform-node";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { ServerConfig } from "../../config.ts";
 import * as ServerSettings from "../../serverSettings.ts";
+import { linkApplicationCodexHome } from "../../provider/Drivers/CodexHomeLayout.ts";
 import { codexApplicationThreadParams, makeCodexAdapter } from "./CodexAdapter.ts";
 import type { CodexAppServerClientFactoryShape } from "./CodexAdapterSupport.ts";
 
@@ -222,6 +223,23 @@ const startApplicationTurn = Effect.gen(function* () {
     unsubscribes,
   };
 });
+
+// A person's global AGENTS.md must neither reach an application agent nor stop it from starting.
+it.effect("runs an application agent beside a global AGENTS.md with the same sign-in", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const home = yield* fs.makeTempDirectoryScoped();
+    yield* fs.writeFileString(`${home}/config.toml`, "");
+    assert.isUndefined(yield* linkApplicationCodexHome(home));
+    yield* fs.writeFileString(`${home}/AGENTS.md`, "Coding rules");
+    const linked = yield* linkApplicationCodexHome(home);
+    assert.isFalse(yield* fs.exists(`${linked}/AGENTS.md`));
+    assert.isTrue(yield* fs.exists(`${linked}/config.toml`));
+    // A sign-in from either side is one sign-in.
+    yield* fs.writeFileString(`${linked}/auth.json`, "{}");
+    assert.equal(yield* fs.readFileString(`${home}/auth.json`), "{}");
+  }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
 
 // A compaction estimate must not hide a full-size next request or let the turn compact forever.
 it.effect("stops only when the first sample after compaction has not shrunk", () =>

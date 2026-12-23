@@ -170,6 +170,7 @@ import { isRecoverableThreadResumeError } from "../../provider/CodexThreadResume
 import {
   codexHomeLaunchArgs,
   materializeCodexShadowHome,
+  linkApplicationCodexHome,
   resolveCodexHomeLayout,
 } from "../../provider/Drivers/CodexHomeLayout.ts";
 import {
@@ -2592,6 +2593,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
   const readMcpSession = (threadId: ThreadId | null) =>
     threadId === null ? Effect.undefined : mcpSessions.read(threadId);
   const { clientFactory, digest, fileSystem, idAllocator, serverConfig } = adapterOptions;
+  const path = yield* Path.Path;
   const continuationRequests = adapterOptions.continuationRequests;
   return ProviderAdapter.ProviderAdapter.of({
     instanceId: adapterOptions.instanceId,
@@ -2637,11 +2639,22 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                     }),
                 ),
               );
-        // Keep the application away from the working tree and its project configuration.
-        const applicationDirectory =
+        const settings = resolvedRuntime?.config ?? adapterOptions.settings;
+        const environment = resolvedRuntime?.environment ?? adapterOptions.environment;
+        // Keep the application away from the working tree and its project configuration, and from
+        // the coding instructions in the person's Codex home.
+        const application =
           input.runtimePolicy.applicationAgent === undefined
             ? undefined
-            : yield* fileSystem.makeTempDirectoryScoped({ prefix: "seszat-application-" }).pipe(
+            : yield* Effect.all({
+                directory: fileSystem.makeTempDirectoryScoped({ prefix: "seszat-application-" }),
+                homePath: linkApplicationCodexHome(
+                  settings.homePath || environment.CODEX_HOME,
+                ).pipe(
+                  Effect.provideService(FileSystem.FileSystem, fileSystem),
+                  Effect.provideService(Path.Path, path),
+                ),
+              }).pipe(
                 Effect.mapError(
                   (cause) =>
                     new ProviderAdapter.ProviderAdapterOpenSessionError({
@@ -2651,14 +2664,17 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                     }),
                 ),
               );
+        const applicationDirectory = application?.directory;
         const client = yield* clientFactory.open({
           applicationDirectory,
           instanceId: adapterOptions.instanceId,
           threadId: input.threadId,
           providerSessionId: input.providerSessionId,
           runtimePolicy: input.runtimePolicy,
-          settings: resolvedRuntime?.config ?? adapterOptions.settings,
-          environment: resolvedRuntime?.environment ?? adapterOptions.environment,
+          settings: application?.homePath
+            ? { ...settings, homePath: application.homePath }
+            : settings,
+          environment,
         });
         const backgroundCompactionEnabled = applicationDirectory
           ? Effect.succeed(false)
