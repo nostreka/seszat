@@ -79,7 +79,7 @@ export function sessionOwner(
  * session and access after the user adopts its thread and can still send there, so its work,
  * adopted or not, never gets the owner's library.
  */
-const ownerLink = (thread: Pick<OrchestrationV2AppThread, "linkOrigin">) =>
+export const ownerLink = (thread: Pick<OrchestrationV2AppThread, "linkOrigin">) =>
   thread.linkOrigin?.access === "full-access";
 
 /**

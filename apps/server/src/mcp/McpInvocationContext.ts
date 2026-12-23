@@ -229,9 +229,9 @@ export function messageSender(
       },
     };
   }
-  return scope.client?.senderThread === undefined
-    ? {}
-    : { linkedSender: scope.client.senderThread };
+  if (scope.client?.senderThread !== undefined) return { linkedSender: scope.client.senderThread };
+  // The optional sender header names the thread. Authentication establishes the link.
+  return scope.client?.linked ? { linkedWithoutThread: true as const } : {};
 }
 
 export const threadLinkFor = (
