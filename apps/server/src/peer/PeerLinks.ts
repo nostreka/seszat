@@ -34,6 +34,8 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
+import * as HttpBody from "effect/http/HttpBody";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientError from "effect/http/HttpClientError";
 import * as HttpApi from "effect/http-api/HttpApi";
 import * as HttpApiClient from "effect/http-api/HttpApiClient";
@@ -42,6 +44,7 @@ import * as HostProcess from "@seszat/shared/HostProcess";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import { HostPeerLinks, type HostPeerLink } from "../HostExtension.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as PeerNameLookup from "./PeerNameLookup.ts";
 
@@ -78,15 +81,35 @@ const certificateErrorCode = (error: unknown) => {
   return undefined;
 };
 
-/** A usable link: where to reach the peer and the token to send there. */
-export interface ResolvedPeerLink {
+/** Only direct links carry a credential on the calling machine. */
+export type ResolvedPeerLink = {
   readonly link: PeerLink;
-  /** The first address that answered as this peer. */
   readonly url: string;
-  readonly token: string;
-  /** What the peer said it can do when it answered. */
   readonly capabilities: ExecutionEnvironmentCapabilities;
-}
+} & (
+  | { readonly token: string; readonly transport?: never }
+  | {
+      readonly token?: never;
+      readonly transport: { readonly id: string; readonly client: HttpClient.HttpClient };
+    }
+);
+
+// Only used to construct requests for the fetch adapter. Never handed to DNS or shown as an address.
+const HOST_ORIGIN = "https://peer.invalid";
+
+/** The signature in the relative URL authorizes this upload. It gets no MCP bearer. */
+export const postSignedUpload = (
+  peer: ResolvedPeerLink,
+  httpClient: HttpClient.HttpClient,
+  relativeUrl: string,
+  bytes: Uint8Array,
+  mimeType: string,
+) =>
+  (peer.transport?.client ?? httpClient).execute(
+    HttpClientRequest.post(`${peer.url}${relativeUrl}`).pipe(
+      HttpClientRequest.setBody(HttpBody.uint8Array(bytes, mimeType)),
+    ),
+  );
 
 /** What a link's session is called in the peer's Connections, before this environment's label. */
 export const LINK_CLIENT_NAME_PREFIX = "Seszat · ";
@@ -250,6 +273,8 @@ const make = Effect.gen(function* () {
   const digest = yield* Digest.Digest;
   const httpClient = yield* HttpClient.HttpClient;
   const environment = yield* ServerEnvironment.ServerEnvironment;
+  const hostLinks = yield* HostPeerLinks;
+  const selfId = yield* environment.getEnvironmentId;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const isOwnLoopback = yield* LoopbackHost;
   const disabled = managedCapabilityDenial(serverSettings.managedPolicy, "linkedEnvironments");
@@ -288,15 +313,15 @@ const make = Effect.gen(function* () {
     ),
   );
 
-  const clientFor = (origin: string) =>
+  const clientFor = (origin: string, client = peerHttpClient) =>
     HttpApiClient.make(PeerHttpApi, { baseUrl: origin }).pipe(
-      Effect.provideService(HttpClient.HttpClient, peerHttpClient),
+      Effect.provideService(HttpClient.HttpClient, client),
     );
 
   /** The environment answering at `origin`, or why nothing there answers as Seszat. */
-  const probe = (origin: string) => {
+  const probe = (origin: string, client = peerHttpClient) => {
     const timeout = probeTimeout(origin);
-    return clientFor(origin).pipe(
+    return clientFor(origin, client).pipe(
       Effect.flatMap((client) => client.metadata.descriptor()),
       // A brief network drop must not list a live peer as down; the timeout still bounds both tries.
       Effect.retry({
@@ -317,6 +342,59 @@ const make = Effect.gen(function* () {
   ) {
     const found = yield* probe(url).pipe(Effect.option);
     return Option.filter(found, (peer) => peer.environmentId === environmentId);
+  });
+
+  const hosted = () => hostLinks().filter((peer) => peer.environmentId !== selfId);
+  const hostLink = (peer: HostPeerLink): PeerLink => ({
+    environmentId: EnvironmentId.make(peer.environmentId),
+    label: peer.label,
+    access: "auto",
+    urls: [],
+    linkedAt: DateTime.makeUnsafe(peer.linkedAt),
+    expiresAt: DateTime.makeUnsafe(peer.expiresAt),
+    lastReachedAt: null,
+    lastError: null,
+  });
+
+  const resolveHost = Effect.fn("PeerLinks.resolveHost")(function* (peer: HostPeerLink) {
+    const link = hostLink(peer);
+    if (DateTime.isLessThanOrEqualTo(link.expiresAt, yield* DateTime.now)) {
+      return yield* new PeerLinkError({
+        reason: "expired",
+        message: `The link to ${link.label} expired.`,
+      });
+    }
+    const unreachable = new PeerLinkError({
+      reason: "unreachable",
+      message: `${link.label} did not answer through its host.`,
+    });
+    if (!peer.fetch) return yield* unreachable;
+    const send: typeof globalThis.fetch = async (input, init) => {
+      const current = hosted().find(
+        (item) => item.environmentId === peer.environmentId && item.id === peer.id,
+      );
+      if (!current?.fetch || current.expiresAt <= clock.currentTimeMillisUnsafe())
+        throw unreachable;
+      const url = new URL(input instanceof Request ? input.url : input);
+      return current.fetch(url.pathname + url.search, { ...init, redirect: "manual" });
+    };
+    const client = HttpClient.transform(httpClient, (response) =>
+      Effect.provideService(response, FetchHttpClient.Fetch, send),
+    );
+    const descriptor = yield* probe(HOST_ORIGIN, client).pipe(Effect.mapError(() => unreachable));
+    if (descriptor.environmentId !== peer.environmentId) return yield* unreachable;
+    if (!linkLimitsHold(descriptor)) {
+      return yield* new PeerLinkError({
+        reason: "incompatible",
+        message: `Update Seszat on ${link.label} to use this link.`,
+      });
+    }
+    return {
+      link,
+      url: HOST_ORIGIN,
+      capabilities: descriptor.capabilities,
+      transport: { id: peer.id, client },
+    };
   });
 
   const toLink = Effect.fn("PeerLinks.toLink")(function* (row: PeerLinkRow) {
@@ -669,40 +747,68 @@ const make = Effect.gen(function* () {
     return { ...(yield* withLabel(link, answered.value.label)), status: "reachable" };
   });
 
-  const list: PeerLinks["Service"]["list"] = Effect.gen(function* () {
+  // A manually paired environment always keeps its own route, including while it is offline.
+  const allLinks = Effect.gen(function* () {
     const links = yield* Effect.forEach(yield* readRows, toLink);
+    const direct = new Set<string>(links.map((link) => link.environmentId));
+    return [
+      ...links.map((link) => ({ link, peer: undefined })),
+      ...hosted()
+        .filter((peer) => !direct.has(peer.environmentId))
+        .map((peer) => ({ link: hostLink(peer), peer })),
+    ];
+  });
+
+  const list: PeerLinks["Service"]["list"] = Effect.gen(function* () {
+    const links = yield* allLinks;
     const now = yield* DateTime.now;
     if (disabled !== undefined) {
-      return links.map((link) => ({
+      return links.map(({ link }) => ({
         ...link,
         status: DateTime.isLessThanOrEqualTo(link.expiresAt, now) ? "expired" : "unreachable",
         lastError: disabled,
       }));
     }
-    return yield* Effect.forEach(links, (link) => statusOf(link, now), {
-      concurrency: "unbounded",
-    });
+    return yield* Effect.forEach(
+      links,
+      ({ link, peer }) => {
+        if (!peer) return statusOf(link, now);
+        return resolveHost(peer).pipe(
+          Effect.timeout(LIST_PROBE_TIMEOUT),
+          Effect.match({
+            onFailure: (error): PeerLinkSummary => ({
+              ...link,
+              status:
+                error._tag === "PeerLinkError" && error.reason === "expired"
+                  ? "expired"
+                  : "unreachable",
+            }),
+            onSuccess: (): PeerLinkSummary => ({ ...link, status: "reachable" }),
+          }),
+        );
+      },
+      {
+        concurrency: "unbounded",
+      },
+    );
   });
 
   const names: PeerLinks["Service"]["names"] = Effect.gen(function* () {
-    const links = yield* Effect.forEach(yield* readRows, toLink);
+    const links = yield* allLinks;
     const now = yield* DateTime.now;
-    return links.flatMap((link) =>
+    return links.flatMap(({ link }) =>
       DateTime.isGreaterThan(link.expiresAt, now)
         ? [{ environmentId: link.environmentId, label: link.label }]
         : [],
     );
   });
 
-  const get: PeerLinks["Service"]["get"] = (environmentId) =>
-    readRow(environmentId).pipe(
-      Effect.flatMap(
-        Option.match({
-          onNone: () => Effect.succeedNone,
-          onSome: (row) => Effect.asSome(toLink(row)),
-        }),
-      ),
-    );
+  const get: PeerLinks["Service"]["get"] = Effect.fn("PeerLinks.get")(function* (environmentId) {
+    const row = yield* readRow(environmentId);
+    if (Option.isSome(row)) return Option.some(yield* toLink(row.value));
+    const peer = hosted().find((item) => item.environmentId === environmentId);
+    return peer ? Option.some(hostLink(peer)) : Option.none();
+  });
 
   /** Best effort: a peer that is gone or too old to revoke lets its session expire instead. */
   const revokeAtPeer = Effect.fn("PeerLinks.revokeAtPeer")(
@@ -774,7 +880,11 @@ const make = Effect.gen(function* () {
         message: `This environment is not linked to ${environmentId}. t3_environment_links lists the linked ones.`,
       });
       let row = yield* readRow(environmentId);
-      if (Option.isNone(row)) return yield* notLinked;
+      if (Option.isNone(row)) {
+        const peer = hosted().find((item) => item.environmentId === environmentId);
+        if (!peer) return yield* notLinked;
+        return yield* resolveHost(peer);
+      }
       let link = yield* toLink(row.value);
       let stored: Option.Option<Uint8Array> = Option.none();
       for (let attempt = 0; attempt < 2; attempt += 1) {

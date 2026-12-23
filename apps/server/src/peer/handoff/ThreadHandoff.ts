@@ -30,9 +30,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
-import * as HttpBody from "effect/http/HttpBody";
 import * as HttpClient from "effect/http/HttpClient";
-import * as HttpClientRequest from "effect/http/HttpClientRequest";
 
 import { runtimeModeRank } from "../../mcp/delegatedTaskModes.ts";
 import type * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
@@ -665,22 +663,22 @@ const make = Effect.gen(function* () {
           }),
       ),
     );
-    const response = yield* httpClient
-      .execute(
-        HttpClientRequest.post(`${resolved.url}${prepared.relativeUrl}`).pipe(
-          HttpClientRequest.setBody(HttpBody.uint8Array(bytes, mimeType)),
-        ),
-      )
-      .pipe(
-        Effect.mapError(
-          () =>
-            // oxlint-disable-next-line t3code/require-error-cause -- the request error names the signed upload URL
-            new ThreadHandoffError({
-              reason: "failed",
-              message: "The linked environment stopped answering mid-upload.",
-            }),
-        ),
-      );
+    const response = yield* PeerLinks.postSignedUpload(
+      resolved,
+      httpClient,
+      prepared.relativeUrl,
+      bytes,
+      mimeType,
+    ).pipe(
+      Effect.mapError(
+        () =>
+          // oxlint-disable-next-line t3code/require-error-cause -- the request error names the signed upload URL
+          new ThreadHandoffError({
+            reason: "failed",
+            message: "The linked environment stopped answering mid-upload.",
+          }),
+      ),
+    );
     if (response.status !== 204) {
       // The route answers a refusal with its reason as text.
       const detail = (yield* response.text.pipe(Effect.orElseSucceed(() => ""))).trim();
