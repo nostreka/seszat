@@ -131,7 +131,6 @@ export const ServerBrowserContextsProvider = Context.Reference<ServerBrowserCont
   },
 );
 
-const SERVER_HOST_CLIENT_ID = SERVER_BROWSER_AUTOMATION_CLIENT_ID;
 // Each client's report is capped, but the saved catalog is their union, so it has no cap.
 const SavedProfilesJson = Schema.fromJsonString(
   Schema.Struct({ profiles: Schema.Array(BrowserProfile), defaultProfileId: BrowserProfileId }),
@@ -895,10 +894,18 @@ type BrowserRuntimeOptions = Pick<
 > & {
   readonly environmentId: EnvironmentId;
   readonly proxyServer?: string;
+  /** Browser is paired and serves public pages; this Chromium only opens an agent's loopback pages. */
+  readonly besideBrowser?: boolean;
 };
 
 const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOptions) {
   const host = { platform: yield* HostProcess.Platform, arch: yield* HostProcess.Architecture };
+  const clientId = config.besideBrowser
+    ? PreviewAutomationBroker.HOST_CHROMIUM_CLIENT_ID
+    : SERVER_BROWSER_AUTOMATION_CLIENT_ID;
+  // Beside Browser, a tab no agent opened here may hold a public page, so it is not Chromium's.
+  const servesTab = (session: PreviewSessionSnapshot) =>
+    isLocalServerTab(session) && (!config.besideBrowser || session.automationOwner !== undefined);
   const manager = yield* PreviewManager.PreviewManager;
   const broker = yield* PreviewAutomationBroker.PreviewAutomationBroker;
   const threads = yield* ThreadManagementService;
@@ -998,7 +1005,7 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
       if (tab.isolatedContext) await tab.page.context().close().catch(constVoid);
       const { sessions } = await runPromise(manager.list({ threadId: tab.threadId }));
       const snapshot = sessions.find(
-        (session) => session.tabId === tab.tabId && isLocalServerTab(session),
+        (session) => session.tabId === tab.tabId && servesTab(session),
       );
       if (!snapshot) {
         throw new ServerBrowserTabNotFoundError({ threadId: tab.threadId, tabId: tab.tabId });
@@ -1253,7 +1260,7 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
     if (connectionId === null) return;
     runFork(
       broker.focusHost({
-        clientId: SERVER_HOST_CLIENT_ID,
+        clientId,
         environmentId: config.environmentId,
         connectionId,
         focused: true,
@@ -2319,9 +2326,7 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
     const existing = tabs.get(tabKey(threadId, tabId));
     if (existing) return existing;
     const { sessions } = yield* manager.list({ threadId: ThreadId.make(threadId) });
-    const snapshot = sessions.find(
-      (session) => session.tabId === tabId && isLocalServerTab(session),
-    );
+    const snapshot = sessions.find((session) => session.tabId === tabId && servesTab(session));
     if (!snapshot) return yield* new ServerBrowserTabNotFoundError({ threadId, tabId });
     return yield* Effect.tryPromise({
       try: () => ensureTab(snapshot),
@@ -2640,6 +2645,8 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
   );
 
   const profileStatus = () => {
+    // An open that names a profile never reaches this browser.
+    if (config.besideBrowser) return {};
     const profiles = reportedProfiles?.profiles ?? BUILT_IN_BROWSER_PROFILES;
     return {
       profiles: profiles.map((profile) => ({
@@ -2743,6 +2750,7 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
     const visible = isVisible(tab);
     return {
       available: true,
+      ...(config.besideBrowser && !tab.desktop ? { browser: "Host Chromium" } : {}),
       visible,
       ...(visible ? {} : { notVisibleReason: NOT_VISIBLE_REASON }),
       ...(tab.desktopMissed ? { profileWarning: DESKTOP_MISSED_WARNING } : {}),
@@ -3914,7 +3922,7 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
       }),
       Effect.flatMap((outcome) =>
         broker.respond({
-          clientId: SERVER_HOST_CLIENT_ID,
+          clientId,
           connectionId,
           requestId: request.requestId,
           ...outcome,
@@ -3925,7 +3933,7 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
 
   const mirrorManagerEvent = (event: PreviewEvent) =>
     Effect.promise(async () => {
-      if (event.type === "opened" && isLocalServerTab(event.snapshot)) {
+      if (event.type === "opened" && servesTab(event.snapshot)) {
         const key = tabKey(event.snapshot.threadId, event.snapshot.tabId);
         if (event.snapshot.automationOwner === undefined || pendingTabs.has(key) || tabs.has(key))
           await ensureTab(event.snapshot).catch(constVoid);
@@ -4863,7 +4871,7 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
         if (tabs.has(tabKey(key.threadId, key.tabId))) return;
         const { sessions } = yield* manager.list({ threadId: ThreadId.make(key.threadId) });
         const snapshot = sessions.find(
-          (session) => session.tabId === key.tabId && isLocalServerTab(session),
+          (session) => session.tabId === key.tabId && servesTab(session),
         );
         if (snapshot) yield* Effect.promise(() => ensureTab(snapshot).catch(constVoid));
       }).pipe(Effect.ignore),
@@ -4878,7 +4886,7 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
   const hostSession = broker
     .connect(
       {
-        clientId: SERVER_HOST_CLIENT_ID,
+        clientId,
         environmentId,
         supportedOperations: [...PREVIEW_AUTOMATION_SERVER_OPERATIONS],
       },
@@ -4939,8 +4947,9 @@ const stoppedBrowser: ServerBrowser["Service"] = {
 };
 
 /**
- * Runs one browser at a time. Pairing Browser waits for open Chromium tabs, whose pages can hold
- * unsaved work. Once Browser runs, only the end of its access brings Chromium back.
+ * Runs Chromium alone, or Browser with a second Chromium for loopback pages. Pairing Browser waits
+ * for open Chromium tabs, whose pages can hold unsaved work. Once Browser runs, only the end of its
+ * access makes Chromium the default again.
  */
 const switchBrowser = Effect.fn("ServerBrowser.switchBrowser")(function* <R>(
   configured: Effect.Effect<boolean>,
@@ -5015,8 +5024,11 @@ export const layer = Layer.effect(
     return yield* switchBrowser(
       browser.configured,
       Effect.fnUntraced(function* (configured) {
-        if (configured)
-          return yield* makeBrowserService(environmentId, browser.socket, browser.dir);
+        if (configured) {
+          yield* makeBrowserService(environmentId, browser.socket, browser.dir);
+          // Browser's viewers connect to it directly, so clients only ask the host for Chromium tabs.
+          return yield* make({ ...config, environmentId, besideBrowser: true });
+        }
         if (path !== undefined) {
           if (!NodePath.isAbsolute(path))
             return yield* Effect.die(new Error("The Gecko socket must be an absolute path."));

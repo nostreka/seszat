@@ -13,6 +13,7 @@ import type {
   ProviderRuntimeModeLimit,
   ServerProvider,
   ServerProviderWorkspaceSnapshot,
+  UsageTokenTotals,
 } from "@seszat/contracts";
 import type * as Effect from "effect/Effect";
 import type * as Schema from "effect/Schema";
@@ -53,6 +54,12 @@ export interface ThreadReadScope {
     readonly rules: ReadonlyArray<string>;
     readonly matches: (absolutePath: string) => boolean;
   };
+}
+
+export interface EphemeralAnswer {
+  readonly text: string;
+  /** Absent when the provider did not report it. */
+  readonly usage?: UsageTokenTotals | undefined;
 }
 
 export interface ProviderInstance {
@@ -98,7 +105,7 @@ export interface ProviderInstance {
     modelSelection: ModelSelection,
     prompt: string,
     cwd: string,
-  ) => Effect.Effect<string, TextGenerationError>;
+  ) => Effect.Effect<EphemeralAnswer, TextGenerationError>;
   /** Its text generation can investigate a checkout read-only, which review guides need. */
   readonly investigatesCheckout?: boolean;
   readonly auth?: ProviderAuthController;

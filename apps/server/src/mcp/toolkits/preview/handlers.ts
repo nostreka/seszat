@@ -1,4 +1,5 @@
 import * as HostProcess from "@seszat/shared/HostProcess";
+import { isLoopbackUrl, normalizePreviewUrl } from "@seszat/shared/preview";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Record from "effect/Record";
@@ -54,11 +55,20 @@ function normalizePreviewOpenInput(input: PreviewAutomationOpenInput): PreviewAu
   };
 }
 
+const isLoopbackPage = (url: string): boolean => {
+  try {
+    return isLoopbackUrl(new URL(normalizePreviewUrl(url)));
+  } catch {
+    return false; // The browser reports what is wrong with the URL.
+  }
+};
+
 const invoke = Effect.fn("PreviewToolkit.invoke")(function* <A>(
   operation: PreviewAutomationOperation,
   input: unknown,
   timeoutMs?: number,
   tabId?: PreviewTabId,
+  loopbackInput?: unknown,
 ): Effect.fn.Return<
   { result: A; toolIcon?: ToolActivityIcon },
   import("@seszat/contracts").PreviewAutomationError,
@@ -83,6 +93,7 @@ const invoke = Effect.fn("PreviewToolkit.invoke")(function* <A>(
     sharedThreadId,
     operation,
     input,
+    ...(loopbackInput === undefined ? {} : { loopbackInput }),
     ...(timeoutMs === undefined ? {} : { timeoutMs }),
     ...(tabId === undefined ? {} : { tabId }),
   });
@@ -117,9 +128,10 @@ const invokeTargeted = <A extends object>(
     readonly [key: string]: unknown;
   },
   timeoutMs?: number,
+  loopbackInput?: unknown,
 ) => {
   const { tabId, ...operationInput } = input;
-  return invoke<A>(operation, operationInput, timeoutMs, tabId).pipe(
+  return invoke<A>(operation, operationInput, timeoutMs, tabId, loopbackInput).pipe(
     Effect.map(({ result, toolIcon }) => ({
       ...result,
       ...(toolIcon ? { toolIcon } : {}),
@@ -214,11 +226,14 @@ const handlers = {
   // Models often pass a dev server as both `url` and `target`; the target knows the environment.
   preview_open: McpToolAccess.actsAsCaller(({ target, url, ...input }) =>
     Effect.gen(function* () {
-      // Development servers use a separate isolated native tab and its existing port tunnel.
-      const service =
-        target &&
-        (yield* (yield* PreviewAutomationBroker.PreviewAutomationBroker).usesBrowserService);
-      if (service && input.profileId === undefined)
+      const loopbackInput =
+        input.profileId === undefined &&
+        (target !== undefined || (url !== undefined && isLoopbackPage(url))) &&
+        (yield* (yield* PreviewAutomationBroker.PreviewAutomationBroker).usesBrowserService)
+          ? normalizePreviewOpenInput(target === undefined ? { ...input, url } : input)
+          : undefined;
+      // On a desktop, a development server uses a separate isolated tab and its existing port tunnel.
+      if (loopbackInput && target)
         input = {
           ...input,
           profileId: "agent",
@@ -242,6 +257,7 @@ const handlers = {
           target === undefined && url !== undefined ? { ...input, url } : input,
         ),
         input.profileId === "shared" ? 60_000 : undefined,
+        loopbackInput,
       );
       if (target === undefined || opened.tabId === null) return opened;
       return yield* invokeTargeted<PreviewAutomationStatus>("navigate", {

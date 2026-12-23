@@ -15,12 +15,9 @@ import { ServerBrowserOperationError, toOperationError } from "./ServerBrowserPa
 import { BrowserControlInterrupted } from "./SessionControl.ts";
 import type { Command, Reply, Scene, Target } from "./GeckoConnection.ts";
 import type { ServerBrowser } from "./ServerBrowser.ts";
-export const unsupported = () =>
-  new ServerBrowserOperationError({
-    tag: "PreviewAutomationUnsupportedClientError",
-    message:
-      "Unsupported by remote Firefox. Use a public HTTPS URL and aria-ref from the latest viewport snapshot.",
-  });
+export const unsupported = (
+  message = "Unsupported by remote Firefox. Use a public HTTPS URL and aria-ref from the latest viewport snapshot.",
+) => new ServerBrowserOperationError({ tag: "PreviewAutomationUnsupportedClientError", message });
 export const missing = () =>
   new ServerBrowserOperationError({
     tag: "PreviewAutomationTabNotFoundError",
@@ -30,6 +27,11 @@ export const changed = () =>
   new BrowserControlInterrupted({
     reason: "targetChanged",
     message: "Firefox target changed. Take a fresh snapshot.",
+  });
+const asking = () =>
+  new BrowserControlInterrupted({
+    reason: "dialogPending",
+    message: "The page is asking a question. Read preview_status and answer with preview_dialog.",
   });
 export const viewport = { width: 1280, height: 800 };
 
@@ -67,6 +69,7 @@ export function geckoAutomation(tabId: string, namespace = "") {
       "newTabScope",
     ] as const)
       if (m[field] !== undefined) Object.assign(scene, { [field]: m[field] });
+    Object.assign(scene, { dialog: m.dialog });
   }
   async function action(
     req: Request,
@@ -74,9 +77,12 @@ export function geckoAutomation(tabId: string, namespace = "") {
   ) {
     const input = req.input as Record<string, unknown>;
     const call = async (command: Command) => {
-      if (["go", "point", "key", "sync", "select", "wheel"].includes(command.op))
+      if (["go", "point", "key", "sync", "select", "wheel", "dialog"].includes(command.op))
         command.metadataOnly = true;
       const reply = await send(command);
+      // Either the page was already asking, or this action made it ask.
+      if (reply.meta.dialog && !["inspect", "snapshot", "dialog"].includes(command.op))
+        throw asking();
       if (reply.meta.refused) {
         invalidate();
         throw new Error(
@@ -107,6 +113,22 @@ export function geckoAutomation(tabId: string, namespace = "") {
         if (typeof url === "string")
           await call({ op: "go", url: normalizePreviewUrl(url), thread: true, jxl: false });
         else await call({ op: "inspect" });
+        return;
+      }
+      case "dialog": {
+        const { accept, promptText, authChallengeId } = input;
+        // Answer only the question the agent has read, never one that replaced it.
+        const question = scene.dialog;
+        if (!question || authChallengeId !== undefined)
+          throw new Error("No such dialog is pending. Read preview_status.");
+        await call({
+          op: "dialog",
+          rev: scene.rev,
+          id: question.id,
+          accept,
+          text: promptText,
+          frame: 0,
+        });
         return;
       }
       case "snapshot": {
@@ -296,6 +318,7 @@ export const serveGeckoAutomation = Effect.fn("GeckoAutomation.serve")(function*
         "scroll",
         "type",
         "press",
+        "dialog",
         "close",
       ],
     },

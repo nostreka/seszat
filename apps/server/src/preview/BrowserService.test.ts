@@ -75,6 +75,7 @@ const fixture = Effect.gen(function* () {
     run: firstRun,
     owner: null as string | null,
     downloads: undefined as unknown,
+    dialog: undefined as object | undefined,
   };
   const held = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
@@ -136,6 +137,7 @@ const fixture = Effect.gen(function* () {
               text: "Contents",
               y: 0,
               controls: [{ id: 7, name: "Go", x: 10, v: 20 }],
+              dialog: state.dialog,
             });
           if (state.hold) {
             state.hold = false;
@@ -194,6 +196,7 @@ const fixture = Effect.gen(function* () {
       tab?: string,
       threadId = child,
       runId = state.run,
+      loopbackInput?: unknown,
     ) =>
       broker.invoke<A>({
         scope: {
@@ -213,6 +216,7 @@ const fixture = Effect.gen(function* () {
         sharedThreadId: parent,
         operation,
         input,
+        loopbackInput,
         ...(tab ? { tabId: tab } : {}),
       });
     return { call, browser, manager, broker };
@@ -222,7 +226,8 @@ const fixture = Effect.gen(function* () {
 });
 
 // Catches an unpaired host losing Chromium, pairing that discards open pages, a dead browser serving
-// after a failed switch, an outage falling back to Chromium, and Chromium adopting Browser's tabs.
+// after a failed switch, an outage falling back to Chromium, Chromium adopting Browser's tabs, and a
+// paired host with no Chromium for development servers.
 it.effect("switches between Chromium and Browser without losing or mixing tabs", () =>
   Effect.gen(function* () {
     const { startWith, state, dir } = yield* fixture;
@@ -318,7 +323,15 @@ it.effect("switches between Chromium and Browser without losing or mixing tabs",
     expect(yield* broker.usesBrowserService).toBe(true);
     const [remote] = (yield* manager.list({})).sessions;
     expect(remote).toMatchObject({ tabId, remoteBrowserState: "offline" });
+    yield* manager.open({ threadId: parent, runtime: "server", url });
+    yield* severalChecks;
     expect(opened).toEqual([]);
+    const dev = { url: "http://localhost:5173" };
+    const failed = yield* Effect.flip(call("open", dev, undefined, child, state.run, dev));
+    expect(failed.message).toContain("No Chromium in this test.");
+    expect(opened).toEqual(["default"]);
+    opened.length = 0;
+    yield* manager.close({ threadId: parent });
 
     // Turned off.
     yield* Effect.promise(() => rm(marker, { recursive: true }));
@@ -335,6 +348,35 @@ it.effect("switches between Chromium and Browser without losing or mixing tabs",
     yield* severalChecks;
     expect((yield* view(parent, tabId))._tag).toBe("ServerBrowserTabNotFoundError");
     expect(opened).toEqual([]);
+  }).pipe(
+    Effect.provide(liveThreadsLayer),
+    Effect.provide(NodeServices.layer),
+    Effect.provide(NodeCrypto.layer),
+  ),
+);
+
+// Catches an agent losing a page's question, or answering one it has not read.
+it.effect("reports a page's question and answers only the one the agent has read", () =>
+  Effect.gen(function* () {
+    const { start, state, commands } = yield* fixture;
+    const { call } = yield* start;
+    yield* call("open", { url });
+    const { accessibilityTree } = yield* call<PreviewAutomationSnapshot>("snapshot");
+    const locator = "aria-ref=" + String(accessibilityTree).match(/ref=([^\]]+)/)![1];
+    state.dialog = { id: 3, type: "prompt", origin: null, message: "Name?", value: "x" };
+    expect((yield* Effect.flip(call("click", { locator }))).message).toContain("preview_dialog");
+    yield* Effect.flip(call("dialog", { accept: true }));
+    expect((yield* call("status")).dialog).toEqual({
+      type: "prompt",
+      message: "Name?",
+      defaultValue: "x",
+    });
+    state.dialog = undefined;
+    const answered = yield* call("dialog", { accept: true, promptText: "Ala" });
+    expect(answered.dialog).toBeUndefined();
+    expect(commands.filter((q) => q.command?.op === "dialog").map((q) => q.command)).toEqual([
+      { op: "dialog", rev: 4, id: 3, accept: true, text: "Ala", frame: 0, metadataOnly: true },
+    ]);
   }).pipe(
     Effect.provide(liveThreadsLayer),
     Effect.provide(NodeServices.layer),
