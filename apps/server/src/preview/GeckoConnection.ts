@@ -8,6 +8,8 @@ export interface Target {
   name: string;
   link?: boolean;
   field?: boolean;
+  /** An editor that owns its document. Its text is never mirrored here. */
+  rich?: boolean;
   selected?: boolean;
   options?: { id: number; label: string; value: string; selected: boolean; disabled: boolean }[];
   truncated?: boolean;
@@ -30,6 +32,9 @@ export interface Scene {
   newTabScope?: string;
   focus?: { id: number; value: string; start: number; end: number };
   tabstop?: { id: number };
+  rich?: { id: number };
+  /** The page moved the focus before all of the text was typed. */
+  changed?: boolean;
   /** The page waits for an answer. Absent from every reply once it goes on. */
   dialog?: { id: number; type: string; origin: string | null; message: string; value?: string };
 }

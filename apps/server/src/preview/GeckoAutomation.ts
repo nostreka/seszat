@@ -41,11 +41,16 @@ export function geckoAutomation(tabId: string, namespace = "") {
   let serial = 0;
   const refs = new Map<string, Target>();
   let focus: Scene["focus"];
+  let rich: number | undefined;
   let keyTarget: number | undefined;
   function invalidate() {
     refs.clear();
-    focus = undefined;
-    keyTarget = undefined;
+    focused({});
+  }
+  function focused(meta: Partial<Scene>) {
+    focus = meta.focus;
+    rich = meta.rich?.id;
+    keyTarget = focus?.id ?? rich ?? meta.tabstop?.id;
   }
 
   function update(command: Command, m: Partial<Scene>) {
@@ -77,7 +82,7 @@ export function geckoAutomation(tabId: string, namespace = "") {
   ) {
     const input = req.input as Record<string, unknown>;
     const call = async (command: Command) => {
-      if (["go", "point", "key", "sync", "select", "wheel", "dialog"].includes(command.op))
+      if (["go", "point", "key", "sync", "select", "wheel", "insert", "dialog"].includes(command.op))
         command.metadataOnly = true;
       const reply = await send(command);
       // Either the page was already asking, or this action made it ask.
@@ -152,7 +157,7 @@ export function geckoAutomation(tabId: string, namespace = "") {
               if (t.truncated) lines.push("  - … (options truncated)");
               return lines.join("\n");
             }
-            return `- ${t.field ? "textbox" : t.link ? "link" : "button"} ${JSON.stringify(t.name)} [ref=${ref}]${t.selected ? " [selected]" : ""}`;
+            return `- ${t.field || t.rich ? "textbox" : t.link ? "link" : "button"} ${JSON.stringify(t.name)} [ref=${ref}]${t.selected ? " [selected]" : ""}`;
           })
           .join("\n");
         const info: PreviewAutomationSnapshotMetadata = {
@@ -232,22 +237,24 @@ export function geckoAutomation(tabId: string, namespace = "") {
         return { selected: meta.selected };
       }
       case "press": {
-        const modifiers = input.modifiers as string[] | undefined;
-        if (
-          modifiers?.length &&
-          !(input.key === "Tab" && modifiers.length === 1 && modifiers[0] === "Shift")
-        )
-          throw unsupported();
-        const { meta } = await call({
-          op: "key",
-          rev: scene.rev,
-          key: input.key,
-          shift: !!modifiers?.length,
-          id: input.key === "Tab" ? undefined : keyTarget,
-          frame: 0,
-        });
-        focus = meta.focus;
-        keyTarget = focus?.id ?? meta.tabstop?.id;
+        const modifiers = new Set(input.modifiers as string[] | undefined);
+        const ctrl = modifiers.has("Control") || modifiers.has("Meta");
+        if (modifiers.has("Alt") || typeof input.key !== "string") throw unsupported();
+        const key = input.key.length === 1 ? input.key.toLowerCase() : input.key;
+        const { meta } = await call(
+          rich !== undefined && !ctrl && key.length === 1
+            ? { op: "insert", rev: scene.rev, id: rich, text: input.key }
+            : {
+                op: "key",
+                rev: scene.rev,
+                key,
+                shift: modifiers.has("Shift"),
+                ...(ctrl ? { ctrl } : {}),
+                id: key === "Tab" ? undefined : keyTarget,
+                frame: 0,
+              },
+        );
+        focused(meta);
         return;
       }
       case "type":
@@ -264,7 +271,7 @@ export function geckoAutomation(tabId: string, namespace = "") {
           const target = refs.get(String(input.locator));
           if (!target) throw changed();
           const { id, x, v } = target;
-          if (req.operation === "type" && !target.field) throw unsupported();
+          if (req.operation === "type" && !target.field && !target.rich) throw unsupported();
           const { meta } = await call({
             op: req.operation === "hover" ? "hover" : "point",
             rev: scene.rev,
@@ -275,12 +282,28 @@ export function geckoAutomation(tabId: string, namespace = "") {
             frame: 0,
           });
           if (req.operation === "hover") return;
-          focus = meta.focus;
-          keyTarget = focus?.id ?? meta.tabstop?.id;
+          focused(meta);
           if (req.operation === "click") return;
-          if (focus?.id !== id) throw changed();
+          if ((focus?.id ?? rich) !== id) throw changed();
         }
-        if (!focus || typeof input.text !== "string") throw changed();
+        if (typeof input.text !== "string") throw changed();
+        if (rich !== undefined) {
+          const editor = { rev: scene.rev, id: rich };
+          if (input.clear) {
+            await call({ op: "key", ...editor, key: "a", ctrl: true, frame: 0 });
+            await call({ op: "key", ...editor, key: "Delete", frame: 0 });
+          }
+          // Typing costs a page task per character, so a longer text goes in as a paste.
+          const paste = input.text.includes("\n") || input.text.length > 200;
+          const characters = Array.from(input.text);
+          for (let at = 0; at < characters.length; at += 8_000) {
+            const text = characters.slice(at, at + 8_000).join("");
+            const { meta } = await call({ op: "insert", ...editor, text, paste });
+            if (meta.changed) throw changed();
+          }
+          return;
+        }
+        if (!focus) throw changed();
         const prefix = input.clear ? "" : focus.value.slice(0, focus.start);
         const value = prefix + input.text + (input.clear ? "" : focus.value.slice(focus.end));
         const end = prefix.length + input.text.length;
