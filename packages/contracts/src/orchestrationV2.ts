@@ -231,6 +231,8 @@ export const OrchestrationV2LinkOrigin = Schema.Struct({
   label: Schema.String,
   access: Schema.optional(AuthMcpClientAccess),
   adopted: Schema.optional(Schema.Literal(true)),
+  /** Identifies a retry of the same reserved import over this link. */
+  importId: Schema.optionalKey(TrimmedNonEmptyString),
 });
 export type OrchestrationV2LinkOrigin = typeof OrchestrationV2LinkOrigin.Type;
 
@@ -287,6 +289,13 @@ const OrchestrationV2ThreadHandoffBundle = Schema.Struct({
   snapshot: TrimmedNonEmptyString.check(Schema.isMaxLength(64)),
 });
 
+/** A Git project to add there. Without a remote the move carries the whole repository. */
+export const ThreadHandoffNewProject = Schema.Struct({
+  title: TrimmedNonEmptyString,
+  repository: Schema.optionalKey(TrimmedNonEmptyString),
+});
+export type ThreadHandoffNewProject = typeof ThreadHandoffNewProject.Type;
+
 /**
  * A thread moving to a linked environment. `pending` waits for the thread's turn to end;
  * `departing` takes no new runs; `departed` continues there as `threadId` and only reads here.
@@ -299,6 +308,9 @@ export const OrchestrationV2ThreadHandoff = Schema.Union([
     label: Schema.String,
     projectId: Schema.optional(ProjectId),
     continuationPrompt: Schema.optional(Schema.String),
+    addProject: Schema.optionalKey(ThreadHandoffNewProject),
+    importId: Schema.optionalKey(TrimmedNonEmptyString),
+    excludePersonalGuidance: Schema.optionalKey(Schema.Literal(true)),
     /** When the user accepted, as ISO text; a message after it keeps the thread here. */
     acceptedAt: Schema.optional(Schema.String),
   }),
@@ -309,6 +321,9 @@ export const OrchestrationV2ThreadHandoff = Schema.Union([
     label: Schema.String,
     projectId: Schema.optional(ProjectId),
     continuationPrompt: Schema.optional(Schema.String),
+    addProject: Schema.optionalKey(ThreadHandoffNewProject),
+    importId: Schema.optionalKey(TrimmedNonEmptyString),
+    excludePersonalGuidance: Schema.optionalKey(Schema.Literal(true)),
     confirmingImport: Schema.optionalKey(Schema.Literal(true)),
     sentBundle: Schema.optionalKey(OrchestrationV2ThreadHandoffBundle),
     sentScratch: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(256))),

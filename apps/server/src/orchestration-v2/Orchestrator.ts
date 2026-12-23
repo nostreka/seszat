@@ -13860,6 +13860,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         payload: {
           ...rest,
           ...(command.handoff === null ? {} : { handoff: command.handoff }),
+          ...(next === "departed" ? { pinnedAt: null, pinOrderKey: null } : {}),
           updatedAt: now,
         },
       });
