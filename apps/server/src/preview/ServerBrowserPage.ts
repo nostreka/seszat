@@ -1047,6 +1047,22 @@ const namedTargetTimeout = async (
   });
 };
 
+// A modal dialog can suspend a Playwright call until somebody answers it.
+const untilDialog = async (page: Page, input: (interrupted: () => boolean) => Promise<void>) => {
+  let interrupted = false;
+  const dialog = Promise.withResolvers<void>();
+  const onDialog = () => {
+    interrupted = true;
+    dialog.resolve();
+  };
+  page.once("dialog", onDialog);
+  try {
+    await Promise.race([input(() => interrupted), dialog.promise]);
+  } finally {
+    page.off("dialog", onDialog);
+  }
+};
+
 const clickTarget = async (
   page: Page,
   locator: Locator | null,
@@ -1058,7 +1074,7 @@ const clickTarget = async (
   await pointer(point, "click");
   const modifiers = input.modifiers?.length ? [...input.modifiers] : undefined;
   const options = { button: input.button ?? "left", clickCount: input.clickCount ?? 1 } as const;
-  const clicked =
+  await untilDialog(page, () =>
     locator === null
       ? (async () => {
           for (const key of modifiers ?? []) await page.keyboard.down(key);
@@ -1072,17 +1088,8 @@ const clickTarget = async (
           ...options,
           ...(modifiers ? { modifiers } : {}),
           timeout: timeout(),
-        });
-  let onDialog = constVoid;
-  const dialogOpened = new Promise<"dialog">((resolve) => {
-    onDialog = () => resolve("dialog");
-    page.once("dialog", onDialog);
-  });
-  try {
-    if ((await Promise.race([clicked, dialogOpened])) === "dialog") void clicked.catch(constVoid);
-  } finally {
-    page.off("dialog", onDialog);
-  }
+        }),
+  );
   return point;
 };
 
@@ -1405,14 +1412,19 @@ export const drag = async (
     if (start.x === end.x && start.y === end.y)
       throw new Error("Choose two different drag points.");
     await pointer(start, "move");
-    await page.mouse.move(start.x, start.y);
-    try {
-      await page.mouse.down();
-      await page.mouse.move(end.x, end.y, { steps: 10 });
-    } finally {
+    await untilDialog(page, async (interrupted) => {
+      await page.mouse.move(start.x, start.y);
+      if (interrupted()) return;
+      try {
+        await page.mouse.down();
+        if (!interrupted()) await page.mouse.move(end.x, end.y, { steps: 10 });
+      } catch (error) {
+        await page.mouse.up().catch(constVoid);
+        throw error;
+      }
       await page.mouse.up();
-    }
-    await pointer(end, "move");
+      if (!interrupted()) await pointer(end, "move");
+    });
     return;
   }
   const source = targetLocator(page, { locator: input.source })!;

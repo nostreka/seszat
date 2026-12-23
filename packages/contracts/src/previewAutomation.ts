@@ -886,6 +886,8 @@ export class PreviewAutomationControlInterruptedError extends Schema.TaggedError
   },
 ) {
   override get message(): string {
+    if (this.reason === "targetChanged")
+      return "The browser target changed. Take a fresh snapshot with preview_snapshot.";
     if (this.reason === "agentMismatch")
       return "This browser tab belongs to another agent session or a human. Open your own tab.";
     if (this.reason === "unclaimedTab")

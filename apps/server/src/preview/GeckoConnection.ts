@@ -25,6 +25,7 @@ export interface Scene {
   controls: Target[];
   selected?: string[];
   refused?: string;
+  outcome?: string;
   closed?: boolean;
   back?: boolean;
   forward?: boolean;

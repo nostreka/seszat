@@ -119,6 +119,13 @@ export function connectBrowser(
       socket.write(line);
     });
     if (reply.meta.refused !== undefined && reply.meta.refused !== null) {
+      // Let the gesture handler explain a partial action, including a pending dialog.
+      if (
+        request.op === "command" &&
+        reply.meta.outcome === "unknown" &&
+        (request.command?.op === "mouseDrag" || request.command?.op === "point")
+      )
+        return reply;
       const code = String(reply.meta.refused);
       if (request.command?.op === "mouseDrag" && code === "request")
         throw new Error(
