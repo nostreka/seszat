@@ -724,6 +724,38 @@ it.layer(layerTest)("ThreadSearch filters before it ranks", (it) => {
     }),
   );
 
+  // Catches one thread's repeated hits filling a scoped search and hiding every other thread.
+  it.effect("returns each scoped thread's best passage before repeating a thread", () =>
+    Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const search = yield* ThreadSearch.ThreadSearch;
+      const project = ProjectId.make("project:osprey");
+      const busy = ThreadId.make("thread:osprey-busy");
+      const quiet = ThreadId.make("thread:osprey-quiet");
+      yield* createProject(project);
+      yield* Effect.forEach(
+        [
+          thread(busy, project),
+          ...Array.from({ length: 5 }, (_, index) =>
+            message(busy, `osprey-busy-${index}`, "user", "osprey release"),
+          ),
+          thread(quiet, project),
+          message(quiet, "osprey-quiet", "assistant", "osprey release"),
+        ],
+        projections.apply,
+        { discard: true },
+      );
+      const { matches } = yield* search.search(
+        { query: "osprey release", limit: 3, threadIds: [busy, quiet] },
+        null,
+      );
+      assert.deepEqual(
+        matches.map((match) => match.threadId),
+        [busy, quiet, busy],
+      );
+    }),
+  );
+
   it.effect("matches messages as they read, with links as their text", () =>
     Effect.gen(function* () {
       const projections = yield* ProjectionStore.ProjectionStoreV2;
