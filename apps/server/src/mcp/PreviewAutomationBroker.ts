@@ -1071,6 +1071,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
 
     const deferred = yield* Deferred.make<unknown, PreviewAutomationError>();
     let browserReason: PreviewAutomationNoAvailableHostError["browserReason"];
+    let modifiersRefused: PreviewAutomationRequestErrorContext | undefined;
     const wantsDesktop = input.operation === "open" && isDesktopOpen(input.input);
     const reuseDisabled = input.operation === "open" && isReuseDisabled(input.input);
     const route = yield* SynchronizedRef.modify(state, (current) => {
@@ -1336,7 +1337,8 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
         Array.isArray(input.input.modifiers) &&
         input.input.modifiers.length > 0;
       if (hasClickModifiers && !onServer) {
-        return [{ unsupportedContext: context } as const, current] as const;
+        modifiersRefused = context;
+        return [undefined, current] as const;
       }
       const pending = new Map(current.pending);
       pending.set(requestId, { queue: connection.queue, deferred, context, scope: input.scope });
@@ -1365,6 +1367,17 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
         { ...current, pending, requestSequence: current.requestSequence + 1 },
       ] as const;
     });
+    if (modifiersRefused) {
+      const reason =
+        "Connected desktop tabs do not support click modifiers. Use a plain click there, or open the page in the server browser.";
+      return yield* new PreviewAutomationUnsupportedClientError({
+        ...modifiersRefused,
+        remoteTag: "PreviewAutomationUnsupportedClientError",
+        remoteMessageLength: reason.length,
+        reason,
+        cause: reason,
+      });
+    }
     if (!route) {
       return yield* new PreviewAutomationNoAvailableHostError({
         browserReason,
@@ -1373,17 +1386,6 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
         threadId: callerThreadId,
         providerSessionId: input.scope.thread.providerSessionId,
         providerInstanceId: input.scope.thread.providerInstanceId,
-      });
-    }
-    if ("unsupportedContext" in route) {
-      const reason =
-        "Connected desktop tabs do not support click modifiers. Use a plain click there, or open the page in the server browser.";
-      return yield* new PreviewAutomationUnsupportedClientError({
-        ...route.unsupportedContext,
-        remoteTag: "PreviewAutomationUnsupportedClientError",
-        remoteMessageLength: reason.length,
-        reason,
-        cause: reason,
       });
     }
     const sharedThreadId = input.sharedThreadId ?? callerThreadId;
