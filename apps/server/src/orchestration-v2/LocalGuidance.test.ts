@@ -513,6 +513,31 @@ it("gives the owner library to full-access link work and same-owner thread sends
   assert.isTrue(Guidance.messageExcludesOwnerLibrary(adopted, { createdBy: "agent", linkedSender }));
 });
 
+// A moved thread's continuation has no session stamp and used to lose the library on its next hop.
+it("keeps the library only on descendants of a full-access import", () => {
+  const continuation = {
+    createdBy: "agent",
+    linkedSender: {
+      environmentId: EnvironmentId.make("laptop"),
+      threadId: ThreadId.make("source"),
+      title: "Source",
+    },
+  } as const;
+  const excludes = (access: "full-access" | "auto", senderLinkId?: string) => {
+    const sourceSender = Guidance.turnSender(
+      { ownerSubject: null, linkOrigin: { access, sessionId: "link", label: "Laptop" } },
+      { ...continuation, context: { version: 1, records: [], senderLinkId } },
+    );
+    return Guidance.messageExcludesOwnerLibrary(
+      { ownerSubject: null },
+      { createdBy: "agent", context: { version: 1, records: [], sourceSender } },
+    );
+  };
+  assert.isFalse(excludes("full-access"));
+  assert.isTrue(excludes("full-access", "other"));
+  assert.isTrue(excludes("auto"));
+});
+
 // A fenced link may correct its own work, but another session or thread must wait.
 it("scopes linked steering to the authenticated session and sender thread", () => {
   const target = { ownerSubject: null };

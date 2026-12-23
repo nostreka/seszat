@@ -9850,28 +9850,34 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     Effect.catchCause(() => Effect.succeed(unknownSender)),
   );
 
-  // The parent can restart under the same run ID. Each follow-up has its own task and sender.
+  // A follow-up queued before the child finishes shares its task. The result covers all its runs.
   const childMessageContext = Effect.fnUntraced(
     function* (threadId: ThreadId, taskId: NodeId) {
-      const { thread, runs } = yield* projectionStore.getThreadRecords(threadId, ["runs"]);
+      const child = yield* projectionStore.getThreadRecords(threadId, ["runs", "messages"], {
+        messageRoles: ["user"],
+      });
+      const { thread, runs, messages } = child;
       const original = thread.forkedFrom?.type === "node" && thread.forkedFrom.nodeId === taskId;
-      const run = runs.find((r) => (original ? r.ordinal === 1 : r.delegatedTaskId === taskId));
-      if (run?.userMessageId == null) return unknownSender;
-      const { messages } = yield* projectionStore.getThreadRecords(
-        threadId,
-        ["messages"],
-        original
-          ? { messageRoles: ["user"], messageRunIds: [run.id] }
-          : { messageIds: [run.userMessageId] },
-      );
-      const trigger = messages[0];
-      if (!trigger) return unknownSender;
-      return {
-        sourceSender: turnSender(thread, trigger),
-        ...(messageExcludesOwnerLibrary(thread, trigger) && {
-          excludePersonalGuidance: true as const,
-        }),
-      };
+      const taskRuns = original
+        ? runs.filter((run) => run.delegatedTaskId === undefined)
+        : delegatedTaskRuns(child, taskId);
+      const byId = new Map(messages.map((message) => [message.id, message]));
+      let sourceSender: string | undefined;
+      let exclude = false;
+      for (const run of taskRuns) {
+        // A restart can replace the trigger without changing the original delegation.
+        const trigger =
+          run.ordinal === 1
+            ? messages.find((message) => message.runId === run.id)
+            : run.userMessageId && byId.get(run.userMessageId);
+        if (!trigger) return unknownSender;
+        const sender = turnSender(thread, trigger);
+        if (sourceSender !== undefined && sender !== sourceSender) return unknownSender;
+        sourceSender = sender;
+        exclude ||= messageExcludesOwnerLibrary(thread, trigger);
+      }
+      if (!sourceSender) return unknownSender;
+      return { sourceSender, ...(exclude && { excludePersonalGuidance: true as const }) };
     },
     Effect.catchCause(() => Effect.succeed(unknownSender)),
   );

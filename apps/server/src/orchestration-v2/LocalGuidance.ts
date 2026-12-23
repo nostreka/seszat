@@ -79,8 +79,9 @@ export function sessionOwner(
  * session and access after the user adopts its thread and can still send there, so its work,
  * adopted or not, never gets the owner's library.
  */
-const ownerLink = (thread: Pick<OrchestrationV2AppThread, "linkOrigin">) =>
-  thread.linkOrigin?.access === "full-access";
+const ownerLink = (thread: Pick<OrchestrationV2AppThread, "linkOrigin">, sessionId?: string) =>
+  thread.linkOrigin?.access === "full-access" &&
+  (sessionId === undefined || sessionId === thread.linkOrigin.sessionId);
 
 /**
  * Eligible for the owner's unified Rules & Skills library (ordinary turns, wakes, schedules,
@@ -208,9 +209,7 @@ export function messageExcludesOwnerLibrary(
   if (
     (message.linkedSender !== undefined || message.context?.senderLinkId !== undefined) &&
     message.senderThreadId === undefined &&
-    (!ownerLink(thread) ||
-      (message.context?.senderLinkId !== undefined &&
-        message.context.senderLinkId !== thread.linkOrigin?.sessionId))
+    !ownerLink(thread, message.context?.senderLinkId)
   ) {
     return true;
   }
@@ -252,9 +251,7 @@ export function turnSender(
       linkedSender?.threadId,
     ]);
     // Preserve a full-access link's library on its own descendants without making it the owner.
-    return ownerLink(thread) && context?.senderLinkId === thread.linkOrigin?.sessionId
-      ? `owner-link:${link}`
-      : link;
+    return ownerLink(thread, context?.senderLinkId) ? `owner-link:${link}` : link;
   }
   return (senderSubject ?? null) === (thread.ownerSubject ?? null)
     ? "owner"

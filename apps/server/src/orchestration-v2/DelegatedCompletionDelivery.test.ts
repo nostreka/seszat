@@ -833,7 +833,7 @@ it.layer(layerTest)("location changes", (it) => {
 });
 
 // A child's reports and completion used to queue when the host withheld the owner's library.
-it.live.each(["isolated", "shared", "linked", "restart"] as const)(
+it.live.each(["isolated", "shared", "linked", "restart", "mixed"] as const)(
   "keeps the delegating sender on reports and completions in %s threads",
   (kind) =>
     Effect.gen(function* () {
@@ -843,7 +843,11 @@ it.live.each(["isolated", "shared", "linked", "restart"] as const)(
       const base = makeCapturingCodexAdapter(turns, {
         response: "Done",
         modelSelection,
-        holdTurn: Effect.suspend(() => (++started === 2 ? Deferred.await(finish) : Effect.never)),
+        holdTurn: Effect.suspend(() =>
+          ++started === 2 || (kind === "mixed" && started === 3)
+            ? Deferred.await(finish)
+            : Effect.never,
+        ),
       });
       // Retain the running event even if the fake starts the turn before the first subscriber.
       const adapter: ProviderAdapter.ProviderAdapter["Service"] = {
@@ -951,10 +955,30 @@ it.live.each(["isolated", "shared", "linked", "restart"] as const)(
               ),
           );
         yield* send("report", child);
+        // A queued follow-up from a link used to deliver the combined result as the owner.
+        if (kind === "mixed")
+          yield* o.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("follow-up"),
+            threadId: child,
+            messageId: MessageId.make("follow-up"),
+            text: "Follow up",
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "agent",
+            creationSource: "mcp",
+            context: { version: 1, records: [], senderLinkId: "peer" },
+          });
         yield* Deferred.succeed(finish, undefined);
         const result = yield* wait(threadId, (p) => p.messages.some((m) => m.delegatedCompletion));
         const completion = result.messages.find((m) => m.delegatedCompletion)!;
         assert.equal(result.messages.find((m) => m.id === "owner correction")?.runId, run.id);
+        if (kind === "mixed") {
+          assert.notEqual(completion.runId, run.id);
+          assert.equal(completion.context?.sourceSender, "unknown");
+          assert.isTrue(completion.context?.excludePersonalGuidance);
+          return;
+        }
         for (const message of [result.messages.find((m) => m.id === "report")!, completion]) {
           assert.equal(message.runId === run.id, kind !== "restart");
           if (kind === "isolated") assert.isTrue(message.context?.excludePersonalGuidance);

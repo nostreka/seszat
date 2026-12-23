@@ -1632,11 +1632,12 @@ export const layer: Layer.Layer<
       const { isCurrentAttemptInStatus } = runControls;
       const isSubagentThread = isDelegatedAppThread(projection.thread);
       const authority = LocalGuidance.turnSender(projection.thread, message);
+      const excludePersonalGuidance = LocalGuidance.messageExcludesOwnerLibrary(
+        projection.thread,
+        message,
+      );
       const ownerLibraryEligible = yield* Effect.gen(function* () {
-        if (application || work) {
-          return false;
-        }
-        if (LocalGuidance.messageExcludesOwnerLibrary(projection.thread, message)) {
+        if (application || work || excludePersonalGuidance) {
           return false;
         }
         let parent: typeof projection.thread | undefined;
@@ -1695,6 +1696,8 @@ export const layer: Layer.Layer<
           ownerGuidance: message.ownerGuidance,
           // Pin the same decision as forOwner above, even if a registration arrives during I/O.
           ownerHasLibrary,
+          suppressOwnerInstructions: excludePersonalGuidance,
+          allowLegacyLocalGuidance: !excludePersonalGuidance,
         })
         .pipe(Effect.result);
       if (resolvedPolicy._tag === "Failure") {
