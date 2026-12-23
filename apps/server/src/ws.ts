@@ -2354,8 +2354,18 @@ export const layerWsRpc = (
         person === null && currentSession.scopes.includes(AuthProvidersManageScope);
       const providersForClient = (providers: ReadonlyArray<ServerProvider>) =>
         person === null ? providers : providers.map(conversationProvider);
-      const settingsForClient = (settings: ContractServerSettings) =>
-        ServerSettings.redactServerSettingsForClient(settings, settingsClient, person);
+      const settingsForClient = Effect.fnUntraced(function* (settings: ContractServerSettings) {
+        if (person === null)
+          return ServerSettings.redactServerSettingsForClient(settings, settingsClient);
+        if (Object.keys(settings.projectSettingsOverrides).length === 0)
+          return ServerSettings.conversationSettings(settings);
+        const root = yield* managedFolders.scratchRoot;
+        if (Option.isNone(root)) return ServerSettings.conversationSettings(settings);
+        const project = yield* projectService.getByWorkspaceRoot(root.value).pipe(
+          Effect.orElseSucceed(() => Option.none()),
+        );
+        return ServerSettings.conversationSettings(settings, Option.getOrUndefined(project)?.id);
+      });
       const withMcpFailures = (
         providers: ReadonlyArray<ServerProvider>,
         failures: Effect.Success<typeof mcpSessions.startupFailures>,
@@ -2649,7 +2659,7 @@ export const layerWsRpc = (
               options.catalogDigests,
             )
           : commandProviders;
-        const settings = settingsForClient(currentSettings);
+        const settings = yield* settingsForClient(currentSettings);
         const discovery = yield* resolveOpenDiscoveryForConfig({
           editors: options.deferOpenDiscovery
             ? Effect.succeed([])
@@ -4220,7 +4230,7 @@ export const layerWsRpc = (
             Effect.as({}),
           ),
         [WS_METHODS.serverGetSettings]: (_input) =>
-          Effect.map(serverSettings.getSettings, settingsForClient),
+          Effect.flatMap(serverSettings.getSettings, settingsForClient),
         [WS_METHODS.serverUpdateSettings]:
           /* Request instrumentation already owns the span; keep this helper in that context. */
           Effect.fnUntraced(function* ({
@@ -4236,7 +4246,7 @@ export const layerWsRpc = (
               : undefined;
             const nextPatch = { ...patch, ...(deviceHosts ? { deviceHosts } : {}) };
             const settings = yield* settingsSync.updateServer(nextPatch, providerInstanceMutation);
-            const redacted = settingsForClient(settings);
+            const redacted = yield* settingsForClient(settings);
             return sparseResult === true &&
               settingsDefaultsDigest === SERVER_SETTINGS_DEFAULTS_DIGEST
               ? { ...redacted, sparseWire: true as const }
@@ -4422,7 +4432,7 @@ export const layerWsRpc = (
                     )
                   : Stream.empty;
               const settingsUpdates = settingsChanges.pipe(
-                Stream.map(settingsForClient),
+                Stream.mapEffect(settingsForClient),
                 Stream.map((settings) => ({
                   version: 1 as const,
                   type: "settingsUpdated" as const,
@@ -5298,20 +5308,9 @@ export const layerWsRpc = (
             .publishPolicy(input)
             .pipe(Effect.mapError((error) => new SettingsSyncError({ message: error.message }))),
         [WS_METHODS.serverGetSharedSettings]: () =>
-          settingsSync.get.pipe(
-            Effect.map((snapshot) =>
-              person === null
-                ? snapshot
-                : {
-                    ...snapshot,
-                    values: Object.fromEntries(
-                      Object.entries(snapshot.values).filter(
-                        ([key]) => !key.startsWith("providers."),
-                      ),
-                    ),
-                  },
-            ),
-          ),
+          person === null
+            ? settingsSync.get
+            : Effect.succeed({ enabled: false, revision: 0, values: {}, pending: false, error: null }),
         [WS_METHODS.serverUpdateSharedSettings]: (write) => settingsSync.update(write),
         [WS_METHODS.editorOpenFile]: (input) =>
           // A named location is authoritative and must belong to this

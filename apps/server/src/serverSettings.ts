@@ -46,6 +46,7 @@ import * as SchemaTransformation from "effect/SchemaTransformation";
 import * as Semaphore from "effect/Semaphore";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
+import * as Struct from "effect/Struct";
 import * as SqlClient from "effect/sql/SqlClient";
 import { writeFileStringAtomically } from "@seszat/shared/atomicWrite";
 import { resolveSymlinkTarget } from "@seszat/shared/symlink";
@@ -185,31 +186,50 @@ export interface SettingsClient {
   readonly httpUsageLimitSources?: boolean;
 }
 
+// Start with contract defaults so new settings stay private. A guest can
+// launch only in Scratch, where model and runtime overrides still apply.
+export function conversationSettings(
+  settings: ServerSettings,
+  scratchId?: ProjectId,
+): ServerSettings {
+  const scratch = scratchId && settings.projectSettingsOverrides[scratchId];
+  return {
+    ...DEFAULT_SERVER_SETTINGS,
+    defaultModelSelection: settings.defaultModelSelection,
+    fallbackModelSelection: settings.fallbackModelSelection,
+    defaultRuntimeMode: settings.defaultRuntimeMode,
+    promptSuggestionsEnabled: settings.promptSuggestionsEnabled,
+    providerInstances: Object.fromEntries(
+      Object.entries(settings.providerInstances).map(([id, instance]) => [
+        id,
+        {
+          driver: instance.driver,
+          enabled: resolveProviderInstanceEnabled(instance),
+          ...(instance.applicationOnly && { applicationOnly: true }),
+        },
+      ]),
+    ),
+    projectSettingsOverrides:
+      scratchId && scratch
+        ? {
+            [scratchId]: {
+              ...Struct.pick(scratch, ["defaultModelSelection", "defaultRuntimeMode"]),
+              providerInstances: Object.fromEntries(
+                Object.entries(scratch.providerInstances ?? {}).map(([id, override]) => [
+                  id,
+                  Struct.pick(override, ["enabled"]),
+                ]),
+              ),
+            },
+          }
+        : {},
+  };
+}
+
 export function redactServerSettingsForClient(
   settings: ServerSettings,
   client: SettingsClient,
-  person: string | null = null,
 ): ServerSettings {
-  if (person !== null) {
-    // Keep project and application routing intact, including drivers that set
-    // their enabled flag in config. The rest describes the owner's accounts.
-    settings = {
-      ...settings,
-      providerInstances: Object.fromEntries(
-        Object.entries(settings.providerInstances).map(([id, instance]) => [
-          id,
-          {
-            driver: instance.driver,
-            enabled: resolveProviderInstanceEnabled(instance),
-            ...(instance.applicationOnly && { applicationOnly: true }),
-          },
-        ]),
-      ),
-      usageLimitSources: {},
-      textGenerators: {},
-      secretProviders: {},
-    };
-  }
   const redacted = mapSettingsSecrets(settings, (secret) =>
     secret.sensitive
       ? { value: "", redacted: secret.redacted || secret.value.length > 0 }

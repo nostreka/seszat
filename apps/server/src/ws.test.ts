@@ -2697,6 +2697,32 @@ it.live("provider accounts and hubs stay with the owner across config snapshots 
     };
     const settings = yield* ServerSettings.ServerSettingsService;
     yield* settings.updateSettings({
+      defaultModelSelection: { instanceId, model: "demo" },
+      mcpServers: {
+        "private-mcp": {
+          enabled: true,
+          transport: {
+            type: "stdio",
+            command: "/private-bin/helper",
+            args: ["--token=private-fixture-only"],
+            env: [],
+          },
+        },
+      },
+      projectSettingsOverrides: {
+        [ProjectId.make("private-project")]: {
+          defaultModelSelection: { instanceId, model: "private-model" },
+          defaultProjectScripts: [
+            {
+              id: "run",
+              name: "Run",
+              command: "/private-bin/start",
+              icon: "play",
+              runOnWorktreeCreate: false,
+            },
+          ],
+        },
+      },
       usageLimitSources: {
         [source.id]: {
           kind: "cliproxy",
@@ -2726,8 +2752,11 @@ it.live("provider accounts and hubs stay with the owner across config snapshots 
             enabled: true,
             revision: 1,
             pending: false,
-            error: null,
-            values: { "providers.codex": { displayName: "private-sync" } },
+            error: "private-sync-error",
+            values: {
+              "providers.codex": { displayName: "private-sync" },
+              "client.theme": "private-theme",
+            },
           }),
         }),
         Layer.mock(ProviderRegistry.ProviderRegistry)({
@@ -2762,6 +2791,7 @@ it.live("provider accounts and hubs stay with the owner across config snapshots 
       const current = yield* client[WS_METHODS.serverGetSettings]({});
       const shared = yield* client[WS_METHODS.serverGetSharedSettings]({});
       const first = initial.providers[0]!;
+      assert.equal(current.defaultModelSelection?.model, "demo");
       assert.equal(first.auth.status, "authenticated");
       assert.equal(first.models[0]?.slug, "demo");
       assert.equal(exhaustedUsageWindow(first, Date.now(), "demo")?.id, "primary");
@@ -2783,7 +2813,7 @@ it.live("provider accounts and hubs stay with the owner across config snapshots 
       frames.push(yield* read);
       yield* Queue.offer(changes, [{ ...update, version: "2", message: "private-update" }]);
       frames.push(yield* read);
-      yield* settings.updateSettings({ defaultAutoPull: person === null });
+      yield* settings.updateSettings({ promptSuggestionsEnabled: person !== null });
       frames.push(yield* read);
       const wire = JSON.stringify([initial, current, shared, frames]);
       assert.include(wire, "usageLimitSourcesUpdated");
@@ -2799,9 +2829,16 @@ it.live("provider accounts and hubs stay with the owner across config snapshots 
           "private-update",
           "private-reset",
           "private-sync",
+          "private-fixture-only",
+          "private-theme",
+          "private-project",
         ])
           assert.include(wire, value);
-      } else assert.notInclude(wire, "private-");
+      } else {
+        assert.notInclude(wire, "private-");
+        assert.isFalse(shared.enabled);
+        assert.deepEqual(shared.values, {});
+      }
     }
   }).pipe(
     Effect.scoped,
