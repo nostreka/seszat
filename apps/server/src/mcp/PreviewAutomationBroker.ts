@@ -1328,6 +1328,16 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
         timeoutMs,
         ...selectorDiagnostics,
       };
+      const hasClickModifiers =
+        input.operation === "click" &&
+        typeof input.input === "object" &&
+        input.input !== null &&
+        "modifiers" in input.input &&
+        Array.isArray(input.input.modifiers) &&
+        input.input.modifiers.length > 0;
+      if (hasClickModifiers && !onServer) {
+        return [{ unsupportedContext: context } as const, current] as const;
+      }
       const pending = new Map(current.pending);
       pending.set(requestId, { queue: connection.queue, deferred, context, scope: input.scope });
       const secondaryStatusHosts = inventory
@@ -1363,6 +1373,17 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
         threadId: callerThreadId,
         providerSessionId: input.scope.thread.providerSessionId,
         providerInstanceId: input.scope.thread.providerInstanceId,
+      });
+    }
+    if ("unsupportedContext" in route) {
+      const reason =
+        "Connected desktop tabs do not support click modifiers. Use a plain click there, or open the page in the server browser.";
+      return yield* new PreviewAutomationUnsupportedClientError({
+        ...route.unsupportedContext,
+        remoteTag: "PreviewAutomationUnsupportedClientError",
+        remoteMessageLength: reason.length,
+        reason,
+        cause: reason,
       });
     }
     const sharedThreadId = input.sharedThreadId ?? callerThreadId;

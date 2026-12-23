@@ -325,6 +325,10 @@ const singlePointerTarget = Schema.makeFilter(
   },
 );
 
+const Modifiers = Schema.optional(
+  Schema.Array(Schema.Literals(["Alt", "Control", "Meta", "Shift"])),
+);
+
 export const PreviewAutomationClickInput = Schema.Struct({
   ...PointerTargetFields,
   button: Schema.optional(
@@ -337,6 +341,7 @@ export const PreviewAutomationClickInput = Schema.Struct({
       description: "1 click, 2 double, 3 triple. Default 1.",
     }),
   ),
+  modifiers: Modifiers,
 }).check(singlePointerTarget);
 export type PreviewAutomationClickInput = typeof PreviewAutomationClickInput.Type;
 
@@ -419,7 +424,7 @@ export const PreviewAutomationPressInput = Schema.Struct({
     Schema.Literal(" "),
     Schema.String.check(Schema.isTrimmed()).check(Schema.isNonEmpty()),
   ]),
-  modifiers: Schema.optional(Schema.Array(Schema.Literals(["Alt", "Control", "Meta", "Shift"]))),
+  modifiers: Modifiers,
 });
 export type PreviewAutomationPressInput = typeof PreviewAutomationPressInput.Type;
 

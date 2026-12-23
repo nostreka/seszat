@@ -39,6 +39,8 @@ export interface Scene {
   size?: [number, number, number];
   /** An agent set this size. Otherwise the page follows the view of the person in control. */
   pinned?: boolean;
+  /** The Browser supports modifier flags (`ctrl`, `shift`) on `point`. */
+  clickModifiers?: boolean;
   /** The page waits for an answer. Absent from every reply once it goes on. */
   dialog?: { id: number; type: string; origin: string | null; message: string; value?: string };
   /** The page waits for files. Absent once it has them or moved on. */

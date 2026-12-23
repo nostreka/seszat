@@ -876,8 +876,37 @@ it.effect("checks each preview_act action against that action's own input", () =
       expect(click.isError).toBe(false);
       expect(inputs[0]).toEqual({ locator: "text=Send" });
 
+      const beforeDesktopMod = inputs.length;
+      const desktopModClick = yield* callTool("preview_act", {
+        action: "click",
+        locator: "text=Photo",
+        modifiers: ["Control"],
+      });
+      expect(desktopModClick.isError).toBe(true);
+      expect(JSON.stringify(desktopModClick.content)).toContain(
+        "Use a plain click there, or open the page in the server browser.",
+      );
+      expect(inputs).toHaveLength(beforeDesktopMod);
+
+      const badMod = yield* callTool("preview_act", {
+        action: "hover",
+        locator: "text=Photo",
+        modifiers: ["Control"],
+      });
+      expect(badMod.isError).toBe(true);
+
       yield* callTool("preview_act", { action: "type", selector: "#name", text: "Ada" });
       expect(inputs.at(-2)).toEqual({ selector: "#name", text: "Ada" });
+
+      const serverInputs = yield* serveSnapshots(SERVER_BROWSER_AUTOMATION_CLIENT_ID, {});
+      yield* callTool("preview_open", { url: "https://example.org", reuseExistingTab: false });
+      const serverModClick = yield* callTool("preview_act", {
+        action: "click",
+        locator: "text=Photo",
+        modifiers: ["Control"],
+      });
+      expect(serverModClick.isError).toBe(false);
+      expect(serverInputs.at(-2)).toEqual({ locator: "text=Photo", modifiers: ["Control"] });
     }),
   ).pipe(Effect.provide(layerTest)),
 );
