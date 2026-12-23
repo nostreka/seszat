@@ -262,6 +262,12 @@ it.effect("uses the palette for delegation but keeps the user's exact thread mod
       snapshots = [claude, provider];
       expect((yield* application).selection.instanceId).toBe(provider.instanceId);
 
+      // Tet must run on any current Codex, and an outdated one must say so before the first turn.
+      snapshots = [{ ...provider, version: "0.180.0" }];
+      expect((yield* application).selection.instanceId).toBe(provider.instanceId);
+      snapshots = [{ ...provider, version: "0.176.0" }];
+      expect((yield* application.pipe(Effect.flip)).message).toContain("Update it to 0.177.4");
+
       // A disabled application pool must never push a private request onto an ordinary account.
       const reserved = { ...other, applicationOnly: true };
       const applicationJob = (enabled: boolean) => ({

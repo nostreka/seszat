@@ -937,8 +937,23 @@ export const layer = Layer.effect(
 
     // What the last full pass could see; a later manifest fetch does not reach providers by itself.
 
+    // An instance whose driver failed to start has no live source to probe, so a refresh starts it
+    // again: the cause may be gone. Reconciling leaves live instances running.
+    const retryUnavailable = Effect.fn("retryUnavailable")(function* (
+      instanceId?: ProviderInstanceId,
+    ) {
+      const unavailable = yield* instanceRegistry.listUnavailable;
+      if (
+        unavailable.some(
+          (provider) => instanceId === undefined || provider.instanceId === instanceId,
+        )
+      )
+        yield* instanceRegistryMutator.rebuild([]);
+    });
+
     const refreshAll = Effect.fn("refreshAll")(function* () {
       yield* refreshHostPath;
+      yield* retryUnavailable();
       const targetGeneration = yield* Ref.get(cacheGenerationRef);
       while (true) {
         const currentGeneration = yield* Ref.get(cacheGenerationRef);
@@ -1015,6 +1030,7 @@ export const layer = Layer.effect(
       instanceId: ProviderInstanceId,
     ) {
       yield* refreshHostPath;
+      yield* retryUnavailable(instanceId);
       yield* syncLiveSourcesAndContinue;
       const instance = (yield* Ref.get(liveSubsRef)).get(instanceId);
       if (!instance) {

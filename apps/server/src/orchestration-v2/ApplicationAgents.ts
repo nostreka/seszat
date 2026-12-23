@@ -17,6 +17,7 @@ import {
   type OrchestrationV2Run,
 } from "@seszat/contracts";
 import { randomUuidV4 } from "@seszat/provider-core/server/randomUuid";
+import { compareSemverVersions, parseSemver } from "@seszat/shared/semver";
 import type * as ProviderAdapter from "@seszat/provider-core/server/ProviderAdapter";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -36,6 +37,17 @@ import type * as ThreadManagementService from "./ThreadManagementService.ts";
 
 // Admission and session startup must agree on which adapters isolate the application's tools.
 export const supportsIsolation = (driver: ProviderDriverKind) => driver === "codex";
+
+const MINIMUM_CODEX_VERSION = "0.177.4";
+
+/**
+ * Why this Codex cannot run an application agent. Older versions lack the settings the agent's
+ * thread relies on. An unknown version passes here and is checked again at the handshake.
+ */
+export const codexVersionProblem = (version: string | null | undefined) =>
+  version && parseSemver(version) && compareSemverVersions(version, MINIMUM_CODEX_VERSION) < 0
+    ? `Codex ${version} is too old for application agents. Update it to ${MINIMUM_CODEX_VERSION} or newer.`
+    : undefined;
 
 export function applicationBindingsEqual(
   left: ApplicationBinding | undefined,
