@@ -22,6 +22,8 @@ import {
   OrchestrationV2StopWorkflowError,
   threadVisibleTo,
   threadDrivenBy,
+  type BackgroundCommandInput,
+  type BackgroundCommandResult,
   type OrchestrationV2StopWorkflowInput,
   OrchestrationV2ForceStopThreadError,
   type OrchestrationV2ForceStopThreadInput,
@@ -585,6 +587,9 @@ export interface ThreadManagementServiceShape {
   readonly stopWorkflow: (
     input: OrchestrationV2StopWorkflowInput,
   ) => Effect.Effect<void, OrchestrationV2StopWorkflowError>;
+  readonly backgroundCommand: (
+    input: BackgroundCommandInput,
+  ) => Effect.Effect<BackgroundCommandResult>;
   /**
    * Kills the thread's agent for a provider that no longer responds, then ends
    * its turn as interrupted. Never kills a process other working threads share.
@@ -1652,6 +1657,41 @@ const make = Effect.gen(function* () {
     return { type: "interrupt_requested", run: interruptibleRun, dispatch } as const;
   });
 
+  const backgroundCommand: ThreadManagementServiceShape["backgroundCommand"] = Effect.fn(
+    "ThreadManagementService.backgroundCommand",
+  )(
+    function* (input) {
+      const records = yield* orchestrator.getThreadRecords(
+        input.threadId,
+        ["runs", "providerThreads"],
+        { runIds: [input.runId] },
+      );
+      const limit = yield* DispatchModeLimit;
+      if (
+        records.thread.deletedAt !== null ||
+        (limit !== undefined && exceededDispatchModeLimit(limit, records.thread) !== undefined)
+      )
+        return { status: "failed" } as const;
+      const run = records.runs.find((r) => r.id === input.runId && r.threadId === input.threadId);
+      if (!run || run.status === "rolled_back") return { status: "finished" } as const;
+      const provider = records.providerThreads.find(
+        (p) => p.id === run.providerThreadId && p.appThreadId === input.threadId,
+      );
+      if (!provider?.providerSessionId) return { status: "unsupported" } as const;
+      const runtime = yield* sessions.get(provider.providerSessionId);
+      if (Option.isNone(runtime) || !runtime.value.backgroundCommand)
+        return { status: "unsupported" } as const;
+      return yield* runtime.value.backgroundCommand(input);
+    },
+    (effect, input) => {
+      const bounded = effect.pipe(
+        Effect.timeout("15 seconds"),
+        Effect.catch(() => Effect.succeed({ status: "failed" } as const)),
+      );
+      return input.action === "stop" ? threadDispatch.withLock(input.threadId, bounded) : bounded;
+    },
+  );
+
   const forceStopThread: ThreadManagementServiceShape["forceStopThread"] = Effect.fn(
     "ThreadManagementService.forceStopThread",
   )(
@@ -2252,6 +2292,7 @@ const make = Effect.gen(function* () {
     interruptThread,
     stopDelegatedTasks,
     stopWorkflow,
+    backgroundCommand,
     forceStopThread,
     awaitBackgroundTasks,
     getThreadEventSequence: orchestrator.getThreadEventSequence,

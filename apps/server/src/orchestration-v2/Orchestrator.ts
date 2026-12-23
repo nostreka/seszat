@@ -6615,19 +6615,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       );
       // Settling detaches the provider session, which ends the work running inside it. Hold for
       // the work auto-settle waits on. Delegated tasks run in their own thread and survive.
-      const awaitedSessionWorkExists =
-        !runningRunExists &&
-        backgroundWorkHoldsCompletion(
-          derivePendingBackgroundWork({
-            latestRun: projection.runs.findLast((run) => run.status !== "queued"),
-            providerThreads: projection.providerThreads,
-            turnItems: projection.turnItems.filter(
-              (item) => item.type !== "subagent" || item.origin !== "app_owned",
-            ),
-            activeProviderThreadId: projection.thread.activeProviderThreadId,
-            runs: projection.runs,
-          }),
-        );
+      const pendingWork = derivePendingBackgroundWork({
+        latestRun: projection.runs.findLast((run) => run.status !== "queued"),
+        providerThreads: projection.providerThreads,
+        turnItems: command.onlyIfIdle ? projection.turnItems : projection.turnItems.filter(
+          (item) => item.type !== "subagent" || item.origin !== "app_owned",
+        ),
+        activeProviderThreadId: projection.thread.activeProviderThreadId,
+        runs: projection.runs,
+      });
+      if (command.onlyIfIdle && (pendingWork.length || pendingRequests.length || automaticQueuedRuns.length)) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "The thread still has work.",
+        });
+      }
+      const awaitedSessionWorkExists = !runningRunExists && backgroundWorkHoldsCompletion(pendingWork);
       const blocker = blockingRequestExists
         ? "is waiting on an approval or question. Answer it before settling."
         : runningRunExists

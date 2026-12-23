@@ -66,6 +66,7 @@ const testLayer = Layer.mergeAll(
 
 const startApplicationTurn = Effect.gen(function* () {
   const interrupts: unknown[] = [];
+  const terminals = new Set<string>();
   let threadCounter = 0;
   let turnCounter = 0;
   const threadStarts: Array<unknown> = [];
@@ -76,7 +77,19 @@ const startApplicationTurn = Effect.gen(function* () {
   const clientFactory: CodexAppServerClientFactoryShape = {
     open: () =>
       Effect.succeed({
-        raw: {} as never,
+        raw: {
+          request: (method: string, input: { threadId: string; processId: string }) =>
+            Effect.sync(() => {
+              assert.equal(input.threadId, "native-app-1");
+              if (method === "thread/backgroundTerminals/list")
+                return {
+                  data: [...terminals].map((processId) => ({ processId })),
+                  nextCursor: null,
+                };
+              assert.equal(method, "thread/backgroundTerminals/terminate");
+              return { terminated: terminals.delete(input.processId) };
+            }),
+        } as never,
         awaitTermination: Effect.never,
         notify: () => Effect.void,
         handleServerRequest: () => Effect.void,
@@ -209,6 +222,7 @@ const startApplicationTurn = Effect.gen(function* () {
   });
   return {
     session,
+    terminals,
     notifHandlers,
     interrupts,
     threadId,
@@ -223,6 +237,88 @@ const startApplicationTurn = Effect.gen(function* () {
     unsubscribes,
   };
 });
+
+// A stale selection or one from a different thread must never stop a sibling or a new turn.
+it.effect("stops a single settled Codex command without a listener", () =>
+  Effect.gen(function* () {
+    const {
+      session,
+      terminals,
+      notifHandlers,
+      threadId,
+      appThread,
+      t1,
+      modelSelection,
+      runtimePolicy,
+      interrupts,
+    } = yield* startApplicationTurn;
+    for (const id of ["a", "b"]) {
+      terminals.add("terminal-" + id);
+      yield* notifHandlers.get("item/started")!({
+        threadId: "native-app-1",
+        turnId: "turn-1",
+        startedAtMs: 1200,
+        item: {
+          type: "commandExecution",
+          id,
+          command: "sleep 30",
+          status: "inProgress",
+          processId: "terminal-" + id,
+          cwd: "/tmp",
+          commandActions: [],
+        },
+      });
+    }
+    yield* notifHandlers.get("turn/completed")!({
+      threadId: "native-app-1",
+      turn: { id: "turn-1", status: "completed", items: [], error: null },
+    });
+    const target = { threadId, runId: RunId.make("run-1"), taskId: "a", action: "stop" } as const;
+    const command = session.backgroundCommand!;
+    assert.equal((yield* command(target)).status, "stopped");
+    const events = yield* session.events.pipe(
+      Stream.takeUntil(
+        (event) => event.type === "turn_item.updated" && event.turnItem.status === "cancelled",
+      ),
+      Stream.runCollect,
+    );
+    assert.isTrue(
+      events.some(
+        (event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.status === "cancelled" &&
+          event.turnItem.nativeItemRef?.nativeId === "a",
+      ),
+    );
+    yield* session.startTurn({
+      threadId,
+      appThread,
+      providerThread: t1,
+      runId: RunId.make("run-2"),
+      attemptId: RunAttemptId.make("att-2"),
+      rootNodeId: NodeId.make("node-2"),
+      runOrdinal: 2,
+      providerTurnOrdinal: 2,
+      modelSelection,
+      runtimePolicy,
+      message: {
+        messageId: MessageId.make("msg-2"),
+        text: "Next",
+        attachments: [],
+        createdBy: "user",
+        creationSource: "sdk",
+      },
+    });
+    assert.equal((yield* command(target)).status, "finished");
+    assert.equal(
+      (yield* command({ ...target, taskId: "b", threadId: ThreadId.make("other") })).status,
+      "finished",
+    );
+    assert.equal((yield* command({ ...target, taskId: "b", action: "inspect" })).status, "running");
+    assert.deepEqual([...terminals], ["terminal-b"]);
+    assert.deepEqual(interrupts, []);
+  }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
 
 // A person's global AGENTS.md must neither reach an application agent nor stop it from starting.
 it.effect("runs an application agent beside a global AGENTS.md with the same sign-in", () =>

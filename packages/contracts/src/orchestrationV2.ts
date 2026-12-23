@@ -4072,6 +4072,8 @@ export const OrchestrationV2Command = Schema.Union([
   Schema.Struct({ type: Schema.Literal("thread.message.react"), ...reactFields }),
   Schema.Struct({
     type: Schema.Literal("thread.settle"),
+    /** Closing a tab must not detach a command that appeared since the shell snapshot. */
+    onlyIfIdle: Schema.optional(Schema.Boolean),
     commandId: CommandId,
     threadId: ThreadId,
   }),
@@ -5024,6 +5026,7 @@ export const ORCHESTRATION_V2_WS_METHODS = {
   getWorkflowScript: "orchestration.getWorkflowScript",
   getNativeChildWork: "orchestration.getNativeChildWork",
   stopWorkflow: "orchestration.stopWorkflow",
+  backgroundCommand: "orchestration.backgroundCommand",
   forceStopThread: "orchestration.forceStopThread",
   getTurnItem: "orchestration.getTurnItem",
   registerApplicationAgent: "orchestration.registerApplicationAgent",
@@ -5658,6 +5661,20 @@ export class OrchestrationV2StopWorkflowError extends Schema.TaggedError<Orchest
   }
 }
 
+export const BackgroundCommandInput = Schema.Struct({
+  threadId: ThreadId,
+  runId: RunId,
+  taskId: TrimmedNonEmptyString,
+  action: Schema.Literals(["inspect", "stop"]),
+});
+export type BackgroundCommandInput = typeof BackgroundCommandInput.Type;
+
+export const BackgroundCommandResult = Schema.Struct({
+  status: Schema.Literals(["running", "stopped", "finished", "unsupported", "failed"]),
+  ports: Schema.optional(Schema.Array(PositiveInt)),
+});
+export type BackgroundCommandResult = typeof BackgroundCommandResult.Type;
+
 export const OrchestrationV2ForceStopThreadInput = Schema.Struct({
   threadId: ThreadId,
   /** The run the user saw ignore Stop; Force stop refuses once a newer run has started. */
@@ -5951,6 +5968,7 @@ export const OrchestrationV2RpcSchemas = {
     input: OrchestrationV2StopWorkflowInput,
     output: Schema.Void,
   },
+  backgroundCommand: { input: BackgroundCommandInput, output: BackgroundCommandResult },
   forceStopThread: {
     input: OrchestrationV2ForceStopThreadInput,
     output: OrchestrationV2ForceStopThreadResult,

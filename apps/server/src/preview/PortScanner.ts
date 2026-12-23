@@ -75,6 +75,12 @@ export class PortDiscovery extends Context.Service<
     readonly watchAgentCommandStops: (
       watcher: AgentCommandStopWatcher,
     ) => Effect.Effect<void, never, Scope.Scope>;
+    /** Display only. Never use listener identity to stop an agent command. */
+    readonly commandPorts: (
+      threadId: ThreadId,
+      variable: string,
+      taskId: string,
+    ) => Effect.Effect<readonly number[]>;
     /** Stops a listed server's process group, never this server, an agent CLI, or a shell. */
     readonly stopServer: (
       input: PreviewStopLocalServerInput,
@@ -1620,6 +1626,23 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
 
   return PortDiscovery.of({
     scan: scanOnce,
+    commandPorts: Effect.fn("PortDiscovery.commandPorts")(function* (threadId, variable, taskId) {
+      if (hostPlatform === "win32") return [];
+      const servers = (yield* scanOnce()).filter((server) => server.agent?.threadId === threadId);
+      const pids = servers.flatMap((server) => server.pid ?? []);
+      if (!pids.length) return [];
+      const marks = yield* readEnvironmentVariables(pids, [AGENT_THREAD_ENV, variable]);
+      return [
+        ...new Set(
+          servers.flatMap(({ pid, port }) => {
+            const env = pid === null ? undefined : marks.get(pid);
+            return env?.get(AGENT_THREAD_ENV) === threadId && env.get(variable) === taskId
+              ? [port]
+              : [];
+          }),
+        ),
+      ];
+    }),
     subscribe,
     retain,
     registerTerminalProcesses,
@@ -1639,6 +1662,7 @@ export const layerTestWith = (
 ) =>
   Layer.mock(PortDiscovery)({
     trackAgent: () => () => undefined,
+    commandPorts: () => Effect.succeed([]),
     watchAgentCommandStops: () => Effect.void,
     hasAgentServerForThreads: overrides?.hasAgentServerForThreads ?? (() => Effect.succeed(false)),
   });
