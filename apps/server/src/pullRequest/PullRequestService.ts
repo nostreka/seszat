@@ -1,4 +1,7 @@
+import * as NodeOS from "node:os";
+
 import { isSshRemoteUrl } from "@seszat/shared/sourceControl";
+import { recognizeOneDevRemote } from "@seszat/source-control-onedev/shared/definition";
 import { parseDiffFilePaths } from "@seszat/source-control-core/server/diffFileRevisions";
 import * as Cache from "effect/Cache";
 import * as Cause from "effect/Cause";
@@ -21,7 +24,7 @@ import {
   PullRequestUnavailableError,
   resolvePullRequestAuthorFilter,
   type OrchestrationProjectShell,
-  type ProjectId,
+  ProjectId,
   type PullRequestAction,
   type PullRequestActionInput,
   type PullRequestActivity,
@@ -107,6 +110,7 @@ import {
   type ProviderChangeRequestStack,
   type ProviderChangeRequestSummary,
   type ProviderChangeRequestWatchFingerprint,
+  type ProviderMergeCommitChecks,
   type PullRequestProviderApi,
   PullRequestProviderError,
 } from "@seszat/source-control-core/server/PullRequestProvider";
@@ -274,6 +278,11 @@ export class PullRequestService extends Context.Service<
     ) => Effect.Effect<PullRequestChecks | null, PullRequestError>;
     /** A dedicated checks read can stand in for host events while CI runs. */
     readonly pollsChecks: (kind: SourceControlProviderKind) => boolean;
+    /** Null when the host cannot say what runs on a merged pull request's merge commit. */
+    readonly mergeCommitChecks: (
+      input: PullRequestRef & { readonly mergeCommitSha?: string | undefined },
+    ) => Effect.Effect<ProviderMergeCommitChecks | null, PullRequestError>;
+    readonly readsMergeCommitChecks: (kind: SourceControlProviderKind) => boolean;
     readonly watchFingerprint: (
       input: PullRequestRef,
     ) => Effect.Effect<ProviderChangeRequestWatchFingerprint | null, PullRequestError>;
@@ -599,6 +608,22 @@ function toPullRequestErrorWith(
   };
 }
 
+/**
+ * Stands in for the project of a thread that has none: its pull requests are read by host and
+ * repository, as the account this server is signed in with there.
+ */
+export const HOST_PULL_REQUESTS_PROJECT_ID = ProjectId.make("seszat:host-pull-requests");
+
+const hostProject = (): OrchestrationProjectShell => ({
+  id: HOST_PULL_REQUESTS_PROJECT_ID,
+  title: "Pull requests by host",
+  workspaceRoot: NodeOS.homedir(),
+  defaultModelSelection: null,
+  scripts: [],
+  createdAt: "1970-01-01T00:00:00.000Z",
+  updatedAt: "1970-01-01T00:00:00.000Z",
+});
+
 function withRateLimitBackoff(
   api: PullRequestProviderApi,
   host: string,
@@ -702,6 +727,9 @@ function withRateLimitBackoff(
     ...(api.getChangeRequestChecks === undefined
       ? {}
       : { getChangeRequestChecks: wrap("getChangeRequestChecks", api.getChangeRequestChecks) }),
+    ...(api.getMergeCommitChecks === undefined
+      ? {}
+      : { getMergeCommitChecks: wrap("getMergeCommitChecks", api.getMergeCommitChecks) }),
     ...(api.getChangeRequestSummary === undefined
       ? {}
       : {
@@ -1386,8 +1414,59 @@ const make = Effect.gen(function* () {
     };
   });
 
-  // Azure derives organization from the checkout; require the matching repository.
+  // Null for a host whose reads need a checkout, which only a project has.
+  const hostRepository = Effect.fn("PullRequestService.hostRepository")(function* (
+    ref: PullRequestRef,
+  ) {
+    const host = ref.host?.trim().toLowerCase();
+    if (host === undefined) return null;
+    const repository = ref.repository.trim();
+    const remoteUrl = `https://${host}/${repository}`;
+    const oneDevServerUrl = yield* serverSettings.getSettings.pipe(
+      Effect.map((settings) => settings.oneDevServerUrl || undefined),
+      Effect.orElseSucceed(() => undefined),
+    );
+    const recognized =
+      recognizeOneDevRemote(remoteUrl, oneDevServerUrl) ??
+      sourceControlDefinitions.recognizeRemote(remoteUrl);
+    if (recognized === null) return null;
+    const project = hostProject();
+    const { context } = yield* sourceControlProviders
+      .resolveHandle({
+        cwd: project.workspaceRoot,
+        context: { provider: recognized, remoteName: "origin", remoteUrl },
+      })
+      .pipe(Effect.orElseSucceed(() => ({ context: null })));
+    const kind = context?.provider.kind ?? recognized.kind;
+    const api = kind === "unknown" ? null : yield* registry.get(kind);
+    if (api?.readsPublicHostWithoutCheckout !== true || api.servesHost?.(host) === false) {
+      return null;
+    }
+    return yield* withCredentialScope({
+      cursorKey: listCursorKey(host, repository),
+      project,
+      api: withRateLimitBackoff(api, host, rateLimits),
+      kind,
+      repository,
+      host,
+      remote: sourceControlDefinitions.repositoryKeyFromRemote(remoteUrl),
+      repositoryKey: null,
+    });
+  });
+
   const requireProject = (ref: PullRequestRef): Effect.Effect<SupportedProject, PullRequestError> =>
+    ref.projectId === HOST_PULL_REQUESTS_PROJECT_ID
+      ? hostRepository(ref).pipe(
+          Effect.flatMap((found) =>
+            found === null ? requireCheckout(ref) : Effect.succeed(found),
+          ),
+        )
+      : requireCheckout(ref);
+
+  // Azure derives organization from the checkout; require the matching repository.
+  const requireCheckout = (
+    ref: PullRequestRef,
+  ): Effect.Effect<SupportedProject, PullRequestError> =>
     listWorkspaceProjects({ projectId: ref.projectId }).pipe(
       Effect.flatMap(({ supported }): Effect.Effect<SupportedProject, PullRequestError> => {
         const own = supported[0];
@@ -3982,6 +4061,22 @@ const make = Effect.gen(function* () {
     },
   );
 
+  const mergeCommitChecks: PullRequestService["Service"]["mergeCommitChecks"] = Effect.fn(
+    "PullRequestService.mergeCommitChecks",
+  )(function* (input) {
+    const project = yield* requireProject(input);
+    if (project.api.getMergeCommitChecks === undefined) return null;
+    return yield* project.api
+      .getMergeCommitChecks({
+        cwd: project.project.workspaceRoot,
+        repository: project.repository,
+        host: project.host,
+        number: input.number,
+        mergeCommitSha: input.mergeCommitSha,
+      })
+      .pipe(Effect.mapError(toPullRequestError("mergeCommitChecks")));
+  });
+
   const watchFingerprintCache = yield* Cache.makeWith(
     (key: string) => {
       const input = refOfCacheKey(key);
@@ -5212,6 +5307,9 @@ const make = Effect.gen(function* () {
             api.changeRequestEvents === undefined &&
             api.getChangeRequestChecks !== undefined,
         ),
+    mergeCommitChecks,
+    readsMergeCommitChecks: (kind) =>
+      registry.loaded().some((api) => api.kind === kind && api.getMergeCommitChecks !== undefined),
     watchFingerprint: credentialCached((input) =>
       Cache.get(watchFingerprintCache, refCacheKey(input)),
     ),

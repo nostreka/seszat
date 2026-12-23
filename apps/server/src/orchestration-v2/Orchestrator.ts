@@ -1120,7 +1120,7 @@ function syncedPullRequestWatch(
     existing?.startedInRunId === undefined
       ? progress
       : { ...progress, startedInRunId: existing.startedInRunId },
-    existing?.until ?? "checks",
+    existing === undefined ? "checks" : watchUntilOf(existing),
   );
   // A push cleared the answer while this read was in flight, so its answer is the old head's.
   if (command.checksPendingBefore === undefined || existing?.checksPending !== undefined) {
@@ -1129,14 +1129,17 @@ function syncedPullRequestWatch(
   return withoutChecksAnswer(watch);
 }
 
+const watchUntilOf = (watch: ThreadPullRequestWatch): PullRequestWatchUntil =>
+  watch.mergeChecks === true ? "merge-checks" : (watch.until ?? "checks");
+
 function withUntil(
   watch: ThreadPullRequestWatch,
   until: PullRequestWatchUntil | undefined,
 ): ThreadPullRequestWatch {
-  if (until === undefined || until === (watch.until ?? "checks")) return watch;
-  if (until === "merged") return { ...watch, until };
-  const { until: _checks, ...rest } = watch;
-  return rest;
+  if (until === undefined || until === watchUntilOf(watch)) return watch;
+  const { until: _until, mergeChecks: _mergeChecks, ...rest } = watch;
+  if (until === "checks") return rest;
+  return { ...rest, until: "merged", ...(until === "merge-checks" && { mergeChecks: true }) };
 }
 
 const withoutChecksAnswer = (

@@ -54,6 +54,8 @@ import {
   combinePullRequestWatchWakes,
   evaluatePullRequestWatch,
   PULL_REQUEST_WATCH_NO_CHECKS_MS,
+  evaluateMergeChecks,
+  mergeChecksMessage,
   pullRequestWatchEndMessage,
   pullRequestWatchMessage,
 } from "./pullRequestWatch.ts";
@@ -282,7 +284,8 @@ function watchesEqual(left: ThreadPullRequestWatch, right: ThreadPullRequestWatc
     left.awaitingBaseline === right.awaitingBaseline &&
     left.checksAwaitedSince === right.checksAwaitedSince &&
     left.checksPending === right.checksPending &&
-    left.until === right.until
+    left.until === right.until &&
+    left.mergeChecks === right.mergeChecks
   );
 }
 
@@ -303,6 +306,7 @@ export class PullRequestWatchSource extends Context.Service<
     | "threadComments"
     | "checks"
     | "pollsChecks"
+    | "mergeCommitChecks"
     | "watchFingerprint"
     | "invalidate"
     | "changes"
@@ -367,6 +371,7 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
     Effect.suspend(() => reportEnd(lifeKey(target), lifeOf(target), reason));
 
   const readFailures = new Map<string, number>();
+  const mergeReadFailures = new Map<string, number>();
   /** The last sweep's groups, whose pull requests get host change feeds. */
   let currentGroups: ReadonlyArray<WatchGroup> = [];
   // A pass reads watches and records new ones, so passes must not overlap.
@@ -643,13 +648,11 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
   const endsWithoutRead = ({ thread }: WatchTarget): WatchEndReason | undefined =>
     thread.handoff?.state === "departed"
       ? "moved"
-      : thread.projectId === null
-        ? "unreadable"
-        : thread.settledOverride === "settled" || thread.settledAt !== null
-          ? "settled"
-          : thread.lineage.relationshipToParent === "subagent"
-            ? "subagent"
-            : undefined;
+      : thread.settledOverride === "settled" || thread.settledAt !== null
+        ? "settled"
+        : thread.lineage.relationshipToParent === "subagent"
+          ? "subagent"
+          : undefined;
 
   const eachTarget = <E>(
     group: WatchGroup,
@@ -668,9 +671,12 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
       ),
     ).pipe(Effect.map((landed) => landed.every(Boolean)));
 
-  // A merged PR's watch holds its thread from settling, so it must not wait out the host.
+  // A merged PR's watch holds its thread from settling, so it must not wait out the host, unless
+  // the agent asked for the checks that only run after the merge.
   const endMergedSnapshots = (group: WatchGroup) => {
-    const merged = group.targets.filter((target) => target.link.snapshot?.state === "merged");
+    const merged = group.targets.filter(
+      (target) => target.link.snapshot?.state === "merged" && target.watch.mergeChecks !== true,
+    );
     return eachTarget({ ...group, targets: merged }, (target) =>
       target.link.snapshot ? finished(group.key, target, target.link.snapshot) : Effect.void,
     ).pipe(
@@ -697,6 +703,55 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
                 }).pipe(Effect.as(null)),
       ),
     );
+
+  const readMergeChecks = Effect.fn("PullRequestWatchReactor.readMergeChecks")(function* (
+    group: WatchGroup,
+    detail: PullRequestDetail,
+  ) {
+    const read = yield* Effect.exit(
+      pullRequests.mergeCommitChecks({
+        ...referenceOf(group),
+        mergeCommitSha: detail.mergeCommitSha,
+      }),
+    );
+    if (Exit.isFailure(read)) {
+      if (Cause.hasInterruptsOnly(read.cause)) return yield* Effect.failCause(read.cause);
+      if (providerFailureReason(read.cause) === "rate-limited") return;
+      const failures = (mergeReadFailures.get(group.key) ?? 0) + 1;
+      mergeReadFailures.set(group.key, failures);
+      if (
+        failures >= READ_FAILURE_LIMIT &&
+        (yield* eachTarget(group, (target) => giveUp(target, read.cause)))
+      ) {
+        mergeReadFailures.delete(group.key);
+      }
+      return yield* Effect.failCause(read.cause);
+    }
+    mergeReadFailures.delete(group.key);
+    const now = yield* Clock.currentTimeMillis;
+    yield* eachTarget(group, (target) => {
+      const outcome = evaluateMergeChecks(
+        read.value?.checks ?? [],
+        Date.parse(detail.mergedAt ?? target.watch.startedAt),
+        now,
+      );
+      return outcome === null
+        ? Effect.void
+        : hold({
+            groupKey: group.key,
+            target,
+            next: null,
+            wake: mergeChecksMessage({
+              number: target.link.number,
+              url: target.link.url,
+              baseBranch: detail.baseBranch,
+              commitSha: read.value?.commitSha ?? detail.mergeCommitSha ?? null,
+              outcome,
+            }),
+            reason: "merged",
+          });
+    });
+  });
 
   const readGroup = Effect.fn("PullRequestWatchReactor.readGroup")(function* (
     group: WatchGroup,
@@ -771,7 +826,15 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
     }
     if (detail.state !== "open") {
       lastReads.delete(group.key);
-      return yield* eachTarget(group, (target) => finished(group.key, target, detail));
+      const following = group.targets.filter(
+        ({ watch }) => detail.state === "merged" && watch.mergeChecks === true,
+      );
+      yield* eachTarget(
+        { ...group, targets: group.targets.filter((target) => !following.includes(target)) },
+        (target) => finished(group.key, target, detail),
+      );
+      if (following.length > 0) yield* readMergeChecks({ ...group, targets: following }, detail);
+      return;
     }
 
     // A failed comments read leaves remarks incomplete, so the next pass reads them again;
@@ -988,22 +1051,15 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
       if (target.thread.handoff?.state === "departing") continue;
       byPullRequest.set(key, [...(byPullRequest.get(key) ?? []), target]);
     }
-    const groups = [...byPullRequest].flatMap(([key, members]): WatchGroup[] => {
-      const projectId = members[0]!.thread.projectId;
-      return projectId === null
-        ? []
-        : [
-            {
-              key,
-              projectId,
-              targets: members,
-              fingerprint: [...new Set(members.map(snapshotFingerprint))].toSorted().join("\n"),
-            },
-          ];
-    });
+    const groups = [...byPullRequest].map(([key, members]): WatchGroup => ({
+      key,
+      projectId: members[0]!.thread.projectId ?? PullRequestService.HOST_PULL_REQUESTS_PROJECT_ID,
+      targets: members,
+      fingerprint: [...new Set(members.map(snapshotFingerprint))].toSorted().join("\n"),
+    }));
     if (trigger === "sweep") {
       currentGroups = groups;
-      for (const cache of [readFailures, lastReads, threadTails]) {
+      for (const cache of [readFailures, mergeReadFailures, lastReads, threadTails]) {
         for (const key of cache.keys()) if (!byPullRequest.has(key)) cache.delete(key);
       }
     }

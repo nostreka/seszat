@@ -1,3 +1,6 @@
+import * as NodeOS from "node:os";
+
+import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -14,13 +17,23 @@ import type * as SourceControlProvider from "@seszat/source-control-core/server/
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 
+/**
+ * `tod` reads its token only from the environment or its own config, so a token file is read here.
+ * Agents inherit the variable, so it is not the ONEDEV_ACCESS_TOKEN_FILE that OneDev tools read.
+ */
+const accessTokenFile = Config.String("ONEDEV_TOKEN_FILE").pipe(Config.option, Effect.orDie);
+const accessToken = Config.String("ONEDEV_ACCESS_TOKEN").pipe(Config.option, Effect.orDie);
+
+const classifyFailure = (stderr: string) =>
+  /missing setting 'access-token'/iu.test(stderr) ? ("authentication" as const) : null;
+
 export function normalizeOneDevServerUrl(value: string): string {
   return value.trim().replace(/\/$/u, "");
 }
 
 const errorFields = {
   operation: Schema.String,
-  command: Schema.Literal("tod"),
+  command: Schema.Literals(["tod", "git"]),
   cwd: Schema.String,
   detail: Schema.String,
   reason: Schema.Literals(["missing-tool", "unauthenticated", "failed"]),
@@ -284,6 +297,12 @@ export class OneDevCli extends Context.Service<
       readonly cwd: string;
       readonly reference: string;
     }) => Effect.Effect<ReadonlyArray<OneDevBuild>, OneDevCliError>;
+    /** The commit a merge left on the target branch, or null while OneDev names none. */
+    readonly getMergeCommit: (input: {
+      readonly cwd: string;
+      readonly repository: string;
+      readonly number: number;
+    }) => Effect.Effect<string | null, OneDevCliError>;
     readonly getPullRequestComments: (input: {
       readonly cwd: string;
       readonly reference: string;
@@ -345,9 +364,25 @@ export const make = Effect.gen(function* () {
     Effect.map((current) => normalizeOneDevServerUrl(current.oneDevServerUrl)),
     Effect.orElseSucceed(() => ""),
   );
-  const environment = serverUrl.pipe(
-    Effect.map((url): NodeJS.ProcessEnv => (url ? { ONEDEV_SERVER_URL: url } : {})),
-  );
+  // Read on every call, so a rotated token applies at once.
+  const fileToken = Effect.gen(function* () {
+    if (Option.isSome(yield* accessToken)) return null;
+    const file = yield* accessTokenFile;
+    if (Option.isNone(file)) return null;
+    const token = yield* fileSystem
+      .readFileString(file.value.replace(/^~(?=\/)/u, NodeOS.homedir()))
+      .pipe(Effect.orElseSucceed(() => ""));
+    return token.trim() || null;
+  });
+  const environment = Effect.gen(function* () {
+    const url = yield* serverUrl;
+    if (!url) return {} as NodeJS.ProcessEnv;
+    const token = yield* fileToken;
+    return {
+      ONEDEV_SERVER_URL: url,
+      ...(token === null ? {} : { ONEDEV_ACCESS_TOKEN: token }),
+    } as NodeJS.ProcessEnv;
+  });
 
   const mapError = (operation: string, cwd: string) => (cause: VcsError) =>
     new OneDevCliError({
@@ -407,6 +442,7 @@ export const make = Effect.gen(function* () {
           cwd: input.cwd,
           env,
           timeoutMs: DEFAULT_TIMEOUT_MS,
+          classifyFailure,
         }),
       ),
       Effect.mapError(mapError(input.operation, input.cwd)),
@@ -455,6 +491,37 @@ export const make = Effect.gen(function* () {
         })),
       ),
     );
+
+  const cloneUrls: OneDevCli["Service"]["cloneUrls"] = Effect.fn("OneDevCli.cloneUrls")(
+    (repository, serverUrlOverride) =>
+      (serverUrlOverride === undefined
+        ? serverUrl
+        : Effect.succeed(normalizeOneDevServerUrl(serverUrlOverride))
+      ).pipe(
+        Effect.flatMap((url) => {
+          const parsed = URL.parse(url);
+          if (!parsed || !["http:", "https:"].includes(parsed.protocol)) {
+            return Effect.fail(
+              new OneDevCliError({
+                operation: "cloneUrls",
+                command: "tod",
+                cwd: "",
+                reason: "failed",
+                detail: "Configure a OneDev server URL before cloning.",
+              }),
+            );
+          }
+          const suffix = `${repository.path}.git`;
+          const basePath = parsed.pathname.replace(/^\/+|\/+$/gu, "");
+          const sshPath = [basePath, suffix].filter(Boolean).join("/");
+          return Effect.succeed({
+            nameWithOwner: repository.path,
+            url: `${url}/${suffix}`,
+            sshUrl: `ssh://git@${parsed.host}/${sshPath}`,
+          });
+        }),
+      ),
+  );
 
   return OneDevCli.of({
     environment,
@@ -647,35 +714,40 @@ export const make = Effect.gen(function* () {
         ),
       ),
     ),
-    cloneUrls: Effect.fn("OneDevCli.cloneUrls")((repository, serverUrlOverride) =>
-      (serverUrlOverride === undefined
-        ? serverUrl
-        : Effect.succeed(normalizeOneDevServerUrl(serverUrlOverride))
-      ).pipe(
-        Effect.flatMap((url) => {
-          const parsed = URL.parse(url);
-          if (!parsed || !["http:", "https:"].includes(parsed.protocol)) {
-            return Effect.fail(
+    cloneUrls,
+    getMergeCommit: Effect.fn("OneDevCli.getMergeCommit")(function* (input) {
+      const operation = "OneDevCli.getMergeCommit";
+      // `tod` does not report the merge commit; OneDev publishes it as a ref of the target project.
+      const { sshUrl } = yield* cloneUrls({
+        path: input.repository,
+        link: "",
+        defaultBranch: null,
+      });
+      const ref = `refs/pulls/${input.number}/merge`;
+      const output = yield* process
+        .run({
+          operation,
+          command: "git",
+          args: ["ls-remote", sshUrl, ref],
+          cwd: input.cwd,
+          env: { GIT_TERMINAL_PROMPT: "0" },
+          timeoutMs: DEFAULT_TIMEOUT_MS,
+        })
+        .pipe(
+          Effect.mapError(
+            (cause) =>
               new OneDevCliError({
-                operation: "cloneUrls",
-                command: "tod",
-                cwd: "",
+                operation,
+                command: "git",
+                cwd: input.cwd,
+                detail: "Git could not read the merge commit from OneDev over SSH.",
                 reason: "failed",
-                detail: "Configure a OneDev server URL before cloning.",
+                cause,
               }),
-            );
-          }
-          const suffix = `${repository.path}.git`;
-          const basePath = parsed.pathname.replace(/^\/+|\/+$/gu, "");
-          const sshPath = [basePath, suffix].filter(Boolean).join("/");
-          return Effect.succeed({
-            nameWithOwner: repository.path,
-            url: `${url}/${suffix}`,
-            sshUrl: `ssh://git@${parsed.host}/${sshPath}`,
-          });
-        }),
-      ),
-    ),
+          ),
+        );
+      return /^([0-9a-f]{40,64})\t/u.exec(output.stdout)?.[1] ?? null;
+    }),
   });
 });
 

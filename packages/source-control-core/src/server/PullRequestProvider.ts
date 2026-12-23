@@ -220,6 +220,11 @@ export interface ProviderCheckReference {
 
 export type ProviderCheck = PullRequestCheck & ProviderCheckReference;
 
+export interface ProviderMergeCommitChecks {
+  readonly commitSha: string;
+  readonly checks: ReadonlyArray<PullRequestCheck>;
+}
+
 export interface ProviderCheckLog {
   readonly name: string;
   readonly url: string | null;
@@ -408,8 +413,9 @@ export interface PullRequestProviderApi {
   /** Use matching checkout keys instead of `owner/name`. */
   readonly repositoryKey?: (input: { readonly canonicalKey: string }) => string;
   /**
-   * Names the repository in every request and authenticates by host, so a change request on the
-   * definition's `publicHost` can be read from a project with no checkout of its repository.
+   * Names the repository in every request and authenticates by host, so a change request can be
+   * read with no checkout of its repository: on the definition's `publicHost` from any project, and
+   * on every host this provider serves for a thread without a project.
    */
   readonly readsPublicHostWithoutCheckout?: boolean;
   /** Concurrent summary reads share requests, so callers may keep many in flight. */
@@ -486,6 +492,18 @@ export interface PullRequestProviderApi {
     },
     PullRequestProviderError
   >;
+
+  /**
+   * The checks that run on the commit a merge left on the base branch, including those still to
+   * report. Null when the host does not name that commit yet.
+   */
+  readonly getMergeCommitChecks?: (
+    input: ProviderRepositoryRef & {
+      readonly number: number;
+      /** From the change request, on hosts that report it there. */
+      readonly mergeCommitSha?: string | undefined;
+    },
+  ) => Effect.Effect<ProviderMergeCommitChecks | null, PullRequestProviderError>;
 
   readonly getChangeRequest: (
     input: ProviderRepositoryRef & { readonly number: number },

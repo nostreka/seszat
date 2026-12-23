@@ -56,6 +56,15 @@ export class PullRequestWatchThreadNotFoundError extends Schema.TaggedError<Pull
   }
 }
 
+export class PullRequestMergeChecksUnsupportedError extends Schema.TaggedError<PullRequestMergeChecksUnsupportedError>()(
+  "PullRequestMergeChecksUnsupportedError",
+  {},
+) {
+  override get message(): string {
+    return 'Seszat cannot read the checks on this host\'s merge commits. Watch with until "merged" instead.';
+  }
+}
+
 export class PullRequestWatchService extends Context.Service<
   PullRequestWatchService,
   {
@@ -79,6 +88,7 @@ export class PullRequestWatchService extends Context.Service<
       | PullRequestWatchFailedError
       | PullRequestWatchFromSubagentError
       | PullRequestWatchThreadNotFoundError
+      | PullRequestMergeChecksUnsupportedError
       | PullRequestTargetError
       | PullRequestUnavailableError
     >;
@@ -170,19 +180,22 @@ const make = Effect.gen(function* () {
       wasWatching,
       state,
     });
+    const mergeChecks =
+      input.until === undefined
+        ? before?.watch?.mergeChecks === true
+        : input.until === "merge-checks";
     // A closed snapshot still gets a read below, since the PR may have reopened.
-    if (watching && before?.snapshot?.state === "merged") return alreadyEnded("merged");
+    if (watching && !mergeChecks && before?.snapshot?.state === "merged") {
+      return alreadyEnded("merged");
+    }
     // A pending rollup has no failure yet, so any failure the first read finds is news.
     let checksPendingAtStart: boolean | undefined;
     let checksStateAtStart: PullRequestChecksState | undefined;
-    if (watching && !wasWatching) {
-      if (projectId === null) {
-        return yield* new PullRequestWatchFailedError({ cause: "The thread has no project." });
-      }
+    if (watching && (!wasWatching || mergeChecks)) {
       const read = yield* pullRequests
         .summary(
           {
-            projectId,
+            projectId: projectId ?? PullRequestService.HOST_PULL_REQUESTS_PROJECT_ID,
             host: target.host,
             repository: target.repository,
             number: target.number,
@@ -197,9 +210,17 @@ const make = Effect.gen(function* () {
             PullRequestOperationError: () => Effect.undefined,
           }),
         );
-      if (read?.state === "merged" || read?.state === "closed") return alreadyEnded(read.state);
-      checksPendingAtStart = read === undefined ? undefined : read.checksState === "pending";
-      checksStateAtStart = read?.checksState ?? undefined;
+      if (read?.state === "closed" || (read?.state === "merged" && !mergeChecks)) {
+        return alreadyEnded(read.state);
+      }
+      if (mergeChecks && read && !pullRequests.readsMergeCommitChecks(read.provider)) {
+        return yield* new PullRequestMergeChecksUnsupportedError();
+      }
+      // A merged PR's own checks are old news; the merge commit's are what the watch is for.
+      if (read?.state === "open") {
+        checksPendingAtStart = read.checksState === "pending";
+        checksStateAtStart = read.checksState ?? undefined;
+      }
     }
     if (watching && (stoppedBy.get(callKey) ?? 0) > call) {
       const current = yield* requireThread(thread.id);
