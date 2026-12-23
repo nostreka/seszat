@@ -14,6 +14,7 @@ import {
 import { ServerBrowserOperationError, toOperationError } from "./ServerBrowserPage.ts";
 import { BrowserControlInterrupted } from "./SessionControl.ts";
 import type { Command, Reply, Scene, Target } from "./GeckoConnection.ts";
+import { answerPicker } from "./GeckoUpload.ts";
 import type { ServerBrowser } from "./ServerBrowser.ts";
 export const unsupported = (
   message = "Unsupported by remote Firefox. Use a public HTTPS URL and aria-ref from the latest viewport snapshot.",
@@ -74,7 +75,7 @@ export function geckoAutomation(tabId: string, namespace = "") {
       "newTabScope",
     ] as const)
       if (m[field] !== undefined) Object.assign(scene, { [field]: m[field] });
-    Object.assign(scene, { dialog: m.dialog });
+    Object.assign(scene, { dialog: m.dialog, picker: m.picker });
   }
   async function action(
     req: Request,
@@ -82,7 +83,9 @@ export function geckoAutomation(tabId: string, namespace = "") {
   ) {
     const input = req.input as Record<string, unknown>;
     const call = async (command: Command) => {
-      if (["go", "point", "key", "sync", "select", "wheel", "insert", "dialog"].includes(command.op))
+      if (
+        ["go", "point", "key", "sync", "select", "wheel", "insert", "dialog"].includes(command.op)
+      )
         command.metadataOnly = true;
       const reply = await send(command);
       // Either the page was already asking, or this action made it ask.
@@ -134,6 +137,31 @@ export function geckoAutomation(tabId: string, namespace = "") {
           text: promptText,
           frame: 0,
         });
+        return;
+      }
+      case "upload": {
+        const deadline = performance.now() + req.timeoutMs;
+        const { locator, selector, paths } = input;
+        if (selector !== undefined) throw unsupported();
+        if (locator !== undefined) {
+          const target = refs.get(String(locator));
+          if (!target) throw changed();
+          const before = scene.picker?.id;
+          const { id, x, v } = target;
+          await call({ op: "point", rev: scene.rev, id, x, v, y: scene.y, frame: 0 });
+          for (let tries = 0; tries < 20; tries++) {
+            await call({ op: "inspect" });
+            if (scene.picker && scene.picker.id !== before) break;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          if (scene.picker?.id === before) throw new Error("This control opens no file picker.");
+        } else await call({ op: "inspect" });
+        if (!scene.picker)
+          throw new Error(
+            "No file picker is open. Click the page's upload control first, or pass the file input's locator.",
+          );
+        await answerPicker(scene.picker, paths as string[], deadline, call);
+        invalidate();
         return;
       }
       case "snapshot": {
@@ -342,6 +370,7 @@ export const serveGeckoAutomation = Effect.fn("GeckoAutomation.serve")(function*
         "type",
         "press",
         "dialog",
+        "upload",
         "close",
       ],
     },
