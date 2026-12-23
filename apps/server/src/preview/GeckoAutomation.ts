@@ -3,9 +3,12 @@ import {
   SERVER_BROWSER_AUTOMATION_CLIENT_ID as clientId,
   type EnvironmentId,
   type PreviewAutomationRequest as Request,
+  type PreviewAutomationResizeInput,
+  type PreviewAutomationResizeResult,
   type PreviewAutomationSnapshotMetadata,
 } from "@seszat/contracts";
 import { normalizePreviewUrl } from "@seszat/shared/preview";
+import { resolvePreviewViewport } from "@seszat/shared/previewViewport";
 import { Deferred, Effect, Option, Stream } from "effect";
 import {
   PreviewAutomationBroker,
@@ -34,7 +37,10 @@ const asking = () =>
     reason: "dialogPending",
     message: "The page is asking a question. Read preview_status and answer with preview_dialog.",
   });
-export const viewport = { width: 1280, height: 800 };
+export function viewport(scene?: Partial<Scene>) {
+  const [width, height] = scene?.size ?? [1280, 800];
+  return { width, height };
+}
 
 // A fresh namespace prevents a stale locator from aliasing a new tab or run.
 export function geckoAutomation(tabId: string, namespace = "") {
@@ -59,6 +65,8 @@ export function geckoAutomation(tabId: string, namespace = "") {
       (m.rev !== undefined && scene.rev !== m.rev) ||
       (m.y !== undefined && scene.y !== m.y) ||
       (m.url !== undefined && scene.url !== m.url) ||
+      // The targets of an earlier snapshot are somewhere else now.
+      (m.size !== undefined && scene.size && String(scene.size) !== String(m.size)) ||
       command.op === "go"
     )
       invalidate();
@@ -73,6 +81,8 @@ export function geckoAutomation(tabId: string, namespace = "") {
       "forward",
       "loginScope",
       "newTabScope",
+      "size",
+      "pinned",
     ] as const)
       if (m[field] !== undefined) Object.assign(scene, { [field]: m[field] });
     Object.assign(scene, { dialog: m.dialog, picker: m.picker, passkey: m.passkey });
@@ -84,7 +94,9 @@ export function geckoAutomation(tabId: string, namespace = "") {
     const input = req.input as Record<string, unknown>;
     const call = async (command: Command) => {
       if (
-        ["go", "point", "key", "sync", "select", "wheel", "insert", "dialog"].includes(command.op)
+        ["go", "point", "key", "sync", "select", "wheel", "insert", "dialog", "resize"].includes(
+          command.op,
+        )
       )
         command.metadataOnly = true;
       const reply = await send(command);
@@ -198,7 +210,7 @@ export function geckoAutomation(tabId: string, namespace = "") {
           consoleEntries: [],
           networkEntries: [],
           actionTimeline: [],
-          screenshot: viewport,
+          screenshot: viewport(meta),
         };
         if (!image) return info;
         if (pixels.length < 24 || pixels.readUInt32BE() !== 0x89504e47)
@@ -212,6 +224,23 @@ export function geckoAutomation(tabId: string, namespace = "") {
             height: pixels.readUInt32BE(20),
           },
         };
+      }
+      case "resize": {
+        if (!scene.size) await call({ op: "inspect" });
+        if (!scene.size)
+          throw unsupported("This Browser keeps every tab at 1280 × 800. Update it to resize one.");
+        const setting = resolvePreviewViewport(input as PreviewAutomationResizeInput);
+        await call(
+          setting._tag === "fill"
+            ? { op: "resize", fill: true }
+            : { op: "resize", width: setting.width, height: setting.height },
+        );
+        invalidate();
+        return {
+          tabId,
+          setting,
+          viewport: viewport(scene),
+        } satisfies PreviewAutomationResizeResult;
       }
       case "scroll": {
         if (input.deltaX || input.selector || typeof input.deltaY !== "number") throw unsupported();
@@ -235,7 +264,7 @@ export function geckoAutomation(tabId: string, namespace = "") {
         const { meta } = await call({ op: "inspect" });
         const y = Math.max(
           0,
-          Math.min((meta.height ?? 0) - viewport.height, (meta.y ?? 0) + input.deltaY),
+          Math.min((meta.height ?? 0) - viewport(meta).height, (meta.y ?? 0) + input.deltaY),
         );
         await call({ op: "sync", rev: meta.rev, y, frame: 0, scroll: true });
         return;
@@ -371,6 +400,7 @@ export const serveGeckoAutomation = Effect.fn("GeckoAutomation.serve")(function*
         "press",
         "dialog",
         "upload",
+        "resize",
         "close",
       ],
     },

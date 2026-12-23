@@ -76,7 +76,7 @@ function status(tabs: Tab[], selected?: Tab): PreviewAutomationStatus {
   return {
     available: true,
     visible: false,
-    viewport,
+    viewport: viewport(selected?.automation?.scene),
     tabId: selected?.descriptor.tab ?? null,
     url: selected ? entry(selected).url : null,
     title:

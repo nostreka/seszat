@@ -6,6 +6,7 @@ import {
   EnvironmentId,
   ThreadId,
   type PreviewAutomationOperation,
+  type PreviewAutomationResizeResult,
   type PreviewAutomationStatus,
   type PreviewAutomationSnapshot,
 } from "@seszat/contracts";
@@ -21,6 +22,7 @@ it.effect("uses one bound Firefox tab across broker, catalog and viewer handoff"
   Effect.gen(function* () {
     const path = `/tmp/gecko-${crypto.randomUUID()}.sock`;
     const commands: Record<string, unknown>[] = [];
+    let size: unknown[] | undefined;
     let loseReply = false;
     const url = "https://example.org/";
     const host = createServer((socket) => {
@@ -32,6 +34,7 @@ it.effect("uses one bound Firefox tab across broker, catalog and viewer handoff"
           const q = JSON.parse(pending.slice(0, index));
           pending = pending.slice(index + 1);
           commands.push(q);
+          if (q.op === "resize") size = [q.width, q.height, 2];
           if (q.op === "bind") continue;
           if (loseReply) {
             loseReply = false;
@@ -46,6 +49,7 @@ it.effect("uses one bound Firefox tab across broker, catalog and viewer handoff"
                     url,
                     title: "Example",
                     rev: 9,
+                    ...(size ? { size } : {}),
                     y: 0,
                     text: "Page",
                     controls: [
@@ -197,6 +201,19 @@ it.effect("uses one bound Firefox tab across broker, catalog and viewer handoff"
       { op: "key", id: 13, key: "b", ctrl: true, shift: false },
       { op: "insert", id: 13, text: "!" },
     ]);
+    // An older worker reports no size and keeps every tab at 1280 × 800.
+    const phone = { mode: "freeform", width: 390, height: 844 };
+    expect((yield* Effect.flip(invoke("resize", phone, tabId)))._tag).toBe(
+      "PreviewAutomationUnsupportedClientError",
+    );
+    expect(commands.at(-1)?.op).toBe("inspect");
+    size = [1280, 800, 2];
+    expect(yield* invoke<PreviewAutomationResizeResult>("resize", phone, tabId)).toMatchObject({
+      setting: { _tag: "freeform" },
+      viewport: { width: 390, height: 844 },
+    });
+    expect(commands.at(-1)).toEqual({ op: "resize", width: 390, height: 844, metadataOnly: true });
+    expect((yield* invoke("status", {}, tabId)).viewport).toEqual({ width: 390, height: 844 });
     yield* invoke("scroll", { deltaY: 10 }, tabId);
     expect(commands.at(-1)).toMatchObject({ op: "sync", metadataOnly: true });
     const params = {

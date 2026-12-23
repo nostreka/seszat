@@ -253,7 +253,7 @@ export const makeGeckoBrowser = Effect.fn("GeckoBrowser.make")(function* (
       url: tab?.scene.url || null,
       title: tab?.scene.title || null,
       loading: !!tab?.scene.loading,
-      viewport,
+      viewport: viewport(tab?.scene),
       ...(tab
         ? {
             control: {
