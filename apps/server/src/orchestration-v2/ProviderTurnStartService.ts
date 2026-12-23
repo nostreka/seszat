@@ -1631,32 +1631,41 @@ export const layer: Layer.Layer<
       });
       const { isCurrentAttemptInStatus } = runControls;
       const isSubagentThread = isDelegatedAppThread(projection.thread);
-      const readThread = (id: ThreadId) =>
-        projectionStore.getThread(id).pipe(Effect.catchCause(() => Effect.succeed(undefined)));
       const authority = LocalGuidance.turnSender(projection.thread, message);
       const ownerLibraryEligible = yield* Effect.gen(function* () {
+        if (application || work) {
+          return false;
+        }
+        if (LocalGuidance.messageExcludesOwnerLibrary(projection.thread, message)) {
+          return false;
+        }
+        let parent: typeof projection.thread | undefined;
+        if (LocalGuidance.localSubagent(projection.thread)) {
+          const parentId = projection.thread.lineage.parentThreadId;
+          if (parentId === null) return false;
+          parent = yield* projectionStore
+            .getThread(parentId)
+            .pipe(Effect.catchCause(() => Effect.succeed(undefined)));
+        }
+        if (!LocalGuidance.eligibleOwnerThread(projection.thread, environmentId, parent)) {
+          return false;
+        }
         if (
-          application ||
-          work ||
-          LocalGuidance.messageExcludesOwnerLibrary(projection.thread, message)
-        )
-          return false;
-        const parentId = projection.thread.lineage.parentThreadId;
-        const parent =
-          LocalGuidance.localSubagent(projection.thread) && parentId !== null
-            ? yield* readThread(parentId)
-            : undefined;
-        if (!LocalGuidance.eligibleOwnerThread(projection.thread, environmentId, parent))
-          return false;
-        return (
-          message.senderThreadId === undefined ||
-          (yield* LocalGuidance.eligibleSenderThread({
-            getThread: readThread,
+          message.senderThreadId !== undefined &&
+          message.senderThreadId !== projection.thread.id
+        ) {
+          const senderAllowed = yield* LocalGuidance.eligibleSenderThread({
+            getThread: (id) =>
+              projectionStore
+                .getThread(id)
+                .pipe(Effect.catchCause(() => Effect.succeed(undefined))),
             targetThread: projection.thread,
             senderThreadId: message.senderThreadId,
             environmentId,
-          }))
-        );
+          });
+          if (!senderAllowed) return false;
+        }
+        return true;
       });
       const ownerHasLibrary =
         Option.isSome(applications) &&

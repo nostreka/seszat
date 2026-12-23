@@ -195,13 +195,14 @@ export function messageExcludesOwnerLibrary(
     Partial<Pick<OrchestrationV2ConversationMessage, "creationSource">>,
 ): boolean {
   if (
-    (message.context?.sourceSender !== undefined && message.context.sourceSender !== "owner") ||
     message.context?.guest !== undefined ||
     message.workContext !== undefined ||
     message.context?.excludePersonalGuidance === true
   ) {
     return true;
   }
+  const sender = message.context?.sourceSender;
+  if (sender) return sender !== "owner" && !sender.startsWith("owner-link:");
   // A local sender thread is gated by `eligibleSenderThread`. Without one, the message came from
   // a linked environment, which speaks for this user only in a full-access link's work.
   if (
@@ -233,7 +234,7 @@ export function messageExcludesOwnerLibrary(
 
 /** The sender is relative to the thread owner. A link's display name is not an identity. */
 export function turnSender(
-  thread: Pick<OrchestrationV2AppThread, "ownerSubject">,
+  thread: Pick<OrchestrationV2AppThread, "ownerSubject" | "linkOrigin">,
   message: Parameters<typeof messageExcludesOwnerLibrary>[1],
 ): string {
   const { context, senderThreadId, linkedSender, senderSubject, workContext } = message;
@@ -244,14 +245,17 @@ export function turnSender(
   if (context?.sourceSender) return context.sourceSender;
   if (senderThreadId) return JSON.stringify(["thread", senderThreadId]);
   if (context?.senderLinkId || linkedSender) {
-    return JSON.stringify([
+    const link = JSON.stringify([
       "link",
       context?.senderLinkId,
       linkedSender?.environmentId,
       linkedSender?.threadId,
     ]);
+    // Preserve a full-access link's library on its own descendants without making it the owner.
+    return ownerLink(thread) && context?.senderLinkId === thread.linkOrigin?.sessionId
+      ? `owner-link:${link}`
+      : link;
   }
-  if (message.scheduledTaskId || message.notification) return "owner";
   return (senderSubject ?? null) === (thread.ownerSubject ?? null)
     ? "owner"
     : JSON.stringify(["person", senderSubject]);

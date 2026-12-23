@@ -833,21 +833,17 @@ it.layer(layerTest)("location changes", (it) => {
 });
 
 // A child's reports and completion used to queue when the host withheld the owner's library.
-it.live.each(["isolated", "shared", "linked"] as const)(
+it.live.each(["isolated", "shared", "linked", "restart"] as const)(
   "keeps the delegating sender on reports and completions in %s threads",
   (kind) =>
     Effect.gen(function* () {
       const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
       const finish = yield* Deferred.make<void>();
-      let parent = true;
+      let started = 0;
       const base = makeCapturingCodexAdapter(turns, {
         response: "Done",
         modelSelection,
-        holdTurn: Effect.suspend(() => {
-          if (!parent) return Deferred.await(finish);
-          parent = false;
-          return Effect.never;
-        }),
+        holdTurn: Effect.suspend(() => (++started === 2 ? Deferred.await(finish) : Effect.never)),
       });
       // Retain the running event even if the fake starts the turn before the first subscriber.
       const adapter: ProviderAdapter.ProviderAdapter["Service"] = {
@@ -879,10 +875,10 @@ it.live.each(["isolated", "shared", "linked"] as const)(
             text: id,
             attachments: [],
             dispatchMode: { type: "start_immediately" },
-            deliveryIntent: "auto",
+            deliveryIntent: kind === "restart" && id === "owner correction" ? "restart" : "auto",
             ...(senderThreadId
               ? { createdBy: "agent", creationSource: "mcp", senderThreadId }
-              : kind === "linked" && id === "start"
+              : (kind === "linked" || kind === "restart") && id === "start"
                 ? {
                     createdBy: "agent",
                     creationSource: "mcp",
@@ -944,38 +940,31 @@ it.live.each(["isolated", "shared", "linked"] as const)(
         const child = (yield* o.getThreadProjection(threadId)).subagents[0]!.childThreadId!;
         yield* live(child);
         yield* send("owner correction");
+        // An owner restart replaces the trigger under the same run ID, but not the child's sender.
+        if (kind === "restart")
+          yield* wait(
+            threadId,
+            (p) =>
+              p.runs[0]?.userMessageId === "owner correction" &&
+              p.providerTurns.some(
+                (t) => t.status === "running" && t.runAttemptId === p.runs[0]?.activeAttemptId,
+              ),
+          );
         yield* send("report", child);
         yield* Deferred.succeed(finish, undefined);
-        const delivery = (yield* wait(threadId, (p) => !!p.runs[0]?.delegatedCompletion?.delivery))
-          .runs[0]!.delegatedCompletion!.delivery!;
-        yield* o.dispatch({
-          type: "message.dispatch",
-          commandId: CommandId.make("wake"),
-          threadId,
-          messageId: delivery.messageId,
-          text: "Done",
-          attachments: [],
-          dispatchMode: { type: "queue_after_active" },
-          createdBy: "agent",
-          creationSource: "server",
-          delegatedCompletion: {
-            parentRunId: run.id,
-            generation: delivery.generation,
-            taskIds: delivery.taskIds,
-          },
-        });
-        const result = yield* o.getThreadProjection(threadId);
-        for (const id of ["owner correction", "report", delivery.messageId]) {
-          const message = result.messages.find((m) => m.id === id);
-          assert.equal(message?.runId, run.id, id);
-          if (kind === "isolated") assert.isTrue(message?.context?.excludePersonalGuidance);
+        const result = yield* wait(threadId, (p) => p.messages.some((m) => m.delegatedCompletion));
+        const completion = result.messages.find((m) => m.delegatedCompletion)!;
+        assert.equal(result.messages.find((m) => m.id === "owner correction")?.runId, run.id);
+        for (const message of [result.messages.find((m) => m.id === "report")!, completion]) {
+          assert.equal(message.runId === run.id, kind !== "restart");
+          if (kind === "isolated") assert.isTrue(message.context?.excludePersonalGuidance);
         }
       }).pipe(
         Effect.provide(
           ProviderReplayHarness.layerWithRegistry(
             { name: "delegated-sender" },
             ProviderAdapterRegistry.layerFromAdapters([adapter]),
-            { managedFolders: scratchFolders },
+            { managedFolders: scratchFolders, runContinuationWorker: true },
           ),
         ),
       );

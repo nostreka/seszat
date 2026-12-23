@@ -274,10 +274,21 @@ export const layer = Layer.effectDiscard(
             threadId: request.threadId,
             messageId,
             text: request.detail ?? CONTINUATION_MESSAGE_TEXT,
-            notification: request.notification ?? {
-              source: { kind: "background_task" },
-              outcome: "updated",
-              summary: "Background activity updated",
+            ...(request.sourceRunId === null && {
+              context: {
+                version: 1,
+                records: [],
+                sourceSender: "unknown",
+                excludePersonalGuidance: true,
+              },
+            }),
+            notification: {
+              sourceRunId: request.sourceRunId ?? undefined,
+              ...(request.notification ?? {
+                source: { kind: "background_task" },
+                outcome: "updated",
+                summary: "Background activity updated",
+              }),
             },
             attachments: [],
             dispatchMode: { type: "queue_after_active" },

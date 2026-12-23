@@ -7147,6 +7147,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                       driver: CODEX_PROVIDER,
                       // Codex starts a new turn from this text, so nothing is buffered.
                       delivery: "message_text",
+                      sourceRunId: context.input.runId,
                       detail: codexBackgroundCommandDetail(item),
                       notification: {
                         ...backgroundWorkNotification([
@@ -8763,6 +8764,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                     threadId: parent.projectionThreadId,
                     providerThreadId: parent.providerThread.id,
                     driver: CODEX_PROVIDER,
+                    sourceRunId: parent.input.runId,
                     detail: codexNativeSubagentDetail(task),
                     // The detail is the whole wake; Codex buffers no output for it.
                     delivery: "message_text",
