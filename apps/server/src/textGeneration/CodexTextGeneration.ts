@@ -28,6 +28,7 @@ import {
 } from "../provider/codexLaunchArgs.ts";
 import { codexAppServerEnvironment, probeCodexCliVersion } from "../provider/CodexProvider.ts";
 import { linkApplicationCodexHome } from "../provider/Drivers/CodexHomeLayout.ts";
+import { codexExecUsage } from "../provider/Drivers/codexUsage.ts";
 import * as TextGenerationOperations from "@seszat/provider-core/server/textGenerationOperations";
 import {
   normalizeCliError,
@@ -270,7 +271,7 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
     return servers.filter((server) => server.enabled).map((server) => server.name);
   });
 
-  /** Runs one `codex exec` and returns its last message. Without a schema it gets no tools. */
+  /** Runs one `codex exec`. Without a schema it gets no tools and reports its usage. */
   const runCodex = Effect.fn("runCodex")(function* ({
     operation,
     cwd,
@@ -334,9 +335,7 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
         : undefined;
       const home =
         (schemaPath === undefined
-          ? yield* linkApplicationCodexHome(
-              configuredHome ?? effectiveEnvironment.CODEX_HOME,
-            ).pipe(
+          ? yield* linkApplicationCodexHome(configuredHome ?? effectiveEnvironment.CODEX_HOME).pipe(
               Effect.provideService(FileSystem.FileSystem, fileSystem),
               Effect.provideService(Path.Path, path),
               Effect.mapError((cause) =>
@@ -399,7 +398,9 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
           "features.hooks=false",
           ...(disableDaybreak ? ["--config", "daybreak=false"] : []),
           ...(serviceTier ? ["--config", `service_tier="${serviceTier}"`] : []),
-          ...(schemaPath === undefined ? CODEX_TOOL_FREE_ARGS : ["--output-schema", schemaPath]),
+          ...(schemaPath === undefined
+            ? [...CODEX_TOOL_FREE_ARGS, "--json"]
+            : ["--output-schema", schemaPath]),
           "--output-last-message",
           outputPath,
           ...imagePaths.flatMap((imagePath) => ["--image", imagePath]),
@@ -450,10 +451,11 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
               : `Codex CLI command failed with code ${exitCode}.`,
         });
       }
+      return stdout;
     });
 
     return yield* Effect.gen(function* () {
-      yield* runCodexCommand().pipe(
+      const stdout = yield* runCodexCommand().pipe(
         Effect.scoped,
         Effect.timeoutOption(timeoutMs),
         Effect.flatMap(
@@ -462,12 +464,12 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
               Effect.fail(
                 new TextGenerationError({ operation, detail: "Codex CLI request timed out." }),
               ),
-            onSome: () => Effect.void,
+            onSome: Effect.succeed,
           }),
         ),
       );
 
-      return yield* fileSystem.readFileString(outputPath).pipe(
+      const text = yield* fileSystem.readFileString(outputPath).pipe(
         Effect.mapError(
           (cause) =>
             new TextGenerationError({
@@ -477,6 +479,7 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
             }),
         ),
       );
+      return { text, usage: schemaPath === undefined ? codexExecUsage(stdout) : undefined };
     }).pipe(
       Effect.ensuring(removeTempFileDir(outputPath)),
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, commandSpawner),
@@ -508,7 +511,7 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
       schemaPath,
       timeoutMs: investigate?.timeoutMs,
     }).pipe(
-      Effect.flatMap(Schema.decodeEffect(Schema.fromJsonString(outputSchema))),
+      Effect.flatMap(({ text }) => Schema.decodeEffect(Schema.fromJsonString(outputSchema))(text)),
       Effect.catchTags({
         SchemaError: (cause) =>
           Effect.fail(

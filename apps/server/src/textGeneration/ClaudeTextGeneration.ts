@@ -38,6 +38,7 @@ import {
   makeClaudeEnvironment,
 } from "../provider/Drivers/ClaudeHome.ts";
 import { readClaudeUserSettings } from "../provider/Drivers/ClaudeSkills.ts";
+import { claudeProcessUsage } from "../provider/ClaudeTurnTokenUsage.ts";
 import { readClaudeLaunchArgSettings } from "../orchestration-v2/Adapters/ClaudeAdapterSupport.ts";
 import { resolveAttachmentPath } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
@@ -113,6 +114,7 @@ const isClaudeTextResult = Schema.is(
     type: Schema.Literal("result"),
     is_error: Schema.Literal(false),
     result: Schema.String,
+    modelUsage: Schema.optionalKey(Schema.Unknown),
   }),
 );
 const decodeJsonOption = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
@@ -321,7 +323,8 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
       }).pipe(Effect.flatMap((result) => successfulOutput(operation, result)));
       const output = Option.getOrUndefined(decodeJsonOption(stdout));
       const result = (Array.isArray(output) ? output : [output]).findLast(isClaudeTextResult);
-      if (result !== undefined) return result.result;
+      if (result !== undefined)
+        return { text: result.result, usage: claudeProcessUsage(result.modelUsage) };
       return yield* new TextGenerationError({
         operation,
         detail: claudeErrorResult(stdout.trim()) ?? "Claude CLI returned unexpected output format.",
