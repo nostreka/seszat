@@ -369,12 +369,14 @@ export const runOrderedV2StartupPhases = Effect.fn(
   RecoveryError,
   OrchestrationRecoveryError,
   DelegationError,
+  QueueError,
   WorkerError,
   BootstrapError,
   SourceContext,
   RecoveryContext,
   OrchestrationRecoveryContext,
   DelegationContext,
+  QueueContext,
   WorkerContext,
   BootstrapContext,
 >(input: {
@@ -386,6 +388,7 @@ export const runOrderedV2StartupPhases = Effect.fn(
     OrchestrationRecoveryContext
   >;
   readonly recoverDelegatedTasks: Effect.Effect<void, DelegationError, DelegationContext>;
+  readonly resumeQueuedRuns: Effect.Effect<number, QueueError, QueueContext>;
   readonly startEffectWorker: Effect.Effect<void, WorkerError, WorkerContext>;
   readonly autoBootstrap: Effect.Effect<Bootstrap, BootstrapError, BootstrapContext>;
 }) {
@@ -393,6 +396,7 @@ export const runOrderedV2StartupPhases = Effect.fn(
   const recovery = yield* input.recover;
   yield* input.recoverOrchestration;
   yield* input.recoverDelegatedTasks;
+  yield* input.resumeQueuedRuns;
   yield* input.startEffectWorker;
   const bootstrap = yield* input.autoBootstrap;
   return { recovery, bootstrap } as const;
@@ -512,6 +516,11 @@ export const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: 
       recoverDelegatedTasks: runStartupPhase(
         "orchestration-v2.delegated-tasks.recover",
         orchestrator.recoverDelegatedTasks,
+      ),
+      // Nothing reacts to the turns recovery ended, so the queues it left free start here.
+      resumeQueuedRuns: runStartupPhase(
+        "orchestration-v2.queued-runs.resume",
+        orchestrator.resumeQueuedRuns,
       ),
       startEffectWorker: runStartupPhase(
         "orchestration-v2.effect-worker.start",

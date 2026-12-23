@@ -22440,6 +22440,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         });
         if (!runs.some((run) => run.restartContinuationOfRunId === sourceRunId)) {
           yield* endRestartLoad(threadId, sourceRunId);
+          // Nor is there a run whose completion would release what agents queued behind it.
+          yield* threadDispatch.withLock(
+            threadId,
+            releaseUnattendedHolds(threadId, sourceRunId).pipe(
+              Effect.andThen(startNextQueuedRun(threadId, { endedRunId: sourceRunId })),
+            ),
+          );
         }
       }
       const parentThreadId = yield* appOwnedSubagentParentThreadId(threadId);
