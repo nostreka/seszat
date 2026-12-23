@@ -208,6 +208,35 @@ it.live.each([threadId, otherThreadId])(
   30_000,
 );
 
+// regression: a notice that started a turn before the thread's own continuation made that one skip
+// itself, so the agent never heard that its turn was cut.
+it.live(
+  "tells a turn that overtakes the continuation to continue the cut turn",
+  () =>
+    Effect.gen(function* () {
+      const server = yield* restartedServer;
+      yield* Effect.gen(function* () {
+        const context = yield* Effect.context<Orchestrator.OrchestratorV2>();
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        yield* server.cutFirstTurn;
+        // Changed last, so recovery visits it after it settled the cut thread.
+        yield* server.openApproval(otherThreadId);
+        server.duringRecovery.current = (visited) =>
+          visited === otherThreadId
+            ? server
+                .send(threadId, "a subagent stopped", "server")
+                .pipe(Effect.provideContext(context), Effect.orDie)
+            : Effect.void;
+        yield* server.restart;
+        const texts = yield* server.received(threadId, "a subagent stopped");
+        const { runs } = yield* orchestrator.getThreadProjection(threadId);
+        assert.isFalse(runs.some((run) => run.restartContinuationOfRunId !== undefined));
+        assert.include(texts.at(-1), "continue where you left off");
+      }).pipe(Effect.provide(server.layer));
+    }).pipe(Effect.scoped),
+  30_000,
+);
+
 // regression: a turn cut while it waited for an approval got no continuation, and recovery held the
 // queue until a later turn completed, so nothing ever ran in the thread again.
 it.live(
