@@ -359,6 +359,11 @@ export interface EffectOutboxV2Shape {
     readonly effectTypes: ReadonlyArray<OrchestrationEffectRequestV2["type"]>;
     readonly effectIdPrefix?: string;
   }) => Effect.Effect<boolean, EffectOutboxError>;
+  /** Whether a Stop of these threads has not reached their delegated tasks, or gave up on it after `since`. */
+  readonly hasUndeliveredStop: (
+    threadIds: ReadonlyArray<ThreadId>,
+    since: DateTime.Utc,
+  ) => Effect.Effect<boolean, EffectOutboxError>;
   /** Each message's first steer effect: it records which runs were queued before the message. */
   readonly firstSteers: (
     threadId: ThreadId,
@@ -772,6 +777,25 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           return rows.length > 0;
         },
         Effect.mapError((cause) => new EffectOutboxError({ operation: "has-unsettled", cause })),
+      ),
+      hasUndeliveredStop: Effect.fn("EffectOutbox.hasUndeliveredStop")(
+        function* (threadIds, since) {
+          const rows = yield* sql`
+            SELECT 1
+            FROM orchestration_v2_effect_outbox
+            WHERE thread_id IN ${sql.in(threadIds)}
+              AND effect_type = 'delegated-tasks.stop'
+              AND (
+                status IN ('pending', 'running')
+                OR (status = 'failed' AND created_at >= ${DateTime.formatIso(since)})
+              )
+            LIMIT 1
+          `;
+          return rows.length > 0;
+        },
+        Effect.mapError(
+          (cause) => new EffectOutboxError({ operation: "has-undelivered-stop", cause }),
+        ),
       ),
       firstSteers: (threadId, messageIds) =>
         (messageIds.length === 0

@@ -11,6 +11,7 @@ import {
 } from "@seszat/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
 
@@ -20,6 +21,7 @@ import {
 } from "../../testkit/CapturingCodexAdapter.ts";
 import { TEST_MODEL_SELECTION as modelSelection } from "../../testkit/PersistenceFixtures.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
+import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
@@ -29,16 +31,16 @@ import * as ProviderRuntimeRecoveryService from "./ProviderRuntimeRecoveryServic
 const threadId = ThreadId.make("thread:cut");
 const otherThreadId = ThreadId.make("thread:other");
 
-/** A thread whose first turn is cut by a restart; every later turn ends at once. */
-const restartedServer = Effect.gen(function* () {
+/** A server whose first `heldTurns` turns run until a restart cuts them; later turns end at once. */
+const restartedServer = Effect.fn(function* (heldTurns = 1) {
   const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
-  let held = false;
+  let held = 0;
   const adapter = makeCapturingCodexAdapter(turns, {
     response: "Done",
     modelSelection,
     holdTurn: Effect.suspend(() => {
-      if (held) return Effect.void;
-      held = true;
+      if (held === heldTurns) return Effect.void;
+      held += 1;
       return Effect.never;
     }),
   });
@@ -177,7 +179,18 @@ const restartedServer = Effect.gen(function* () {
     yield* orchestrator.resumeQueuedRuns;
     yield* EffectWorker.runDaemon.pipe(Effect.forkScoped);
   });
-  return { layer, duringRecovery, send, received, openApproval, cutFirstTurn, restart };
+  return {
+    layer,
+    duringRecovery,
+    turns: Ref.get(turns),
+    create,
+    send,
+    received,
+    eventually,
+    openApproval,
+    cutFirstTurn,
+    restart,
+  };
 });
 
 // regression: recovery cancelled every unsettled start once it was done, including the start of a
@@ -186,7 +199,7 @@ it.live.each([threadId, otherThreadId])(
   "starts a turn that was sent while restart recovery was settling %s",
   (settling) =>
     Effect.gen(function* () {
-      const server = yield* restartedServer;
+      const server = yield* restartedServer();
       yield* Effect.gen(function* () {
         const context = yield* Effect.context<Orchestrator.OrchestratorV2>();
         yield* server.cutFirstTurn;
@@ -214,7 +227,7 @@ it.live(
   "tells a turn that overtakes the continuation to continue the cut turn",
   () =>
     Effect.gen(function* () {
-      const server = yield* restartedServer;
+      const server = yield* restartedServer();
       yield* Effect.gen(function* () {
         const context = yield* Effect.context<Orchestrator.OrchestratorV2>();
         const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -243,7 +256,7 @@ it.live(
   "continues a turn that was waiting for an approval, then its queue",
   () =>
     Effect.gen(function* () {
-      const server = yield* restartedServer;
+      const server = yield* restartedServer();
       yield* Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const { runs } = yield* server.cutFirstTurn;
@@ -272,7 +285,7 @@ it.live.each(["cannot be planned", "is given up"] as const)(
   "starts an agent's queued message when a continuation %s",
   (reason) =>
     Effect.gen(function* () {
-      const server = yield* restartedServer;
+      const server = yield* restartedServer();
       yield* Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const sink = yield* EventSink.EventSinkV2;
@@ -316,6 +329,127 @@ it.live.each(["cannot be planned", "is given up"] as const)(
         assert.equal((yield* server.received(threadId, "queued by an agent")).length, 3);
         const projection = yield* orchestrator.getThreadProjection(threadId);
         assert.include(projection.runs[1], { status: "queued", queueHeld: true });
+      }).pipe(Effect.provide(server.layer));
+    }).pipe(Effect.scoped),
+  30_000,
+);
+
+/** A parent in the middle of a turn that delegated a task, whose subagent is working on it. */
+const delegate = Effect.fn(function* (server: Effect.Success<ReturnType<typeof restartedServer>>) {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const working = (id: ThreadId) =>
+    server.eventually(orchestrator.getThreadProjection(id), (projection) =>
+      projection.providerTurns.some((turn) => turn.status === "running"),
+    );
+  yield* server.create(threadId);
+  yield* server.send(threadId, "first", "user");
+  const parentRun = (yield* working(threadId)).runs[0]!;
+  yield* orchestrator.dispatch({
+    type: "delegated_task.request",
+    createdBy: "agent",
+    creationSource: "mcp",
+    commandId: CommandId.make("delegate"),
+    parentThreadId: threadId,
+    parentRunId: parentRun.id,
+    parentNodeId: parentRun.rootNodeId!,
+    task: "delegated work",
+    modelSelection,
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    completionWake: "always",
+  });
+  const childThreadId = (yield* orchestrator.getThreadProjection(threadId)).subagents[0]!
+    .childThreadId!;
+  const childRun = (yield* working(childThreadId)).runs[0]!;
+  return { parentRun, childThreadId, childRun };
+});
+
+// regression: any earlier interrupt of the parent's turn counted as a Stop of the subagent, so a
+// subagent that had kept working silently ended at the next restart.
+it.live(
+  "continues a subagent that kept working after its parent's turn was interrupted",
+  () =>
+    Effect.gen(function* () {
+      const server = yield* restartedServer(2);
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const { childThreadId } = yield* Effect.gen(function* () {
+          yield* EffectWorker.runDaemon.pipe(Effect.forkScoped);
+          const delegated = yield* delegate(server);
+          yield* orchestrator.dispatch({
+            type: "run.interrupt",
+            commandId: CommandId.make("interrupt-parent"),
+            threadId,
+            runId: delegated.parentRun.id,
+          });
+          yield* server.eventually(orchestrator.getThreadProjection(threadId), (projection) =>
+            projection.runs.some((run) => run.status === "interrupted"),
+          );
+          return delegated;
+        }).pipe(Effect.scoped);
+        yield* server.restart;
+        yield* server.received(childThreadId, "Continue where you left off");
+        assert.equal((yield* server.turns).at(-1)?.threadId, childThreadId);
+      }).pipe(Effect.provide(server.layer));
+    }).pipe(Effect.scoped),
+  30_000,
+);
+
+// A Stop of the parent that had not reached its subagent when the server died must still hold.
+it.live.each(["had not begun", "waits for a retry", "gave up"] as const)(
+  "does not continue a subagent when passing on its parent's Stop %s",
+  (state) =>
+    Effect.gen(function* () {
+      const server = yield* restartedServer(2);
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const { childThreadId, childRun } = yield* Effect.gen(function* () {
+          yield* EffectWorker.runDaemon.pipe(Effect.forkScoped);
+          return yield* delegate(server);
+        }).pipe(Effect.scoped);
+        yield* orchestrator.dispatch({
+          type: "thread.stop",
+          commandId: CommandId.make("stop-parent"),
+          threadId,
+        });
+        if (state !== "had not begun") {
+          const attempt = {
+            effectId: "effect:stop-parent:delegated-tasks.stop",
+            workerId: "lost-worker",
+            error: "The subagent did not answer.",
+          };
+          // The parent's own interrupt comes first; both belong to the control lane.
+          yield* outbox.claimNext({ workerId: attempt.workerId, lane: "control" }).pipe(
+            Effect.flatMap((claimed) =>
+              Option.isSome(claimed) && claimed.value.id !== attempt.effectId
+                ? outbox.succeed({ effectId: claimed.value.id, workerId: attempt.workerId })
+                : Effect.void,
+            ),
+            Effect.repeat({
+              until: () =>
+                outbox
+                  .get(attempt.effectId)
+                  .pipe(Effect.map(Option.exists((effect) => effect.status === "running"))),
+              times: 5,
+            }),
+          );
+          assert.isTrue(
+            yield* state === "gave up"
+              ? outbox.fail(attempt)
+              : outbox.retry({ ...attempt, delayMs: 60_000 }),
+          );
+        }
+        yield* server.restart;
+        yield* server.eventually(
+          outbox.get(`effect:restart-continuation:${childRun.id}`),
+          Option.exists((effect) => effect.status === "succeeded"),
+        );
+        const { runs } = yield* orchestrator.getThreadProjection(childThreadId);
+        assert.deepEqual(
+          runs.map((run) => run.status),
+          ["cancelled"],
+        );
       }).pipe(Effect.provide(server.layer));
     }).pipe(Effect.scoped),
   30_000,

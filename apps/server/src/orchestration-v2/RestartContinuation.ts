@@ -2,7 +2,6 @@ import { runRanAfter } from "@seszat/shared/orchestrationV2ThreadError";
 import { resolveProjectSettings } from "@seszat/shared/projectSettings";
 import {
   CommandId,
-  isOrchestrationV2WorkActive,
   latestProviderTurnForAttempt,
   MessageId,
   type OrchestrationV2Run,
@@ -20,6 +19,7 @@ import type {
 
 import * as ServerSettings from "../serverSettings.ts";
 import { isNativeMaintenanceCommand } from "./CommandPolicy.ts";
+import * as EffectOutbox from "./EffectOutbox.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import {
   type BackgroundWorkLossCause,
@@ -101,50 +101,40 @@ export function restartContinuationBlocked(
   return restartContinuationBlockReason(...args) !== undefined;
 }
 
-/** A Stop from the user, or from the parent that delegated the task, that a restart cut short. */
+/** A Stop of the thread itself, or one of a thread above it that never reached this subagent. */
 export const restartStopRequested = Effect.fn("RestartContinuation.restartStopRequested")(
-  function* <E>(
+  function* <E, E2>(
     getThreadRecords: <K extends ProjectionRecordField>(
       threadId: ThreadId,
       fields: ReadonlyArray<K>,
       filter: ProjectionRecordFilter,
     ) => Effect.Effect<ProjectionRecords<K>, E>,
-    thread: Pick<ProjectionRuntimeRecoveryState["thread"], "id" | "lineage" | "forkedFrom">,
-    source: Pick<OrchestrationV2Run, "id" | "delegatedTaskId">,
+    hasUndeliveredStop: (
+      threadIds: ReadonlyArray<ThreadId>,
+      since: DateTime.Utc,
+    ) => Effect.Effect<boolean, E2>,
+    thread: Pick<ProjectionRuntimeRecoveryState["thread"], "id" | "lineage">,
+    source: Pick<OrchestrationV2Run, "id" | "requestedAt">,
   ) {
+    const parentOf = ({ lineage }: Pick<typeof thread, "lineage">) =>
+      lineage.relationshipToParent === "subagent" ? lineage.parentThreadId : null;
+    const ancestors: Array<ThreadId> = [];
+    let parentId = parentOf(thread);
+    while (parentId !== null && !ancestors.includes(parentId)) {
+      ancestors.push(parentId);
+      parentId = parentOf((yield* getThreadRecords(parentId, [], {})).thread);
+    }
+    // An interrupt of a parent's turn alone leaves its subagents working. A Stop reaches them
+    // through its own effect, which marks their runs before it settles, so read the effect first.
+    if (ancestors.length > 0 && (yield* hasUndeliveredStop(ancestors, source.requestedAt)))
+      return true;
     const { turnItems } = yield* getThreadRecords(thread.id, ["turnItems"], {
       turnItemRunIds: [source.id],
       turnItemTypes: ["run_interrupt_request"],
       turnItemStatuses: ["completed"],
     });
-    if (turnItems.some((item) => item.runId === source.id && item.type === "run_interrupt_request"))
-      return true;
-    const { lineage, forkedFrom } = thread;
-    const taskId =
-      source.delegatedTaskId ?? (forkedFrom?.type === "node" ? forkedFrom.nodeId : undefined);
-    if (
-      lineage.relationshipToParent !== "subagent" ||
-      lineage.parentThreadId === null ||
-      taskId === undefined
-    )
-      return false;
-    const task = (yield* getThreadRecords(lineage.parentThreadId, ["subagents"], {
-      subagentIds: [taskId],
-    })).subagents.find((candidate) => candidate.id === taskId);
-    // A settled task no longer owns later work in its thread.
-    if (
-      task === undefined ||
-      task.runId === null ||
-      task.result !== null ||
-      !isOrchestrationV2WorkActive(task.status)
-    )
-      return false;
-    return (
-      (yield* getThreadRecords(lineage.parentThreadId, ["turnItems"], {
-        turnItemTypes: ["run_interrupt_request"],
-        turnItemStatuses: ["completed"],
-        turnItemRunIds: [task.runId],
-      })).turnItems.length > 0
+    return turnItems.some(
+      (item) => item.runId === source.id && item.type === "run_interrupt_request",
     );
   },
 );
@@ -328,7 +318,15 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
         reason: "restart-limit",
       });
     }
-    if (yield* restartStopRequested(threads.getThreadRecords, projection.thread, source))
+    const outbox = yield* EffectOutbox.EffectOutboxV2;
+    if (
+      yield* restartStopRequested(
+        threads.getThreadRecords,
+        outbox.hasUndeliveredStop,
+        projection.thread,
+        source,
+      )
+    )
       return yield* skip("stop-requested");
     const sourceMessage = (yield* threads.getThreadRecords(input.threadId, ["messages"], {
       messageIds: [source.userMessageId],
