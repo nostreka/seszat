@@ -246,6 +246,8 @@ export const makePiTextGeneration = Effect.fn("makePiTextGeneration")(function* 
       TextGenerationOperations.withoutInvestigation("Pi", runPiJson),
     ),
     generateEphemeral: (modelSelection: ModelSelection, prompt: string, cwd: string) =>
-      runPiText({ operation: "generateEphemeral", modelSelection, prompt, cwd }),
+      runPiText({ operation: "generateEphemeral", modelSelection, prompt, cwd }).pipe(
+        Effect.map((text) => ({ text })),
+      ),
   };
 });

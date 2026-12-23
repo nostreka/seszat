@@ -56,6 +56,29 @@ function readCodexTokenUsage(value: unknown): CodexTokenUsage | null {
   return isCodexTokenUsage(usage) ? usage : null;
 }
 
+const tokenTotals = (usage: CodexTokenUsage): UsageTokenTotals => ({
+  // Codex reports `input_tokens` inclusive of the cached portion.
+  uncachedInputTokens:
+    usage.input_tokens - usage.cached_input_tokens - usage.cache_write_input_tokens,
+  cachedInputTokens: usage.cached_input_tokens,
+  cacheCreationTokens: usage.cache_write_input_tokens,
+  outputTokens: usage.output_tokens,
+  // Reported inside output_tokens, surfaced separately for the token mix.
+  reasoningTokens: usage.reasoning_output_tokens,
+});
+
+/** The usage a finished `codex exec --json` reports, or undefined when it reports none. */
+export function codexExecUsage(stdout: string): UsageTokenTotals | undefined {
+  const line = stdout.split("\n").findLast((entry) => entry.includes('"turn.completed"'));
+  if (line === undefined) return undefined;
+  try {
+    const usage = readCodexTokenUsage((JSON.parse(line) as { usage?: unknown }).usage);
+    return usage ? tokenTotals(usage) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 // Every move of the baseline dates it, so an older snapshot re-emitted later is never a rewind.
 function dateCodexBaseline(state: CodexScanState, timestampMs: number) {
   state.latestCumulativeAtMs = Math.max(state.latestCumulativeAtMs ?? timestampMs, timestampMs);
@@ -450,20 +473,7 @@ function codexRequestRecord(
   usage: CodexTokenUsage,
   { timestampMs, model, turnId, speed, sawThreadSettings }: CodexRequestAttribution,
 ): UsageRecord {
-  const inputTokens = usage.input_tokens;
-  const cachedInputTokens = usage.cached_input_tokens;
-  const cacheCreationTokens = usage.cache_write_input_tokens;
-  const outputTokens = usage.output_tokens;
-
-  const totals: UsageTokenTotals = {
-    // Codex reports `input_tokens` inclusive of the cached portion.
-    uncachedInputTokens: inputTokens - cachedInputTokens - cacheCreationTokens,
-    cachedInputTokens,
-    cacheCreationTokens,
-    outputTokens,
-    // Reported inside output_tokens, surfaced separately for the token mix.
-    reasoningTokens: usage.reasoning_output_tokens,
-  };
+  const totals = tokenTotals(usage);
 
   return {
     provider: "codex",
