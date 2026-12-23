@@ -230,6 +230,7 @@ export const make = Effect.gen(function* () {
       sharedSettingsSync: true,
       storageCleanup: true,
       storageCleanupRun: true,
+      storageCleanupPreview: true,
       databaseStorage: true,
       textGeneratorUpdates: true,
       agentMcpServerUpdates: true,
