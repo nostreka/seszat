@@ -35,6 +35,10 @@ export interface Scene {
   rich?: { id: number };
   /** The page moved the focus before all of the text was typed. */
   changed?: boolean;
+  /** Page width, height and density. Absent if the Browser cannot resize tabs. */
+  size?: [number, number, number];
+  /** An agent set this size. Otherwise the page follows the view of the person in control. */
+  pinned?: boolean;
   /** The page waits for an answer. Absent from every reply once it goes on. */
   dialog?: { id: number; type: string; origin: string | null; message: string; value?: string };
   /** The page waits for files. Absent once it has them or moved on. */
