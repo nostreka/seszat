@@ -574,6 +574,14 @@ export const make = Effect.gen(function* () {
         Effect.mapError(fail("getChangeRequestChecks")),
       ),
 
+    getMergeCommitChecks: ({ mergeCommitSha, ...input }) =>
+      mergeCommitSha === undefined
+        ? Effect.succeed(null)
+        : cli.listCommitChecks({ ...input, commitSha: mergeCommitSha }).pipe(
+            Effect.map((checks) => ({ commitSha: mergeCommitSha, checks })),
+            Effect.mapError(fail("getMergeCommitChecks")),
+          ),
+
     getChangeRequest: (input) =>
       readChecks(input).pipe(
         Effect.map((pullRequest): ProviderChangeRequestDetail => ({
@@ -927,6 +935,7 @@ export const make = Effect.gen(function* () {
     getChangeRequestWatchFingerprint: inRepository(provider.getChangeRequestWatchFingerprint),
     getChangeRequestPreview: inRepository(provider.getChangeRequestPreview),
     getChangeRequestChecks: inRepository(provider.getChangeRequestChecks),
+    getMergeCommitChecks: inRepository(provider.getMergeCommitChecks),
     getChangeRequest: inRepository(provider.getChangeRequest),
     getChangeRequestActivity: inRepository(provider.getChangeRequestActivity),
     getReviewThreadComments: inRepository(provider.getReviewThreadComments),

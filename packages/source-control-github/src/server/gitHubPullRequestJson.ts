@@ -750,6 +750,102 @@ function toChecks(
   return dedupeChecks(toCheckEntries(raw));
 }
 
+const CommitCheckRunsSchema = Schema.Struct({
+  total_count: Schema.Int,
+  check_runs: Schema.Array(
+    Schema.Struct({
+      name: Schema.String,
+      status: Schema.NullOr(Schema.String),
+      conclusion: Schema.NullOr(Schema.String),
+      html_url: Schema.optional(Schema.NullOr(Schema.String)),
+      details_url: Schema.optional(Schema.NullOr(Schema.String)),
+      started_at: Schema.optional(Schema.NullOr(Schema.String)),
+      completed_at: Schema.optional(Schema.NullOr(Schema.String)),
+      check_suite: Schema.optional(Schema.NullOr(Schema.Struct({ id: Schema.Number }))),
+    }),
+  ),
+});
+export const decodeCommitCheckRuns = Schema.decodeUnknownResult(
+  Schema.fromJsonString(CommitCheckRunsSchema),
+);
+
+export type GitHubCommitCheckRun = (typeof CommitCheckRunsSchema.Type)["check_runs"][number];
+
+const CommitCheckSuitesSchema = Schema.Struct({
+  check_suites: Schema.Array(
+    Schema.Struct({
+      status: Schema.NullOr(Schema.String),
+      latest_check_runs_count: Schema.Int,
+      app: Schema.NullOr(
+        Schema.Struct({ slug: Schema.optional(Schema.String), name: Schema.String }),
+      ),
+    }),
+  ),
+});
+export const decodeCommitCheckSuites = Schema.decodeUnknownResult(
+  Schema.fromJsonString(CommitCheckSuitesSchema),
+);
+
+const CommitStatusSchema = Schema.Struct({
+  statuses: Schema.Array(
+    Schema.Struct({
+      context: Schema.String,
+      state: Schema.String,
+      description: Schema.optional(Schema.NullOr(Schema.String)),
+      target_url: Schema.optional(Schema.NullOr(Schema.String)),
+    }),
+  ),
+});
+export const decodeCommitStatus = Schema.decodeUnknownResult(
+  Schema.fromJsonString(CommitStatusSchema),
+);
+
+/**
+ * A commit's checks. A job behind `needs` has no check run until it starts, so an unfinished suite
+ * whose runs all ended still counts as a pending check. Apps that never report leave a queued suite
+ * without runs, which only GitHub Actions fills later.
+ */
+export function toCommitChecks(input: {
+  readonly runs: (typeof CommitCheckRunsSchema.Type)["check_runs"];
+  readonly suites: (typeof CommitCheckSuitesSchema.Type)["check_suites"];
+  readonly statuses: (typeof CommitStatusSchema.Type)["statuses"];
+}): ReadonlyArray<PullRequestCheck> {
+  const checks = toChecks([
+    ...input.runs.map((run) => ({
+      name: run.name,
+      status: run.status,
+      conclusion: run.conclusion,
+      detailsUrl: run.html_url ?? run.details_url,
+      startedAt: run.started_at,
+      completedAt: run.completed_at,
+      // Two workflows can name a job alike; the suite tells their runs apart.
+      workflowName: run.check_suite == null ? null : String(run.check_suite.id),
+    })),
+    ...input.statuses.map((status) => ({
+      context: status.context,
+      state: status.state,
+      description: status.description,
+      targetUrl: status.target_url,
+    })),
+  ]);
+  const unfinished = input.suites.find(
+    (suite) =>
+      suite.status !== "completed" &&
+      (suite.latest_check_runs_count > 0 || suite.app?.slug === "github-actions"),
+  );
+  return unfinished === undefined || checks.some((check) => check.status === "pending")
+    ? checks
+    : [
+        ...checks,
+        {
+          name: unfinished.app?.name ?? "Checks",
+          status: "pending",
+          description: null,
+          url: null,
+        },
+      ];
+}
+
 function isReviewVerdict(reviewState: string | null): boolean {
   switch (reviewState?.toUpperCase()) {
     case "APPROVED":

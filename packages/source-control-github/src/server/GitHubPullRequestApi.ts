@@ -33,6 +33,7 @@ import {
   PullRequestMergeMethod,
   TrimmedNonEmptyString,
   type PullRequestAction,
+  type PullRequestCheck,
   type PullRequestStackHead,
   type PullRequestActor,
   type PullRequestReferenceCandidate,
@@ -137,7 +138,12 @@ import {
   type GitHubPullRequestActivityPage,
   type GitHubWorkflowRunPage,
   type GitHubPullRequestListItem,
+  type GitHubCommitCheckRun,
   type GitHubPullRequestSearchItem,
+  decodeCommitCheckRuns,
+  decodeCommitCheckSuites,
+  decodeCommitStatus,
+  toCommitChecks,
   type GitHubPullRequestStack,
   type GitHubReviewThreadComments,
   type GitHubWorkflowRunApproval,
@@ -725,6 +731,13 @@ export class GitHubPullRequestApi extends Context.Service<
       readonly host: string;
       readonly number: number;
     }) => Effect.Effect<GitHubPullRequestStack | null, GitHubPullRequestApiError>;
+
+    /** Everything GitHub runs on one commit, such as the one a merge left on the base branch. */
+    readonly listCommitChecks: (input: {
+      readonly repository: string;
+      readonly host: string;
+      readonly commitSha: string;
+    }) => Effect.Effect<ReadonlyArray<PullRequestCheck>, GitHubPullRequestApiError>;
 
     /** Null when nothing open sits below it to stack on, or the host has no stacks. */
     readonly linkPullRequestStack: (input: {
@@ -2518,6 +2531,34 @@ export const make = Effect.gen(function* () {
         });
       },
     ),
+
+    listCommitChecks: Effect.fn("GitHubPullRequestApi.listCommitChecks")(function* (input) {
+      const { owner, name } = parseRepositorySelector(input.repository);
+      const operation = "listCommitChecks";
+      const root = `repos/${owner}/${name}/commits/${encodeURIComponent(input.commitSha)}`;
+      const read = <A>(path: string, decode: RestReadInput<A>["decode"]) =>
+        restRead({ cwd: "", host: input.host, operation, path: `${root}/${path}`, decode });
+      const runs = Effect.gen(function* () {
+        const found: Array<GitHubCommitCheckRun> = [];
+        for (let page = 1; ; page++) {
+          const { check_runs, total_count } = yield* read(
+            `check-runs?per_page=100&page=${page}`,
+            decodeCommitCheckRuns,
+          );
+          found.push(...check_runs);
+          if (check_runs.length === 0 || found.length >= total_count) return found;
+        }
+      });
+      const [check_runs, { check_suites }, { statuses }] = yield* Effect.all(
+        [
+          runs,
+          read("check-suites?per_page=100", decodeCommitCheckSuites),
+          read("status?per_page=100", decodeCommitStatus),
+        ],
+        { concurrency: 3 },
+      );
+      return toCommitChecks({ runs: check_runs, suites: check_suites, statuses });
+    }),
 
     getPullRequestStack: Effect.fn("GitHubPullRequestApi.getPullRequestStack")(function (input) {
       const { owner, name } = parseRepositorySelector(input.repository);

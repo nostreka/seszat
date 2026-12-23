@@ -311,6 +311,7 @@ export function evaluatePullRequestWatch(
       checksAwaitedSince,
       checksPending,
       ...(watch.until !== undefined && { until: watch.until }),
+      ...(watch.mergeChecks !== undefined && { mergeChecks: watch.mergeChecks }),
     },
     exhausted: commentsOnly && wakes >= PULL_REQUEST_WATCH_WAKE_LIMIT,
   };
@@ -531,6 +532,108 @@ export function pullRequestWatchEndMessage(input: {
       source: { kind: "monitor" },
       outcome: merged ? "completed" : "updated",
       summary: `#${input.number}: ${merged ? "merged" : "closed"}, stopped watching`,
+    },
+  };
+}
+
+/** Checks register a little after a merge, and the merge queue can leave finished ones behind. */
+const MERGE_CHECKS_SETTLE_MS = 60_000;
+
+type MergeChecksOutcome =
+  | { readonly kind: "passed"; readonly count: number }
+  | {
+      readonly kind: "failed";
+      readonly failed: ReadonlyArray<PullRequestCheck>;
+      readonly running: number;
+    }
+  | { readonly kind: "awaiting-approval"; readonly checks: ReadonlyArray<PullRequestCheck> }
+  | { readonly kind: "none"; readonly minutes: number };
+
+/** Null while the merge commit's checks can still change the answer. */
+export function evaluateMergeChecks(
+  checks: ReadonlyArray<PullRequestCheck>,
+  mergedAt: number,
+  now: number,
+): MergeChecksOutcome | null {
+  const elapsed = now - mergedAt;
+  if (elapsed < MERGE_CHECKS_SETTLE_MS) return null;
+  const failed = checks.filter(isFailedCheck);
+  const running = checks.filter((check) => check.status === "pending").length;
+  if (failed.length > 0) return { kind: "failed", failed, running };
+  if (running > 0) return null;
+  const awaiting = checks.filter((check) => check.status === "action-required");
+  if (awaiting.length > 0) return { kind: "awaiting-approval", checks: awaiting };
+  if (checks.length > 0) return { kind: "passed", count: checks.length };
+  return elapsed >= PULL_REQUEST_WATCH_NO_CHECKS_MS
+    ? { kind: "none", minutes: Math.round(PULL_REQUEST_WATCH_NO_CHECKS_MS / 60_000) }
+    : null;
+}
+
+export function mergeChecksMessage(input: {
+  readonly number: number;
+  readonly url: string;
+  readonly baseBranch: string;
+  readonly commitSha: string | null;
+  readonly outcome: MergeChecksOutcome;
+}): PullRequestWatchWake {
+  const { outcome } = input;
+  const commit = input.commitSha === null ? "" : ` as ${input.commitSha.slice(0, 7)}`;
+  const { lines, result, summary } = ((): {
+    readonly lines: ReadonlyArray<string>;
+    readonly result: OrchestrationV2Notification["outcome"];
+    readonly summary: string;
+  } => {
+    switch (outcome.kind) {
+      case "passed":
+        return {
+          lines: [
+            `- All ${outcome.count} ${outcome.count === 1 ? "check" : "checks"} on the merge commit passed.`,
+          ],
+          result: "completed",
+          summary: "merge commit checks passed",
+        };
+      case "failed":
+        return {
+          lines: [
+            `- Checks failed on the merge commit${outcome.running === 0 ? "" : `, with ${outcome.running} still running`}:`,
+            ...listed(outcome.failed, failedCheckLine),
+          ],
+          result: "failed",
+          summary: "merge commit checks failed",
+        };
+      case "awaiting-approval":
+        return {
+          lines: [
+            "- Checks on the merge commit are waiting for approval or action from a maintainer:",
+            ...listed(
+              outcome.checks,
+              (check) => `  - ${check.name}${check.url ? ` ${check.url}` : ""}`,
+            ),
+          ],
+          result: "updated",
+          summary: "merge commit checks await approval",
+        };
+      case "none":
+        return {
+          lines: [
+            `- No checks have reported on the merge commit after ${outcome.minutes} minutes. None may be configured to run on ${input.baseBranch}.`,
+          ],
+          result: "updated",
+          summary: "no merge commit checks reported",
+        };
+    }
+  })();
+  return {
+    text: [
+      `Pull request #${input.number} (${input.url}) was merged into ${input.baseBranch}${commit}:`,
+      ...lines,
+      "",
+      "Seszat stopped watching it. Act on the result as your task requires.",
+    ].join("\n"),
+    notification: {
+      source: { kind: "monitor" },
+      outcome: result,
+      summary: `#${input.number}: ${summary}`,
     },
   };
 }

@@ -102,6 +102,23 @@ function remark(
   };
 }
 
+const toChecks = (builds: ReadonlyArray<OneDevCli.OneDevBuild>) =>
+  dedupeChecks(
+    builds.map((build) => ({
+      workflowName: null,
+      at: Option.match(build.submittedAt, {
+        onNone: () => null,
+        onSome: DateTime.formatIso,
+      }),
+      check: {
+        name: build.jobName,
+        status: checkStatus(build.status),
+        description: `Build #${build.number}`,
+        url: build.url,
+      },
+    })),
+  );
+
 export const make = Effect.gen(function* () {
   const cli = yield* OneDevCli.OneDevCli;
 
@@ -127,6 +144,12 @@ export const make = Effect.gen(function* () {
   const provider: PullRequestProviderApi = {
     kind: SourceControlProviderKind.make("onedev"),
     capabilities: CAPABILITIES,
+    readsPublicHostWithoutCheckout: true,
+    unavailableRequirement: {
+      missing: "Install OneDev's `tod` command on the Seszat server.",
+      unauthenticated:
+        "Give the Seszat server a valid OneDev access token in ONEDEV_ACCESS_TOKEN, or a file holding one in ONEDEV_TOKEN_FILE.",
+    },
     getViewer: (input) => cli.getViewer(input).pipe(Effect.mapError(fail("getViewer"))),
     listChangeRequests: (input) => {
       const count = Math.min(input.limit + 1, 100);
@@ -183,26 +206,25 @@ export const make = Effect.gen(function* () {
           mergedAt: pullRequest.state === "merged" ? closedAt : null,
           closedAt: pullRequest.state === "closed" ? closedAt : null,
           reviewers: [],
-          checks: dedupeChecks(
-            [...headBuilds, ...mergeBuilds].map((build) => ({
-              workflowName: null,
-              at: Option.match(build.submittedAt, {
-                onNone: () => null,
-                onSome: DateTime.formatIso,
-              }),
-              check: {
-                name: build.jobName,
-                status: checkStatus(build.status),
-                description: `Build #${build.number}`,
-                url: build.url,
-              },
-            })),
-          ),
+          checks: toChecks([...headBuilds, ...mergeBuilds]),
           mergeCapabilities: { merge: false, squash: false, rebase: false },
           viewerPermissions: VIEWER_PERMISSIONS,
         } satisfies ProviderChangeRequestDetail;
       },
       Effect.mapError(fail("getChangeRequest")),
+    ),
+    getMergeCommitChecks: Effect.fn("OneDevPullRequestProvider.getMergeCommitChecks")(
+      function* (input) {
+        const commitSha = yield* cli.getMergeCommit(input);
+        if (commitSha === null) return null;
+        const builds = yield* cli.listCommitBuilds({
+          cwd: input.cwd,
+          repository: input.repository,
+          commit: commitSha,
+        });
+        return { commitSha, checks: toChecks(builds) };
+      },
+      Effect.mapError(fail("getMergeCommitChecks")),
     ),
     getChangeRequestActivity: Effect.fn("OneDevPullRequestProvider.getChangeRequestActivity")(
       function* (input) {
