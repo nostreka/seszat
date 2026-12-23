@@ -25,6 +25,7 @@ export interface Scene {
   controls: Target[];
   selected?: string[];
   refused?: string;
+  outcome?: string;
   closed?: boolean;
   back?: boolean;
   forward?: boolean;
@@ -41,6 +42,9 @@ export interface Scene {
   pinned?: boolean;
   /** The Browser supports modifier flags (`ctrl`, `shift`) on `point`. */
   clickModifiers?: boolean;
+  canvasInput?: boolean;
+  shape?: number;
+  hit?: { id?: number; blocked?: boolean };
   /** The page waits for an answer. Absent from every reply once it goes on. */
   dialog?: { id: number; type: string; origin: string | null; message: string; value?: string };
   /** The page waits for files. Absent once it has them or moved on. */

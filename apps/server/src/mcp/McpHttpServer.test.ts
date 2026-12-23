@@ -16,6 +16,7 @@ import {
   ProviderSessionId,
   RunId,
   RuntimeMode,
+  PREVIEW_AUTOMATION_SERVER_OPERATIONS,
   SERVER_BROWSER_AUTOMATION_CLIENT_ID,
   ThreadId,
 } from "@seszat/contracts";
@@ -236,7 +237,16 @@ const serveSnapshots = (clientId: string, result: unknown, personalBrowser = fal
     const broker = yield* PreviewAutomationBroker.PreviewAutomationBroker;
     const connected = yield* Deferred.make<void>();
     const inputs: Array<unknown> = [];
-    const events = yield* broker.connect({ clientId, environmentId }, { personalBrowser });
+    const events = yield* broker.connect(
+      {
+        clientId,
+        environmentId,
+        ...(clientId === SERVER_BROWSER_AUTOMATION_CLIENT_ID
+          ? { supportedOperations: PREVIEW_AUTOMATION_SERVER_OPERATIONS }
+          : {}),
+      },
+      { personalBrowser },
+    );
     yield* Stream.runForEach(events, (event) => {
       if (event.type === "connected") return Deferred.succeed(connected, undefined);
       inputs.push(event.request.input);
@@ -886,6 +896,7 @@ it.effect("checks each preview_act action against that action's own input", () =
       expect(JSON.stringify(desktopModClick.content)).toContain(
         "Use a plain click there, or open the page in the server browser.",
       );
+      expect((yield* callTool("preview_act", { action: "click", x: 1, y: 1 })).isError).toBe(true);
       expect(inputs).toHaveLength(beforeDesktopMod);
 
       const badMod = yield* callTool("preview_act", {
@@ -907,6 +918,17 @@ it.effect("checks each preview_act action against that action's own input", () =
       });
       expect(serverModClick.isError).toBe(false);
       expect(serverInputs.at(-2)).toEqual({ locator: "text=Photo", modifiers: ["Control"] });
+      const source = { x: 20, y: 30 };
+      for (const target of ["text=Photo", { x: 90, y: 120 }]) {
+        expect((yield* callTool("preview_act", { action: "drag", source, target })).isError).toBe(
+          false,
+        );
+        expect(serverInputs.at(-2)).toEqual({ source, target });
+      }
+      const invalid = yield* Effect.flip(
+        callTool("preview_act", { action: "drag", source, target: { x: 2 } }),
+      );
+      expect(invalid.message).toContain('["target"]["y"]');
     }),
   ).pipe(Effect.provide(layerTest)),
 );

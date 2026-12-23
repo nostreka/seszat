@@ -1071,7 +1071,9 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
 
     const deferred = yield* Deferred.make<unknown, PreviewAutomationError>();
     let browserReason: PreviewAutomationNoAvailableHostError["browserReason"];
-    let modifiersRefused: PreviewAutomationRequestErrorContext | undefined;
+    let desktopRefusal:
+      | { context: PreviewAutomationRequestErrorContext; reason: string }
+      | undefined;
     const wantsDesktop = input.operation === "open" && isDesktopOpen(input.input);
     const reuseDisabled = input.operation === "open" && isReuseDisabled(input.input);
     const route = yield* SynchronizedRef.modify(state, (current) => {
@@ -1336,8 +1338,18 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
         "modifiers" in input.input &&
         Array.isArray(input.input.modifiers) &&
         input.input.modifiers.length > 0;
-      if (hasClickModifiers && !onServer) {
-        modifiersRefused = context;
+      const pointClick =
+        input.operation === "click" &&
+        typeof input.input === "object" &&
+        input.input !== null &&
+        ("x" in input.input || ("clickCount" in input.input && input.input.clickCount !== 1));
+      if (!onServer && (hasClickModifiers || pointClick || input.operation === "drag")) {
+        desktopRefusal = {
+          context,
+          reason: hasClickModifiers
+            ? "Connected desktop tabs do not support click modifiers. Use a plain click there, or open the page in the server browser."
+            : "Use a single locator click on a shared desktop tab. For coordinates, multiple clicks or drags, open the page in the server browser.",
+        };
         return [undefined, current] as const;
       }
       const pending = new Map(current.pending);
@@ -1367,11 +1379,10 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
         { ...current, pending, requestSequence: current.requestSequence + 1 },
       ] as const;
     });
-    if (modifiersRefused) {
-      const reason =
-        "Connected desktop tabs do not support click modifiers. Use a plain click there, or open the page in the server browser.";
+    if (desktopRefusal) {
+      const { context, reason } = desktopRefusal;
       return yield* new PreviewAutomationUnsupportedClientError({
-        ...modifiersRefused,
+        ...context,
         remoteTag: "PreviewAutomationUnsupportedClientError",
         remoteMessageLength: reason.length,
         reason,

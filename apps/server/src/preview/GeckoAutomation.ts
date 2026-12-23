@@ -2,6 +2,7 @@ import {
   PreviewClearProfileError,
   SERVER_BROWSER_AUTOMATION_CLIENT_ID as clientId,
   type EnvironmentId,
+  type PreviewAutomationDragInput,
   type PreviewAutomationRequest as Request,
   type PreviewAutomationResizeInput,
   type PreviewAutomationResizeResult,
@@ -14,7 +15,11 @@ import {
   PreviewAutomationBroker,
   type PreviewAutomationConnectOptions,
 } from "../mcp/PreviewAutomationBroker.ts";
-import { ServerBrowserOperationError, toOperationError } from "./ServerBrowserPage.ts";
+import {
+  checkViewportPoint,
+  ServerBrowserOperationError,
+  toOperationError,
+} from "./ServerBrowserPage.ts";
 import { BrowserControlInterrupted } from "./SessionControl.ts";
 import type { Command, Reply, Scene, Target } from "./GeckoConnection.ts";
 import { answerPicker } from "./GeckoUpload.ts";
@@ -46,12 +51,14 @@ export function viewport(scene?: Partial<Scene>) {
 export function geckoAutomation(tabId: string, namespace = "") {
   const scene: Partial<Scene> = {};
   let serial = 0;
+  let coordinates: { rev: number; y: number; shape: number; runId: Request["runId"] } | undefined;
   const refs = new Map<string, Target>();
   let focus: Scene["focus"];
   let rich: number | undefined;
   let keyTarget: number | undefined;
   function invalidate() {
     refs.clear();
+    coordinates = undefined;
     focused({});
   }
   function focused(meta: Partial<Scene>) {
@@ -64,6 +71,7 @@ export function geckoAutomation(tabId: string, namespace = "") {
     if (
       (m.rev !== undefined && scene.rev !== m.rev) ||
       (m.y !== undefined && scene.y !== m.y) ||
+      (m.shape !== undefined && scene.shape !== m.shape) ||
       (m.url !== undefined && scene.url !== m.url) ||
       // The targets of an earlier snapshot are somewhere else now.
       (m.size !== undefined && scene.size && String(scene.size) !== String(m.size)) ||
@@ -84,6 +92,8 @@ export function geckoAutomation(tabId: string, namespace = "") {
       "size",
       "pinned",
       "clickModifiers",
+      "canvasInput",
+      "shape",
     ] as const)
       if (m[field] !== undefined) Object.assign(scene, { [field]: m[field] });
     Object.assign(scene, { dialog: m.dialog, picker: m.picker, passkey: m.passkey });
@@ -95,17 +105,42 @@ export function geckoAutomation(tabId: string, namespace = "") {
     const input = req.input as Record<string, unknown>;
     const call = async (command: Command) => {
       if (
-        ["go", "point", "key", "sync", "select", "wheel", "insert", "dialog", "resize"].includes(
-          command.op,
-        )
+        [
+          "go",
+          "point",
+          "hover",
+          "mouseDrag",
+          "key",
+          "sync",
+          "select",
+          "wheel",
+          "insert",
+          "dialog",
+          "resize",
+        ].includes(command.op)
       )
         command.metadataOnly = true;
       const reply = await send(command);
+      if (reply.meta.outcome === "unknown") {
+        const reason = reply.meta.dialog
+          ? "Answer the dialog with preview_dialog. "
+          : reply.meta.refused === "htmlDrag"
+            ? "Firefox cancelled native HTML drag and drop. "
+            : "";
+        throw new Error(
+          reason +
+            "Part of the gesture may already have reached the page. Take a fresh preview_snapshot before trying again.",
+        );
+      }
       // Either the page was already asking, or this action made it ask.
       if (reply.meta.dialog && !["inspect", "snapshot", "dialog"].includes(command.op))
         throw asking();
       if (reply.meta.refused) {
         invalidate();
+        if (reply.meta.refused === "htmlDrag")
+          throw unsupported(
+            "Firefox cancelled native HTML drag and drop. Only mouse drags are supported.",
+          );
         throw new Error(
           `Firefox refused the action (${reply.meta.refused}). Refresh the snapshot.`,
         );
@@ -122,6 +157,35 @@ export function geckoAutomation(tabId: string, namespace = "") {
       )
         throw changed();
     }
+    const requireCanvas = () => {
+      if (scene.canvasInput === false)
+        throw unsupported(
+          "Update Browser to click at coordinates, click more than once or drag the mouse.",
+        );
+      if (!coordinates || coordinates.runId !== req.runId) throw changed();
+    };
+    const position = (end: PreviewAutomationDragInput["source"]) => {
+      if (typeof end === "string") {
+        const target = refs.get(end);
+        if (!target) throw changed();
+        return target;
+      }
+      checkViewportPoint(end, viewport(scene));
+      if (!Number.isInteger(end.x) || !Number.isInteger(end.y))
+        throw new Error("Use whole CSS pixels in Firefox.");
+      return { x: end.x, v: end.y };
+    };
+    const at = async (start: { id?: number; x: number; v: number }) => {
+      const snapshot = coordinates;
+      const { rev, y, shape } = snapshot ?? scene;
+      const pos = { rev, y, shape, x: start.x, v: start.v };
+      if (start.id !== undefined) return { ...pos, id: start.id };
+      const { meta } = await call({ op: "hover", ...pos });
+      if (meta.hit?.blocked)
+        throw new Error("Firefox blocked this point. It may be a protected field.");
+      if (!meta.hit?.id || coordinates !== snapshot) throw changed();
+      return { ...pos, id: meta.hit.id };
+    };
     switch (req.operation) {
       case "status":
         if (!req.pageGuard) await call({ op: "inspect" });
@@ -181,6 +245,12 @@ export function geckoAutomation(tabId: string, namespace = "") {
         const image = input.pixelsRequired !== false;
         const { meta, pixels } = await call({ op: image ? "snapshot" : "inspect" });
         refs.clear();
+        const { rev, y, shape } = meta;
+        scene.canvasInput = meta.canvasInput === true;
+        coordinates =
+          rev !== undefined && y !== undefined && shape !== undefined
+            ? { rev, y, shape, runId: req.runId }
+            : undefined;
         const snapshot = ++serial;
         const accessibilityTree = (meta.controls ?? [])
           .map((t) => {
@@ -201,6 +271,8 @@ export function geckoAutomation(tabId: string, namespace = "") {
             return `- ${t.field || t.rich ? "textbox" : t.link ? "link" : "button"} ${JSON.stringify(t.name)} [ref=${ref}]${t.selected ? " [selected]" : ""}`;
           })
           .join("\n");
+        const { width, height } = viewport(meta);
+        const density = meta.size?.[2] ?? 2;
         const info: PreviewAutomationSnapshotMetadata = {
           tabId: tabId,
           url: meta.url ?? "",
@@ -211,7 +283,8 @@ export function geckoAutomation(tabId: string, namespace = "") {
           consoleEntries: [],
           networkEntries: [],
           actionTimeline: [],
-          screenshot: viewport(meta),
+          viewport: { width, height },
+          screenshot: { width: width * density, height: height * density },
         };
         if (!image) return info;
         if (pixels.length < 24 || pixels.readUInt32BE() !== 0x89504e47)
@@ -268,6 +341,7 @@ export function geckoAutomation(tabId: string, namespace = "") {
           Math.min((meta.height ?? 0) - viewport(meta).height, (meta.y ?? 0) + input.deltaY),
         );
         await call({ op: "sync", rev: meta.rev, y, frame: 0, scroll: true });
+        invalidate();
         return;
       }
       case "select": {
@@ -315,6 +389,24 @@ export function geckoAutomation(tabId: string, namespace = "") {
         focused(meta);
         return;
       }
+      case "drag": {
+        requireCanvas();
+        const { source, target } = req.input as PreviewAutomationDragInput;
+        const start = position(source);
+        const end = position(target);
+        if (start.x === end.x && start.v === end.v)
+          throw new Error("Choose two different drag points.");
+        const pos = await at(start);
+        await call({
+          op: "mouseDrag",
+          ...pos,
+          endX: end.x,
+          endY: end.v,
+          ...("id" in end ? { endId: end.id } : {}),
+        });
+        invalidate();
+        return;
+      }
       case "type":
       case "hover":
       case "click": {
@@ -323,29 +415,32 @@ export function geckoAutomation(tabId: string, namespace = "") {
         const shift = modifiers.has("Shift");
         if (
           input.selector ||
-          input.x !== undefined ||
+          (input.x !== undefined && req.operation !== "click") ||
           (input.button && input.button !== "left") ||
-          (input.clickCount && input.clickCount !== 1) ||
           (req.operation !== "click" && modifiers.size > 0) ||
           modifiers.has("Alt")
         )
           throw unsupported();
+        const multiple =
+          req.operation === "click" && input.clickCount !== undefined && input.clickCount !== 1;
+        if (input.x !== undefined || multiple) requireCanvas();
         if ((ctrl || shift) && !scene.clickModifiers)
           throw unsupported(
             "This Browser does not support modifier clicks. Update it to click with Control, Meta, or Shift.",
           );
         if (req.operation !== "type" || input.locator !== undefined) {
-          const target = refs.get(String(input.locator));
-          if (!target) throw changed();
-          const { id, x, v } = target;
-          if (req.operation === "type" && !target.field && !target.rich) throw unsupported();
+          const target = position(
+            input.x !== undefined
+              ? { x: input.x as number, y: input.y as number }
+              : String(input.locator),
+          );
+          if (req.operation === "type" && !("id" in target && (target.field || target.rich)))
+            throw unsupported();
+          const pos = await at(target);
           const { meta } = await call({
             op: req.operation === "hover" ? "hover" : "point",
-            rev: scene.rev,
-            id,
-            x,
-            v,
-            y: scene.y,
+            ...pos,
+            ...(multiple ? { clickCount: input.clickCount } : {}),
             frame: 0,
             ...(ctrl ? { ctrl } : {}),
             ...(shift ? { shift } : {}),
@@ -353,7 +448,7 @@ export function geckoAutomation(tabId: string, namespace = "") {
           if (req.operation === "hover") return;
           focused(meta);
           if (req.operation === "click") return;
-          if ((focus?.id ?? rich) !== id) throw changed();
+          if ((focus?.id ?? rich) !== pos.id) throw changed();
         }
         if (typeof input.text !== "string") throw changed();
         if (rich !== undefined) {
@@ -385,7 +480,16 @@ export function geckoAutomation(tabId: string, namespace = "") {
     }
   }
 
-  return { scene, update, invalidate, action };
+  return {
+    scene,
+    update,
+    invalidate,
+    action: (...args: Parameters<typeof action>) =>
+      action(...args).catch((error: unknown) => {
+        coordinates = undefined;
+        throw error;
+      }),
+  };
 }
 export const serveGeckoAutomation = Effect.fn("GeckoAutomation.serve")(function* (
   environmentId: EnvironmentId,
@@ -405,6 +509,7 @@ export const serveGeckoAutomation = Effect.fn("GeckoAutomation.serve")(function*
         "navigate",
         "snapshot",
         "click",
+        "drag",
         "hover",
         "select",
         "scroll",

@@ -193,6 +193,14 @@ it.effect("uses one bound Firefox tab across broker, catalog and viewer handoff"
       ))._tag,
     ).toBe("PreviewAutomationUnsupportedClientError");
     expect(commands).toHaveLength(beforeMod);
+    for (const action of [
+      invoke("click", { x: 1, y: 1 }, tabId),
+      invoke("click", { locator: "aria-ref=t3-1-e7", clickCount: 2 }, tabId),
+      invoke("drag", { source: { x: 1, y: 1 }, target: { x: 2, y: 2 } }, tabId),
+    ]) {
+      expect((yield* Effect.flip(action)).message).toContain("Update Browser");
+    }
+    expect(commands.slice(beforeMod).every((command) => command.op === "inspect")).toBe(true);
     clickModifiers = true;
     yield* invoke("snapshot", {}, tabId);
     yield* invoke("click", { locator: "aria-ref=t3-2-e7", modifiers: ["Control"] }, tabId);

@@ -373,10 +373,12 @@ export const PreviewAutomationSelectResult = Schema.Struct({
 });
 export type PreviewAutomationSelectResult = typeof PreviewAutomationSelectResult.Type;
 
+const DragEndpoint = Schema.Union([Locator, Schema.Struct({ x: Schema.Finite, y: Schema.Finite })]);
+
 export const PreviewAutomationDragInput = Schema.Struct({
   ...PreviewAutomationTabTargetFields,
-  source: Locator,
-  target: Locator,
+  source: DragEndpoint,
+  target: DragEndpoint,
   timeoutMs: OptionalTimeoutMs,
 });
 export type PreviewAutomationDragInput = typeof PreviewAutomationDragInput.Type;
@@ -479,8 +481,8 @@ export const PreviewAutomationActInput = Schema.Struct({
   text: Schema.optional(Schema.String),
   clear: Schema.optional(Schema.Boolean),
   values: Schema.optional(Schema.Array(Schema.String)),
-  source: Schema.optional(Locator),
-  target: Schema.optional(Locator),
+  source: Schema.optional(DragEndpoint),
+  target: Schema.optional(DragEndpoint),
   paths: Schema.optional(Schema.Array(Schema.String)),
   key: Schema.optional(Schema.String),
   modifiers: PreviewAutomationPressInput.fields.modifiers,
@@ -562,6 +564,7 @@ export const PreviewAutomationSnapshot = Schema.Struct({
   consoleEntries: Schema.Array(PreviewAutomationConsoleEntry),
   networkEntries: Schema.Array(PreviewAutomationNetworkEntry),
   actionTimeline: Schema.Array(PreviewAutomationActionEvent),
+  viewport: Schema.optional(PreviewRenderedViewportSize),
   screenshot: Schema.Struct({
     mimeType: Schema.Literal("image/png"),
     data: Schema.String,
@@ -883,6 +886,8 @@ export class PreviewAutomationControlInterruptedError extends Schema.TaggedError
   },
 ) {
   override get message(): string {
+    if (this.reason === "targetChanged")
+      return "The browser target changed. Take a fresh snapshot with preview_snapshot.";
     if (this.reason === "agentMismatch")
       return "This browser tab belongs to another agent session or a human. Open your own tab.";
     if (this.reason === "unclaimedTab")

@@ -849,7 +849,11 @@ const registerPreviewSnapshot = Effect.fn("McpHttpServer.registerPreviewSnapshot
                   readonly width: number;
                   readonly height: number;
                 };
-                readonly fullScreenshot?: { readonly data: string };
+                readonly fullScreenshot?: {
+                  readonly data: string;
+                  readonly width: number;
+                  readonly height: number;
+                };
               };
               const { screenshot, fullScreenshot, ...page } = snapshot;
               const includeImage = payload?.includeImage === true;
@@ -878,6 +882,11 @@ const registerPreviewSnapshot = Effect.fn("McpHttpServer.registerPreviewSnapshot
                 const saved = {
                   url: cutText(snapshot.url, MAX_SNAPSHOT_IDENTIFIER_CHARS),
                   screenshotPath,
+                  viewport: page.viewport,
+                  screenshot: {
+                    width: (fullScreenshot ?? screenshot).width,
+                    height: (fullScreenshot ?? screenshot).height,
+                  },
                 };
                 return new McpSchema.CallToolResult({
                   isError: false,

@@ -119,7 +119,22 @@ export function connectBrowser(
       socket.write(line);
     });
     if (reply.meta.refused !== undefined && reply.meta.refused !== null) {
+      // Let the gesture handler explain a partial action, including a pending dialog.
+      if (
+        request.op === "command" &&
+        reply.meta.outcome === "unknown" &&
+        (request.command?.op === "mouseDrag" || request.command?.op === "point")
+      )
+        return reply;
       const code = String(reply.meta.refused);
+      if (request.command?.op === "mouseDrag" && code === "request")
+        throw new Error(
+          "This AI broker cannot forward mouse drags. Update Nostreka AI on the Browser host.",
+        );
+      if (code === "htmlDrag")
+        throw new Error(
+          "Firefox cancelled native HTML drag and drop. Only mouse drags are supported.",
+        );
       throw new BrowserRefused(
         `Browser refused the request (${/^[\w.-]{1,80}$/.test(code) ? code : "invalid response"}).`,
       );
