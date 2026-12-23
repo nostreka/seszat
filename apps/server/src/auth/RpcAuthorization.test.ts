@@ -16,6 +16,8 @@ import {
   TurnItemId,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
+  AuthPreviewOperateScope,
+  clientRpcRequiredScopes,
   AuthPersonClientScopes,
   AuthSourceControlWriteScope,
   AuthTerminalReadScope,
@@ -420,6 +422,78 @@ it.effect("hands out a link code or a guest link only within what the session it
     expect(handled).toBe(1);
     yield* supervisor[WS_METHODS.guestShareCreate]({ threadId }).pipe(Effect.exit);
     expect(handled).toBe(2);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("lets a conversation grant decline a link request but not make the link", () =>
+  Effect.gen(function* () {
+    const group = WsRpcGroup.omit(
+      ...[...WsRpcGroup.requests.keys()].filter(
+        (
+          tag,
+        ): tag is Exclude<
+          keyof typeof RPC_REQUIRED_SCOPES,
+          typeof WS_METHODS.peerLinksAnswerRequest
+        > => tag !== WS_METHODS.peerLinksAnswerRequest,
+      ),
+    );
+    const handled: string[] = [];
+    const handler = group.toLayerHandler(WS_METHODS.peerLinksAnswerRequest, ({ answer }) =>
+      Effect.sync(() => {
+        handled.push(answer.type);
+      }),
+    );
+    const clientWith = (...args: Parameters<typeof RpcAuthorization.layer>) =>
+      RpcTest.makeClient(group).pipe(
+        Effect.provide(Layer.merge(handler, RpcAuthorization.layer(...args))),
+      );
+    const conversation = [
+      AuthOrchestrationReadScope,
+      AuthOrchestrationOperateScope,
+      AuthPreviewOperateScope,
+    ];
+    const environmentId = EnvironmentId.make("environment-box");
+    const request = { threadId: ThreadId.make("thread"), turnItemId: TurnItemId.make("item") };
+    const decline = { ...request, answer: { type: "decline" as const } };
+    const link = {
+      ...request,
+      answer: {
+        type: "link" as const,
+        urls: ["https://box.example"] as const,
+        access: "read-only" as const,
+        pairingCode: "code",
+      },
+    };
+
+    const client = yield* clientWith(conversation);
+    yield* client[WS_METHODS.peerLinksAnswerRequest](decline);
+    yield* client[WS_METHODS.peerLinksAnswerRequest]({
+      ...request,
+      answer: { type: "use-existing", environmentId },
+    });
+    expect(yield* client[WS_METHODS.peerLinksAnswerRequest](link).pipe(Effect.flip)).toMatchObject({
+      requiredPermission: AuthAccessWriteScope,
+    });
+    expect(handled).toEqual(["decline", "use-existing"]);
+
+    // Linked machines stay the environment owner's, even in a person's own thread.
+    const person = yield* clientWith(conversation, {
+      checkAccess: () => Effect.succeed({ sees: true, owns: true }),
+    });
+    expect(
+      yield* person[WS_METHODS.peerLinksAnswerRequest](decline).pipe(Effect.flip),
+    ).toMatchObject({ message: "This belongs to the environment's owner." });
+    expect(handled).toHaveLength(2);
+
+    for (const input of [
+      undefined,
+      { ...request, answer: { type: "later" } },
+      { answer: { type: "decline" } },
+      { ...request, answer: "decline" },
+    ])
+      expect(clientRpcRequiredScopes(WS_METHODS.peerLinksAnswerRequest, input)).toEqual([
+        AuthAccessWriteScope,
+      ]);
   }).pipe(Effect.scoped),
 );
 
