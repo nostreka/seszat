@@ -83,6 +83,7 @@ export function geckoAutomation(tabId: string, namespace = "") {
       "newTabScope",
       "size",
       "pinned",
+      "clickModifiers",
     ] as const)
       if (m[field] !== undefined) Object.assign(scene, { [field]: m[field] });
     Object.assign(scene, { dialog: m.dialog, picker: m.picker, passkey: m.passkey });
@@ -317,13 +318,22 @@ export function geckoAutomation(tabId: string, namespace = "") {
       case "type":
       case "hover":
       case "click": {
+        const modifiers = new Set(input.modifiers as string[] | undefined);
+        const ctrl = modifiers.has("Control") || modifiers.has("Meta");
+        const shift = modifiers.has("Shift");
         if (
           input.selector ||
           input.x !== undefined ||
           (input.button && input.button !== "left") ||
-          (input.clickCount && input.clickCount !== 1)
+          (input.clickCount && input.clickCount !== 1) ||
+          (req.operation !== "click" && modifiers.size > 0) ||
+          modifiers.has("Alt")
         )
           throw unsupported();
+        if ((ctrl || shift) && !scene.clickModifiers)
+          throw unsupported(
+            "This Browser does not support modifier clicks. Update it to click with Control, Meta, or Shift.",
+          );
         if (req.operation !== "type" || input.locator !== undefined) {
           const target = refs.get(String(input.locator));
           if (!target) throw changed();
@@ -337,6 +347,8 @@ export function geckoAutomation(tabId: string, namespace = "") {
             v,
             y: scene.y,
             frame: 0,
+            ...(ctrl ? { ctrl } : {}),
+            ...(shift ? { shift } : {}),
           });
           if (req.operation === "hover") return;
           focused(meta);

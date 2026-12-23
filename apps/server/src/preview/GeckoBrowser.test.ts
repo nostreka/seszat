@@ -23,6 +23,7 @@ it.effect("uses one bound Firefox tab across broker, catalog and viewer handoff"
     const path = `/tmp/gecko-${crypto.randomUUID()}.sock`;
     const commands: Record<string, unknown>[] = [];
     let size: unknown[] | undefined;
+    let clickModifiers = false;
     let loseReply = false;
     const url = "https://example.org/";
     const host = createServer((socket) => {
@@ -50,6 +51,7 @@ it.effect("uses one bound Firefox tab across broker, catalog and viewer handoff"
                     title: "Example",
                     rev: 9,
                     ...(size ? { size } : {}),
+                    ...(clickModifiers ? { clickModifiers: true } : {}),
                     y: 0,
                     text: "Page",
                     controls: [
@@ -183,13 +185,44 @@ it.effect("uses one bound Firefox tab across broker, catalog and viewer handoff"
       v: 45,
       metadataOnly: true,
     });
-    yield* invoke("type", { locator: "aria-ref=t3-1-e8", text: "hello", clear: true }, tabId);
+    // An older worker must refuse modified clicks rather than running a plain click.
+    const beforeMod = commands.length;
+    expect(
+      (yield* Effect.flip(
+        invoke("click", { locator: "aria-ref=t3-1-e7", modifiers: ["Control"] }, tabId),
+      ))._tag,
+    ).toBe("PreviewAutomationUnsupportedClientError");
+    expect(commands).toHaveLength(beforeMod);
+    clickModifiers = true;
+    yield* invoke("snapshot", {}, tabId);
+    yield* invoke("click", { locator: "aria-ref=t3-2-e7", modifiers: ["Control"] }, tabId);
+    expect(commands.at(-1)).toMatchObject({ op: "point", id: 7, ctrl: true, metadataOnly: true });
+    expect(commands.at(-1)).not.toHaveProperty("shift");
+    yield* invoke("click", { locator: "aria-ref=t3-2-e7", modifiers: ["Meta"] }, tabId);
+    expect(commands.at(-1)).toMatchObject({ op: "point", id: 7, ctrl: true, metadataOnly: true });
+    yield* invoke("click", { locator: "aria-ref=t3-2-e7", modifiers: ["Shift"] }, tabId);
+    expect(commands.at(-1)).toMatchObject({ op: "point", id: 7, shift: true, metadataOnly: true });
+    expect(commands.at(-1)).not.toHaveProperty("ctrl");
+    yield* invoke("click", { locator: "aria-ref=t3-2-e7", modifiers: ["Meta", "Shift"] }, tabId);
+    expect(commands.at(-1)).toMatchObject({
+      op: "point",
+      id: 7,
+      ctrl: true,
+      shift: true,
+      metadataOnly: true,
+    });
+    expect(
+      (yield* Effect.flip(
+        invoke("click", { locator: "aria-ref=t3-2-e7", modifiers: ["Alt"] }, tabId),
+      ))._tag,
+    ).toBe("PreviewAutomationUnsupportedClientError");
+    yield* invoke("type", { locator: "aria-ref=t3-2-e8", text: "hello", clear: true }, tabId);
     expect(commands.at(-1)).toMatchObject({ op: "edit", id: 8, value: "hello", start: 5, end: 5 });
     yield* invoke("press", { key: "Enter" }, tabId);
     expect(commands.at(-1)).toMatchObject({ op: "key", id: 8, key: "Enter", metadataOnly: true });
     // A rich text editor takes ordered keys and text, never a rewritten value.
     const typed = commands.length;
-    const message = { locator: "aria-ref=t3-1-e13", text: "Dzień dobry", clear: true };
+    const message = { locator: "aria-ref=t3-2-e13", text: "Dzień dobry", clear: true };
     yield* invoke("type", message, tabId);
     yield* invoke("press", { key: "B", modifiers: ["Meta"] }, tabId);
     yield* invoke("press", { key: "!" }, tabId);

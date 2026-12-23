@@ -1042,11 +1042,23 @@ const clickTarget = async (
 ) => {
   const point = await targetPoint(page, locator, input, timeout);
   await pointer(point, "click");
+  const modifiers = input.modifiers?.length ? [...input.modifiers] : undefined;
   const options = { button: input.button ?? "left", clickCount: input.clickCount ?? 1 } as const;
   const clicked =
     locator === null
-      ? page.mouse.click(point.x, point.y, options)
-      : locator.click({ ...options, timeout: timeout() });
+      ? (async () => {
+          for (const key of modifiers ?? []) await page.keyboard.down(key);
+          try {
+            await page.mouse.click(point.x, point.y, options);
+          } finally {
+            for (const key of [...(modifiers ?? [])].reverse()) await page.keyboard.up(key);
+          }
+        })()
+      : locator.click({
+          ...options,
+          ...(modifiers ? { modifiers } : {}),
+          timeout: timeout(),
+        });
   let onDialog = constVoid;
   const dialogOpened = new Promise<"dialog">((resolve) => {
     onDialog = () => resolve("dialog");

@@ -301,7 +301,7 @@ const handlers = {
       ? Effect.fail(
           new OrchestratorMcpFailure({
             code: "invalid_request",
-            message: `${action} does not take modifiers; only press does.`,
+            message: `${action} does not take modifiers; only click and press do.`,
           }),
         )
       : decodeActInput[action](input).pipe(
