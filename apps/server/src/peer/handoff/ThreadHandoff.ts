@@ -372,6 +372,12 @@ const make = Effect.gen(function* () {
     return {
       projectId: null,
       projectSelectionRequired: true,
+      reasonCode:
+        key === undefined
+          ? "choose_project"
+          : matches.length
+            ? "several_projects"
+            : "project_missing",
       reason:
         key === undefined
           ? "Choose the destination project for this thread."
@@ -1006,6 +1012,12 @@ const make = Effect.gen(function* () {
               return {
                 ...destination,
                 projectId: null,
+                reasonCode:
+                  link.status === "expired"
+                    ? "link_expired"
+                    : link.status !== "reachable"
+                      ? "not_answering"
+                      : "read_only",
                 reason:
                   link.status === "expired"
                     ? "The link expired."
@@ -1019,6 +1031,7 @@ const make = Effect.gen(function* () {
               return {
                 ...destination,
                 projectId: null,
+                reasonCode: "no_commit",
                 reason:
                   "This thread's folder is not a Git repository with a commit, so it cannot move.",
               };
@@ -1037,7 +1050,10 @@ const make = Effect.gen(function* () {
                   ...(missing
                     ? link.access === "full-access"
                       ? { addProject: missing }
-                      : { reason: "Adding a project requires a full-access link." }
+                      : {
+                          reasonCode: "full_access_required",
+                          reason: "Adding a project requires a full-access link.",
+                        }
                     : {}),
                 };
               }),

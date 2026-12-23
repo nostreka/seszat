@@ -1116,6 +1116,8 @@ const ThreadHandoffOption = Schema.Struct({
   label: Schema.String,
   projectId: Schema.NullOr(ProjectId),
   reason: Schema.NullOr(Schema.String),
+  /** Stable client translation key. Fall back to reason for unrecognized values. */
+  reasonCode: Schema.optionalKey(Schema.String),
   projectSelectionRequired: Schema.optionalKey(Schema.Boolean),
   /** Re-submit this choice to add the missing project as part of the move. */
   addProject: Schema.optionalKey(ThreadHandoffNewProject),
