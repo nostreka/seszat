@@ -101,6 +101,13 @@ export interface ThreadManagementProvenance {
   readonly creationSource: OrchestrationV2CreationSource;
 }
 
+export function clientMessageContext(
+  context: NonNullable<OrchestrationV2ConversationMessage["context"]>,
+) {
+  const { senderLinkId: _session, sourceSender: _sender, ...client } = context;
+  return client;
+}
+
 export function withCreationProvenance(
   command: OrchestrationV2Command,
   provenance: ThreadManagementProvenance,
@@ -109,11 +116,17 @@ export function withCreationProvenance(
     case "message.dispatch": {
       if (provenance.createdBy !== "user") return { ...command, ...provenance };
       const {
+        steerFollowUpOfRunId: _serverRetry,
+        steerFollowUpAfterRunOrdinal: _serverPosition,
         senderThreadId: _untrustedSender,
         linkedSender: _untrustedLink,
         ...userCommand
       } = command;
-      return { ...userCommand, ...provenance };
+      return {
+        ...userCommand,
+        ...provenance,
+        ...(command.context && { context: clientMessageContext(command.context) }),
+      };
     }
     case "thread.create": {
       // Only the server can supply these fields when launching a thread.
@@ -127,7 +140,10 @@ export function withCreationProvenance(
       } = command;
       return { ...rest, ...provenance };
     }
-    case "runtime-request.respond":
+    case "runtime-request.respond": {
+      const { senderThreadId: _, linkedSender: _link, context: _context, ...answer } = command;
+      return { ...answer, ...provenance };
+    }
     case "thread.fork":
     case "thread.merge_back":
     case "delegated_task.routing.acknowledge":
@@ -177,6 +193,7 @@ export interface ThreadManagementSendInput {
   /** The calling agent's own thread, when one thread sends into another. */
   readonly senderThreadId?: ThreadId;
   readonly linkedSender?: OrchestrationV2LinkedSender;
+  readonly context?: OrchestrationV2ConversationMessage["context"];
   readonly text: string;
   readonly attachments: ReadonlyArray<ChatAttachment>;
   readonly modelSelection?: ModelSelection;
@@ -1001,7 +1018,7 @@ const make = Effect.gen(function* () {
       mode === "queue"
         ? { ...(yield* getScopedThreadRecords(input, [])), runs: [], providerTurns: [] }
         : yield* getScopedThreadRecords(input, ["runs", "providerTurns"], {
-            runStatuses: ["running"],
+            runStatuses: mode === "steer" ? ACTIVE_RUN_STATUSES : ["running"],
             runningProviderTurnsOnly: true,
           });
     if (!threadDrivenBy(target.thread, input.scope.person)) {
@@ -1022,7 +1039,8 @@ const make = Effect.gen(function* () {
     }
     const steerableRun = mode === "queue" ? undefined : latestSteerableRun(target);
     const explicitSteer = mode === "steer" || mode === "restart";
-    const missingSteeringTarget = explicitSteer && steerableRun === undefined;
+    const waitingForTurn = mode === "steer" && !steerableRun && target.runs.some(isActiveRun);
+    const missingSteeringTarget = explicitSteer && steerableRun === undefined && !waitingForTurn;
     // A command receipt outlives its target turn. Dispatch validates and replays it.
     if (missingSteeringTarget && !(yield* hasReceipt(input.commandId))) {
       return yield* new ThreadManagementNoSteerableRunError({
@@ -1043,7 +1061,7 @@ const make = Effect.gen(function* () {
     } else {
       dispatchMode = {
         type:
-          mode === "queue" || (startsNewTurn && steerableRun !== undefined)
+          mode === "queue" || waitingForTurn || (startsNewTurn && steerableRun !== undefined)
             ? "queue_after_active"
             : "start_immediately",
       };
@@ -1085,6 +1103,7 @@ const make = Effect.gen(function* () {
       ...(input.scheduledTaskId === undefined ? {} : { scheduledTaskId: input.scheduledTaskId }),
       ...(input.senderThreadId === undefined ? {} : { senderThreadId: input.senderThreadId }),
       ...(input.linkedSender === undefined ? {} : { linkedSender: input.linkedSender }),
+      ...(input.context === undefined ? {} : { context: input.context }),
       text: input.text,
       attachments: input.attachments,
       ...(input.modelSelection === undefined ? {} : { modelSelection: input.modelSelection }),
@@ -1092,7 +1111,7 @@ const make = Effect.gen(function* () {
       ...(input.freshContext ? { freshContext: true } : {}),
       ...(input.outputSchema === undefined ? {} : { outputSchema: input.outputSchema }),
       dispatchMode,
-      ...(mode === "auto" ? { deliveryIntent: "auto" } : {}),
+      ...(mode === "auto" || (mode === "steer" && !waitingForTurn) ? { deliveryIntent: mode } : {}),
       ...(mode === "queue" ? { explicitQueue: true as const } : {}),
       createdBy: input.createdBy,
       creationSource: input.creationSource,

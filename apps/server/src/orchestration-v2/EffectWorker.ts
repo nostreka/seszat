@@ -474,6 +474,9 @@ export const layerExecutor: Layer.Layer<
                         ...(message.scheduledTaskId === undefined
                           ? {}
                           : { scheduledTaskId: message.scheduledTaskId }),
+                        ...(message.senderSubject === undefined
+                          ? {}
+                          : { personSubject: message.senderSubject }),
                         ...(message.senderThreadId === undefined
                           ? {}
                           : { senderThreadId: message.senderThreadId }),

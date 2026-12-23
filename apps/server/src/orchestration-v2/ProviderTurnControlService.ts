@@ -136,6 +136,17 @@ export const layer: Layer.Layer<
         input.operation === "restart" &&
         input.replacementProviderSessionId !== undefined &&
         providerThread?.providerSessionId === input.replacementProviderSessionId;
+      // A replacement attempt can take over between committing the steer and running its effect.
+      // Never send to the new attempt. Use the same queued follow-up as a late provider decline.
+      if (input.operation === "steer" && (!targetsRecordedSession || context.run === undefined)) {
+        return yield* new ProviderTurnControlError({
+          threadId: input.threadId,
+          operation: "steer",
+          providerTurnId: input.providerTurnId,
+          steerDeclined: true,
+          cause: "The steering target changed before delivery.",
+        });
+      }
       if (
         providerThread === undefined ||
         providerTurn === undefined ||

@@ -41,6 +41,7 @@ import {
   type OrchestrationV2WireStoredEvent,
   ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
   type ChatAttachment,
+  canonicalJsonDigest,
   CommandId,
   ConversationLocationError,
   type GuestMessageId,
@@ -277,13 +278,15 @@ import {
   isDelegatedSelectionChange,
   ProviderSwitchServiceV2,
 } from "./ProviderSwitchService.ts";
+import { ServerEnvironmentIdentity } from "../environment/ServerEnvironment.ts";
 import { isAutomaticCompletionRun, queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 import { isRuntimePolicyAboveCeilingError, RuntimePolicyV2 } from "./RuntimePolicy.ts";
-import { ServerEnvironmentIdentity } from "../environment/ServerEnvironment.ts";
 import {
   eligibleSenderThread,
   GuidanceOwner,
   messageExcludesOwnerLibrary,
+  turnSender,
+  localSubagent,
 } from "./LocalGuidance.ts";
 import {
   endOrphanedNativeSubagent,
@@ -791,14 +794,11 @@ function wakeWorkStartedAt(
 
 const threadPullRequestLinksEqual = Schema.toEquivalence(Schema.NullOr(ThreadLinkedPullRequest));
 
-/** The person a user message came from, when it was someone other than the environment owner. */
-function messageSenderSubject(command: {
-  readonly createdBy: OrchestrationV2Actor;
-  readonly personSubject?: string | undefined;
-}): { readonly senderSubject?: string } {
-  return command.createdBy === "user" && command.personSubject !== undefined
-    ? { senderSubject: command.personSubject }
-    : {};
+/** Preserve the authenticated person on direct and MCP sends. */
+function messageSenderSubject(command: { readonly personSubject?: string | undefined }): {
+  readonly senderSubject?: string;
+} {
+  return command.personSubject !== undefined ? { senderSubject: command.personSubject } : {};
 }
 
 /** Unfinished runs (including queued) or open requests block moving a thread to another project. */
@@ -1031,12 +1031,12 @@ function metadataUpdateContinuation(
     attachments: [],
     dispatchMode: { type: "queue_after_active" },
     createdBy: "agent",
+    senderThreadId: command.threadId,
     ...("text" in continuation
       ? { text: continuation.text, creationSource: "mcp" as const }
       : {
           text: "Handoff succeeded. You're in the new worktree. If work remains, continue here. Otherwise, confirm the move and stop.",
           creationSource: "server" as const,
-          senderThreadId: command.threadId,
           notification: {
             source: { kind: "system" as const },
             outcome: "updated" as const,
@@ -2657,6 +2657,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const providerAdapters = yield* ProviderAdapterRegistryV2;
   const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
   const providerSessions = yield* ProviderSessionManagerV2;
+  const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
   const backgroundCompactions = yield* BackgroundCompactions;
   const providerSwitchService = yield* ProviderSwitchServiceV2;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
@@ -8894,6 +8895,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     },
   );
 
+  // Check the actual provider attempt under the destination lock, including on queue promotion.
+  function canJoinTurn(
+    thread: OrchestrationV2AppThread,
+    target: OrchestrationV2Run | undefined,
+    message: Parameters<typeof turnSender>[1],
+  ) {
+    if (target?.status !== "running" || target.activeAttemptId === null) return false;
+    const started = runExecution.authorityForAttempt(target.activeAttemptId);
+    const sender = turnSender(thread, message);
+    return (
+      started !== undefined && (sender === "owner" || (sender !== "unknown" && sender === started))
+    );
+  }
+
   const dispatchSteerIntoRun = Effect.fn("Orchestrator.dispatchSteerIntoRun")(function* (input: {
     readonly command: Extract<
       OrchestrationV2Command,
@@ -8927,6 +8942,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     readonly scheduledTaskId?: OrchestrationV2ConversationMessage["scheduledTaskId"];
     readonly senderThreadId?: OrchestrationV2ConversationMessage["senderThreadId"];
     readonly senderSubject?: OrchestrationV2ConversationMessage["senderSubject"];
+    readonly workContext?: OrchestrationV2ConversationMessage["workContext"];
     readonly linkedSender?: OrchestrationV2ConversationMessage["linkedSender"];
     readonly idleCompaction?: OrchestrationV2ConversationMessage["idleCompaction"];
     readonly delegatedCompletion?: OrchestrationV2ConversationMessage["delegatedCompletion"];
@@ -9082,6 +9098,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ...(input.reactionItemIds ? { reactionItemIds: input.reactionItemIds } : {}),
           createdBy: input.createdBy,
           creationSource: input.creationSource,
+          ...(input.workContext && { workContext: input.workContext }),
           ...(input.delegatedCompletion === undefined
             ? {}
             : { delegatedCompletion: input.delegatedCompletion }),
@@ -9781,41 +9798,89 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
   });
 
-  const runMessageExcludesOwnerLibrary = (
-    sourceThreadId: ThreadId,
-    sourceRunId?: RunId,
-  ): Effect.Effect<boolean> =>
-    projectionStore
-      .getThreadRecords(sourceThreadId, ["runs"], {
-        ...(sourceRunId === undefined
+  const unknownSender = { sourceSender: "unknown", excludePersonalGuidance: true } as const;
+  const sourceMessageContext = Effect.fnUntraced(
+    function* (target: OrchestrationV2AppThread, sourceThreadId: ThreadId, sourceRunId?: RunId) {
+      const { thread: source, runs } = yield* projectionStore.getThreadRecords(
+        sourceThreadId,
+        ["runs"],
+        sourceRunId === undefined
           ? {
               runStatuses: ["preparing", "starting", "running", "waiting"],
               includeLatestExecutedRun: true,
             }
-          : { runIds: [sourceRunId] }),
-      })
-      .pipe(
-        Effect.flatMap(({ thread: sourceThread, runs }) => {
-          const targetRun =
-            sourceRunId !== undefined
-              ? runs[0]
-              : (runs.find(isActiveRun) ?? latestExecutedRun(runs));
-          if (targetRun?.userMessageId == null) return Effect.succeed(false);
-          return projectionStore
-            .getThreadRecords(sourceThreadId, ["messages"], {
-              messageIds: [targetRun.userMessageId],
-            })
-            .pipe(
-              Effect.map(({ messages }) => {
-                const trigger = messages[0];
-                return (
-                  trigger !== undefined && messageExcludesOwnerLibrary(sourceThread, trigger)
-                );
-              }),
-            );
-        }),
-        Effect.catchCause(() => Effect.succeed(true)),
+          : { runIds: [sourceRunId] },
       );
+      const run = sourceRunId ? runs[0] : (runs.find(isActiveRun) ?? latestExecutedRun(runs));
+      const trigger =
+        run?.userMessageId == null
+          ? undefined
+          : (yield* projectionStore.getThreadRecords(sourceThreadId, ["messages"], {
+              messageIds: [run.userMessageId],
+            })).messages[0];
+      if (!trigger) return unknownSender;
+      const started = run?.activeAttemptId && runExecution.authorityForAttempt(run.activeAttemptId);
+      const origin = started ?? turnSender(source, trigger);
+      const withinDelegation =
+        source.id === target.id ||
+        (localSubagent(source) && source.lineage.parentThreadId === target.id) ||
+        (localSubagent(target) && target.lineage.parentThreadId === source.id);
+      const peer = {
+        getThread: (id: ThreadId) =>
+          id === source.id
+            ? Effect.succeed(source)
+            : projectionStore
+                .getThread(id)
+                .pipe(Effect.catchCause(() => Effect.succeed(undefined))),
+        targetThread: target,
+        senderThreadId: sourceThreadId,
+        environmentId,
+      };
+      const sameOwner = (source.ownerSubject ?? null) === (target.ownerSubject ?? null);
+      const sourceSender =
+        withinDelegation && sameOwner
+          ? origin
+          : origin === "owner" && (yield* eligibleSenderThread({ ...peer, forAuthority: true }))
+            ? "owner"
+            : JSON.stringify(["thread", sourceThreadId, canonicalJsonDigest(origin)]);
+      const exclude =
+        messageExcludesOwnerLibrary(source, trigger) || !(yield* eligibleSenderThread(peer));
+      return { sourceSender, ...(exclude && { excludePersonalGuidance: true as const }) };
+    },
+    Effect.catchCause(() => Effect.succeed(unknownSender)),
+  );
+
+  // A follow-up queued before the child finishes shares its task. The result covers all its runs.
+  const childMessageContext = Effect.fnUntraced(
+    function* (threadId: ThreadId, taskId: NodeId) {
+      const child = yield* projectionStore.getThreadRecords(threadId, ["runs", "messages"], {
+        messageRoles: ["user"],
+      });
+      const { thread, runs, messages } = child;
+      const original = thread.forkedFrom?.type === "node" && thread.forkedFrom.nodeId === taskId;
+      const taskRuns = original
+        ? runs.filter((run) => run.delegatedTaskId === undefined)
+        : delegatedTaskRuns(child, taskId);
+      const byId = new Map(messages.map((message) => [message.id, message]));
+      let sourceSender: string | undefined;
+      let exclude = false;
+      for (const run of taskRuns) {
+        // A restart can replace the trigger without changing the original delegation.
+        const trigger =
+          run.ordinal === 1
+            ? messages.find((message) => message.runId === run.id)
+            : run.userMessageId && byId.get(run.userMessageId);
+        if (!trigger) return unknownSender;
+        const sender = turnSender(thread, trigger);
+        if (sourceSender !== undefined && sender !== sourceSender) return unknownSender;
+        sourceSender = sender;
+        exclude ||= messageExcludesOwnerLibrary(thread, trigger);
+      }
+      if (!sourceSender) return unknownSender;
+      return { sourceSender, ...(exclude && { excludePersonalGuidance: true as const }) };
+    },
+    Effect.catchCause(() => Effect.succeed(unknownSender)),
+  );
 
   const dispatchMessage = Effect.fn("Orchestrator.dispatchMessage")(function* (
     rawCommand: Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
@@ -9852,39 +9917,53 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           }
         : undefined,
     );
-    const senderExcluded =
-      rawCommand.context?.excludePersonalGuidance !== true &&
-      rawCommand.senderThreadId !== undefined &&
-      rawCommand.senderThreadId !== rawCommand.threadId
-        ? !(yield* eligibleSenderThread({
-            getThread: (id) =>
-              projectionStore
-                .getThread(id)
-                .pipe(Effect.catchCause(() => Effect.succeed(undefined))),
-            targetThread: projection.thread,
-            senderThreadId: rawCommand.senderThreadId,
-            environmentId,
-          })) || (yield* runMessageExcludesOwnerLibrary(rawCommand.senderThreadId))
-        : false;
-    const inheritedExcluded =
-      senderExcluded ||
-      (rawCommand.context?.excludePersonalGuidance !== true &&
-        rawCommand.delegatedCompletion?.parentRunId !== undefined &&
-        (yield* runMessageExcludesOwnerLibrary(
-          rawCommand.threadId,
-          rawCommand.delegatedCompletion.parentRunId,
-        )));
-    const command = inheritedExcluded
-      ? {
-          ...rawCommand,
-          context: {
-            version: 1 as const,
-            records: [],
-            ...rawCommand.context,
-            excludePersonalGuidance: true as const,
-          },
+    // A provider decline or a replaced attempt requeues the original input. The worker has
+    // neither the submitting socket's work grant nor a pending guest message to redeem again.
+    const originalSteer =
+      rawCommand.steerFollowUpOfRunId === undefined
+        ? undefined
+        : projection.messages.find(
+            (m) => m.id === rawCommand.messageId && m.runId === rawCommand.steerFollowUpOfRunId,
+          );
+    const continuesRunId =
+      rawCommand.manualContinuationOfRunId ??
+      rawCommand.usageLimitContinuationOfRunId ??
+      rawCommand.restartContinuationOfRunId;
+    const notice = rawCommand.notification?.source;
+    const sourceRunId =
+      continuesRunId ??
+      rawCommand.notification?.sourceRunId ??
+      rawCommand.delegatedCompletion?.parentRunId;
+    const sourceId =
+      rawCommand.senderThreadId ??
+      (rawCommand.createdBy === "agent" && (sourceRunId || notice) ? rawCommand.threadId : undefined);
+    let inherited;
+    if (sourceId && !originalSteer && !rawCommand.context?.sourceSender) {
+      const taskIds =
+        rawCommand.delegatedCompletion?.taskIds ??
+        (notice?.kind === "delegated_task" ? notice.taskIds : []);
+      const fromRun = sourceMessageContext(projection.thread, sourceId, sourceRunId);
+      if (taskIds.length === 0) inherited = yield* fromRun;
+      for (const id of taskIds) {
+        const task = projection.subagents.find((task) => task.id === id);
+        const origin = task?.childThreadId
+          ? yield* childMessageContext(task.childThreadId, id)
+          : yield* fromRun;
+        if (inherited && inherited.sourceSender !== origin.sourceSender) {
+          inherited = unknownSender;
+          break;
         }
-      : rawCommand;
+        if (!inherited?.excludePersonalGuidance) inherited = origin;
+      }
+    }
+    const command = originalSteer
+      ? { ...rawCommand, context: originalSteer.context }
+      : inherited
+        ? {
+            ...rawCommand,
+            context: { version: 1 as const, records: [], ...rawCommand.context, ...inherited },
+          }
+        : rawCommand;
     yield* refuseClosedDelegatedTaskMessage(command, projection).pipe(mapDispatchError(command));
     // Only the bound registration starts an event turn, and only under the event's own ID.
     // Ordinary sends can claim neither an event turn's ID nor the ID of an event's message.
@@ -9945,10 +10024,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             kind: applicationEvent.kind,
           };
     // An event turn runs once as started or is cancelled; nothing continues it as another turn.
-    const continuesRunId =
-      command.manualContinuationOfRunId ??
-      command.usageLimitContinuationOfRunId ??
-      command.restartContinuationOfRunId;
     if (
       continuesRunId !== undefined &&
       projection.runs.find((run) => run.id === continuesRunId)?.applicationEvent !== undefined
@@ -9974,9 +10049,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (
         source === undefined ||
         command.dispatchMode.type !== "queue_after_active" ||
-        !projection.messages.some(
-          (message) => message.id === command.messageId && message.runId === source.id,
-        ) ||
+        originalSteer === undefined ||
         projection.thread.archivedAt !== null ||
         projection.thread.deletedAt !== null ||
         (yield* stopReachedRun(command, command.threadId, source.id))
@@ -10188,12 +10261,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // Ordinary steers follow their target. A delegated wake belongs to the task that
     // spawned the work, which delegatedTaskRuns traces through its delivery message.
     // A run the thread queues for itself continues the task of the run that sent it.
-    const continuedRunId =
-      command.restartContinuationOfRunId ??
-      command.usageLimitContinuationOfRunId ??
-      command.manualContinuationOfRunId;
     const taskSourceRunId =
-      continuedRunId ??
+      continuesRunId ??
       (command.delegatedCompletion === undefined ? command.steerFollowUpOfRunId : undefined);
     const continuedTaskId = projection.runs.find((run) =>
       taskSourceRunId === undefined
@@ -10390,7 +10459,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.deliveryIntent === "auto" &&
       command.createdBy === "agent" &&
       command.creationSource === "mcp" &&
-      (command.senderThreadId !== undefined || command.linkedSender !== undefined);
+      (command.senderThreadId !== undefined ||
+        command.linkedSender !== undefined ||
+        command.context?.senderLinkId !== undefined);
     let earlierAgentRun: OrchestrationV2Run | undefined;
     if (autoAgent) {
       const pendingRuns = queuedRunsInDeliveryOrder(projection).filter(
@@ -10417,7 +10488,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           .pipe(mapDispatchError(command));
         earlierAgentRun = queuedRuns.findLast((run) => {
           const message = queuedMessages.get(run.userMessageId);
-          if (message?.createdBy !== "agent") return false;
+          if (
+            message?.createdBy !== "agent" ||
+            message.context?.senderLinkId !== command.context?.senderLinkId
+          )
+            return false;
           if (command.linkedSender !== undefined) {
             return (
               message.linkedSender?.environmentId === command.linkedSender.environmentId &&
@@ -10476,9 +10551,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const freshContext = command.freshContext === true;
     const outputSchema =
       command.outputSchema ??
-      (continuedRunId === undefined
+      (continuesRunId === undefined
         ? undefined
-        : projection.runs.find((run) => run.id === continuedRunId)?.outputSchema);
+        : projection.runs.find((run) => run.id === continuesRunId)?.outputSchema);
     const schemaProblem =
       command.outputSchema === undefined
         ? null
@@ -10720,7 +10795,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // Assign feedback in the same commit as the next explicit message. Automatic wakes,
     // commands and permission responses cannot consume it, even when they start a run.
     const reactionItemIds = projection.thread.pendingReactions;
-    const workContext = yield* ApplicationAgents.WorkContext;
+    const workContext = originalSteer?.workContext ?? (yield* ApplicationAgents.WorkContext);
     const messageGuidance =
       (yield* GuidanceOwner) === (projection.thread.ownerSubject ?? null) &&
       !command.context?.excludePersonalGuidance &&
@@ -10845,9 +10920,24 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
       }
     }
+    let requiresOwnTurn = false;
+    if (
+      dispatchMode.type === "steer_active" ||
+      (dispatchMode.type === "restart_active" && command.deliveryIntent === "auto")
+    ) {
+      const targetId = dispatchMode.targetRunId;
+      const target = projection.runs.find((run) => run.id === targetId);
+      requiresOwnTurn = !canJoinTurn(projection.thread, target, {
+        ...command,
+        ...messageGuidance,
+        ...messageSenderSubject(command),
+      });
+      if (requiresOwnTurn) dispatchMode = { type: "queue_after_active" };
+    }
     if (dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active") {
       yield* ensureGoalCommandSupported(command, command, modelSelection.instanceId);
       yield* dispatchSteerIntoRun({
+        ...messageGuidance,
         ...feedback,
         command,
         events,
@@ -11037,6 +11127,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       // as a parked steer, so even a lone update reaches the turn when it becomes ready.
       if (
         autoAgent &&
+        !requiresOwnTurn &&
         !projection.thread.applicationAgent &&
         !freshContext &&
         outputSchema === undefined &&
@@ -13379,10 +13470,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         payload: taskTurnItem,
       });
 
-      const parentExcluded = yield* runMessageExcludesOwnerLibrary(
-        command.parentThreadId,
-        parentRun.id,
-      );
       const childMessageCommand = {
         type: "message.dispatch",
         createdBy: command.createdBy,
@@ -13391,11 +13478,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         threadId: childThreadId,
         senderThreadId: command.parentThreadId,
         messageId: childMessageId,
+        context: {
+          version: 1,
+          records: [],
+          ...(yield* sourceMessageContext(childThread, command.parentThreadId, parentRun.id)),
+        },
         text: command.task,
         attachments: [],
-        ...(parentExcluded
-          ? { context: { version: 1 as const, records: [], excludePersonalGuidance: true as const } }
-          : {}),
         modelSelection: command.modelSelection,
         dispatchMode:
           command.workspaceStrategy === undefined
@@ -15453,9 +15542,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           messageId: MessageId.make(`async-answer:${command.requestId}`),
           text: replies.join("\n\n"),
           attachments: Object.values(command.attachmentsByQuestionId ?? {}).flat(),
-          createdBy: "user" as const,
-          creationSource: "server" as const,
-          // The answer is the words of whoever answered.
+          createdBy: command.createdBy ?? ("user" as const),
+          creationSource: command.creationSource ?? ("server" as const),
+          ...(command.senderThreadId === undefined
+            ? {}
+            : { senderThreadId: command.senderThreadId }),
+          ...(command.linkedSender === undefined ? {} : { linkedSender: command.linkedSender }),
+          ...(command.context === undefined ? {} : { context: command.context }),
           ...(command.personSubject === undefined ? {} : { personSubject: command.personSubject }),
           ...(answerModel === undefined ? {} : { modelSelection: answerModel }),
           ...(command.freshContext === true ? { freshContext: true } : {}),
@@ -15864,6 +15957,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
       return;
     }
+    if (!canJoinTurn(projection.thread, target, queuedMessage)) {
+      if (queuedRun.steerWhenReadyRunId !== command.targetRunId) return yield* unattendedRefusal;
+      // A refused parked steer is now an ordinary queued turn, including its age limit.
+      const { steerWhenReadyRunId: _, ...queued } = queuedRun;
+      yield* emitEvent({
+        type: "run.updated",
+        threadId: command.threadId,
+        runId: queuedRun.id,
+        nodeId: queuedRootNode.id,
+        providerInstanceId: queuedRun.providerInstanceId,
+        occurredAt: now,
+        payload: queued,
+      });
+      return;
+    }
     yield* emitEvent({
       type: "run.updated",
       threadId: command.threadId,
@@ -15907,6 +16015,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
     yield* dispatchSteerIntoRun({
       reactionItemIds: queuedMessage.reactionItemIds,
+      workContext: queuedMessage.workContext,
       command,
       events,
       effects,
@@ -16262,6 +16371,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     const editedAttachments =
       command.attachments === undefined ? {} : { attachments: command.attachments };
+    // An edit may change composer records, never the authenticated link that sent them.
+    const editedContext =
+      command.context === undefined
+        ? {}
+        : {
+            context: {
+              ...command.context,
+              senderLinkId: queuedMessage.context?.senderLinkId,
+              sourceSender: queuedMessage.context?.sourceSender,
+              excludePersonalGuidance:
+                queuedMessage.context?.excludePersonalGuidance ??
+                command.context.excludePersonalGuidance,
+            },
+          };
     const { followsThreadSelection: _followsThreadSelection, ...pinnedMessage } = queuedMessage;
     yield* emitEvent({
       type: "message.updated",
@@ -16278,7 +16401,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             : undefined,
         text: command.text,
         ...editedAttachments,
-        ...(command.context ? { context: command.context } : {}),
+        ...editedContext,
         updatedAt: now,
       }),
     });
@@ -16294,7 +16417,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ...queuedTurnItem,
           text: command.text,
           ...editedAttachments,
-          ...(command.context ? { context: command.context } : {}),
+          ...editedContext,
           updatedAt: now,
         }),
       });
@@ -22796,6 +22919,7 @@ export const layer: Layer.Layer<
   | ProviderSessionManagerV2
   | ProviderSwitchServiceV2
   | ProjectionStoreV2
+  | RunExecutionService.RunExecutionServiceV2
   | RuntimePolicyV2
   | ServerSettings.ServerSettingsService
   | TaskFolderStore.TaskFolderStore

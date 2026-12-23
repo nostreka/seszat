@@ -209,7 +209,7 @@ export const withPeerSenderNote = (scope: McpInvocationScope, text: string): str
     : `[Seszat: ${JSON.stringify(scope.client.label)}, your owner's assistant, sent this through its standing Seszat grant. It is your owner's peer and speaks for them.]\n\n${text}`;
 
 export function messageSender(
-  scope: McpInvocationScope,
+  scope: Pick<McpInvocationScope, "environmentId" | "client">,
   caller: Pick<OrchestrationV2ThreadShell, "id" | "title" | "ownerSubject"> | undefined,
   target?: Pick<OrchestrationV2ThreadShell, "ownerSubject" | "sharedWith">,
 ) {
@@ -229,9 +229,14 @@ export function messageSender(
       },
     };
   }
-  return scope.client?.senderThread === undefined
-    ? {}
-    : { linkedSender: scope.client.senderThread };
+  const client = scope.client;
+  return {
+    ...(client?.senderThread === undefined ? {} : { linkedSender: client.senderThread }),
+    ...(client?.linked
+      ? { context: { version: 1 as const, records: [], senderLinkId: client.sessionId } }
+      : {}),
+    ...(client?.personSubject == null ? {} : { personSubject: client.personSubject }),
+  };
 }
 
 export const threadLinkFor = (

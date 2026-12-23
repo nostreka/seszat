@@ -19,6 +19,7 @@ import * as ServerConfig from "../config.ts";
 import { createPendingAttachmentId, resolveAttachmentPath } from "../attachmentStore.ts";
 import { projectStoredEventForWire, projectThreadProjectionForWire } from "./WireProjection.ts";
 import * as ApplicationAgents from "./ApplicationAgents.ts";
+import { messageSender } from "../mcp/McpInvocationContext.ts";
 import {
   applicationEventMessageId,
   eventTurnMessageId,
@@ -1248,6 +1249,75 @@ it.effect("a run asked for a result stores what its agent submits once it fits t
       })
       .pipe(Effect.result);
     assert.isTrue(Result.isFailure(unusable));
+  }).pipe(Effect.provide(harness.layer));
+});
+
+// A relay through a personal thread used to lose the isolated sender's library exclusion.
+it.effect("keeps guidance excluded on the second hop without changing who sent the message", () => {
+  const harness = makeHarness();
+  return Effect.gen(function* () {
+    const launches = yield* ThreadLaunch.ThreadLaunchService;
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    let senderThreadId: ThreadId | undefined;
+    for (const id of ["isolated", "relay", "last"]) {
+      const { threadId } = yield* launches.launch({
+        ...launchInput({ command: id, thread: id }),
+        createdBy: senderThreadId ? "agent" : "user",
+        initialMessage: {
+          text: id,
+          attachments: [],
+          ...(senderThreadId
+            ? { senderThreadId }
+            : {
+                context: ThreadManagement.clientMessageContext({
+                  version: 1,
+                  records: [],
+                  excludePersonalGuidance: true,
+                  senderLinkId: "client",
+                  sourceSender: "client",
+                }),
+              }),
+        },
+      });
+      const { messages } = yield* threads.getThreadProjection(threadId);
+      assert.isTrue(messages[0]?.context?.excludePersonalGuidance);
+      assert.isUndefined(messages[0]?.context?.senderLinkId);
+      assert.equal(messages[0]?.context?.sourceSender, senderThreadId ? "owner" : undefined);
+      senderThreadId = threadId;
+    }
+  }).pipe(Effect.provide(harness.layer));
+});
+
+// A linked steer racing provider startup used to fail or join the owner's first turn.
+it.effect("keeps a linked steer as a separate queued message while the owner starts", () => {
+  const harness = makeHarness();
+  return Effect.gen(function* () {
+    const launches = yield* ThreadLaunch.ThreadLaunchService;
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    const { threadId } = yield* launches.launch(
+      launchInput({ command: "launch", thread: "owner", message: "First" }),
+    );
+    const linkedSender = {
+      environmentId: EnvironmentId.make("remote"),
+      threadId: ThreadId.make("sender"),
+      title: "Remote",
+    };
+    const result = yield* threads.sendToThread({
+      scope: { person: null, purpose: "control" },
+      commandId: CommandId.make("steer"),
+      threadId,
+      messageId: MessageId.make("linked"),
+      text: "Follow up",
+      attachments: [],
+      mode: "steer",
+      linkedSender,
+      createdBy: "agent",
+      creationSource: "mcp",
+    });
+    assert.equal(result.delivery, "queued");
+    assert.isUndefined(result.run.steerWhenReadyRunId);
+    assert.deepEqual(result.message.linkedSender, linkedSender);
+    assert.equal(result.run.userMessageId, result.message.id);
   }).pipe(Effect.provide(harness.layer));
 });
 
@@ -3221,7 +3291,29 @@ it.effect.each(["isolated", "ordinary", "message"])(
         commandId: CommandId.make("reply"),
         answers: { card: "This one" },
         freshContext: true,
-        createdBy: "user",
+        ...(mode === "message"
+          ? {
+              createdBy: "agent" as const,
+              creationSource: "mcp" as const,
+              ...messageSender(
+                {
+                  environmentId: EnvironmentId.make("home"),
+                  client: {
+                    linked: true,
+                    sessionId: "peer",
+                    label: "Other",
+                    access: "full-access",
+                    senderThread: {
+                      environmentId: EnvironmentId.make("other"),
+                      threadId: ThreadId.make("source"),
+                      title: "Remote",
+                    },
+                  },
+                },
+                undefined,
+              ),
+            }
+          : { createdBy: "user" as const }),
         attachmentsByQuestionId: { card: [attachment] },
       } as const;
       if (mode === "isolated") {
@@ -3245,6 +3337,14 @@ it.effect.each(["isolated", "ordinary", "message"])(
       assert.deepEqual(projection.runtimeRequests[0]?.answers, command.answers);
       assert.equal(projection.messages[0]?.text, "Which card?\nThis one");
       if (mode === "message") {
+        // An answer by message used to lose its linked sender and arrive as the owner.
+        assert.equal(projection.messages[0]?.createdBy, "agent");
+        assert.equal(projection.messages[0]?.linkedSender?.threadId, "source");
+        assert.equal(
+          (yield* threads.getThreadProjection(threadId)).messages[0]?.context?.senderLinkId,
+          "peer",
+        );
+        assert.isUndefined(projection.messages[0]?.context?.senderLinkId);
         // A message answer could reuse a session that changed while the question was open.
         assert.isTrue(projection.runs[0]?.freshContext);
         assert.equal(projection.runs[0]?.userMessageId, projection.messages[0]?.id);

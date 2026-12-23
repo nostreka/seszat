@@ -3324,7 +3324,11 @@ export const layerWsRpc = (
                                   attachments: input.initialMessage.attachments,
                                   ...(input.initialMessage.context === undefined
                                     ? {}
-                                    : { context: input.initialMessage.context }),
+                                    : {
+                                        context: ThreadManagementService.clientMessageContext(
+                                          input.initialMessage.context,
+                                        ),
+                                      }),
                                 },
                               }),
                           createdBy: "user",

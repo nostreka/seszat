@@ -4526,6 +4526,10 @@ export const OrchestrationV2Command = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("runtime-request.respond"),
     ...OrchestrationV2ActingPersonFields,
+    /** Trusted MCP attribution for questions answered by a follow-up message. */
+    senderThreadId: Schema.optional(ThreadId),
+    linkedSender: Schema.optional(OrchestrationV2LinkedSender),
+    context: Schema.optional(OrchestrationMessageContext),
     commandId: CommandId,
     threadId: ThreadId,
     requestId: RuntimeRequestId,
