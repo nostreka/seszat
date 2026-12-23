@@ -22,8 +22,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.event_name == 'workflow_dispatch' && 'release-seszat' || format('ci-{0}', github.ref) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+  # A pull request keeps only its newest run. Every push to main finishes, because a release needs
+  # the green run of its commit.
+  group: ${{ github.event_name == 'workflow_dispatch' && 'release-seszat' || format('ci-{0}', github.event_name == 'push' && github.sha || github.ref) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   lookup:
@@ -187,7 +189,9 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
           test "$GITHUB_REF" = refs/heads/main
-          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')" = "$GITHUB_SHA"
+          # Pushes made by this job start no CI. When it merged a release into a newer main, use that main's run.
+          tested=$GITHUB_SHA
+          if [[ $(git log -1 --format=%s) == "Merge Seszat "*" into main" ]]; then tested=$(git rev-parse HEAD^1); fi
           current=$(jq -r .version apps/server/package.json)
           if [ -n "$INPUT_VERSION" ]; then
             version="$INPUT_VERSION"
@@ -209,18 +213,18 @@ jobs:
           fi
           deadline=$((SECONDS + 600))
           while true; do
-            run_json=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$GITHUB_SHA&per_page=20" \
-              | jq -c --arg sha "$GITHUB_SHA" '
+            run_json=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$tested&per_page=20" \
+              | jq -c --arg sha "$tested" '
                 [(.workflow_runs // [])[] | select(.event == "push" and .head_branch == "main" and .head_sha == $sha)]
                 | sort_by(.run_number, (.run_attempt // 0), .id) | last // empty')
-            test -n "$run_json" || { echo "No push CI run on main for $GITHUB_SHA." >&2; exit 1; }
+            test -n "$run_json" || { echo "No push CI run on main for $tested." >&2; exit 1; }
             status=$(jq -r .status <<<"$run_json")
             conclusion=$(jq -r '.conclusion // ""' <<<"$run_json")
             if [ "$status" = completed ]; then
-              [ "$conclusion" = success ] || { echo "Push CI on main for $GITHUB_SHA ended with $conclusion." >&2; exit 1; }
+              [ "$conclusion" = success ] || { echo "Push CI on main for $tested ended with $conclusion." >&2; exit 1; }
               break
             fi
-            [ "$SECONDS" -lt "$deadline" ] || { echo "Timed out waiting for push CI on main for $GITHUB_SHA." >&2; exit 1; }
+            [ "$SECONDS" -lt "$deadline" ] || { echo "Timed out waiting for push CI on main for $tested." >&2; exit 1; }
             echo "Waiting for push CI on main ($status)..."
             sleep 10
           done
@@ -263,7 +267,14 @@ jobs:
           git commit -m "Release Seszat $VERSION"
           release_sha=$(git rev-parse HEAD)
           git tag "$TAG" "$release_sha"
-          git push --atomic origin HEAD:refs/heads/main "refs/tags/$TAG"
+          # Merge the release into whatever reached main meanwhile. The tag stays on the commit that was built.
+          for attempt in 1 2 3; do
+            git fetch -q origin main
+            git checkout -q --detach FETCH_HEAD
+            git merge -q -m "Merge Seszat $VERSION into main" "$release_sha"
+            git push --atomic origin HEAD:refs/heads/main "refs/tags/$TAG" && break
+            [ "$attempt" -lt 3 ] || exit 1
+          done
           git archive --format=tar.gz --prefix="seszat-$VERSION/" \
             --output="artifacts/seszat-$VERSION-source.tar.gz" "$release_sha"
           (cd artifacts && sha256sum seszat-{server,sdk,contracts}-"$VERSION".tgz seszat-"$VERSION"-source.tar.gz > SHA256SUMS)
