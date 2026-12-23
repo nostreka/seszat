@@ -1,3 +1,7 @@
+// @effect-diagnostics nodeBuiltinImport:off - The agent's files are on this host's own disk.
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { expect, it } from "@effect/vitest";
 import { NodeHttpServer } from "@effect/platform-node";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -16,6 +20,7 @@ import {
   ProviderSessionId,
   RunId,
   RuntimeMode,
+  PREVIEW_AUTOMATION_DESKTOP_OPERATIONS,
   PREVIEW_AUTOMATION_SERVER_OPERATIONS,
   SERVER_BROWSER_AUTOMATION_CLIENT_ID,
   ThreadId,
@@ -866,6 +871,91 @@ it.effect("advertises the compact input schema for every registered tool", () =>
     for (const { tool } of server.tools) {
       expect(tool.inputSchema, tool.name).toEqual(advertisedJsonSchema(tools[tool.name]!));
     }
+  }).pipe(Effect.provide(layerTest)),
+);
+
+// The desktop cannot read the agent's disk, and the agent cannot read the person's.
+it.effect("carries files between this host and a desktop tab", () =>
+  Effect.gen(function* () {
+    const broker = yield* PreviewAutomationBroker.PreviewAutomationBroker;
+    const connected = yield* Deferred.make<void>();
+    const folder = yield* Effect.promise(() => mkdtemp(join(tmpdir(), "seszat-desktop-files-")));
+    const path = join(folder, "note.txt");
+    const content = "x".repeat(70_000);
+    yield* Effect.promise(() => writeFile(path, content));
+    const download = Buffer.from("Downloaded on the desktop");
+    let received = "";
+    let checks = 0;
+    let missing = true;
+    const events = yield* broker.connect(
+      { clientId: "desktop", environmentId, supportedOperations: PREVIEW_AUTOMATION_DESKTOP_OPERATIONS },
+      { explainsRefusals: true },
+    );
+    const answer = (operation: string, input: Record<string, unknown>) => {
+      if (operation === "upload") return { tabId: "tab", picker: { id: 3, multiple: false } };
+      if (operation === "status") checks++;
+      if (operation === "status")
+        return {
+          available: true,
+          visible: false,
+          tabId: "tab",
+          url: "https://example.org/",
+          title: "Page",
+          loading: false,
+          tabs: [{ tabId: "tab", url: "https://example.org/" }],
+          transfers: [
+            {
+              id: "3f0c1c9e-7c39-4a53-9d9b-0a2f4d1f5b11",
+              fileName: "report.txt",
+              sizeBytes: download.length,
+              url: "https://example.org",
+              completedAt: "2026-12-23T20:00:00.000Z",
+            },
+          ],
+        };
+      if (input.op === "download" && missing) return { refused: "download" };
+      if (input.op === "download")
+        return { data: download.subarray(Number(input.offset)).toString("base64") };
+      if (input.step === "data") received += Buffer.from(String(input.data), "base64").toString();
+      if (input.step === "attach") return received === content ? {} : { refused: "upload" };
+      const done = received.length === content.length;
+      return { upload: "u", file: done ? 1 : 0, offset: done ? 0 : received.length, received: received.length };
+    };
+    yield* Stream.runForEach(events, (event) =>
+      event.type === "connected"
+        ? Deferred.succeed(connected, undefined)
+        : broker.respond({
+            clientId: "desktop",
+            connectionId: event.connectionId,
+            requestId: event.request.requestId,
+            ok: true,
+            result: answer(event.request.operation, event.request.input as Record<string, unknown>),
+          }),
+    ).pipe(Effect.forkScoped);
+    yield* Deferred.await(connected);
+
+    const upload = yield* callTool("preview_act", {
+      action: "upload",
+      tabId: "tab",
+      locator: "aria-ref=e1",
+      paths: [path],
+    });
+    expect(upload.isError, JSON.stringify(upload.content)).toBe(false);
+    expect(received).toBe(content);
+    // One look at the page after the action, however many pieces the file has.
+    expect(checks).toBe(1);
+
+    // A file that cannot be copied must not hide the page or its question.
+    const without = yield* callTool("preview_status", { tabId: "tab" });
+    expect(without.structuredContent).toMatchObject({ tabId: "tab", title: "Page" });
+    expect(without.structuredContent).not.toHaveProperty("downloads");
+    missing = false;
+    const status = yield* callTool("preview_status", {});
+    const [saved] = (status.structuredContent as { downloads: { path: string; fileName: string }[] })
+      .downloads;
+    expect(saved!.fileName).toBe("report.txt");
+    expect(yield* Effect.promise(() => readFile(saved!.path, "utf8"))).toBe(download.toString());
+    expect(status.structuredContent).not.toHaveProperty("transfers");
   }).pipe(Effect.provide(layerTest)),
 );
 

@@ -45,6 +45,7 @@ import * as Stream from "effect/Stream";
 import * as SynchronizedRef from "effect/SynchronizedRef";
 
 import * as McpInvocationContext from "./McpInvocationContext.ts";
+import { browserDownloads } from "../preview/BrowserDownloads.ts";
 import { sharedServerBrowserAgentId } from "../preview/SharedThreadScope.ts";
 
 const HOST_RESPONSE_GRACE_MS = 1_000;
@@ -76,6 +77,8 @@ export interface PreviewAutomationConnectOptions {
   /** Keep Browser authority on the authenticated caller, never the display group. */
   readonly personalBrowser?: boolean;
   readonly preferred?: boolean;
+  /** The host refuses input it cannot honor, and its messages tell the agent why. */
+  readonly explainsRefusals?: boolean;
   readonly threadId?: PreviewAutomationRequest["threadId"];
   readonly runId?: RunId;
   readonly isScopeActive?: () => Effect.Effect<boolean>;
@@ -89,6 +92,8 @@ export class PreviewAutomationBroker extends Context.Service<
   {
     readonly isBrowserRequestCurrent: (id: string) => Effect.Effect<boolean>;
     readonly usesBrowserService: Effect.Effect<boolean>;
+    /** Files that agents downloaded in desktop tabs, kept on this host by thread. */
+    readonly downloads: Effect.Effect<Effect.Success<typeof browserDownloads>>;
     readonly connect: (
       host: PreviewAutomationHost,
       options?: PreviewAutomationConnectOptions,
@@ -113,6 +118,7 @@ export class PreviewAutomationBroker extends Context.Service<
 
 interface ClientConnection {
   readonly personalBrowser: boolean;
+  readonly explainsRefusals: boolean;
   readonly tabChanges: ReadonlyMap<ThreadId, RunId>;
   readonly threadId: PreviewAutomationConnectOptions["threadId"];
   readonly isScopeActive: PreviewAutomationConnectOptions["isScopeActive"];
@@ -412,6 +418,7 @@ const decodeTimeoutDetail = Schema.decodeUnknownOption(PreviewAutomationTimeoutD
 const classifyResponseError = (
   context: PreviewAutomationRequestErrorContext,
   error: NonNullable<PreviewAutomationResponse["error"]>,
+  explained: boolean,
 ): PreviewAutomationError => {
   const remoteDiagnostics = {
     remoteTag: error._tag,
@@ -449,7 +456,7 @@ const classifyResponseError = (
       return new PreviewAutomationUnsupportedClientError({
         ...context,
         ...remoteDiagnostics,
-        ...(isServerClient(context.clientId) ? { reason: truncateReason(error.message) } : {}),
+        ...(explained ? { reason: truncateReason(error.message) } : {}),
       });
     case "PreviewAutomationTabNotFoundError":
       return new PreviewAutomationTabNotFoundError({
@@ -463,7 +470,7 @@ const classifyResponseError = (
       return new PreviewAutomationTimeoutError({
         ...context,
         ...remoteDiagnostics,
-        ...(isServerClient(context.clientId) && remoteReason !== undefined
+        ...(explained && remoteReason !== undefined
           ? { reason: truncateReason(remoteReason) }
           : {}),
         ...(remoteTimeoutMs === undefined
@@ -548,13 +555,14 @@ const classifyResponseError = (
       return new PreviewAutomationExecutionError({
         ...context,
         ...remoteDiagnostics,
-        ...(isServerClient(context.clientId) ? { reason: truncateReason(error.message) } : {}),
+        ...(explained ? { reason: truncateReason(error.message) } : {}),
       });
   }
 };
 
 export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
   const random = yield* SecureRandom.SecureRandom;
+  const downloads = yield* browserDownloads;
   const state = yield* SynchronizedRef.make<BrokerState>({
     clients: new Map(),
     threadHosts: new Map(),
@@ -613,6 +621,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
     const connection: ClientConnection = {
       clientId,
       personalBrowser: options?.personalBrowser === true,
+      explainsRefusals: isServerClient(clientId) || options?.explainsRefusals === true,
       tabChanges: new Map(
         options?.threadId && options.runId ? [[options.threadId, options.runId]] : [],
       ),
@@ -754,16 +763,18 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
       }
       const next = new Map(current.pending);
       next.delete(response.requestId);
-      return [entry, { ...current, pending: next }] as const;
+      const explained = current.clients.get(response.clientId)?.explainsRefusals === true;
+      return [{ ...entry, explained }, { ...current, pending: next }] as const;
     });
     if (!pending) return false;
+    const { explained } = pending;
     if (response.ok) {
       return yield* Deferred.succeed(pending.deferred, response.result);
     } else {
       return yield* Deferred.fail(
         pending.deferred,
         response.error
-          ? classifyResponseError(pending.context, response.error)
+          ? classifyResponseError(pending.context, response.error, explained)
           : new PreviewAutomationMalformedResponseError(pending.context),
       );
     }
@@ -1343,12 +1354,15 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
         typeof input.input === "object" &&
         input.input !== null &&
         ("x" in input.input || ("clickCount" in input.input && input.input.clickCount !== 1));
-      if (!onServer && (hasClickModifiers || pointClick || input.operation === "drag")) {
+      if (
+        !connection.explainsRefusals &&
+        (hasClickModifiers || pointClick || input.operation === "drag")
+      ) {
         desktopRefusal = {
           context,
           reason: hasClickModifiers
             ? "Connected desktop tabs do not support click modifiers. Use a plain click there, or open the page in the server browser."
-            : "Use a single locator click on a shared desktop tab. For coordinates, multiple clicks or drags, open the page in the server browser.",
+            : "Use a single locator click on a shared desktop tab. For coordinates, multiple clicks or drags, open the page in the server browser, or ask the user to update Nostreka.",
         };
         return [undefined, current] as const;
       }
@@ -1491,6 +1505,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
         const executor = pending.scope.thread.previewExecutor;
         return !!executor && (yield* host.authorize(pending.scope)) && (yield* executor.isCurrent);
       }),
+    downloads: Effect.succeed(downloads),
     usesBrowserService: SynchronizedRef.get(state).pipe(
       Effect.map(
         (s) => s.clients.get(SERVER_BROWSER_AUTOMATION_CLIENT_ID)?.personalBrowser === true,

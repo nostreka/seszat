@@ -22,6 +22,8 @@ import {
   type PreviewAutomationSnapshot,
   type PreviewAutomationSnapshotMetadata,
   type PreviewAutomationStatus,
+  type PreviewAutomationTabTargetInput,
+  type PreviewAutomationUploadInput,
   type PreviewTabId,
 } from "@seszat/contracts";
 
@@ -34,6 +36,8 @@ import {
 import { resolveAttachmentRelativePath } from "../../../attachmentPaths.ts";
 import * as ServerConfig from "../../../config.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
+import type { Command, Scene } from "@seszat/sdk/gecko";
+import { answerPicker } from "../../../preview/GeckoUpload.ts";
 import { geckoSocket } from "../../../preview/PreviewBrowserHost.ts";
 import { resolveSharedPreviewThreadId } from "../../../preview/SharedThreadScope.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
@@ -97,7 +101,8 @@ const invoke = Effect.fn("PreviewToolkit.invoke")(function* <A>(
     ...(timeoutMs === undefined ? {} : { timeoutMs }),
     ...(tabId === undefined ? {} : { tabId }),
   });
-  if (["status", "open", "navigate", "snapshot", "close"].includes(operation)) return { result };
+  if (["status", "open", "navigate", "snapshot", "close", "command"].includes(operation))
+    return { result };
   const statusTabId =
     (operation !== "evaluate" && typeof result === "object" && result !== null
       ? (result as { tabId?: PreviewTabId }).tabId
@@ -138,6 +143,77 @@ const invokeTargeted = <A extends object>(
     })),
   );
 };
+
+/**
+ * One step of a file transfer with a desktop tab. The desktop answers like a remote Firefox, so
+ * both share the code that splits files and picks up an interrupted transfer.
+ */
+const desktopStep = Effect.fn("PreviewToolkit.desktopStep")(function* (tabId: PreviewTabId) {
+  const run = Effect.runPromiseWith(
+    yield* Effect.context<Effect.Services<ReturnType<typeof invoke<Partial<Scene>>>>>(),
+  );
+  return async (command: Command) => {
+    const { result: meta } = await run(
+      invoke<Partial<Scene> & { data?: string }>("command", command, undefined, tabId),
+    );
+    if (meta.refused) throw new Error(`The desktop refused the file (${meta.refused}).`);
+    return { meta };
+  };
+});
+
+const transferFailure = (cause: unknown) =>
+  new OrchestratorMcpFailure({
+    code: "orchestration_error",
+    message: cause instanceof Error ? cause.message : String(cause),
+  });
+
+const uploadFiles = Effect.fn("PreviewToolkit.upload")(function* (input: PreviewAutomationUploadInput) {
+  const deadline = performance.now() + (input.timeoutMs ?? 15_000);
+  const { picker, tabId, ...result } = yield* invokeTargeted<{
+    picker?: { id: number; multiple: boolean };
+    tabId?: PreviewTabId;
+  }>("upload", input, input.timeoutMs);
+  if (!picker || !tabId) return result;
+  // Only a desktop leaves the files to this host, because it cannot read them.
+  const send = yield* desktopStep(tabId);
+  yield* Effect.tryPromise({
+    try: () => answerPicker(picker, [...input.paths], deadline, send),
+    catch: transferFailure,
+  });
+  return result;
+});
+
+const statusWithFiles = Effect.fn("PreviewToolkit.status")(function* (
+  input: PreviewAutomationTabTargetInput,
+) {
+  const { transfers, ...status } = yield* invokeTargeted<
+    PreviewAutomationStatus & { transfers?: unknown }
+  >("status", input);
+  const tabId = input.tabId ?? status.tabId;
+  if (transfers === undefined || !tabId) return status;
+  const { thread } = yield* McpInvocationContext.requireThreadMcpCapability("preview");
+  const downloads = yield* (yield* PreviewAutomationBroker.PreviewAutomationBroker).downloads;
+  const send = yield* desktopStep(tabId);
+  const saved = yield* Effect.tryPromise({
+    try: () =>
+      downloads.sync(
+        // Tabs get new IDs with every turn. The files stay with the thread.
+        toSafeThreadAttachmentSegment(thread.threadId) ?? "thread",
+        transfers,
+        performance.now() + 14_000,
+        async (download, offset) => {
+          const { meta } = await send({ op: "download", download, offset });
+          return Buffer.from(meta.data ?? "", "base64");
+        },
+      ),
+    catch: transferFailure,
+  }).pipe(
+    // A file that cannot be copied now must not hide the page or its question. The next status tries again.
+    Effect.tapError((error) => Effect.logWarning("Could not copy a download", error.message)),
+    Effect.orElseSucceed(() => undefined),
+  );
+  return { ...status, ...(saved && { downloads: saved }) };
+});
 
 const decodeActInput = Record.map(PreviewAutomationActInputs, (schema) =>
   Schema.decodeUnknownEffect(schema),
@@ -221,7 +297,7 @@ const handlers = {
     invokeTargeted<PreviewAutomationStatus>("dialog", input),
   ),
   preview_status: McpToolAccess.readsAsCaller((input) =>
-    invokeTargeted<PreviewAutomationStatus>("status", input ?? {}),
+    statusWithFiles(input ?? {}),
   ),
   // Models often pass a dev server as both `url` and `target`; the target knows the environment.
   preview_open: McpToolAccess.actsAsCaller(({ target, url, ...input }) =>
@@ -312,11 +388,13 @@ const handlers = {
         )
     ).pipe(
       Effect.flatMap((decoded) =>
-        invokeTargeted<object>(
-          action,
-          decoded,
-          "timeoutMs" in decoded ? decoded.timeoutMs : undefined,
-        ),
+        "paths" in decoded
+          ? uploadFiles(decoded)
+          : invokeTargeted<object>(
+              action,
+              decoded,
+              "timeoutMs" in decoded ? decoded.timeoutMs : undefined,
+            ),
       ),
     ),
   ),

@@ -1,5 +1,6 @@
 // oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-date, effecttsgo/global-timers -- Playwright callbacks run outside the Effect runtime.
 
+import { checkViewportPoint, PageAutomationError } from "@seszat/sdk/gecko";
 import {
   type BrowserRecordingFrameRate,
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
@@ -62,6 +63,12 @@ export const toOperationError = (
       detail: cause.reason,
     });
   if (isServerBrowserOperationError(cause)) return cause;
+  if (cause instanceof PageAutomationError)
+    return new ServerBrowserOperationError({
+      tag: cause.tag,
+      message: cause.message,
+      detail: cause.detail,
+    });
   const message = cause instanceof Error ? cause.message : String(cause);
   const firstLine = message.split("\n")[0] ?? message;
   if (cause instanceof Error && cause.name === "TimeoutError") {
@@ -185,14 +192,6 @@ const scrollIntoView = async (locator: Locator, timeout: number) => {
     }
   }
 };
-
-export function checkViewportPoint(
-  { x, y }: { x: number; y: number },
-  { width, height }: { width: number; height: number },
-) {
-  if (!(x >= 0 && x < width && y >= 0 && y < height))
-    throw new Error(`Point (${x}, ${y}) is outside the ${width} × ${height} CSS pixel viewport.`);
-}
 
 const targetPoint = async (
   page: Page,

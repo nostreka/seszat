@@ -33,6 +33,7 @@
     "@seszat/provider-opencode": "workspace:*",
     "@seszat/provider-pi": "workspace:*",
     "@seszat/provider-testing": "workspace:*",
+    "@seszat/sdk": "workspace:*",
     "@seszat/secret-provider-core": "workspace:*",
     "@seszat/secret-provider-definitions": "workspace:*",
     "@seszat/secret-provider-onepassword": "workspace:*",

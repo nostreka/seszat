@@ -57,7 +57,7 @@ import { writeFileStringAtomically } from "@seszat/shared/atomicWrite";
 import * as HostProcess from "@seszat/shared/HostProcess";
 import { appLinkUrl } from "@seszat/shared/appLinks";
 import { normalizePreviewUrl } from "@seszat/shared/preview";
-import { resolvePreviewViewport } from "@seszat/shared/previewViewport";
+import { resolvePreviewViewport } from "@seszat/sdk/previewViewport";
 import * as NodeAsyncHooks from "node:async_hooks";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";

@@ -2377,7 +2377,15 @@ export const BrowserTabScope = Schema.Struct({
 export type BrowserTabScope = typeof BrowserTabScope.Type;
 
 const WsSubscribeBrowserTabsRpc = Rpc.make(WS_METHODS.subscribeBrowserTabs, {
-  payload: Schema.Struct({ proof: Schema.String, scope: Schema.optionalKey(BrowserTabScope) }),
+  payload: Schema.Struct({
+    proof: Schema.String,
+    scope: Schema.optionalKey(BrowserTabScope),
+    /**
+     * What this desktop serves. It refuses input it cannot honor and explains why. A desktop
+     * without the list ignores such input. Names a server does not know are skipped.
+     */
+    operations: Schema.optionalKey(Schema.Array(Schema.String)),
+  }),
   success: PreviewAutomationStreamEvent,
   error: EnvironmentAuthorizationError,
   stream: true,

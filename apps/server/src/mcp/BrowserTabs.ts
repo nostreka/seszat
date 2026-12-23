@@ -6,6 +6,8 @@ import {
   type BrowserTabScope,
   type EnvironmentId,
   type EnvironmentPeople,
+  PREVIEW_AUTOMATION_DESKTOP_OPERATIONS,
+  type PreviewAutomationOperation,
   type PreviewAutomationResponse,
   PreviewAutomationStatus,
 } from "@seszat/contracts";
@@ -123,6 +125,23 @@ export const browserOperations = [
   "close",
 ] as const;
 
+const watchOperations = ["status", "snapshot", "waitFor"] as const;
+
+/** An older desktop does not say what it serves, and it drops input that it does not know. */
+export const desktopHost = (operations: readonly string[] | undefined, watch = false) => {
+  const allowed: readonly PreviewAutomationOperation[] = watch
+    ? watchOperations
+    : operations
+      ? PREVIEW_AUTOMATION_DESKTOP_OPERATIONS
+      : browserOperations;
+  return {
+    supportedOperations: operations
+      ? allowed.filter((name) => operations.includes(name))
+      : [...allowed],
+    explainsRefusals: operations !== undefined,
+  };
+};
+
 // Both unscoped browsers can reach the environment owner's persistent profiles.
 // A scoped browser instead verifies its own user's grant for every request.
 export const authorizeOwnerBrowser =
@@ -182,7 +201,7 @@ export function browserTabSession(
       Effect.orElseSucceed(() => null),
     );
   return {
-    subscribe: (proof: string, scope: BrowserTabScope) =>
+    subscribe: (proof: string, scope: BrowserTabScope, operations?: readonly string[]) =>
       Stream.unwrap(
         Effect.gen(function* () {
           if (
@@ -199,14 +218,14 @@ export function browserTabSession(
             !(yield* current(scope))
           )
             return yield* denied();
+          const { supportedOperations, explainsRefusals } = desktopHost(
+            operations,
+            scope.access === "watch",
+          );
           const events = yield* broker.connect(
+            { clientId: clientId(scope), environmentId, supportedOperations },
             {
-              clientId: clientId(scope),
-              environmentId,
-              supportedOperations:
-                scope.access === "control" ? browserOperations : ["status", "snapshot", "waitFor"],
-            },
-            {
+              explainsRefusals,
               threadId: scope.threadId,
               runId: scope.runId,
               isScopeActive: () => current(scope).pipe(Effect.map((shell) => shell !== null)),

@@ -23,7 +23,7 @@ import {
   unsupported,
   viewport,
 } from "./GeckoAutomation.ts";
-import type { Command } from "./GeckoConnection.ts";
+import { pageRequests, type Command } from "@seszat/sdk/gecko";
 import { PreviewManager } from "./Manager.ts";
 import { type ServerBrowser, ServerBrowserTabNotFoundError } from "./ServerBrowser.ts";
 import { BrowserControlInterrupted } from "./SessionControl.ts";
@@ -42,25 +42,6 @@ const publicOnly = () =>
     "Remote Firefox opens only public HTTPS pages. For a development server on this host, call preview_open with target:{kind:'environment-port',port} and no tabId.",
   );
 const held = () => new BrowserControlInterrupted({ reason: "humanControl" });
-
-function dialogStatus(tab?: Tab) {
-  const dialog = tab && controls(tab) ? tab.automation?.scene.dialog : undefined;
-  if (!dialog) return {};
-  const { type, message, value } = dialog;
-  const leaving = "Leaving can discard unsaved changes. Accept to leave or dismiss to stay.";
-  return {
-    dialog: {
-      type,
-      message: type === "beforeunload" ? leaving : message,
-      defaultValue: value ?? "",
-    },
-  };
-}
-
-function fileChooserStatus(tab?: Tab) {
-  const picker = tab && controls(tab) ? tab.automation?.scene.picker : undefined;
-  return picker ? { fileChooser: { multiple: picker.multiple, accept: picker.accept } } : {};
-}
 
 function passkeyStatus(tab?: Tab) {
   const passkey = tab && controls(tab) ? tab.automation?.scene.passkey : undefined;
@@ -89,8 +70,7 @@ function status(tabs: Tab[], selected?: Tab): PreviewAutomationStatus {
         ? (selected.automation?.scene.title ?? selected.record.title)
         : null,
     loading: !!selected?.automation?.scene.loading || selected?.state === "opening",
-    ...dialogStatus(selected),
-    ...fileChooserStatus(selected),
+    ...(selected && controls(selected) ? pageRequests(selected.automation?.scene ?? {}) : {}),
     ...passkeyStatus(selected),
     ...(selected?.record
       ? {

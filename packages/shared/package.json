@@ -299,10 +299,6 @@
       "types": "./src/preview.ts",
       "import": "./src/preview.ts"
     },
-    "./previewViewport": {
-      "types": "./src/previewViewport.ts",
-      "import": "./src/previewViewport.ts"
-    },
     "./mediaPreview": {
       "types": "./src/mediaPreview.ts",
       "import": "./src/mediaPreview.ts"

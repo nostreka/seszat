@@ -225,7 +225,15 @@ it.effect("uses one bound Firefox tab across broker, catalog and viewer handoff"
       ))._tag,
     ).toBe("PreviewAutomationUnsupportedClientError");
     yield* invoke("type", { locator: "aria-ref=t3-2-e8", text: "hello", clear: true }, tabId);
-    expect(commands.at(-1)).toMatchObject({ op: "edit", id: 8, value: "hello", start: 5, end: 5 });
+    // Without this flag the worker takes a number field for one that only a person fills in.
+    expect(commands.at(-1)).toMatchObject({
+      op: "edit",
+      id: 8,
+      value: "hello",
+      start: 5,
+      end: 5,
+      metadataOnly: true,
+    });
     yield* invoke("press", { key: "Enter" }, tabId);
     expect(commands.at(-1)).toMatchObject({ op: "key", id: 8, key: "Enter", metadataOnly: true });
     // A rich text editor takes ordered keys and text, never a rewritten value.

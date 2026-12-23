@@ -24,7 +24,8 @@ import {
 import { toOperationError } from "./ServerBrowserPage.ts";
 import { BrowserControlInterrupted, SessionControl } from "./SessionControl.ts";
 import { sharedServerBrowserAgentId } from "./SharedThreadScope.ts";
-import { connectGecko, viewerCommand, type Command } from "./GeckoConnection.ts";
+import type { Command } from "@seszat/sdk/gecko";
+import { connectGecko, viewerCommand } from "./GeckoConnection.ts";
 
 import {
   unsupported,

@@ -308,6 +308,9 @@ importers:
       '@seszat/provider-testing':
         specifier: workspace:*
         version: link:../../packages/provider-testing
+      '@seszat/sdk':
+        specifier: workspace:*
+        version: link:../../packages/sdk
       '@seszat/secret-provider-core':
         specifier: workspace:*
         version: link:../../packages/secret-provider-core

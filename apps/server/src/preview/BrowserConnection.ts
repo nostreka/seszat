@@ -1,6 +1,6 @@
 // oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-timers -- Private Node host bridge.
 import { createConnection } from "node:net";
-import type { Command, Scene } from "./GeckoConnection.ts";
+import type { Command, Scene } from "@seszat/sdk/gecko";
 
 type Request = {
   thread: string;
