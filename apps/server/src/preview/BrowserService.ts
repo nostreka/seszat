@@ -53,6 +53,11 @@ function dialogStatus(tab?: Tab) {
   };
 }
 
+function fileChooserStatus(tab?: Tab) {
+  const picker = tab && controls(tab) ? tab.automation?.scene.picker : undefined;
+  return picker ? { fileChooser: { multiple: picker.multiple, accept: picker.accept } } : {};
+}
+
 function status(tabs: Tab[], selected?: Tab): PreviewAutomationStatus {
   const entry = (t: Tab) => ({
     tabId: t.descriptor.tab,
@@ -73,6 +78,7 @@ function status(tabs: Tab[], selected?: Tab): PreviewAutomationStatus {
         : null,
     loading: !!selected?.automation?.scene.loading || selected?.state === "opening",
     ...dialogStatus(selected),
+    ...fileChooserStatus(selected),
     ...(selected?.record
       ? {
           control: {
