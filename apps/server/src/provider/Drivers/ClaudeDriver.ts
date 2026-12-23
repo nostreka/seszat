@@ -515,6 +515,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
         ),
       orchestrationAdapter,
       textGeneration,
+      generateEphemeral: textGeneration.generateEphemeral,
       investigatesCheckout: true,
       auth,
     } satisfies ProviderInstance;

@@ -8,7 +8,7 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
-import { type ClaudeSettings, TextGenerationError } from "@seszat/contracts";
+import { type ClaudeSettings, type ModelSelection, TextGenerationError } from "@seszat/contracts";
 import { imageMimeTypeFromBytes } from "@seszat/shared/image";
 import { resolveSpawnCommand } from "@seszat/shared/shell";
 import { deepMerge } from "@seszat/shared/Struct";
@@ -77,6 +77,8 @@ function investigationSettings(
   return deny.length > 0 ? { ...settings, permissions: { deny: [...new Set(deny)] } } : settings;
 }
 
+type ClaudeOperation = TextGenerationOperations.Operation | "generateEphemeral";
+
 const NO_SESSION_PERSISTENCE = "--no-session-persistence";
 // Claude Code before 2.0.63 exits with this on stderr; those runs retry without the flag.
 const NO_SESSION_PERSISTENCE_REJECTED = `error: unknown option '${NO_SESSION_PERSISTENCE}'`;
@@ -106,6 +108,13 @@ const ClaudeErrorResult = Schema.Struct({
   errors: Schema.optionalKey(Schema.Array(Schema.String)),
 });
 const isClaudeErrorResult = Schema.is(ClaudeErrorResult);
+const isClaudeTextResult = Schema.is(
+  Schema.Struct({
+    type: Schema.Literal("result"),
+    is_error: Schema.Literal(false),
+    result: Schema.String,
+  }),
+);
 const decodeJsonOption = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
 
 // Claude reports JSON errors on stdout; stderr may contain only wrapper notices.
@@ -205,6 +214,131 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
     }
     return blocks;
   });
+
+  const runClaudeProcess = Effect.fn("runClaudeProcess")(function* (input: {
+    readonly operation: ClaudeOperation;
+    readonly args: ReadonlyArray<string>;
+    readonly cwd: string;
+    readonly stdin: string;
+  }) {
+    const { operation } = input;
+    const spawnCommand = yield* resolveSpawnCommand(
+      claudeSettings.binaryPath || "claude",
+      input.args,
+      { env: claudeEnvironment },
+    );
+    const child = yield* commandSpawner
+      .spawn(
+        ChildProcess.make(spawnCommand.command, spawnCommand.args, {
+          env: claudeEnvironment,
+          cwd: input.cwd,
+          shell: spawnCommand.shell,
+          stdin: { stream: Stream.encodeText(Stream.make(input.stdin)) },
+          forceKillAfter: "1 second",
+        }),
+      )
+      .pipe(
+        Effect.mapError((cause) =>
+          normalizeCliError("claude", operation, cause, "Failed to spawn Claude CLI process"),
+        ),
+      );
+    const [stdout, stderr, exitCode] = yield* Effect.all(
+      [
+        readStreamAsString(operation, child.stdout),
+        readStreamAsString(operation, child.stderr),
+        child.exitCode.pipe(
+          Effect.mapError((cause) =>
+            normalizeCliError("claude", operation, cause, "Failed to read Claude CLI exit code"),
+          ),
+        ),
+      ],
+      { concurrency: "unbounded" },
+    );
+    return { stdout, stderr, exitCode };
+  });
+
+  const successfulOutput = (
+    operation: ClaudeOperation,
+    {
+      stdout,
+      stderr,
+      exitCode,
+    }: { readonly stdout: string; readonly stderr: string; readonly exitCode: number },
+  ) => {
+    if (exitCode === 0) return Effect.succeed(stdout);
+    const detail = claudeErrorResult(stdout.trim()) ?? (stderr.trim() || stdout.trim());
+    return Effect.fail(
+      new TextGenerationError({
+        operation,
+        detail:
+          detail.length > 0
+            ? `Claude CLI command failed: ${detail}`
+            : `Claude CLI command failed with code ${exitCode}.`,
+      }),
+    );
+  };
+
+  /** One answer to one prompt: no tools, personal instructions, hooks, MCP servers or saved session. */
+  const generateEphemeral = Effect.fn("ClaudeTextGeneration.generateEphemeral")(
+    function* (modelSelection: ModelSelection, prompt: string, cwd: string) {
+      const operation = "generateEphemeral";
+      const catalog = yield* routeModelCatalog(yield* scopedModelCatalog, cwd);
+      const selection = {
+        ...modelSelection,
+        model: resolveClaudeModelSlug(catalog, modelSelection.model),
+      };
+      const effort = normalizeClaudeCatalogEffort(
+        catalog,
+        resolveClaudeCatalogEffort(
+          catalog,
+          selection.model,
+          getModelSelectionStringOptionValue(selection, "effort"),
+        ),
+        selection.model,
+      );
+      const stdout = yield* runClaudeProcess({
+        operation,
+        cwd,
+        stdin: prompt,
+        args: [
+          "-p",
+          "--output-format",
+          "json",
+          "--model",
+          resolveClaudeCatalogApiModelId(catalog, selection),
+          ...(effort ? ["--effort", effort] : []),
+          // Sign-in and the environment from the person's settings still apply in safe mode.
+          "--safe-mode",
+          "--system-prompt",
+          "Complete the request using only the text in it.",
+          "--tools",
+          "",
+          "--disable-slash-commands",
+          NO_SESSION_PERSISTENCE,
+          "--permission-mode",
+          "dontAsk",
+        ],
+      }).pipe(Effect.flatMap((result) => successfulOutput(operation, result)));
+      const output = Option.getOrUndefined(decodeJsonOption(stdout));
+      const result = (Array.isArray(output) ? output : [output]).findLast(isClaudeTextResult);
+      if (result !== undefined) return result.result;
+      return yield* new TextGenerationError({
+        operation,
+        detail: claudeErrorResult(stdout.trim()) ?? "Claude CLI returned unexpected output format.",
+      });
+    },
+    Effect.scoped,
+    Effect.timeoutOrElse({
+      duration: CLAUDE_TIMEOUT_MS,
+      orElse: () =>
+        Effect.fail(
+          new TextGenerationError({
+            operation: "generateEphemeral",
+            detail: "Claude CLI request timed out.",
+          }),
+        ),
+    }),
+  );
 
   const runClaudeJson = Effect.fn("runClaudeJson")(function* <S extends Schema.Top>({
     operation,
@@ -332,9 +466,11 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
       const streamJson = withImages && imageStdin !== undefined;
       const stdin = streamJson ? imageStdin : prompt;
       const managedMcpConfig = yield* hasClaudeManagedMcpConfig();
-      const spawnCommand = yield* resolveSpawnCommand(
-        claudeSettings.binaryPath || "claude",
-        [
+      const { stdout, stderr, exitCode } = yield* runClaudeProcess({
+        operation,
+        cwd: workingDirectory,
+        stdin,
+        args: [
           "-p",
           ...(streamJson
             ? ["--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]
@@ -364,38 +500,7 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
           "--permission-mode",
           "dontAsk",
         ],
-        { env: claudeEnvironment },
-      );
-      const command = ChildProcess.make(spawnCommand.command, spawnCommand.args, {
-        env: claudeEnvironment,
-        cwd: workingDirectory,
-        shell: spawnCommand.shell,
-        stdin: {
-          stream: Stream.encodeText(Stream.make(stdin)),
-        },
-        forceKillAfter: "1 second",
       });
-
-      const child = yield* commandSpawner
-        .spawn(command)
-        .pipe(
-          Effect.mapError((cause) =>
-            normalizeCliError("claude", operation, cause, "Failed to spawn Claude CLI process"),
-          ),
-        );
-
-      const [stdout, stderr, exitCode] = yield* Effect.all(
-        [
-          readStreamAsString(operation, child.stdout),
-          readStreamAsString(operation, child.stderr),
-          child.exitCode.pipe(
-            Effect.mapError((cause) =>
-              normalizeCliError("claude", operation, cause, "Failed to read Claude CLI exit code"),
-            ),
-          ),
-        ],
-        { concurrency: "unbounded" },
-      );
 
       // stream-json prints one message per line and ends with the result message.
       return {
@@ -430,23 +535,7 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
             ),
           ),
       ),
-      Effect.flatMap(({ stdout, stderr, exitCode }) => {
-        if (exitCode === 0) return Effect.succeed(stdout);
-        const stderrDetail = stderr.trim();
-        const stdoutDetail = stdout.trim();
-        const detail =
-          claudeErrorResult(stdoutDetail) ??
-          (stderrDetail.length > 0 ? stderrDetail : stdoutDetail);
-        return Effect.fail(
-          new TextGenerationError({
-            operation,
-            detail:
-              detail.length > 0
-                ? `Claude CLI command failed: ${detail}`
-                : `Claude CLI command failed with code ${exitCode}.`,
-          }),
-        );
-      }),
+      Effect.flatMap((result) => successfulOutput(operation, result)),
       Effect.scoped,
       Effect.timeoutOption(investigate?.timeoutMs ?? CLAUDE_TIMEOUT_MS),
       Effect.flatMap(
@@ -491,10 +580,13 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
     );
   });
 
-  return TextGenerationOperations.fromRunner(
-    "ClaudeTextGeneration",
-    <S extends Schema.Top>(request: TextGenerationOperations.Request<S>) =>
-      Effect.scoped(runClaudeJson(request)),
-    { enforcesOutputSchema: true },
-  );
+  return {
+    ...TextGenerationOperations.fromRunner(
+      "ClaudeTextGeneration",
+      <S extends Schema.Top>(request: TextGenerationOperations.Request<S>) =>
+        Effect.scoped(runClaudeJson(request)),
+      { enforcesOutputSchema: true },
+    ),
+    generateEphemeral,
+  };
 });

@@ -10,6 +10,36 @@ const CODEX_NATIVE_AGENT_DISABLE_ARGS = [
   "multi_agent_v2",
 ] as const;
 
+// Limit the app with Codex controls. The provider keeps its own model catalog,
+// instructions and policy. A tool description alone does not grant execution.
+export const CODEX_APPLICATION_CONFIG = {
+  "agents.enabled": false,
+  "features.apps": false,
+  "features.plugins": false,
+  "features.hooks": false,
+  "features.memories": false,
+  "features.multi_agent_v2": false,
+  "features.shell_tool": false,
+  "features.unified_exec": false,
+  "features.view_image": false,
+  "features.image_generation": false,
+  "features.goals": false,
+  "features.browser_use": false,
+  "features.computer_use": false,
+  "features.in_app_browser": false,
+  "features.tool_suggest": false,
+  "features.sleep_tool": false,
+  "features.workspace_dependencies": false,
+  "features.skill_mcp_dependency_install": false,
+  "cloud.skills.enabled": false,
+  "skills.include_instructions": false,
+  // Prefer hosted search. Responses Lite always uses web.run, which includes recent messages.
+  "features.standalone_web_search": false,
+  "tools.update_plan.enabled": false,
+  notify: [],
+  "history.persistence": "none",
+} as const;
+
 export const resolveCodexLaunchArgs = (
   launchArgs?: string,
   environment: NodeJS.ProcessEnv = process.env,
