@@ -266,6 +266,24 @@ function poolBudgetForModel(
   };
 }
 
+// Names an outdated Codex that would otherwise serve the application agent, so the refusal says
+// what to update instead of that no model is available.
+function outdatedCodex(
+  { settings, projectId }: IndependentJob,
+  snapshots: readonly ServerProvider[],
+) {
+  for (const { driver, instanceId, version } of snapshots) {
+    if (
+      ApplicationAgents.supportsIsolation(driver) &&
+      resolveProjectProviderInstanceEnabled(settings, projectId, instanceId, true)
+    ) {
+      const problem = ApplicationAgents.codexVersionProblem(version);
+      if (problem) return problem;
+    }
+  }
+  return undefined;
+}
+
 // Resolve a portable harness name only among eligible local accounts. An
 // exhausted account must not mask a second one offering the same model.
 function jobProviders(
@@ -278,7 +296,12 @@ function jobProviders(
   const allowed: ServerProvider[] = [];
   for (const snapshot of snapshots) {
     const id = snapshot.instanceId;
-    if (job.applicationAgent && !ApplicationAgents.supportsIsolation(snapshot.driver)) continue;
+    if (
+      job.applicationAgent &&
+      (!ApplicationAgents.supportsIsolation(snapshot.driver) ||
+        ApplicationAgents.codexVersionProblem(snapshot.version))
+    )
+      continue;
     if (pin && !options?.includeUnpinned && pin.instanceId !== id) continue;
     if (
       (snapshot.applicationOnly === true) !==
@@ -557,6 +580,9 @@ const make = Effect.gen(function* () {
     const dedicated = job?.applicationAgent && hasApplicationProviders(job.settings);
     const keepUnpinned = Boolean(local && job?.pin && !job.applicationAgent && !job.ephemeral);
     let snapshots = yield* providers.getProviders;
+    const applicationProblem = job?.applicationAgent
+      ? (outdatedCodex(job, snapshots) ?? (dedicated ? applicationUnavailable : undefined))
+      : undefined;
     if (job) {
       snapshots = jobProviders(job, snapshots, now, { includeUnpinned: keepUnpinned });
       if (
@@ -612,7 +638,7 @@ const make = Effect.gen(function* () {
             ).modelSelection ?? undefined));
       if (!parentSelection)
         return yield* routingError(
-          dedicated ? applicationUnavailable : "No eligible model is available for this job.",
+          applicationProblem ?? "No eligible model is available for this job.",
         );
     }
     const requirements = {
@@ -654,7 +680,7 @@ const make = Effect.gen(function* () {
     ) {
       return yield* exhaustedError("The eligible local models are temporarily exhausted.");
     }
-    if (eligible.length === 0 && dedicated) return yield* routingError(applicationUnavailable);
+    if (eligible.length === 0 && applicationProblem) return yield* routingError(applicationProblem);
     if (eligible.length === 0)
       return yield* routingError(
         (exclusions.size === 0

@@ -1850,16 +1850,6 @@ const CODEX_APPLICATION_THREAD_CONFIG = {
   "history.persistence": "none",
 } as const;
 
-function codexIsolatesApplicationAgents(version: ReturnType<typeof parseSemver>) {
-  return (
-    version !== null &&
-    version.prerelease.length === 0 &&
-    version.major === 0 &&
-    version.minor === 177 &&
-    version.patch >= 4
-  );
-}
-
 export function codexApplicationThreadParams(input: {
   readonly agent: ApplicationAgent;
   readonly model: string;
@@ -2680,7 +2670,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         const threadsAwaitingContextRestore = yield* Ref.make(new Set<string>());
         // Codex 0.171 began keeping additionalContext in the compacted history; restoring it there duplicates it.
         let compactionKeepsAdditionalContext = false;
-        let isolatesApplicationAgents = false;
+        let applicationVersionProblem: string | undefined;
         let supportsRestartSteerReceipts = false;
         let supportsCompactionThreshold = false;
         // Older Codex drops client developer messages during compaction but only resends additionalContext
@@ -2772,7 +2762,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               );
             const version = userAgent && /\/(\S+)/u.exec(userAgent)?.[1];
             const parsedVersion = version ? parseSemver(version) : null;
-            isolatesApplicationAgents = codexIsolatesApplicationAgents(parsedVersion);
+            applicationVersionProblem = ApplicationAgents.codexVersionProblem(version);
             if (parsedVersion) {
               compactionKeepsAdditionalContext =
                 parsedVersion.major > 0 || parsedVersion.minor >= 171;
@@ -9514,11 +9504,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           ) {
             yield* rejectIfRetired;
             yield* ensureInitialized;
-            if (!isolatesApplicationAgents) {
-              return yield* toProtocolError(
-                "This Codex version cannot run an application agent in isolation; Seszat verified Codex 0.177.4 through 0.177.x.",
-              );
-            }
+            if (applicationVersionProblem !== undefined)
+              return yield* toProtocolError(applicationVersionProblem);
             if (applicationDirectory === undefined)
               return yield* toProtocolError("Application agents need a dedicated Codex session.");
             const models = adapterOptions.models === undefined ? [] : yield* adapterOptions.models;

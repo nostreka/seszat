@@ -26,7 +26,7 @@ We built Seszat to give developers that foundation as a standalone service. Weâ€
 
 A single host stores history in SQLite and can run on its own. Seszat sends no product telemetry. Model providers and tools you authorize may still send data to their own services.
 
-Application agents require a clean Codex profile. Keep the official model catalog and instructions. If Codex reports instruction files, the host refuses the application turn.
+Application agents require Codex CLI 0.177.4 or newer and a clean Codex profile. Keep the official model catalog and instructions. If Codex reports instruction files, the host refuses the application turn.
 
 Two optional fields on `client.applicationAgents.register` enable native Codex tools. Both default to `false`.
 
