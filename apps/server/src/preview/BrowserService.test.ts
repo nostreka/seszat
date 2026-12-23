@@ -67,6 +67,7 @@ const fixture = Effect.gen(function* () {
     title: "Example" as string | null,
   };
   const state = {
+    closes: false,
     online: true,
     closed: [] as string[],
     live: false,
@@ -131,6 +132,12 @@ const fixture = Effect.gen(function* () {
         else if (q.op === "open" || q.op === "command") {
           if (state.refuse) {
             reply({ refused: "revoked" });
+            continue;
+          }
+          if (state.closes && q.command?.op === "point") {
+            state.closed = [record.tab];
+            state.live = false;
+            reply({ refused: "expired", outcome: "unknown" });
             continue;
           }
           state.live = true;
@@ -807,6 +814,18 @@ it.effect(
       expect((yield* manager.list({ threadId: parent })).sessions).toMatchObject([
         { tabId: record.tab, remoteBrowserState: "live" },
       ]);
-      expect((yield* call("status")).tabs).toMatchObject([{ openerTabId: again }]);
+      record.state = "opening";
+      expect((yield* call("status")).tabs).toMatchObject([
+        { openerTabId: again, owner: "agent", ownedByCaller: true },
+      ]);
+      // A click that makes the page close its window worked. Only that tab goes.
+      record.state = "live";
+      const page = yield* call<PreviewAutomationSnapshot>("snapshot", {}, record.tab);
+      const locator = "aria-ref=" + String(page.accessibilityTree).match(/ref=([^\]]+)/)![1];
+      state.closes = true;
+      expect((yield* Effect.flip(call("click", { locator }, record.tab))).message).toContain(
+        "closed during the action",
+      );
+      expect((yield* manager.list({ threadId: parent })).sessions).toEqual([]);
     }).pipe(Effect.provide(liveThreadsLayer), Effect.provide(NodeCrypto.layer)),
 );

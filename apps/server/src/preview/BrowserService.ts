@@ -12,7 +12,7 @@ import { authorizeOwnerBrowser } from "../mcp/BrowserTabs.ts";
 import { PreviewAutomationBroker } from "../mcp/PreviewAutomationBroker.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
 import { browserCatalog, controls, origin, navStatus, type Tab } from "./BrowserCatalog.ts";
-import { BrowserRefused, connectBrowser, LostReply } from "./BrowserConnection.ts";
+import { BrowserRefused, connectBrowser, LostReply, TabClosed } from "./BrowserConnection.ts";
 import { browserDownloads } from "./BrowserDownloads.ts";
 import {
   changed,
@@ -50,13 +50,16 @@ function passkeyStatus(tab?: Tab) {
   return passkey ? { passkey: { url: passkey.url, message } } : {};
 }
 
+// A tab that a page has just opened belongs to the agent before it can act there.
+const agentTab = (t: Tab) => controls(t.state === "opening" ? { ...t, state: "live" } : t);
+
 function status(tabs: Tab[], selected?: Tab): PreviewAutomationStatus {
   const entry = (t: Tab) => ({
     tabId: t.descriptor.tab,
     visible: false,
     url: t.record && !t.record.private ? (t.automation?.scene.url ?? origin(t)) : null,
-    ownedByCaller: controls(t),
-    owner: controls(t) ? ("agent" as const) : ("human" as const),
+    ownedByCaller: agentTab(t),
+    owner: agentTab(t) ? ("agent" as const) : ("human" as const),
     ...(t.record?.opener ? { openerTabId: t.record.opener } : {}),
   });
   return {
@@ -76,7 +79,7 @@ function status(tabs: Tab[], selected?: Tab): PreviewAutomationStatus {
       ? {
           control: {
             owner: entry(selected).owner,
-            ownedByCaller: controls(selected),
+            ownedByCaller: agentTab(selected),
             generation: selected.record.generation,
           },
         }
@@ -399,6 +402,8 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
         return status(catalog.owned(thread), tab);
       } catch (error) {
         if (prior) prior.automation = undefined;
+        // Only this tab is gone. The others stay as they are.
+        if (error instanceof TabClosed) await refresh(thread);
         if (error instanceof BrowserRefused) {
           catalog.offline(thread);
           await project(thread);

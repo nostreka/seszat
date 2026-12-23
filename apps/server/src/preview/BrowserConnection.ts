@@ -29,6 +29,14 @@ type Reply = {
   pixels: Buffer;
 };
 export class BrowserRefused extends Error {}
+/** The tab went away during a command, often because the page closed its own window. */
+export class TabClosed extends Error {
+  constructor() {
+    super(
+      "This tab closed during the action, as a finished sign-in window does. The action may have worked. Read preview_status before repeating it.",
+    );
+  }
+}
 
 export class LostReply extends Error {
   readonly id: string;
@@ -119,6 +127,12 @@ export function connectBrowser(
       socket.write(line);
     });
     if (reply.meta.refused !== undefined && reply.meta.refused !== null) {
+      if (
+        request.op === "command" &&
+        reply.meta.refused === "expired" &&
+        reply.meta.outcome === "unknown"
+      )
+        throw new TabClosed();
       // Let the gesture handler explain a partial action, including a pending dialog.
       if (
         request.op === "command" &&
