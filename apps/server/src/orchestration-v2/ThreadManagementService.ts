@@ -116,6 +116,8 @@ export function withCreationProvenance(
     case "message.dispatch": {
       if (provenance.createdBy !== "user") return { ...command, ...provenance };
       const {
+        steerFollowUpOfRunId: _serverRetry,
+        steerFollowUpAfterRunOrdinal: _serverPosition,
         senderThreadId: _untrustedSender,
         linkedSender: _untrustedLink,
         ...userCommand

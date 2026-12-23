@@ -237,7 +237,9 @@ export function turnSender(
   message: Parameters<typeof messageExcludesOwnerLibrary>[1],
 ): string {
   const { context, senderThreadId, linkedSender, senderSubject, workContext } = message;
-  if (context?.guest) return JSON.stringify(["guest", context.guest.guestMessageId]);
+  if (context?.guest) {
+    return JSON.stringify(["guest", context.guest.shareId ?? context.guest.guestMessageId]);
+  }
   if (workContext) return JSON.stringify(["work", workContext.agentId, workContext.sessionId]);
   if (context?.sourceSender) return context.sourceSender;
   if (senderThreadId) return JSON.stringify(["thread", senderThreadId]);

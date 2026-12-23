@@ -8942,6 +8942,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     readonly scheduledTaskId?: OrchestrationV2ConversationMessage["scheduledTaskId"];
     readonly senderThreadId?: OrchestrationV2ConversationMessage["senderThreadId"];
     readonly senderSubject?: OrchestrationV2ConversationMessage["senderSubject"];
+    readonly workContext?: OrchestrationV2ConversationMessage["workContext"];
     readonly linkedSender?: OrchestrationV2ConversationMessage["linkedSender"];
     readonly idleCompaction?: OrchestrationV2ConversationMessage["idleCompaction"];
     readonly delegatedCompletion?: OrchestrationV2ConversationMessage["delegatedCompletion"];
@@ -9097,6 +9098,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ...(input.reactionItemIds ? { reactionItemIds: input.reactionItemIds } : {}),
           createdBy: input.createdBy,
           creationSource: input.creationSource,
+          ...(input.workContext && { workContext: input.workContext }),
           ...(input.delegatedCompletion === undefined
             ? {}
             : { delegatedCompletion: input.delegatedCompletion }),
@@ -9889,6 +9891,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           }
         : undefined,
     );
+    // A provider decline or a replaced attempt requeues the original input. The worker has
+    // neither the submitting socket's work grant nor a pending guest message to redeem again.
+    const originalSteer =
+      rawCommand.steerFollowUpOfRunId === undefined
+        ? undefined
+        : projection.messages.find(
+            (m) => m.id === rawCommand.messageId && m.runId === rawCommand.steerFollowUpOfRunId,
+          );
     const sourceId = rawCommand.delegatedCompletion
       ? rawCommand.threadId
       : rawCommand.senderThreadId;
@@ -9900,12 +9910,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             rawCommand.delegatedCompletion?.parentRunId,
           )
         : undefined;
-    const command = inherited
-      ? {
-          ...rawCommand,
-          context: { version: 1 as const, records: [], ...rawCommand.context, ...inherited },
-        }
-      : rawCommand;
+    const command = originalSteer
+      ? { ...rawCommand, context: originalSteer.context }
+      : inherited
+        ? {
+            ...rawCommand,
+            context: { version: 1 as const, records: [], ...rawCommand.context, ...inherited },
+          }
+        : rawCommand;
     yield* refuseClosedDelegatedTaskMessage(command, projection).pipe(mapDispatchError(command));
     // Only the bound registration starts an event turn, and only under the event's own ID.
     // Ordinary sends can claim neither an event turn's ID nor the ID of an event's message.
@@ -9995,9 +10007,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (
         source === undefined ||
         command.dispatchMode.type !== "queue_after_active" ||
-        !projection.messages.some(
-          (message) => message.id === command.messageId && message.runId === source.id,
-        ) ||
+        originalSteer === undefined ||
         projection.thread.archivedAt !== null ||
         projection.thread.deletedAt !== null ||
         (yield* stopReachedRun(command, command.threadId, source.id))
@@ -10747,7 +10757,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // Assign feedback in the same commit as the next explicit message. Automatic wakes,
     // commands and permission responses cannot consume it, even when they start a run.
     const reactionItemIds = projection.thread.pendingReactions;
-    const workContext = yield* ApplicationAgents.WorkContext;
+    const workContext = originalSteer?.workContext ?? (yield* ApplicationAgents.WorkContext);
     const messageGuidance =
       (yield* GuidanceOwner) === (projection.thread.ownerSubject ?? null) &&
       !command.context?.excludePersonalGuidance &&
@@ -10889,6 +10899,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active") {
       yield* ensureGoalCommandSupported(command, command, modelSelection.instanceId);
       yield* dispatchSteerIntoRun({
+        ...messageGuidance,
         ...feedback,
         command,
         events,
@@ -15966,6 +15977,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
     yield* dispatchSteerIntoRun({
       reactionItemIds: queuedMessage.reactionItemIds,
+      workContext: queuedMessage.workContext,
       command,
       events,
       effects,
