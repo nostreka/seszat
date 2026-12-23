@@ -1556,7 +1556,7 @@ export const layer: Layer.Layer<
         const { project, worktreePath } = recreated;
         // Opening the setup terminal takes its own workspace lease.
         return {
-          worktreeSetup: Effect.gen(function* () {
+          beforeRetry: Effect.gen(function* () {
             const setupResult = yield* Effect.result(
               worktreeRestore.runSetupOnce(
                 worktreePath,
@@ -1692,14 +1692,42 @@ export const layer: Layer.Layer<
               : { ...projection.thread, workspaceRoot: locationContext.executionCwd },
           modelSelection: run.modelSelection,
           ownerGuidance: message.ownerGuidance,
-          // Once an owner library is registered, it is the single writer for that owner:
-          // skip legacy file-backed owner instructions and per-instance local_guidance.
-          suppressOwnerInstructions: ownerHasLibrary,
-          allowLegacyLocalGuidance: !ownerHasLibrary,
+          // Pin the same decision as forOwner above, even if a registration arrives during I/O.
+          ownerHasLibrary,
         })
         .pipe(Effect.result);
       if (resolvedPolicy._tag === "Failure") {
         const error = resolvedPolicy.failure;
+        if (
+          error._tag === "OwnerInstructionsReadError" &&
+          ownerLibraryEligible &&
+          Option.isSome(applications)
+        ) {
+          // A busy host took 82 seconds to reconnect after restart. Wait outside the workspace
+          // lease, then re-read the turn and its owner's registration together.
+          const apps = applications.value;
+          return {
+            beforeRetry: Effect.gen(function* () {
+              const ready = yield* Effect.gen(function* () {
+                while (!apps.hasOwnerLibrary(projection.thread.ownerSubject)) {
+                  yield* Effect.sleep("1 second");
+                  if (!(yield* isCurrentAttemptInStatus("starting"))) return false;
+                }
+                return true;
+              }).pipe(Effect.timeoutOption("2 minutes"));
+              if (Option.isSome(ready)) return ready.value;
+              if (yield* isCurrentAttemptInStatus("starting")) {
+                yield* settleStartFailure({
+                  signal: "owner-instructions-unavailable",
+                  title: "Owner instructions unavailable",
+                  error,
+                  message: error.message,
+                });
+              }
+              return false;
+            }),
+          };
+        }
         if (error._tag !== "RuntimePolicyAboveCeilingError") return yield* error;
         yield* settleStartFailure({
           signal: "runtime-mode-above-ceiling",
@@ -1716,76 +1744,76 @@ export const layer: Layer.Layer<
             driver: providerThread.driver,
             isSubagent: isSubagentThread,
           })
-          .pipe(
-            Effect.catch((cause) =>
-              Effect.logWarning("Owner library snapshot failed; continuing without it.", {
-                threadId,
-                runId,
-                cause,
-              }).pipe(Effect.as(undefined)),
-            ),
-          );
-        if (snapshotResult !== undefined) {
-          const parsed = LocalGuidance.parseOwnerLibrarySnapshot(snapshotResult);
-          if (parsed.warnings.length > 0) {
-            yield* Effect.logWarning("Owner library snapshot had validation warnings.", {
-              threadId,
-              runId,
-              warnings: parsed.warnings,
-            });
-          }
-          if (parsed.snapshot !== undefined) {
-            const compiled = LocalGuidance.renderOwnerLibrary(parsed.snapshot);
-            if (compiled.truncatedSkills > 0) {
-              yield* Effect.logWarning("Owner library skill catalog exceeded byte cap.", {
-                threadId,
-                runId,
-                truncatedSkills: compiled.truncatedSkills,
-              });
-            }
-            const pinnedRevision = parsed.snapshot.revision;
-            const canEditGuidance = message.ownerGuidance === true && !isSubagentThread;
-            const ownerLibrary: NonNullable<
-              ProviderAdapter.ProviderAdapterRuntimePolicy["ownerLibrary"]
-            > = {
-              revision: pinnedRevision,
-              skills: [...compiled.skills],
-              readSkill: (skill, path) =>
-                ownerRegistration
-                  .readSkill({
-                    revision: pinnedRevision,
-                    skill,
-                    ...(path === undefined ? {} : { path }),
-                    driver: providerThread.driver,
-                    isSubagent: isSubagentThread,
-                  })
-                  .pipe(
-                    Effect.flatMap((value) =>
-                      typeof value === "string" &&
-                      Buffer.byteLength(value, "utf8") <= LocalGuidance.OWNER_SKILL_READ_MAX_BYTES
-                        ? Effect.succeed(value)
-                        : Effect.fail("Skill unavailable."),
-                    ),
-                  ),
-              ...(canEditGuidance
-                ? {
-                    editGuidance: (editInput) =>
-                      ownerRegistration.editGuidance({
-                        ...editInput,
-                        userMessageText: message.text,
-                      }),
-                  }
-                : {}),
-            };
-            const { ownerInstructions: _legacyOwner, ...policyWithoutLegacyOwner } =
-              baseRuntimePolicy;
-            baseRuntimePolicy = {
-              ...policyWithoutLegacyOwner,
-              ...(compiled.text === undefined ? {} : { ownerInstructions: compiled.text }),
-              ownerLibrary,
-            };
-          }
+          .pipe(Effect.result);
+        const parsed =
+          snapshotResult._tag === "Success"
+            ? LocalGuidance.parseOwnerLibrarySnapshot(snapshotResult.success)
+            : { snapshot: undefined, warnings: [snapshotResult.failure] };
+        if (parsed.warnings.length > 0) {
+          yield* Effect.logWarning("Owner library snapshot warnings.", {
+            threadId,
+            runId,
+            warnings: parsed.warnings,
+          });
         }
+        if (parsed.snapshot === undefined) {
+          if (input.willRetry)
+            return yield* new ProviderTurnStartError({ runId, cause: parsed.warnings });
+          yield* settleStartFailure({
+            signal: "owner-library-unavailable",
+            title: "Owner instructions unavailable",
+            error: new Error("Could not read the owner's Rules & Skills."),
+          });
+          return;
+        }
+        const compiled = LocalGuidance.renderOwnerLibrary(parsed.snapshot);
+        if (compiled.truncatedSkills > 0) {
+          yield* Effect.logWarning("Owner library skill catalog exceeded byte cap.", {
+            threadId,
+            runId,
+            truncatedSkills: compiled.truncatedSkills,
+          });
+        }
+        const pinnedRevision = parsed.snapshot.revision;
+        const canEditGuidance = message.ownerGuidance === true && !isSubagentThread;
+        const ownerLibrary: NonNullable<
+          ProviderAdapter.ProviderAdapterRuntimePolicy["ownerLibrary"]
+        > = {
+          revision: pinnedRevision,
+          skills: [...compiled.skills],
+          readSkill: (skill, path) =>
+            ownerRegistration
+              .readSkill({
+                revision: pinnedRevision,
+                skill,
+                ...(path === undefined ? {} : { path }),
+                driver: providerThread.driver,
+                isSubagent: isSubagentThread,
+              })
+              .pipe(
+                Effect.flatMap((value) =>
+                  typeof value === "string" &&
+                  Buffer.byteLength(value, "utf8") <= LocalGuidance.OWNER_SKILL_READ_MAX_BYTES
+                    ? Effect.succeed(value)
+                    : Effect.fail("Skill unavailable."),
+                ),
+              ),
+          ...(canEditGuidance
+            ? {
+                editGuidance: (editInput) =>
+                  ownerRegistration.editGuidance({
+                    ...editInput,
+                    userMessageText: message.text,
+                  }),
+              }
+            : {}),
+        };
+        const { ownerInstructions: _legacyOwner, ...policyWithoutLegacyOwner } = baseRuntimePolicy;
+        baseRuntimePolicy = {
+          ...policyWithoutLegacyOwner,
+          ...(compiled.text === undefined ? {} : { ownerInstructions: compiled.text }),
+          ownerLibrary,
+        };
       }
       // Codex and Claude retain personal context and resource results in native history. Never resume
       // or fork a private history across a change of content, owner, instance or access.
@@ -4349,12 +4377,12 @@ export const layer: Layer.Layer<
           let providerTurn = yield* withLease;
           while (
             providerTurn === RETRY_ADMISSION ||
-            (providerTurn && "worktreeSetup" in providerTurn)
+            (providerTurn && "beforeRetry" in providerTurn)
           ) {
             if (providerTurn === RETRY_ADMISSION) {
               if (!admission) return;
               yield* admission.retry;
-            } else if (!(yield* providerTurn.worktreeSetup)) return;
+            } else if (!(yield* providerTurn.beforeRetry)) return;
             providerTurn = yield* withLease;
           }
           if (providerTurn !== undefined) {

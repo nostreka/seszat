@@ -315,7 +315,7 @@ export function layerWithRegistry<Error>(
       return {
         resolve: (input) =>
           Effect.map(
-            input.suppressOwnerInstructions
+            input.ownerHasLibrary || input.suppressOwnerInstructions
               ? Effect.undefined
               : (options.ownerInstructions?.forOwner(input.thread.ownerSubject) ??
                   Effect.undefined),
