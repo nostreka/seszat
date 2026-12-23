@@ -274,6 +274,12 @@ export const ThreadReadResourceInput = Schema.Union([
     kind: Schema.Literal("download"),
     path: Schema.NonEmptyString.check(Schema.isMaxLength(4096)),
   }),
+  // Files in the thread's own folder by name. Needs the `threadFileSearch` capability.
+  Schema.Struct({
+    threadId: ThreadId,
+    kind: Schema.Literal("search"),
+    query: Schema.String.check(Schema.isMaxLength(256)),
+  }),
   Schema.Struct({ threadId: ThreadId, kind: Schema.Literal("changes") }),
   Schema.Struct({
     threadId: ThreadId,
@@ -304,6 +310,12 @@ export const ThreadReadResourceResult = Schema.Union([
     path: Schema.String,
     relativeUrl: Schema.String,
     sizeBytes: NonNegativeInt,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("search"),
+    /** Best match first, relative to the thread's folder. */
+    files: Schema.Array(Schema.String),
+    truncated: Schema.Boolean,
   }),
   Schema.Struct({
     kind: Schema.Literal("changes"),

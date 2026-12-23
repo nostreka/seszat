@@ -11,7 +11,7 @@ import {
 } from "@seszat/contracts";
 import { imageMimeTypeFromBytes } from "@seszat/shared/image";
 import { readImageDimensions } from "@seszat/shared/imageDimensions";
-import { Effect, FileSystem, Path, Schema } from "effect";
+import { Effect, Fiber, FileSystem, Path, Schema } from "effect";
 import { fileDownload } from "../assets/AssetAccess.ts";
 import { AssetSigner } from "../assets/AssetSigner.ts";
 import { makeIsServerInternalPath } from "../auth/serverInternalPaths.ts";
@@ -20,6 +20,7 @@ import { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
 import { RuntimePolicyV2 } from "../orchestration-v2/RuntimePolicy.ts";
 import { ProviderInstanceRegistry } from "../provider/ProviderInstanceRegistry.ts";
 import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
+import { WorkspaceEntries } from "../workspace/WorkspaceEntries.ts";
 import { WorkspaceFileSystem, type WorkspaceReadLimits } from "../workspace/WorkspaceFileSystem.ts";
 import { ConversationChangesService } from "./ConversationChangesService.ts";
 import { ReviewService } from "./ReviewService.ts";
@@ -30,6 +31,10 @@ const denied = () =>
     requiredScope: AuthOrchestrationOperateScope,
   });
 
+const SEARCH_LIMIT = 20;
+// Matches the thread may not read are dropped, so more than the limit are looked up.
+const SEARCH_CANDIDATES = 200;
+
 type Source = Extract<ThreadReadResourceResult, { kind: "changes" }>["sources"][number];
 
 export const makeThreadReader = Effect.gen(function* () {
@@ -37,6 +42,7 @@ export const makeThreadReader = Effect.gen(function* () {
   const providers = yield* ProviderInstanceRegistry;
   const policies = yield* RuntimePolicyV2;
   const files = yield* WorkspaceFileSystem;
+  const entries = yield* WorkspaceEntries;
   const changes = yield* ConversationChangesService;
   const review = yield* ReviewService;
   const fs = yield* FileSystem.FileSystem;
@@ -115,6 +121,27 @@ export const makeThreadReader = Effect.gen(function* () {
     limits: WorkspaceReadLimits,
   ): Effect.fn.Return<ThreadReadResourceResult, unknown> {
     const { roots, refuses } = limits;
+    if (input.kind === "search") {
+      // The next key cancels this request. The lookup outlives it, or typing would keep restarting
+      // the first scan of a large folder.
+      const lookup = yield* entries
+        .search({ cwd, query: input.query, limit: SEARCH_CANDIDATES, kind: "file" })
+        .pipe(Effect.forkDetach);
+      const found = yield* Fiber.join(lookup);
+      // Reading may follow a link into another allowed folder. Search names only what is in this one.
+      const within = { ...limits, roots: [yield* fs.realPath(cwd)] };
+      const matches: string[] = [];
+      for (const entry of found.entries) {
+        const readable = yield* files
+          .resolveRead({ cwd, relativePath: path.join(cwd, entry.path) }, within)
+          .pipe(Effect.orElseSucceed(() => null));
+        if (readable === null) continue;
+        if (matches.length === SEARCH_LIMIT)
+          return { kind: "search", files: matches, truncated: true };
+        matches.push(entry.path);
+      }
+      return { kind: "search", files: matches, truncated: found.truncated };
+    }
     if (input.kind === "file" || input.kind === "image" || input.kind === "download") {
       // Resolve links such as ../notes.md on the host. The actual target is
       // checked against the agent's roots after resolving symbolic links.
