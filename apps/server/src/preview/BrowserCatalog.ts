@@ -25,11 +25,18 @@ const recordSchema = Schema.Struct({
   private: Schema.Boolean,
   origin: Schema.NullOr(Schema.String),
   title: Schema.NullOr(Schema.String),
+  /** The tab whose page opened this one. */
+  opener: Schema.optional(Schema.NullOr(Schema.String)),
 });
 type Record = typeof recordSchema.Type;
 const isRecord = Schema.is(recordSchema);
 const isCatalog = Schema.is(
-  Schema.Struct({ tabs: Schema.Array(recordSchema), online: Schema.Array(Schema.String) }),
+  Schema.Struct({
+    tabs: Schema.Array(recordSchema),
+    online: Schema.Array(Schema.String),
+    /** Tabs closed on purpose, for example a sign-in window that finished. */
+    closed: Schema.optional(Schema.Array(Schema.String)),
+  }),
 );
 const saved = Schema.Struct({ environment: Schema.String, tabs: Schema.Array(descriptor) });
 export type Tab = {
@@ -115,6 +122,7 @@ export async function browserCatalog(dir: string, environment: EnvironmentId) {
     t.record = record;
     t.state = state;
   }
+  let closed: RemoteBrowserDescriptor[] = [];
   function accept(thread: ThreadId, record: unknown, expected?: Tab) {
     if (!isRecord(record) || record.environment !== environment || record.thread !== thread)
       throw new Error("Invalid Browser tab scope.");
@@ -148,8 +156,11 @@ export async function browserCatalog(dir: string, environment: EnvironmentId) {
       accept(thread, r);
     }
     for (const t of owned(thread)) {
-      if (!seen.has(t.descriptor.tab) && t.state !== "expired")
-        set(t, online.has(t.descriptor.browser) ? "expired" : "offline");
+      if (seen.has(t.descriptor.tab) || t.state === "expired") continue;
+      if (meta.closed?.includes(t.descriptor.tab)) {
+        discard(t);
+        closed.push(t.descriptor);
+      } else set(t, online.has(t.descriptor.browser) ? "expired" : "offline");
     }
     return online.size > 0;
   }
@@ -162,5 +173,11 @@ export async function browserCatalog(dir: string, environment: EnvironmentId) {
       if ((thread === undefined || thread === t.descriptor.thread) && t.state !== "expired")
         set(t, "offline");
   }
-  return { tabs, owned, reconcile, accept, discard, flush, offline };
+  /** Tabs that reconcile() removed since the last call. Their rows can go. */
+  const takeClosed = (thread: ThreadId) => {
+    const taken = closed.filter((d) => d.thread === thread);
+    closed = closed.filter((d) => d.thread !== thread);
+    return taken;
+  };
+  return { tabs, owned, reconcile, accept, discard, flush, offline, takeClosed };
 }

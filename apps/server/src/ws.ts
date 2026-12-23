@@ -3592,6 +3592,7 @@ export const layerWsRpc = (
                   requestedThreadId,
                   threadManagement.getThreadShell,
                 );
+                yield* previewManager.beforeList(sharedThreadId);
                 if (sharedThreadId === requestedThreadId) {
                   return yield* previewManager.list(input);
                 }

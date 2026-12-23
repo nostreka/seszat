@@ -60,6 +60,7 @@ const fixture = Effect.gen(function* () {
     controller: "executor",
     owner: null as string | null,
     private: false,
+    opener: null as string | null,
     generation: 2,
     state: "live",
     origin: "https://example.test" as string | null,
@@ -67,6 +68,7 @@ const fixture = Effect.gen(function* () {
   };
   const state = {
     online: true,
+    closed: [] as string[],
     live: false,
     lose: false,
     refuse: false,
@@ -110,6 +112,7 @@ const fixture = Effect.gen(function* () {
         } else if (q.op === "catalog")
           reply({
             online: state.online ? ["browser"] : [],
+            closed: state.closed,
             tabs: state.live && state.online ? [record] : [],
           });
         else if (q.op === "close") {
@@ -624,5 +627,14 @@ it.effect(
         { tabId: again, remoteBrowserState: "live" },
       ]);
       expect((yield* call("status", {}, again)).tabId).toBe(again);
+      // A page opened a window that finished and closed itself. Its row goes, too.
+      state.closed = [again];
+      record.tab = crypto.randomUUID();
+      record.opener = again;
+      yield* manager.beforeList(parent);
+      expect((yield* manager.list({ threadId: parent })).sessions).toMatchObject([
+        { tabId: record.tab, remoteBrowserState: "live" },
+      ]);
+      expect((yield* call("status")).tabs).toMatchObject([{ openerTabId: again }]);
     }).pipe(Effect.provide(liveThreadsLayer), Effect.provide(NodeCrypto.layer)),
 );
