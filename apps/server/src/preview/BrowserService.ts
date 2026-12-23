@@ -118,17 +118,54 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
 
   // A tab can outlive a provider run and even the server. Look up its question on the
   // owning thread, never the parent where the tab happens to be displayed.
-  async function dismissPage({ thread, tab }: RemoteBrowserDescriptor) {
+  async function waitingPages(thread: ThreadId) {
     const shell = await run(threads.getThreadShell(thread));
-    if (!shell?.pendingRuntimeRequest) return;
+    if (!shell?.pendingRuntimeRequest) return [];
     const { turnItems } = await run(
       threads.getThreadRecords(thread, ["turnItems"], {
         turnItemTypes: ["user_input_request"],
         turnItemStatuses: ["waiting"],
       }),
     );
-    for (const item of turnItems) {
-      if (item.type !== "user_input_request" || item.page?.tabId !== tab) continue;
+    return turnItems.flatMap((item) =>
+      item.type === "user_input_request" && item.page
+        ? [{ requestId: item.requestId, tabId: item.page.tabId }]
+        : [],
+    );
+  }
+
+  async function moveReopenedPages(thread: ThreadId, tabs: Tab[]) {
+    const replacements = new Map<string, RemoteBrowserDescriptor>();
+    for (const tab of tabs) {
+      if (tab.state === "live" && tab.record?.replaces)
+        replacements.set(tab.record.replaces, tab.descriptor);
+    }
+    if (!replacements.size) return;
+    for (const { requestId, tabId } of await waitingPages(thread)) {
+      // A single catalog can contain several generations in any order.
+      const seen = new Set([tabId]);
+      let target = replacements.get(tabId);
+      while (target && replacements.has(target.tab) && !seen.has(target.tab)) {
+        seen.add(target.tab);
+        target = replacements.get(target.tab);
+      }
+      if (!target || seen.has(target.tab)) continue;
+      await run(
+        threads.dispatch({
+          type: "page_request.move",
+          commandId: CommandId.make(`move:${requestId}:${target.tab}`),
+          threadId: thread,
+          requestId,
+          fromTabId: tabId,
+          remoteBrowser: target,
+        }),
+      );
+    }
+  }
+
+  async function dismissPage({ thread, tab }: RemoteBrowserDescriptor) {
+    for (const item of await waitingPages(thread)) {
+      if (item.tabId !== tab) continue;
       await run(
         threads
           .dispatch({
@@ -159,11 +196,13 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
   }
   const projected = new Set<ThreadId>();
   async function project(thread: ThreadId) {
-    if (catalog.owned(thread).length) projected.add(thread);
+    const tabs = catalog.owned(thread);
+    if (tabs.length) projected.add(thread);
     else projected.delete(thread);
     const threadId = await run(resolveSharedPreviewThreadId(thread, threads.getThreadShell));
+    await moveReopenedPages(thread, tabs);
     for (const descriptor of catalog.takeClosed(thread)) await dropRow(descriptor);
-    for (const tab of catalog.owned(thread)) {
+    for (const tab of tabs) {
       // Late work must not bring back tabs that a switch to Chromium has removed.
       if (stopped) return threadId;
       await run(
@@ -621,8 +660,8 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
       }
     }).pipe(Effect.timeoutOption("5 seconds"), Effect.asVoid),
   );
-  // The owner closes an expired tab to forget it, often because Browser opened its address
-  // again in a new tab. Look for that tab before the old row disappears.
+  // Refresh first to move any waiting question. Forgetting an expired row never ends
+  // the wait, even when an older Browser cannot identify the replacement.
   yield* manager.registerBeforeClose((snapshots) =>
     Effect.promise(async () => {
       for (const { remoteBrowser } of snapshots) {
@@ -631,7 +670,6 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
         await enqueue(tab.descriptor.thread, async () => {
           await refresh(tab.descriptor.thread);
           if (tab.state !== "expired") return;
-          await dismissPage(tab.descriptor);
           catalog.discard(tab);
           await catalog.flush();
         }).catch(() => {});

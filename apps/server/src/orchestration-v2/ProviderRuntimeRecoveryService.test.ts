@@ -18,6 +18,7 @@ import {
   OrchestrationV2UserInputQuestion,
   ProjectId,
   ProviderDriverKind,
+  type RemoteBrowserDescriptor,
   RuntimeRequestId,
   ThreadId,
 } from "@seszat/contracts";
@@ -470,17 +471,45 @@ it.live(
           field: "opaque",
           private: true,
         } as const;
-        const ask = (id: string) =>
+        const ask = (id: string, route: RemoteBrowserDescriptor) =>
           engine.dispatch({
             type: "page_request.record",
             commandId: CommandId.make(id),
             threadId: childThreadId,
             runId: childRun.id,
             instruction: "Enter the code on the page",
-            page,
+            page: { ...page, tabId: route.tab, remoteBrowser: route },
           });
-        const first = yield* ask("first-page");
-        const replacement = yield* ask("next-page");
+        const first = yield* ask("first-page", page.remoteBrowser);
+        const firstRequest = (yield* engine.getThreadProjection(childThreadId)).runtimeRequests[0]!;
+        const reopened = { ...page.remoteBrowser, tab: "reopened", worker: "new-worker" };
+        const move = {
+          type: "page_request.move",
+          commandId: CommandId.make("move-page"),
+          threadId: childThreadId,
+          requestId: firstRequest.id,
+          fromTabId: page.tabId,
+          remoteBrowser: reopened,
+        } as const;
+        const wrongThread = yield* engine.dispatch({
+          ...move,
+          commandId: CommandId.make("wrong-route"),
+          remoteBrowser: { ...reopened, thread: threadId },
+        });
+        assert.isEmpty(wrongThread.storedEvents);
+        const moved = yield* engine.dispatch(move);
+        assert.lengthOf(moved.storedEvents, 1);
+        const event = moved.storedEvents[0]!.event;
+        assert(event.type === "turn-item.updated" && event.payload.type === "user_input_request");
+        assert.equal(event.payload.requestId, firstRequest.id);
+        assert.deepEqual(event.payload.page, {
+          ...page,
+          tabId: reopened.tab,
+          remoteBrowser: reopened,
+        });
+        const duplicate = yield* engine.dispatch({ ...move, commandId: CommandId.make("refresh") });
+        assert.isEmpty(duplicate.storedEvents);
+        const replacement = yield* ask("next-page", reopened);
         for (const { event } of [...first.storedEvents, ...replacement.storedEvents])
           yield* reactor.handle(event);
         const projection = yield* engine.getThreadProjection(childThreadId);
@@ -495,7 +524,7 @@ it.live(
           (item) => item.type === "user_input_request" && item.requestId === requestId,
         );
         assert(item?.type === "user_input_request");
-        assert.deepEqual(item.page, page);
+        assert.deepEqual(item.page, { ...page, tabId: reopened.tab, remoteBrowser: reopened });
         assert.equal(item.responseMode, "message");
         const wire = Schema.encodeSync(OrchestrationV2TurnItemJson)(item);
         // The pre-page card schema ignores the extra key and still offers both ways to answer.
@@ -543,7 +572,7 @@ it.live(
           Effect.flip,
         );
         assert.equal(error._tag, "OrchestratorCommandRejectedError");
-        return { requestId, childThreadId, page };
+        return { requestId, childThreadId, page: item.page! };
       }).pipe(
         Effect.scoped,
         Effect.provide(DelegatedTaskQuestionReactor.layer.pipe(Layer.provideMerge(before.layer))),
@@ -565,6 +594,16 @@ it.live(
               item.page?.field === page.field,
           ),
         );
+        const current = { ...page.remoteBrowser, tab: "current-tab" };
+        const reopen = {
+          type: "page_request.move",
+          commandId: CommandId.make("reopen-after-restart"),
+          threadId: childThreadId,
+          requestId,
+          fromTabId: page.tabId,
+          remoteBrowser: current,
+        } as const;
+        yield* engine.dispatch(reopen);
         const answer = {
           type: "runtime-request.respond",
           commandId: CommandId.make("answer-page"),
@@ -576,6 +615,13 @@ it.live(
         } as const;
         yield* engine.dispatch(answer);
         assert.isTrue((yield* engine.dispatch(answer)).replayed);
+        const afterAnswer = yield* engine.dispatch({
+          ...reopen,
+          commandId: CommandId.make("reopen-answered"),
+          fromTabId: current.tab,
+          remoteBrowser: { ...current, tab: "too-late" },
+        });
+        assert.isEmpty(afterAnswer.storedEvents);
         yield* Effect.flip(
           engine.dispatch({ ...answer, commandId: CommandId.make("other-device") }),
         );
@@ -588,6 +634,7 @@ it.live(
         assert.lengthOf(resumed.runs, 2);
         const prompts = (yield* after.turns).filter((turn) => turn.threadId === childThreadId);
         assert.lengthOf(prompts, 1);
+        assert.include(prompts[0]!.text, "Page request for tab current-tab");
         assert.include(prompts[0]!.text, "preview_snapshot");
         assert.notInclude(prompts[0]!.text, "Enter the code on the page");
         assert.isNull((yield* engine.getThreadShell(childThreadId))?.pendingRuntimeRequest);

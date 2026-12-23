@@ -27,6 +27,8 @@ const recordSchema = Schema.Struct({
   title: Schema.NullOr(Schema.String),
   /** The tab whose page opened this one. */
   opener: Schema.optional(Schema.NullOr(Schema.String)),
+  /** A page the owner opened again after its tab expired. */
+  replaces: Schema.optional(descriptor.fields.tab),
 });
 type Record = typeof recordSchema.Type;
 const isRecord = Schema.is(recordSchema);

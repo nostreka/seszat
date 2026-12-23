@@ -68,6 +68,7 @@ const fixture = Effect.gen(function* () {
     owner: null as string | null,
     private: false,
     opener: null as string | null,
+    replaces: undefined as typeof tabId | undefined,
     generation: 2,
     state: "live",
     origin: "https://example.test" as string | null,
@@ -77,6 +78,7 @@ const fixture = Effect.gen(function* () {
     closes: false,
     online: true,
     closed: [] as string[],
+    otherTabs: [] as (typeof record)[],
     live: false,
     lose: false,
     refuse: false,
@@ -134,7 +136,7 @@ const fixture = Effect.gen(function* () {
           reply({
             online: state.online ? ["browser"] : [],
             closed: state.closed,
-            tabs: state.live && state.online ? [record] : [],
+            tabs: state.live && state.online ? [record, ...state.otherTabs] : [],
           });
         else if (q.op === "close") {
           state.live = false;
@@ -244,13 +246,16 @@ const fixture = Effect.gen(function* () {
           const projection = idleThreadProjection(shell(id));
           const ask = dispatched.findLast((command) => command.type === "page_request.record");
           if (!ask) return Effect.succeed(projection);
+          const move = dispatched.findLast((command) => command.type === "page_request.move");
           const item = {
             type: "user_input_request" as const,
             id: TurnItemId.make("question"),
             threadId: id,
             requestId: RuntimeRequestId.make("request"),
             questions: [],
-            page: ask.page,
+            page: move
+              ? { ...ask.page, tabId: move.remoteBrowser.tab, remoteBrowser: move.remoteBrowser }
+              : ask.page,
             runId: ask.runId,
             nodeId: null,
             providerTurnId: null,
@@ -566,6 +571,63 @@ it.effect.each(["close", "closed", "expired"] as const)(
       );
       if (outcome === "expired") expect(dismissals).toEqual([]);
       else expect(dismissals).toMatchObject([{ threadId: child, requestId: "request" }]);
+    }).pipe(Effect.provide(liveThreadsLayer), Effect.provide(NodeCrypto.layer)),
+);
+
+it.effect.each(["reopened", "old worker", "forgotten", "chain"] as const)(
+  "refreshes a page request before removing an expired row (%s)",
+  (outcome) =>
+    Effect.gen(function* () {
+      const { start, state, record } = yield* fixture;
+      const { call, dispatched, manager } = yield* start;
+      yield* call("open", { url });
+      yield* call("requestTakeover", { instruction: "Sign in", kind: "code" });
+      state.threads[child] = {
+        pendingRuntimeRequest: { id: "request", kind: "user_input", userOnly: true },
+      };
+      state.live = false;
+      yield* manager.beforeList(parent);
+      expect(dispatched).toHaveLength(1);
+      state.live = outcome !== "forgotten";
+      record.tab = crypto.randomUUID();
+      record.worker = "new-worker";
+      record.controller = "owner";
+      record.private = true;
+      if (outcome === "reopened") record.replaces = tabId;
+      if (outcome === "chain") {
+        // The newest tab precedes its predecessor in the catalog.
+        record.replaces = crypto.randomUUID();
+        state.otherTabs = [{ ...record, tab: record.replaces, replaces: tabId }];
+      }
+      yield* manager.close({ threadId: parent, tabId });
+      if (outcome === "reopened" || outcome === "chain") {
+        expect(dispatched.slice(1)).toMatchObject([
+          {
+            type: "page_request.move",
+            threadId: child,
+            requestId: "request",
+            fromTabId: tabId,
+            remoteBrowser: { tab: record.tab, worker: record.worker, thread: child },
+          },
+        ]);
+        yield* manager.beforeList(parent);
+        expect(dispatched).toHaveLength(2);
+        // The intermediate tab has gone by the next refresh.
+        record.replaces = record.tab;
+        record.tab = crypto.randomUUID();
+        state.otherTabs = [];
+        yield* manager.beforeList(parent);
+        expect(dispatched.slice(2)).toMatchObject([
+          {
+            type: "page_request.move",
+            requestId: "request",
+            fromTabId: record.replaces,
+            remoteBrowser: { tab: record.tab },
+          },
+        ]);
+      } else {
+        expect(dispatched).toHaveLength(1);
+      }
     }).pipe(Effect.provide(liveThreadsLayer), Effect.provide(NodeCrypto.layer)),
 );
 

@@ -1,4 +1,4 @@
-import { PageRequest } from "./preview.ts";
+import { PageRequest, PreviewTabId, RemoteBrowserDescriptor } from "./preview.ts";
 import { SourceLocation } from "./sourceLocations.ts";
 import { OrchestrationMessageContext } from "./composerContext.ts";
 import { withRecordIdTable } from "./orchestrationV2IdTable.ts";
@@ -4701,6 +4701,14 @@ export type OrchestrationV2Command = typeof OrchestrationV2Command.Type;
 
 // Excluded from dispatchCommand so only the server can send these.
 const OrchestrationV2InternalCommand = Schema.Union([
+  Schema.Struct({
+    type: Schema.Literal("page_request.move"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    requestId: RuntimeRequestId,
+    fromTabId: PreviewTabId,
+    remoteBrowser: RemoteBrowserDescriptor,
+  }),
   Schema.Struct({
     type: Schema.Literal("page_request.record"),
     commandId: CommandId,

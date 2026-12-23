@@ -907,6 +907,7 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
     case "delegated_task.completion-delivery.dispose":
     case "thread.created.record":
       return command.parentThreadId;
+    case "page_request.move":
     case "page_request.record":
     case "secret_request.record":
     case "link_request.record":
@@ -15738,6 +15739,43 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     },
   );
 
+  // A refresh can race a hand-back or another refresh. Recheck the waiting item under
+  // the thread lock and update only its route, leaving the original question pending.
+  const dispatchPageRequestMove = Effect.fn("Orchestrator.dispatchPageRequestMove")(function* (
+    command: Extract<OrchestrationV2InternalCommand, { type: "page_request.move" }>,
+    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+  ) {
+    const { threadId, requestId, fromTabId, remoteBrowser } = command;
+    if (remoteBrowser.thread !== threadId || remoteBrowser.tab === fromTabId) return;
+    const { request, item } = yield* projectionStore
+      .getRuntimeResponseContext(threadId, requestId)
+      .pipe(mapDispatchError(command));
+    if (
+      request?.status !== "pending" ||
+      item?.type !== "user_input_request" ||
+      item.status !== "waiting" ||
+      item.page?.tabId !== fromTabId ||
+      item.page.remoteBrowser.thread !== threadId
+    )
+      return;
+    const now = yield* DateTime.now;
+    yield* emit(
+      events,
+      command,
+    )({
+      type: "turn-item.updated",
+      threadId,
+      ...(item.runId !== null && { runId: item.runId }),
+      nodeId: request.nodeId,
+      occurredAt: now,
+      payload: {
+        ...item,
+        updatedAt: now,
+        page: { ...item.page, tabId: remoteBrowser.tab, remoteBrowser },
+      },
+    });
+  });
+
   // Replace under the same thread lock and in the same commit as the new question. A late
   // answer still names the cancelled request and cannot hand back a different page.
   const dispatchPageRequestRecord = Effect.fn("Orchestrator.dispatchPageRequestRecord")(function* (
@@ -21252,6 +21290,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "thread.created.record":
         yield* dispatchCreatedThreadRecord(command, events);
         break;
+      case "page_request.move":
+        yield* dispatchPageRequestMove(command, events);
+        break;
       case "page_request.record":
         yield* dispatchPageRequestRecord(command, events, effects);
         break;
@@ -21416,6 +21457,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ((command.type === "thread.metadata.update" || command.type === "message.dispatch") &&
             command.applicationAgent !== undefined) ||
           command.type === "thread.background-work.settle" ||
+          command.type === "page_request.move" ||
           command.type === "thread.message.react" ||
           command.type === "thread.message.agent-react" ||
           // A stale visit changes no read state.
