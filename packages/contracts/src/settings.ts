@@ -65,6 +65,7 @@ import {
 import { PullRequestMergeMethod } from "./pullRequest.ts";
 import {
   CloudSpeechModelId,
+  DictationEngine,
   SpeechAcceleration,
   SpeechCorrectionCue,
   SpeechCustomWords,
@@ -1558,6 +1559,11 @@ export const ServerSettings = Schema.Struct({
   speechModelId: Schema.String.pipe(
     Schema.withDecodingDefault(Effect.succeed("handy-computer/parakeet-unified-en-0.6b-gguf")),
   ),
+  /** What this computer transcribes dictation with; null until its owner chooses. */
+  dictationEngine: Schema.NullOr(DictationEngine).pipe(
+    Schema.withDecodingDefault(Effect.succeed(null)),
+  ),
+  dictationLanguage: SpeechLanguage.pipe(Schema.withDecodingDefault(Effect.succeed("auto"))),
   speechAcceleration: SpeechAcceleration.pipe(Schema.withDecodingDefault(Effect.succeed("auto"))),
   speechModelUnloadTimeout: SpeechModelUnloadTimeout.pipe(
     Schema.withDecodingDefault(Effect.succeed("min_15")),
@@ -2395,6 +2401,8 @@ export const ServerSettingsPatch = Schema.Struct({
     }),
   ),
   speechModelId: Schema.optionalKey(Schema.String),
+  dictationEngine: Schema.optionalKey(Schema.NullOr(DictationEngine)),
+  dictationLanguage: Schema.optionalKey(SpeechLanguage),
   speechAcceleration: Schema.optionalKey(SpeechAcceleration),
   speechModelUnloadTimeout: Schema.optionalKey(SpeechModelUnloadTimeout),
   speechProjectCustomWords: Schema.optionalKey(SpeechCustomWords),
