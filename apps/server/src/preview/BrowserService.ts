@@ -479,6 +479,22 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
       if (!queue.has(thread) && catalog.owned(thread).some((t) => t.state !== "expired"))
         await enqueue(thread, () => refresh(thread)).catch(() => {});
   }).pipe(Effect.andThen(Effect.sleep("15 seconds")), Effect.forever, Effect.forkScoped);
+  // The owner closes an expired tab to forget it, often because Browser opened its address
+  // again in a new tab. Look for that tab before the old row disappears.
+  yield* manager.registerBeforeClose((snapshots) =>
+    Effect.promise(async () => {
+      for (const { remoteBrowser } of snapshots) {
+        const tab = remoteBrowser && catalog.tabs.get(remoteBrowser.tab);
+        if (!tab) continue;
+        await enqueue(tab.descriptor.thread, async () => {
+          await refresh(tab.descriptor.thread);
+          if (tab.state !== "expired") return;
+          catalog.discard(tab);
+          await catalog.flush();
+        }).catch(() => {});
+      }
+    }),
+  );
   return {
     ...geckoFeatures,
     attachViewer: (input) => Effect.fail(new ServerBrowserTabNotFoundError(input)),
