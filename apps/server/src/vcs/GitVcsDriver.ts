@@ -428,6 +428,11 @@ export const RepositoryHooks = Context.Reference<RepositoryHooksPolicy>("t3/vcs/
 
 export const BackgroundGitWork = VcsProcess.BackgroundGitWork;
 
+/** Git may ask a remote what it has, but download nothing, not even what a partial clone lacks. */
+export const NoGitDownloads = Context.Reference<boolean>("seszat/vcs/NoGitDownloads", {
+  defaultValue: () => false,
+});
+
 export class GitVcsDriver extends Context.Service<
   GitVcsDriver,
   {

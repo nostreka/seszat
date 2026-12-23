@@ -123,7 +123,12 @@ export const leftOutRepositoriesDetail = (
 
 interface TaskFolderRemoval {
   readonly removed: ReadonlyArray<string>;
-  readonly kept: ReadonlyArray<{ readonly path: string; readonly reason: string }>;
+  readonly kept: ReadonlyArray<{
+    readonly path: string;
+    readonly reason: string;
+    /** Dry run only: a removal might still take it. */
+    readonly unknown?: boolean;
+  }>;
 }
 
 /** One checkout of a task folder, as removal sees it. */
@@ -242,6 +247,8 @@ export class TaskFolders extends Context.Service<
         readonly keep: string | null;
         readonly force: boolean;
         readonly allowUntracked?: boolean;
+        /** Dry run only: `keep` is why the answer is open, not a decision. */
+        readonly unknown?: boolean;
       }>;
     }) => Effect.Effect<TaskFolderRemoval, TaskFolderError>;
     /**
@@ -1089,18 +1096,30 @@ const make = Effect.gen(function* () {
     laidOut = !neverLaidOut.has(taskFolder.root),
   ) {
     const removed: string[] = [];
-    const kept: Array<{ path: string; reason: string }> = [];
+    const kept: Array<{
+      path: string;
+      reason: string;
+      unknown?: boolean;
+      /** Kept by its own inspection, or for what it holds; otherwise removing it is refused. */
+      because?: "inspection" | "holds";
+    }> = [];
     let remaining = taskFolder.repositories;
     const inspect = (checkout: TaskFolderCheckout, phase: "teardown" | "remove") =>
       input.inspect?.(checkout, phase) ??
-      Effect.succeed({ keep: null, force: input.force, allowUntracked: false });
+      Effect.succeed({
+        keep: null,
+        force: input.force,
+        allowUntracked: false,
+        unknown: false,
+      });
     // The project's own teardown goes first; what it leaves is removed below as usual. Only when
     // every checkout may go: the command cannot be told which ones to keep.
-    const layout =
-      laidOut && !input.dryRun
-        ? yield* layoutCommand(taskFolder, "remove", input.projectCommands)
-        : null;
-    if (layout !== null && "refusal" in layout) {
+    const layout = laidOut
+      ? yield* layoutCommand(taskFolder, "remove", input.projectCommands)
+      : null;
+    if (input.dryRun) {
+      // Nothing is run; what the command could change is left open below.
+    } else if (layout !== null && "refusal" in layout) {
       yield* Effect.logInfo("The project's worktree layout remove command was left out", {
         root: taskFolder.root,
         reason: layout.refusal,
@@ -1147,12 +1166,17 @@ const make = Effect.gen(function* () {
         }
         return true;
       }
-      const { keep, force, allowUntracked } = yield* inspect(
+      const { keep, force, allowUntracked, unknown } = yield* inspect(
         checkout,
         input.dryRun ? "teardown" : "remove",
       );
       if (keep !== null) {
-        kept.push({ path: checkout.worktreePath, reason: keep });
+        kept.push({
+          path: checkout.worktreePath,
+          reason: keep,
+          because: "inspection",
+          ...(unknown ? { unknown } : {}),
+        });
         return false;
       }
       return yield* removeCheckout(
@@ -1194,7 +1218,11 @@ const make = Effect.gen(function* () {
         isWithinRoot(path, entry.path, repository.worktreePath),
       );
       if (holdsKept) {
-        kept.push({ path: repository.worktreePath, reason: "holds a repository that was kept" });
+        kept.push({
+          path: repository.worktreePath,
+          reason: "holds a repository that was kept",
+          because: "holds",
+        });
         continue;
       }
       if (!(yield* removeOne(repository))) continue;
@@ -1211,7 +1239,11 @@ const make = Effect.gen(function* () {
     if (taskFolder.projectIsWorktree) {
       if (projectHoldsKept) {
         if (yield* exists(projectPath))
-          kept.push({ path: projectPath, reason: "holds a repository that was kept" });
+          kept.push({
+            path: projectPath,
+            reason: "holds a repository that was kept",
+            because: "holds",
+          });
       } else {
         projectGone = yield* removeOne({
           worktreePath: projectPath,
@@ -1253,7 +1285,29 @@ const make = Effect.gen(function* () {
         neverLaidOut.delete(taskFolder.root);
       }
     }
-    return { removed, kept } satisfies TaskFolderRemoval;
+    if (input.dryRun) {
+      // The command runs only when every checkout passes its inspection, and may then remove or
+      // unlock what is refused here.
+      const commandMayRun =
+        layout !== null &&
+        "command" in layout &&
+        !kept.some((entry) => entry.because === "inspection" && !entry.unknown);
+      for (const entry of kept) {
+        if (entry.because === undefined && commandMayRun) entry.unknown = true;
+        // Children come first, so what this one holds is settled.
+        if (entry.because === "holds")
+          entry.unknown = kept.every(
+            (other) =>
+              other === entry ||
+              !isWithinRoot(path, other.path, entry.path) ||
+              other.unknown === true,
+          );
+      }
+    }
+    return {
+      removed,
+      kept: kept.map(({ because: _, ...entry }) => entry),
+    } satisfies TaskFolderRemoval;
   });
 
   const requireTaskFolder = Effect.fnUntraced(function* (
