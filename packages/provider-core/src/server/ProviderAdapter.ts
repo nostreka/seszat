@@ -1,7 +1,11 @@
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- reuse keys need a synchronous SHA-256; Crypto.digest is effectful.
 import * as NodeCrypto from "node:crypto";
 
-import type { OrchestrationV2HistoricalMessage } from "@seszat/contracts";
+import type {
+  BackgroundCommandInput,
+  BackgroundCommandResult,
+  OrchestrationV2HistoricalMessage,
+} from "@seszat/contracts";
 import {
   ApplicationAgent,
   ChatAttachment,
@@ -1098,6 +1102,9 @@ export interface ProviderAdapterSessionRuntime {
    * thread cannot leave Working. Marks with `needsUserAction` are then refused.
    */
   readonly holdsTurnForBackgroundWait?: true;
+  readonly backgroundCommand?: (
+    input: BackgroundCommandInput,
+  ) => Effect.Effect<BackgroundCommandResult, unknown>;
   readonly interruptTurn: (
     input: ProviderAdapterInterruptInput,
   ) => Effect.Effect<void, ProviderAdapterError>;
