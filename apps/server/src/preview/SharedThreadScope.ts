@@ -12,7 +12,7 @@ export type GetPreviewThreadShell = (
   threadId: ThreadId,
 ) => Effect.Effect<PreviewThreadShell | null, unknown>;
 
-const isWalkableSubagent = (shell: PreviewThreadShell): boolean =>
+export const isWalkableSubagent = (shell: PreviewThreadShell): boolean =>
   shell.lineage.relationshipToParent === "subagent" &&
   shell.lineage.sideChat !== true &&
   shell.lineage.workflowStep !== true &&

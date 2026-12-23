@@ -76,6 +76,8 @@ const fixture = Effect.gen(function* () {
     protocol: 1,
     run: firstRun,
     owner: null as string | null,
+    // What happened to a thread. A deleted one is null.
+    threads: {} as Partial<Record<ThreadId, object | null>>,
     downloads: undefined as unknown,
     dialog: undefined as object | undefined,
   };
@@ -189,7 +191,10 @@ const fixture = Effect.gen(function* () {
       Effect.provideService(Manager.PreviewManager, manager),
       Effect.provideService(ThreadManagementService, {
         ...threads,
-        getThreadShell: (id) => Effect.sync(() => shell(id)),
+        getThreadShell: (id) =>
+          Effect.sync(() =>
+            state.threads[id] === null ? null : { ...shell(id), ...state.threads[id] },
+          ),
         streamDomainEvents: Stream.fromQueue(events),
       }),
     );
@@ -567,6 +572,61 @@ it.effect(
       });
       expect((yield* manager.list({ threadId: parent })).sessions).toEqual([]);
     }).pipe(Effect.provide(liveThreadsLayer), Effect.provide(NodeCrypto.layer)),
+);
+
+// Catches a finished conversation's tab holding back Browser updates, and closing one that a person
+// can still come back to or controls.
+it.effect("closes a thread's tabs once it is archived or deleted, unless the owner has them", () =>
+  Effect.gen(function* () {
+    const { start, state, record, commands } = yield* fixture;
+    const { call, manager } = yield* start;
+    const rows = Effect.map(manager.list({}), ({ sessions }) => sessions.length);
+    const closed = () => commands.filter((q) => q.op === "close").length;
+    // Each refresh does real I/O, so let it settle between clock steps.
+    const refresh = Effect.gen(function* () {
+      const before = commands.length;
+      yield* TestClock.adjust("15 seconds");
+      for (let i = 0; i < 200 && commands.length === before; i++)
+        yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 5)));
+      yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 50)));
+    });
+    const idle = { activeRunId: null };
+    const past = liveThreadShell(child).createdAt;
+
+    yield* call("open", { url });
+    state.threads = { [parent]: { archivedAt: past } };
+    yield* refresh;
+    expect(closed()).toBe(0); // The subagent still works.
+    state.threads = { [child]: { ...idle, settledAt: past }, [parent]: { settledAt: past } };
+    yield* refresh;
+    expect([closed(), yield* rows]).toEqual([0, 1]);
+
+    state.threads = { [child]: idle, [parent]: { archivedAt: past } };
+    record.controller = "owner";
+    record.owner = "phone";
+    record.generation++;
+    yield* refresh;
+    expect([closed(), yield* rows]).toEqual([0, 1]);
+    record.controller = "executor";
+    record.owner = null;
+    record.generation++;
+    yield* refresh;
+    expect([closed(), yield* rows]).toEqual([1, 0]);
+    const [bound, close, ended] = commands.slice(-3);
+    expect(close).toMatchObject({ op: "close", thread: child, tab: tabId, generation: 4 });
+    expect(bound).toMatchObject({ op: "run", run: close!.run });
+    expect(ended).toMatchObject({ op: "run", run: null, previousRun: close!.run });
+
+    // The thread is restored. Its agent learns that the tab is gone and can open a new one.
+    state.threads = {};
+    yield* Effect.flip(call("open", { url }));
+    expect((yield* call("status")).tabId).toBeNull();
+    yield* call("open", { url });
+    expect(yield* rows).toBe(1);
+    state.threads = { [child]: null };
+    yield* refresh;
+    expect([closed(), yield* rows]).toEqual([2, 0]);
+  }).pipe(Effect.provide(liveThreadsLayer), Effect.provide(NodeCrypto.layer)),
 );
 
 // Catches replay on a lost acknowledgment and rebinding to a different worker after a restart.
