@@ -5251,14 +5251,18 @@ export function claudeApprovalPresentation(input: {
     input.callbackOptions.decisionReason ?? "",
   ).trim();
   // Bypass auto-allows everything it can, so any ask that still reaches the
-  // callback is one bypass refused. The SDK drops the CLI's decision_reason_type,
-  // leaving the matched ask rule as the only way to tell the two causes apart.
+  // callback is one bypass refused. The CLI names the matched rule only when the
+  // ask also carries the tool's own reason. For a plain rule it sends just the
+  // reason type, which the SDK passes on but leaves out of its types.
+  const askRule =
+    input.callbackOptions.matchedAskRule !== undefined ||
+    Reflect.get(input.callbackOptions, "decisionReasonType") === "rule";
   const fullAccessOverride: ProviderApprovalFullAccessOverride | undefined =
     input.permissionMode !== "bypassPermissions"
       ? undefined
-      : input.callbackOptions.matchedAskRule === undefined
-        ? "provider_check"
-        : "ask_rule";
+      : askRule
+        ? "ask_rule"
+        : "provider_check";
   return {
     ...(reason === "" || reason === input.prompt ? {} : { reason }),
     ...(fullAccessOverride === undefined ? {} : { fullAccessOverride }),
