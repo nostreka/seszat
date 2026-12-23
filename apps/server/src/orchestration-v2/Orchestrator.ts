@@ -5490,8 +5490,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         commandId: command.commandId,
         commandType: command.type,
         cause: applicationAgent
-          ? "Select an application Codex instance for this conversation."
-          : "This Codex instance is reserved for application agents.",
+          ? "Select a provider reserved for application agents for this conversation."
+          : "This provider is reserved for application agents.",
       });
     }
   });

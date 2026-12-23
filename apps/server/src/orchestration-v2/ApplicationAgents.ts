@@ -36,7 +36,13 @@ import { checkOutput, outputSchemaProblem } from "./runOutput.ts";
 import type * as ThreadManagementService from "./ThreadManagementService.ts";
 
 // Admission and session startup must agree on which adapters isolate the application's tools.
-export const supportsIsolation = (driver: ProviderDriverKind) => driver === "codex";
+export const supportsIsolation = (driver: ProviderDriverKind) =>
+  driver === "codex" || driver === "claudeAgent";
+
+// Codex takes the application's tools with its thread. Every other adapter reaches them over
+// Seszat's MCP server, with a credential that opens nothing else.
+export const usesMcpTools = (driver: ProviderDriverKind) =>
+  supportsIsolation(driver) && driver !== "codex";
 
 const MINIMUM_CODEX_VERSION = "0.177.4";
 
@@ -48,6 +54,23 @@ export const codexVersionProblem = (version: string | null | undefined) =>
   version && parseSemver(version) && compareSemverVersions(version, MINIMUM_CODEX_VERSION) < 0
     ? `Codex ${version} is too old for application agents. Update it to ${MINIMUM_CODEX_VERSION} or newer.`
     : undefined;
+
+export const versionProblem = (driver: ProviderDriverKind, version: string | null | undefined) =>
+  driver === "codex" ? codexVersionProblem(version) : undefined;
+
+/** The application's role for its model: its instructions, then its skills. */
+export const agentInstructions = (agent: ApplicationAgent) =>
+  [
+    agent.instructions,
+    ...(agent.skills ?? []).map((skill) => `## Skill: ${skill.name}\n\n${skill.instructions}`),
+  ].join("\n\n");
+
+/** The tools of a bound conversation's running turn, for calls that arrive over MCP. */
+export interface ApplicationTurnTools {
+  readonly runId: string;
+  readonly tools: ApplicationAgent["tools"];
+  readonly call: NonNullable<ProviderAdapter.ProviderAdapterTurnInput["callApplicationTool"]>;
+}
 
 export function applicationBindingsEqual(
   left: ApplicationBinding | undefined,
@@ -214,6 +237,7 @@ const make = Effect.gen(function* () {
     crypto.digestHex(Digest.sha256, new TextEncoder().encode(json(parts)));
   const active = new Map<string, Registration>();
   const ownerRegistrations = new Map<string, Registration>();
+  const turns = new Map<OrchestrationV2AppThread["id"], ApplicationTurnTools>();
   const disconnect = Effect.fn("ApplicationAgents.disconnect")(function* (entry: Registration) {
     if (active.get(entry.binding.sessionId) === entry) active.delete(entry.binding.sessionId);
     if (
@@ -449,6 +473,9 @@ const make = Effect.gen(function* () {
           return yield* Effect.fail("Invalid application tool arguments.");
         return yield* exchange({ ...input, arguments: input.arguments });
       });
+    // A superseded or ended run fails its own liveness check, so a late call reaches nobody.
+    if (entry.manifest.turnContext !== "work")
+      turns.set(run.threadId, { runId: run.id, tools: entry.manifest.tools, call });
     const context = Effect.fnUntraced(function* (
       driver: string,
       entryId?: string,
@@ -472,6 +499,7 @@ const make = Effect.gen(function* () {
       return value;
     });
     const cancel = Effect.gen(function* () {
+      if (turns.get(run.threadId)?.runId === run.id) turns.delete(run.threadId);
       for (const pending of entry.pending.values())
         if (pending.runId === run.id) yield* Deferred.fail(pending.reply, "The run ended.");
     });
@@ -597,7 +625,9 @@ const make = Effect.gen(function* () {
   const hasOwnerLibrary = (ownerSubject: string | null | undefined) =>
     ownerRegistrations.has(ownerSubject ?? "");
 
-  return { connection, forRun, forOwner, hasOwnerLibrary };
+  const turnTools = (threadId: OrchestrationV2AppThread["id"]) => turns.get(threadId);
+
+  return { connection, forRun, forOwner, hasOwnerLibrary, turnTools };
 });
 
 export class ApplicationAgents extends Context.Service<

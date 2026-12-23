@@ -26,14 +26,14 @@ We built Seszat to give developers that foundation as a standalone service. We�
 
 A single host stores history in SQLite and can run on its own. Seszat sends no product telemetry. Model providers and tools you authorize may still send data to their own services.
 
-Application agents require Codex CLI 0.177.4 or newer. Keep the official model catalog and instructions. A global `AGENTS.md` stays with your coding threads: the agent's Codex runs in a temporary home linked to the same sign-in and settings. This needs the sign-in in `auth.json`, where Codex keeps it by default. If Codex still reports instruction files, the host refuses the application turn.
+Application agents run on Codex and Claude Code. Codex needs CLI 0.177.4 or newer with the official model catalog and instructions. A global `AGENTS.md` stays with your coding threads: the agent's Codex runs in a temporary home linked to the same sign-in and settings. This needs the sign-in in `auth.json`, where Codex keeps it by default. If Codex still reports instruction files, the host refuses the application turn.
 
-Two optional fields on `client.applicationAgents.register` enable native Codex tools. Both default to `false`.
+Two optional fields on `client.applicationAgents.register` enable the provider's native tools. Both default to `false`.
 
-- `webSearch: true` allows live public searches and opening public URLs through the provider. Codex may send recent conversation text to the provider’s search endpoint as context. Instruct your agent to keep private details out of public queries and URLs. Seszat cannot filter them before the provider runs them.
+- `webSearch: true` allows live public searches and opening public URLs through the provider. The provider may send recent conversation text to its search endpoint as context. Instruct your agent to keep private details out of public queries and URLs. Seszat cannot filter them before the provider runs them.
 - `requestUserInput: true` permits choice questions in default mode. Match a pending `user_input` runtime request’s `id` to the `requestId` of a `user_input_request` turn item. Pass the selected label to `client.threads.respondToRequest(threadId, { requestId, answers: { [question.id]: option.label } })`.
 
-To reserve a profile, add a separate instance under `providerInstances` in the host's local settings. Point it at an existing, independently signed-in Codex home. Keep the ordinary instance and its settings unchanged.
+To reserve a Codex profile, add a separate instance under `providerInstances` in the host's local settings. Point it at an existing, independently signed-in Codex home. Keep the ordinary instance and its settings unchanged.
 
 ```json
 {
@@ -51,6 +51,8 @@ With no reserved instance, application agents use the usual eligible providers. 
 `server.runEphemeral` answers one prompt without tools, personal instructions, hooks, MCP servers or a saved session. Codex and Claude Code run it on the person's own subscription through their official commands, and Pi and text generators support it too. The model is `ephemeralModelSelection`, or the text generation model when that is unset. If neither is set to something this host can run, the first signed-in provider that can takes over with its small default model. A published routing policy applies as it does to other work.
 
 An application starts an ephemeral Codex thread in an empty working directory with no execution environment and a read-only sandbox. Its role and selected skills are developer instructions. The model still receives Codex's own policy and may see descriptions of native tools. For example, Codex 0.177.4 can advertise `apply_patch` even though it rejects the operation without an execution environment.
+
+On Claude Code the application's role replaces the coding prompt. The process starts in an empty directory, has no shell, file tools or subagents, and saves no transcript. It keeps the person's sign-in, and leaves out `CLAUDE.md` files, hooks, plugins, skills and other MCP servers. The application's tools reach it through Seszat's MCP server with a credential that opens nothing else. Seszat keeps the process for the application's idle time. After that, or after a restart, the application supplies the context again.
 
 If you want a ready-to-use app for working with agents today, we recommend [T3 Code](https://t3.codes).
 

@@ -1267,8 +1267,8 @@ export const layer: Layer.Layer<
         (selectedProvider?.applicationOnly && !resolveProviderInstanceEnabled(selectedProvider))
       ) {
         const problem = binding
-          ? "Select an application Codex instance for this conversation."
-          : "This Codex instance is reserved for application agents.";
+          ? "Select a provider reserved for application agents for this conversation."
+          : "This provider is reserved for application agents.";
         yield* settleStartFailure({
           signal: "provider-role-mismatch",
           title: "Provider unavailable",

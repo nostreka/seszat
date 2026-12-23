@@ -42,6 +42,8 @@ export interface McpThreadCaller {
   readonly providerInstanceId: ProviderInstanceId;
   /** A delegated child task; its parent owns the work it hands back. */
   readonly subagent?: boolean;
+  /** An application agent's session. It sees its application's tools and none of Seszat's. */
+  readonly application?: boolean;
   /** Captured at authentication. A provider can reuse its MCP connection across turns. */
   readonly previewExecutor?: {
     readonly id: string;

@@ -905,7 +905,16 @@ export const layerWithOptions = (
           threadId,
           Effect.gen(function* () {
             const thread = yield* projectionStore.getThread(threadId).pipe(Effect.option);
-            if (Option.isNone(thread) || thread.value.applicationAgent) {
+            const application =
+              Option.isSome(thread) && thread.value.applicationAgent !== undefined;
+            if (
+              Option.isNone(thread) ||
+              (application &&
+                !(yield* registry.get(providerInstanceId).pipe(
+                  Effect.map((adapter) => ApplicationAgents.usesMcpTools(adapter.driver)),
+                  Effect.orElseSucceed(() => false),
+                )))
+            ) {
               yield* clearMcpSession(threadId);
               return { mcpCredentialId: undefined, issued: false };
             }
@@ -915,18 +924,24 @@ export const layerWithOptions = (
               browser: browserToolsAvailable,
               device: deviceToolsAvailable,
               tools,
-            } = yield* agentAccessSettings(threadId);
-            const capabilities = new Set<import("../mcp/McpInvocationContext.ts").McpCapability>([
-              "orchestration",
-              "worktree",
-              "pull-requests",
-              "issues",
-            ]);
+            } = application
+              ? {
+                  mcpProject: undefined,
+                  browser: false,
+                  device: false,
+                  tools: EMPTY_MCP_PROVIDER_SESSION_TOOLS,
+                }
+              : yield* agentAccessSettings(threadId);
+            const capabilities = new Set<import("../mcp/McpInvocationContext.ts").McpCapability>(
+              application ? [] : ["orchestration", "worktree", "pull-requests", "issues"],
+            );
             if (browserToolsAvailable) capabilities.add("preview");
             if (deviceToolsAvailable) capabilities.add("device");
             const backgroundWait = yield* registry.get(providerInstanceId).pipe(
               Effect.flatMap((adapter) => adapter.getCapabilities()),
-              Effect.map((adapter) => adapter.tools.supportsBackgroundWait === true),
+              Effect.map(
+                (adapter) => !application && adapter.tools.supportsBackgroundWait === true,
+              ),
               Effect.option,
             );
             if (Option.getOrElse(backgroundWait, () => false)) {
@@ -959,7 +974,8 @@ export const layerWithOptions = (
                 (Option.isNone(backgroundWait) ||
                   resolved.capabilities.has("background-wait") === backgroundWait.value) &&
                 // A credential issued while the lineage read failed is replaced once it works.
-                (resolved.thread.subagent === true) === subagent
+                (resolved.thread.subagent === true) === subagent &&
+                (resolved.thread.application === true) === application
               ) {
                 // The credential stays; the user's tools are re-read on
                 // every prepare so a reopened process picks up an edit. Routing reads the
@@ -1005,6 +1021,7 @@ export const layerWithOptions = (
               browserToolsAvailable,
               capabilities,
               subagent,
+              application,
             });
             yield* mcpSessions.set({
               ...credential.config,
