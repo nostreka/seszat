@@ -52,7 +52,6 @@ import { previewTurnContext } from "../mcp/BrowserTabs.ts";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as PreviewAgentActivity from "../preview/PreviewAgentActivity.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import type { TurnAuthority } from "./LocalGuidance.ts";
 import { updateRunLifecycle } from "./RunUpdates.ts";
 import * as CheckpointService from "./CheckpointService.ts";
 import { ThreadViewers } from "./ThreadViewers.ts";
@@ -701,7 +700,7 @@ export const RunExecutionServiceV2Error = Schema.Union([
 export type RunExecutionServiceV2Error = typeof RunExecutionServiceV2Error.Type;
 
 export interface RunExecutionServiceV2StartRootRunInput {
-  readonly authority: TurnAuthority | undefined;
+  readonly authority: string;
   readonly commandId: CommandId;
   readonly appThread: OrchestrationV2AppThread;
   readonly providerSessionId: ProviderSessionId;
@@ -777,7 +776,7 @@ type RunBaselineInput = Pick<
 > & { readonly sourceOrdinalWithinScope?: number | undefined };
 
 export interface RunExecutionServiceV2Shape {
-  readonly authorityForAttempt: (id: RunAttemptId) => TurnAuthority | null | undefined;
+  readonly authorityForAttempt: (id: RunAttemptId) => string | undefined;
   readonly startRootRun: (
     input: RunExecutionServiceV2StartRootRunInput,
   ) => Effect.Effect<void, RunExecutionServiceV2Error>;
@@ -1261,7 +1260,7 @@ export const layer: Layer.Layer<
     });
 
     // Bound to the provider event consumer, which outlives the startup worker.
-    const authorities = new Map<RunAttemptId, TurnAuthority | null>();
+    const authorities = new Map<RunAttemptId, string>();
     return RunExecutionServiceV2.of({
       authorityForAttempt: (id) => authorities.get(id),
       forkBaseline: (input) =>
@@ -2599,7 +2598,7 @@ export const layer: Layer.Layer<
           Effect.forkDetach(
             Effect.acquireUseRelease(
               Effect.sync(() => {
-                authorities.set(input.attemptId, input.authority ?? null);
+                authorities.set(input.attemptId, input.authority);
               }),
               () => consumeEvents,
               () => Effect.sync(() => authorities.delete(input.attemptId)),

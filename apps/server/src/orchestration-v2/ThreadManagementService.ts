@@ -101,6 +101,13 @@ export interface ThreadManagementProvenance {
   readonly creationSource: OrchestrationV2CreationSource;
 }
 
+export function clientMessageContext(
+  context: NonNullable<OrchestrationV2ConversationMessage["context"]>,
+) {
+  const { senderLinkId: _session, sourceSender: _sender, ...client } = context;
+  return client;
+}
+
 export function withCreationProvenance(
   command: OrchestrationV2Command,
   provenance: ThreadManagementProvenance,
@@ -113,9 +120,11 @@ export function withCreationProvenance(
         linkedSender: _untrustedLink,
         ...userCommand
       } = command;
-      if (!userCommand.context?.senderLinkId) return { ...userCommand, ...provenance };
-      const { senderLinkId: _session, ...context } = userCommand.context;
-      return { ...userCommand, context, ...provenance };
+      return {
+        ...userCommand,
+        ...provenance,
+        ...(command.context && { context: clientMessageContext(command.context) }),
+      };
     }
     case "thread.create": {
       // Only the server can supply these fields when launching a thread.

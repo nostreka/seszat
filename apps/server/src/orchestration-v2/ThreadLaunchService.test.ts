@@ -1252,6 +1252,42 @@ it.effect("a run asked for a result stores what its agent submits once it fits t
   }).pipe(Effect.provide(harness.layer));
 });
 
+// A relay through a personal thread used to lose the isolated sender's library exclusion.
+it.effect("keeps guidance excluded on the second hop without changing who sent the message", () => {
+  const harness = makeHarness();
+  return Effect.gen(function* () {
+    const launches = yield* ThreadLaunch.ThreadLaunchService;
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    let senderThreadId: ThreadId | undefined;
+    for (const id of ["isolated", "relay", "last"]) {
+      const { threadId } = yield* launches.launch({
+        ...launchInput({ command: id, thread: id }),
+        createdBy: senderThreadId ? "agent" : "user",
+        initialMessage: {
+          text: id,
+          attachments: [],
+          ...(senderThreadId
+            ? { senderThreadId }
+            : {
+                context: ThreadManagement.clientMessageContext({
+                  version: 1,
+                  records: [],
+                  excludePersonalGuidance: true,
+                  senderLinkId: "client",
+                  sourceSender: "client",
+                }),
+              }),
+        },
+      });
+      const { messages } = yield* threads.getThreadProjection(threadId);
+      assert.isTrue(messages[0]?.context?.excludePersonalGuidance);
+      assert.isUndefined(messages[0]?.context?.senderLinkId);
+      assert.equal(messages[0]?.context?.sourceSender, senderThreadId ? "owner" : undefined);
+      senderThreadId = threadId;
+    }
+  }).pipe(Effect.provide(harness.layer));
+});
+
 // A linked steer racing provider startup used to fail or join the owner's first turn.
 it.effect("keeps a linked steer as a separate queued message while the owner starts", () => {
   const harness = makeHarness();

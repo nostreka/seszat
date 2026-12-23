@@ -17,6 +17,7 @@ import {
   type ModelSelection,
   NodeId,
   type OrchestrationV2Run,
+  type OrchestrationV2ThreadProjection,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -25,6 +26,17 @@ import {
   ThreadId,
   TurnItemId,
 } from "@seszat/contracts";
+import * as Queue from "effect/Queue";
+import * as Deferred from "effect/Deferred";
+import * as Ref from "effect/Ref";
+import * as Schedule from "effect/Schedule";
+import {
+  type CapturedTurn,
+  makeCapturingCodexAdapter,
+} from "../../testkit/CapturingCodexAdapter.ts";
+import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
+import { scratchFolders } from "../peer/RemoteDelegation.testkit.ts";
+import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -819,3 +831,154 @@ it.layer(layerTest)("location changes", (it) => {
     }),
   );
 });
+
+// A child's reports and completion used to queue when the host withheld the owner's library.
+it.live.each(["isolated", "shared", "linked"] as const)(
+  "keeps the delegating sender on reports and completions in %s threads",
+  (kind) =>
+    Effect.gen(function* () {
+      const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+      const finish = yield* Deferred.make<void>();
+      let parent = true;
+      const base = makeCapturingCodexAdapter(turns, {
+        response: "Done",
+        modelSelection,
+        holdTurn: Effect.suspend(() => {
+          if (!parent) return Deferred.await(finish);
+          parent = false;
+          return Effect.never;
+        }),
+      });
+      // Retain the running event even if the fake starts the turn before the first subscriber.
+      const adapter: ProviderAdapter.ProviderAdapter["Service"] = {
+        ...base,
+        openSession: (input) =>
+          Effect.gen(function* () {
+            const session = yield* base.openSession(input);
+            const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
+            yield* session.events.pipe(
+              Stream.runForEach((e) => Queue.offer(events, e)),
+              Effect.forkScoped({ startImmediately: true }),
+            );
+            return { ...session, events: Stream.fromQueue(events) };
+          }),
+      };
+      yield* Effect.gen(function* () {
+        const o = yield* Orchestrator.OrchestratorV2;
+        const threadId = ThreadId.make("parent");
+        const context =
+          kind === "isolated"
+            ? { version: 1 as const, records: [], excludePersonalGuidance: true as const }
+            : undefined;
+        const send = (id: string, senderThreadId?: ThreadId) =>
+          o.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(id),
+            threadId,
+            messageId: MessageId.make(id),
+            text: id,
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            deliveryIntent: "auto",
+            ...(senderThreadId
+              ? { createdBy: "agent", creationSource: "mcp", senderThreadId }
+              : kind === "linked" && id === "start"
+                ? {
+                    createdBy: "agent",
+                    creationSource: "mcp",
+                    context: { version: 1, records: [], senderLinkId: "peer" },
+                  }
+                : { createdBy: "user", creationSource: "web", context }),
+          });
+        const wait = (id: ThreadId, ready: (p: OrchestrationV2ThreadProjection) => boolean) =>
+          o.getThreadProjection(id).pipe(
+            Effect.flatMap((p) =>
+              ready(p)
+                ? Effect.succeed(p)
+                : Effect.fail(
+                    `waiting for ${id} (${p.runs[0]?.status}, ${p.providerTurns[0]?.status}, ${p.subagents[0]?.status})`,
+                  ),
+            ),
+            Effect.retry({ times: 200, schedule: Schedule.spaced("25 millis") }),
+          );
+        const live = (id: ThreadId) =>
+          wait(id, (p) => p.providerTurns.some((t) => t.status === "running"));
+        yield* o.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("create"),
+          threadId,
+          createdBy: "user",
+          creationSource: "web",
+          projectId: null,
+          title: "Parent",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          workspaceRoot: null,
+          worktreePath: null,
+        });
+        if (kind === "shared")
+          yield* o.dispatch({
+            type: "thread.share",
+            commandId: CommandId.make("share"),
+            threadId,
+            subject: "bob",
+          });
+        yield* send("start");
+        const run = (yield* live(threadId)).runs[0]!;
+        yield* o.dispatch({
+          type: "delegated_task.request",
+          createdBy: "agent",
+          creationSource: "mcp",
+          commandId: CommandId.make("delegate"),
+          parentThreadId: threadId,
+          parentRunId: run.id,
+          parentNodeId: run.rootNodeId!,
+          task: "Child",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          completionWake: "always",
+        });
+        const child = (yield* o.getThreadProjection(threadId)).subagents[0]!.childThreadId!;
+        yield* live(child);
+        yield* send("owner correction");
+        yield* send("report", child);
+        yield* Deferred.succeed(finish, undefined);
+        const delivery = (yield* wait(threadId, (p) => !!p.runs[0]?.delegatedCompletion?.delivery))
+          .runs[0]!.delegatedCompletion!.delivery!;
+        yield* o.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("wake"),
+          threadId,
+          messageId: delivery.messageId,
+          text: "Done",
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "agent",
+          creationSource: "server",
+          delegatedCompletion: {
+            parentRunId: run.id,
+            generation: delivery.generation,
+            taskIds: delivery.taskIds,
+          },
+        });
+        const result = yield* o.getThreadProjection(threadId);
+        for (const id of ["owner correction", "report", delivery.messageId]) {
+          const message = result.messages.find((m) => m.id === id);
+          assert.equal(message?.runId, run.id, id);
+          if (kind === "isolated") assert.isTrue(message?.context?.excludePersonalGuidance);
+        }
+      }).pipe(
+        Effect.provide(
+          ProviderReplayHarness.layerWithRegistry(
+            { name: "delegated-sender" },
+            ProviderAdapterRegistry.layerFromAdapters([adapter]),
+            { managedFolders: scratchFolders },
+          ),
+        ),
+      );
+    }).pipe(Effect.scoped),
+  20000,
+);

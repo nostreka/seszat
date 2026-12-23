@@ -432,57 +432,6 @@ it("enforces personal-threads DB membership for owner threads/subagents and bloc
       ),
     );
 
-    // An unbound parent, its child and their completion notices must keep the owner's authority
-    // in both directions, including after the host binds the parent to Personal mid-turn.
-    const parent = nonPersonal;
-    const child = subagentOfNonPersonal;
-    const owner = () =>
-      Effect.runSync(Guidance.turnAuthority(parent, { createdBy: "user" }, getThread));
-    const started = owner();
-    assert.isTrue(started?.privateOwner);
-    for (const [source, target] of [
-      [parent, child],
-      [child, parent],
-    ] as const) {
-      assert.isTrue(
-        Effect.runSync(
-          Guidance.eligibleSenderThread({
-            getThread,
-            targetThread: target,
-            senderThreadId: source.id,
-            environmentId: "home",
-            path,
-            forAuthority: true,
-          }),
-        ),
-      );
-      const report = {
-        createdBy: "agent" as const,
-        senderThreadId: source.id,
-        linkedSender: {
-          environmentId: EnvironmentId.make("home"),
-          threadId: source.id,
-          title: "Local",
-        },
-      };
-      assert.deepEqual(Effect.runSync(Guidance.turnAuthority(target, report, getThread)), started);
-    }
-    const binding = new DatabaseSync(path);
-    try {
-      binding.prepare("INSERT INTO seszat_personal_threads VALUES ('home', ?)").run(parent.id);
-    } finally {
-      binding.close();
-    }
-    assert.isTrue(Guidance.eligibleOwnerThread(parent, "home", undefined, path));
-    assert.deepEqual(owner(), started);
-    const shared = { ...parent, sharedWith: ["other"] };
-    assert.notDeepEqual(
-      Effect.runSync(
-        Guidance.turnAuthority(shared, { createdBy: "user", senderSubject: "other" }, getThread),
-      ),
-      started,
-    );
-
     // Environment owner (no senderSubject) sending into another OIDC person's thread must not pull their library.
     const dadsThread = { ownerSubject: "krzysztof" };
     assert.isTrue(
@@ -497,6 +446,10 @@ it("enforces personal-threads DB membership for owner threads/subagents and bloc
         senderSubject: "krzysztof",
       }),
     );
+    // A local MCP client without a caller thread acts for the environment owner.
+    const client = { createdBy: "agent", creationSource: "mcp" } as const;
+    assert.notEqual(Guidance.turnSender(dadsThread, client), "owner");
+    assert.isTrue(Guidance.messageExcludesOwnerLibrary(dadsThread, client));
     // Scheduled/wake runs on Dad's thread have no senderSubject and remain eligible.
     assert.isFalse(
       Guidance.messageExcludesOwnerLibrary(dadsThread, {
@@ -561,36 +514,23 @@ it("gives the owner library to full-access link work and same-owner thread sends
 });
 
 // A fenced link may correct its own work, but another session or thread must wait.
-it.effect("scopes linked steering to the authenticated session and sender thread", () =>
-  Effect.gen(function* () {
-    const target = {
-      id: ThreadId.make("delegated"),
-      deletedAt: null,
-      archivedAt: null,
-      lineage: { rootThreadId: ThreadId.make("delegated"), parentThreadId: null },
-      linkOrigin: { access: "auto", label: "Other", sessionId: "link" },
-    } as OrchestrationV2AppThread;
-    const from = (sessionId: string, id = "parent", title = "Remote") =>
-      Guidance.turnAuthority(
-        target,
-        {
-          createdBy: "agent",
-          linkedSender: {
-            environmentId: EnvironmentId.make("other"),
-            threadId: ThreadId.make(id),
-            title,
-          },
-          context: { version: 1, records: [], senderLinkId: sessionId },
-        },
-        () => Effect.succeed(undefined),
-      );
-    const started = yield* from("link");
-    assert.isFalse(started?.privateOwner);
-    assert.deepEqual(yield* from("link", "parent", "Renamed"), started);
-    assert.notDeepEqual(yield* from("other"), started);
-    assert.notDeepEqual(yield* from("link", "other"), started);
-  }),
-);
+it("scopes linked steering to the authenticated session and sender thread", () => {
+  const target = { ownerSubject: null };
+  const from = (sessionId: string, id = "parent", title = "Remote") =>
+    Guidance.turnSender(target, {
+      createdBy: "agent",
+      linkedSender: {
+        environmentId: EnvironmentId.make("other"),
+        threadId: ThreadId.make(id),
+        title,
+      },
+      context: { version: 1, records: [], senderLinkId: sessionId },
+    });
+  const started = from("link");
+  assert.deepEqual(from("link", "parent", "Renamed"), started);
+  assert.notDeepEqual(from("other"), started);
+  assert.notDeepEqual(from("link", "other"), started);
+});
 
 // Owner library registration must require an authenticated owner session with no tools or installation key.
 it.effect("enforces owner session auth on ApplicationAgents turnContext owner registrations", () =>

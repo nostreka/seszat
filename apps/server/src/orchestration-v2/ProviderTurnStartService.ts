@@ -1633,9 +1633,14 @@ export const layer: Layer.Layer<
       const isSubagentThread = isDelegatedAppThread(projection.thread);
       const readThread = (id: ThreadId) =>
         projectionStore.getThread(id).pipe(Effect.catchCause(() => Effect.succeed(undefined)));
-      const authority = yield* LocalGuidance.turnAuthority(projection.thread, message, readThread);
+      const authority = LocalGuidance.turnSender(projection.thread, message);
       const ownerLibraryEligible = yield* Effect.gen(function* () {
-        if (!authority?.privateOwner) return false;
+        if (
+          application ||
+          work ||
+          LocalGuidance.messageExcludesOwnerLibrary(projection.thread, message)
+        )
+          return false;
         const parentId = projection.thread.lineage.parentThreadId;
         const parent =
           LocalGuidance.localSubagent(projection.thread) && parentId !== null

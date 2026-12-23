@@ -151,7 +151,7 @@ export const eligibleSenderThread = Effect.fnUntraced(function* (input: {
   ) => Effect.Effect<OrchestrationV2AppThread | undefined>;
   readonly targetThread: OrchestrationV2AppThread;
   readonly senderThreadId: ThreadId;
-  readonly environmentId?: string | undefined;
+  readonly environmentId: string | undefined;
   readonly forAuthority?: true;
   readonly path?: string | undefined;
 }) {
@@ -191,9 +191,11 @@ export function messageExcludesOwnerLibrary(
     | "notification"
     | "workContext"
     | "context"
-  >,
+  > &
+    Partial<Pick<OrchestrationV2ConversationMessage, "creationSource">>,
 ): boolean {
   if (
+    (message.context?.sourceSender !== undefined && message.context.sourceSender !== "owner") ||
     message.context?.guest !== undefined ||
     message.workContext !== undefined ||
     message.context?.excludePersonalGuidance === true
@@ -214,11 +216,11 @@ export function messageExcludesOwnerLibrary(
   if (message.senderSubject !== undefined && message.senderSubject !== thread.ownerSubject) {
     return true;
   }
-  // On an OIDC person's thread, a direct human message from the environment owner carries no
+  // On an OIDC person's thread, a direct human or MCP message from the environment owner carries no
   // senderSubject; never pull another person's library for a message they didn't send.
   if (
     thread.ownerSubject != null &&
-    message.createdBy === "user" &&
+    (message.createdBy === "user" || message.creationSource === "mcp") &&
     message.senderThreadId === undefined &&
     message.scheduledTaskId === undefined &&
     message.notification === undefined &&
@@ -229,61 +231,29 @@ export function messageExcludesOwnerLibrary(
   return false;
 }
 
-/** Space membership controls guidance, independently of who may join the running turn. */
-export interface TurnAuthority {
-  readonly ownerSubject: string | null;
-  readonly sender: string;
-  readonly privateOwner: boolean;
-}
-
-export const turnAuthority = Effect.fnUntraced(function* (
-  thread: OrchestrationV2AppThread,
+/** The sender is relative to the thread owner. A link's display name is not an identity. */
+export function turnSender(
+  thread: Pick<OrchestrationV2AppThread, "ownerSubject">,
   message: Parameters<typeof messageExcludesOwnerLibrary>[1],
-  getThread: (id: ThreadId) => Effect.Effect<OrchestrationV2AppThread | undefined>,
-) {
-  if (thread.applicationAgent || message.context?.guest) return;
-  const { senderThreadId, linkedSender, workContext, senderSubject } = message;
-  const ownerSubject = thread.ownerSubject ?? null;
-  const linkId = message.context?.senderLinkId;
-  let privateOwner =
-    eligibleForOwnerLibrary(thread) && !messageExcludesOwnerLibrary(thread, message);
-  if (privateOwner && localSubagent(thread)) {
-    const parentId = thread.lineage.parentThreadId;
-    privateOwner =
-      parentId !== null && eligibleParentForOwnerLibrary(thread, yield* getThread(parentId));
+): string {
+  const { context, senderThreadId, linkedSender, senderSubject, workContext } = message;
+  if (context?.guest) return JSON.stringify(["guest", context.guest.guestMessageId]);
+  if (workContext) return JSON.stringify(["work", workContext.agentId, workContext.sessionId]);
+  if (context?.sourceSender) return context.sourceSender;
+  if (senderThreadId) return JSON.stringify(["thread", senderThreadId]);
+  if (context?.senderLinkId || linkedSender) {
+    return JSON.stringify([
+      "link",
+      context?.senderLinkId,
+      linkedSender?.environmentId,
+      linkedSender?.threadId,
+    ]);
   }
-  let sender: string;
-  if (workContext) {
-    sender = JSON.stringify(["work", workContext.agentId, workContext.sessionId]);
-  } else if (senderThreadId !== undefined) {
-    if (privateOwner) {
-      privateOwner = yield* eligibleSenderThread({
-        getThread,
-        targetThread: thread,
-        senderThreadId,
-        forAuthority: true,
-      });
-    }
-    sender = privateOwner ? "owner" : JSON.stringify(["thread", senderThreadId]);
-  } else if (linkId !== undefined || linkedSender !== undefined) {
-    // Peer-supplied names are scoped to the authenticated link. Titles can change mid-turn.
-    sender = JSON.stringify(["link", linkId, linkedSender?.environmentId, linkedSender?.threadId]);
-  } else if (senderSubject !== undefined && senderSubject !== ownerSubject) {
-    sender = JSON.stringify(["person", senderSubject]);
-  } else if (message.context?.excludePersonalGuidance && message.createdBy !== "user") {
-    return;
-  } else {
-    sender =
-      message.createdBy === "user" &&
-      ownerSubject !== null &&
-      !senderSubject &&
-      !message.scheduledTaskId &&
-      !message.notification
-        ? "environment-owner"
-        : "owner";
-  }
-  return { ownerSubject, sender, privateOwner } satisfies TurnAuthority;
-});
+  if (message.scheduledTaskId || message.notification) return "owner";
+  return (senderSubject ?? null) === (thread.ownerSubject ?? null)
+    ? "owner"
+    : JSON.stringify(["person", senderSubject]);
+}
 
 export const privateConversation = (thread: OrchestrationV2AppThread) =>
   (!requiresThread || thread.ownerSubject == null) &&

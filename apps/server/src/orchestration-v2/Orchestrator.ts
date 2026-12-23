@@ -41,6 +41,7 @@ import {
   type OrchestrationV2WireStoredEvent,
   ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
   type ChatAttachment,
+  canonicalJsonDigest,
   CommandId,
   ConversationLocationError,
   type GuestMessageId,
@@ -277,13 +278,15 @@ import {
   isDelegatedSelectionChange,
   ProviderSwitchServiceV2,
 } from "./ProviderSwitchService.ts";
+import { ServerEnvironmentIdentity } from "../environment/ServerEnvironment.ts";
 import { isAutomaticCompletionRun, queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 import { isRuntimePolicyAboveCeilingError, RuntimePolicyV2 } from "./RuntimePolicy.ts";
 import {
   eligibleSenderThread,
   GuidanceOwner,
   messageExcludesOwnerLibrary,
-  turnAuthority,
+  turnSender,
+  localSubagent,
 } from "./LocalGuidance.ts";
 import {
   endOrphanedNativeSubagent,
@@ -2106,6 +2109,10 @@ const hasRunningDelegatedTasks = (subagents: ReadonlyArray<OrchestrationV2Subage
   );
 
 const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(function* () {
+  const environmentIdentity = yield* Effect.serviceOption(ServerEnvironmentIdentity);
+  const environmentId = Option.isSome(environmentIdentity)
+    ? yield* environmentIdentity.value.getEnvironmentId
+    : undefined;
   const scratch = yield* ManagedProjectFolders;
 
   const conversationLocations = yield* ConversationLocationStore;
@@ -8888,26 +8895,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     },
   );
 
-  // Check under the destination thread lock, including when a parked message is promoted.
-  // The target or its parent may have been shared since the provider took its credentials.
-  const canJoinTurn = Effect.fnUntraced(function* (
+  // Check the actual provider attempt under the destination lock, including on queue promotion.
+  function canJoinTurn(
     thread: OrchestrationV2AppThread,
     target: OrchestrationV2Run | undefined,
-    message: Parameters<typeof messageExcludesOwnerLibrary>[1],
+    message: Parameters<typeof turnSender>[1],
   ) {
     if (target?.status !== "running" || target.activeAttemptId === null) return false;
     const started = runExecution.authorityForAttempt(target.activeAttemptId);
-    if (!started) return false;
-    const incoming = yield* turnAuthority(thread, message, (id) =>
-      projectionStore.getThread(id).pipe(Effect.catchCause(() => Effect.succeed(undefined))),
-    );
+    const sender = turnSender(thread, message);
     return (
-      incoming !== undefined &&
-      incoming.ownerSubject === started.ownerSubject &&
-      incoming.privateOwner === started.privateOwner &&
-      incoming.sender === started.sender
+      started !== undefined && (sender === "owner" || (sender !== "unknown" && sender === started))
     );
-  });
+  }
 
   const dispatchSteerIntoRun = Effect.fn("Orchestrator.dispatchSteerIntoRun")(function* (input: {
     readonly command: Extract<
@@ -9796,46 +9796,63 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
   });
 
-  const runExcludesOwnerAuthority = (
-    sourceThreadId: ThreadId,
-    sourceRunId?: RunId,
-  ): Effect.Effect<boolean> =>
-    projectionStore
-      .getThreadRecords(sourceThreadId, ["runs"], {
-        ...(sourceRunId === undefined
+  // Keep the initiating sender on delegated work even if its parent has moved to another run.
+  // The guidance flag travels separately, including across intermediate personal threads.
+  const sourceMessageContext = Effect.fnUntraced(
+    function* (target: OrchestrationV2AppThread, sourceThreadId: ThreadId, sourceRunId?: RunId) {
+      const { thread: source, runs } = yield* projectionStore.getThreadRecords(
+        sourceThreadId,
+        ["runs"],
+        sourceRunId === undefined
           ? {
               runStatuses: ["preparing", "starting", "running", "waiting"],
               includeLatestExecutedRun: true,
             }
-          : { runIds: [sourceRunId] }),
-      })
-      .pipe(
-        Effect.flatMap(({ thread: sourceThread, runs }) => {
-          const targetRun =
-            sourceRunId !== undefined
-              ? runs[0]
-              : (runs.find(isActiveRun) ?? latestExecutedRun(runs));
-          if (targetRun?.userMessageId == null) return Effect.succeed(false);
-          // Closing a share cannot turn an already-running restricted sender into an owner.
-          if (targetRun.activeAttemptId !== null) {
-            const started = runExecution.authorityForAttempt(targetRun.activeAttemptId);
-            if (started !== undefined) return Effect.succeed(!started?.privateOwner);
-          }
-          return projectionStore
-            .getThreadRecords(sourceThreadId, ["messages"], {
-              messageIds: [targetRun.userMessageId],
-            })
-            .pipe(
-              Effect.map(({ messages }) => {
-                const trigger = messages[0];
-                return (
-                  trigger !== undefined && messageExcludesOwnerLibrary(sourceThread, trigger)
-                );
-              }),
-            );
-        }),
-        Effect.catchCause(() => Effect.succeed(true)),
+          : { runIds: [sourceRunId] },
       );
+      const run = sourceRunId ? runs[0] : (runs.find(isActiveRun) ?? latestExecutedRun(runs));
+      const trigger =
+        run?.userMessageId == null
+          ? undefined
+          : (yield* projectionStore.getThreadRecords(sourceThreadId, ["messages"], {
+              messageIds: [run.userMessageId],
+            })).messages[0];
+      const sender = run?.activeAttemptId
+        ? runExecution.authorityForAttempt(run.activeAttemptId)
+        : undefined;
+      const origin = sender ?? (trigger && turnSender(source, trigger));
+      const withinDelegation =
+        source.id === target.id ||
+        (localSubagent(source) && source.lineage.parentThreadId === target.id) ||
+        (localSubagent(target) && target.lineage.parentThreadId === source.id);
+      const peer = {
+        getThread: (id: ThreadId) =>
+          id === source.id
+            ? Effect.succeed(source)
+            : projectionStore
+                .getThread(id)
+                .pipe(Effect.catchCause(() => Effect.succeed(undefined))),
+        targetThread: target,
+        senderThreadId: sourceThreadId,
+        environmentId,
+      };
+      const sameOwner = (source.ownerSubject ?? null) === (target.ownerSubject ?? null);
+      const sourceSender =
+        withinDelegation && sameOwner && origin !== undefined
+          ? origin
+          : origin === "owner" && (yield* eligibleSenderThread({ ...peer, forAuthority: true }))
+            ? "owner"
+            : JSON.stringify(["thread", sourceThreadId, canonicalJsonDigest(origin ?? null)]);
+      const exclude =
+        !trigger ||
+        messageExcludesOwnerLibrary(source, trigger) ||
+        !(yield* eligibleSenderThread(peer));
+      return { sourceSender, ...(exclude && { excludePersonalGuidance: true as const }) };
+    },
+    Effect.catchCause(() =>
+      Effect.succeed({ sourceSender: "unknown", excludePersonalGuidance: true as const }),
+    ),
+  );
 
   const dispatchMessage = Effect.fn("Orchestrator.dispatchMessage")(function* (
     rawCommand: Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
@@ -9872,37 +9889,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           }
         : undefined,
     );
-    const senderExcluded =
-      rawCommand.context?.excludePersonalGuidance !== true &&
-      rawCommand.senderThreadId !== undefined &&
-      rawCommand.senderThreadId !== rawCommand.threadId
-        ? !(yield* eligibleSenderThread({
-            getThread: (id) =>
-              projectionStore
-                .getThread(id)
-                .pipe(Effect.catchCause(() => Effect.succeed(undefined))),
-            targetThread: projection.thread,
-            senderThreadId: rawCommand.senderThreadId,
-            forAuthority: true,
-          })) || (yield* runExcludesOwnerAuthority(rawCommand.senderThreadId))
-        : false;
-    const inheritedExcluded =
-      senderExcluded ||
-      (rawCommand.context?.excludePersonalGuidance !== true &&
-        rawCommand.delegatedCompletion?.parentRunId !== undefined &&
-        (yield* runExcludesOwnerAuthority(
-          rawCommand.threadId,
-          rawCommand.delegatedCompletion.parentRunId,
-        )));
-    const command = inheritedExcluded
+    const sourceId = rawCommand.delegatedCompletion
+      ? rawCommand.threadId
+      : rawCommand.senderThreadId;
+    const inherited =
+      sourceId !== undefined && !rawCommand.context?.sourceSender
+        ? yield* sourceMessageContext(
+            projection.thread,
+            sourceId,
+            rawCommand.delegatedCompletion?.parentRunId,
+          )
+        : undefined;
+    const command = inherited
       ? {
           ...rawCommand,
-          context: {
-            version: 1 as const,
-            records: [],
-            ...rawCommand.context,
-            excludePersonalGuidance: true as const,
-          },
+          context: { version: 1 as const, records: [], ...rawCommand.context, ...inherited },
         }
       : rawCommand;
     yield* refuseClosedDelegatedTaskMessage(command, projection).pipe(mapDispatchError(command));
@@ -10878,11 +10879,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ) {
       const targetId = dispatchMode.targetRunId;
       const target = projection.runs.find((run) => run.id === targetId);
-      requiresOwnTurn = !(yield* canJoinTurn(projection.thread, target, {
+      requiresOwnTurn = !canJoinTurn(projection.thread, target, {
         ...command,
         ...messageGuidance,
         ...messageSenderSubject(command),
-      }));
+      });
       if (requiresOwnTurn) dispatchMode = { type: "queue_after_active" };
     }
     if (dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active") {
@@ -13420,7 +13421,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         payload: taskTurnItem,
       });
 
-      const parentExcluded = yield* runExcludesOwnerAuthority(command.parentThreadId, parentRun.id);
       const childMessageCommand = {
         type: "message.dispatch",
         createdBy: command.createdBy,
@@ -13429,11 +13429,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         threadId: childThreadId,
         senderThreadId: command.parentThreadId,
         messageId: childMessageId,
+        context: {
+          version: 1,
+          records: [],
+          ...(yield* sourceMessageContext(childThread, command.parentThreadId, parentRun.id)),
+        },
         text: command.task,
         attachments: [],
-        ...(parentExcluded
-          ? { context: { version: 1 as const, records: [], excludePersonalGuidance: true as const } }
-          : {}),
         modelSelection: command.modelSelection,
         dispatchMode:
           command.workspaceStrategy === undefined
@@ -15906,7 +15908,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
       return;
     }
-    if (!(yield* canJoinTurn(projection.thread, target, queuedMessage))) {
+    if (!canJoinTurn(projection.thread, target, queuedMessage)) {
       if (queuedRun.steerWhenReadyRunId !== command.targetRunId) return yield* unattendedRefusal;
       // A refused parked steer is now an ordinary queued turn, including its age limit.
       const { steerWhenReadyRunId: _, ...queued } = queuedRun;
@@ -16324,7 +16326,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.context === undefined
         ? {}
         : {
-            context: { ...command.context, senderLinkId: queuedMessage.context?.senderLinkId },
+            context: {
+              ...command.context,
+              senderLinkId: queuedMessage.context?.senderLinkId,
+              sourceSender: queuedMessage.context?.sourceSender,
+            },
           };
     const { followsThreadSelection: _followsThreadSelection, ...pinnedMessage } = queuedMessage;
     yield* emitEvent({

@@ -333,6 +333,8 @@ export const OrchestrationMessageContext = Schema.Struct({
   guest: Schema.optional(GuestMessageAttribution),
   /** Server-stamped peer session, independent of the optional sender-thread header. */
   senderLinkId: Schema.optional(TrimmedNonEmptyString),
+  /** Sender of the originating turn, captured before a local report or completion can queue. */
+  sourceSender: Schema.optional(TrimmedNonEmptyString),
   /** A client can withhold the owner’s local guidance when sending outside a personal space. */
   excludePersonalGuidance: Schema.optional(Schema.Literal(true)),
   records: Schema.Array(Schema.Unknown)
