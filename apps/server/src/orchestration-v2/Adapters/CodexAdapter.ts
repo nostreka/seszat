@@ -2503,6 +2503,7 @@ export const createCodexAdapter = Effect.fn("CodexAdapter.createCodexAdapter")(f
     serverConfig,
     sampleUsage: yield* CodexSampleUsage.CodexSampleUsage,
     continuationRequests,
+    commandPorts: portDiscovery.commandPorts,
     watchCommandStops: portDiscovery.watchAgentCommandStops,
     ...hooks,
     ...(viewedIdlePolicy ? { viewedIdlePolicy } : {}),
@@ -2535,6 +2536,7 @@ export interface CodexAdapterOptions {
     ) => Effect.Effect<void>;
   };
   /** Omitting this reports a command the user stopped as one that finished by itself. */
+  readonly commandPorts?: PortScanner.PortDiscovery["Service"]["commandPorts"];
   readonly watchCommandStops?: PortScanner.PortDiscovery["Service"]["watchAgentCommandStops"];
 }
 
@@ -3895,6 +3897,25 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           }
         });
 
+        const listTerminalIds = Effect.fn("CodexAdapter.listTerminalIds")(function* (
+          nativeThreadId: string,
+        ) {
+          const liveProcessIds = new Set<string>();
+          let cursor: string | null = null;
+          while (true) {
+            const response: unknown = yield* client.raw.request("thread/backgroundTerminals/list", {
+              threadId: nativeThreadId,
+              ...(cursor === null ? {} : { cursor }),
+            });
+            const page: CodexBackgroundTerminalsListPage =
+              yield* decodeCodexBackgroundTerminalsListResponse(response);
+            for (const terminal of page.data) liveProcessIds.add(terminal.processId);
+            if (page.nextCursor === null) break;
+            cursor = page.nextCursor;
+          }
+          return liveProcessIds;
+        });
+
         const terminateBackgroundTerminal = Effect.fn("CodexAdapter.terminateBackgroundTerminal")(
           function* (nativeThreadId: string, processId: string) {
             const response = yield* client.raw
@@ -3944,23 +3965,12 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
          * running past its turn; the rest settle as cancelled since their result is unknown.
          */
         const settleExitedCommandItems = Effect.fn("CodexAdapter.settleExitedCommandItems")(
-          function* (nativeThreadId: string, nativeTurnId: string) {
-            const liveProcessIds = new Set<string>();
-            let cursor: string | null = null;
-            while (true) {
-              const response: unknown = yield* client.raw.request(
-                "thread/backgroundTerminals/list",
-                {
-                  threadId: nativeThreadId,
-                  ...(cursor === null ? {} : { cursor }),
-                },
-              );
-              const page: CodexBackgroundTerminalsListPage =
-                yield* decodeCodexBackgroundTerminalsListResponse(response);
-              for (const terminal of page.data) liveProcessIds.add(terminal.processId);
-              if (page.nextCursor === null) break;
-              cursor = page.nextCursor;
-            }
+          function* (
+            nativeThreadId: string,
+            nativeTurnId: string,
+            selected?: { id: string; live: Set<string> },
+          ) {
+            const liveProcessIds = selected?.live ?? (yield* listTerminalIds(nativeThreadId));
             yield* turnTerminalizationPermit.withPermits(1)(
               Effect.gen(function* () {
                 const context = (yield* Ref.get(settledTurns)).get(nativeTurnId);
@@ -3977,6 +3987,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 const unclaimedLive = [...liveProcessIds].some((id) => !claimed.has(id));
                 const exited = new Set<string>();
                 for (const item of items.values()) {
+                  if (selected && item.id !== selected.id) continue;
                   if (
                     item.processId === undefined
                       ? !unclaimedLive
@@ -10892,6 +10903,78 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 ),
               ),
           ),
+          backgroundCommand: Effect.fn("CodexAdapter.backgroundCommand")(function* (input) {
+            const { threadId, runId, taskId } = input;
+            const tracked = yield* Ref.get(runningCommandItemsByTurn);
+            const matches = [...(yield* Ref.get(settledTurns)).values()].filter(
+              (context) =>
+                context.projectionThreadId === threadId &&
+                context.projectionRunId === runId &&
+                context.providerThread.appThreadId === threadId &&
+                tracked.get(context.nativeTurnId)?.has(taskId),
+            );
+            const context = matches[0];
+            if (!context) return { status: "finished" } as const;
+            const { nativeTurnId, providerThread } = context;
+            const item = tracked.get(nativeTurnId)?.get(taskId);
+            const processId = item?.processId;
+            if (matches.length !== 1 || !processId) return { status: "unsupported" } as const;
+            const nativeThreadId = yield* getNativeThreadId(providerThread);
+            const live = yield* listTerminalIds(nativeThreadId);
+            if (!live.has(processId)) {
+              yield* settleExitedCommandItems(nativeThreadId, nativeTurnId, { id: taskId, live });
+              return { status: "finished" } as const;
+            }
+            if (input.action === "inspect") {
+              const ports = adapterOptions.commandPorts
+                ? yield* adapterOptions.commandPorts(threadId, CODEX_COMMAND_ITEM_ENV, taskId)
+                : [];
+              return { status: "running", ports } as const;
+            }
+            // The provider can finish a command or reuse a terminal while the list is in flight.
+            const current = yield* Ref.get(runningCommandItemsByTurn);
+            if (
+              current.get(nativeTurnId)?.get(taskId) !== item ||
+              (yield* Ref.get(settledTurns)).get(nativeTurnId) !== context
+            )
+              return { status: "finished" } as const;
+            if (
+              (yield* Ref.get(interruptingNativeTurns)).has(nativeTurnId) ||
+              [...current.values()].some((items) =>
+                [...items.values()].some(
+                  (other) =>
+                    other !== item && (other.processId === processId || other.id === taskId),
+                ),
+              )
+            )
+              return { status: "unsupported" } as const;
+            yield* Ref.update(userStoppedCommandItemIds, (ids) => new Set(ids).add(taskId));
+            yield* terminateBackgroundTerminal(nativeThreadId, processId).pipe(
+              Effect.onExit((exit) =>
+                Exit.isSuccess(exit)
+                  ? Effect.void
+                  : Ref.update(userStoppedCommandItemIds, (ids) => {
+                      const next = new Set(ids);
+                      next.delete(taskId);
+                      return next;
+                    }),
+              ),
+            );
+            const remaining = yield* listTerminalIds(nativeThreadId);
+            if (remaining.has(processId)) {
+              yield* Ref.update(userStoppedCommandItemIds, (ids) => {
+                const next = new Set(ids);
+                next.delete(taskId);
+                return next;
+              });
+              return { status: "failed" } as const;
+            }
+            yield* settleExitedCommandItems(nativeThreadId, nativeTurnId, {
+              id: taskId,
+              live: remaining,
+            });
+            return { status: "stopped" } as const;
+          }),
           interruptTurn: Effect.fn("CodexAdapter.interruptTurn")(
             function* (requestedInput) {
               const nativeThreadId = requestedInput.providerThread.nativeThreadRef?.nativeId;
