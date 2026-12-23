@@ -507,7 +507,12 @@ export const make = Effect.gen(function* () {
           )
         : [];
       const stopRequested = (run: OrchestrationV2ThreadProjection["runs"][number]) =>
-        restartStopRequested(projections.getThreadRecords, projection.thread, run).pipe(
+        restartStopRequested(
+          projections.getThreadRecords,
+          outbox.hasUndeliveredStop,
+          projection.thread,
+          run,
+        ).pipe(
           Effect.mapError(
             (cause) =>
               new ProviderRuntimeRecoveryError({

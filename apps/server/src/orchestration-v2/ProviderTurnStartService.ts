@@ -2378,7 +2378,12 @@ export const layer: Layer.Layer<
         !compactionMessageIds().has(run.userMessageId) &&
         !compactionMessageIds().has(cutRun.userMessageId) &&
         Option.isSome(yield* effectOutbox.get(`effect:restart-continuation:${cutRun.id}`)) &&
-        !(yield* restartStopRequested(projectionStore.getThreadRecords, projection.thread, cutRun));
+        !(yield* restartStopRequested(
+          projectionStore.getThreadRecords,
+          effectOutbox.hasUndeliveredStop,
+          projection.thread,
+          cutRun,
+        ));
       const turnContext = [
         overtakesContinuation ? OVERTAKEN_CONTINUATION_NOTE : "",
         !compactionMessageIds().has(run.userMessageId) &&
