@@ -189,7 +189,11 @@ export function messageExcludesOwnerLibrary(
     | "context"
   >,
 ): boolean {
-  if (message.workContext !== undefined || message.context?.excludePersonalGuidance === true) {
+  if (
+    message.context?.guest !== undefined ||
+    message.workContext !== undefined ||
+    message.context?.excludePersonalGuidance === true
+  ) {
     return true;
   }
   // A local sender thread is gated by `eligibleSenderThread`. Without one, the message came from
@@ -218,6 +222,45 @@ export function messageExcludesOwnerLibrary(
   }
   return false;
 }
+
+/** A private owner turn can have host tools even outside the owner's personal library. */
+export interface TurnAuthority {
+  readonly ownerSubject: string | null;
+  readonly privateOwner: boolean;
+  readonly ownerLibraryEligible: boolean;
+}
+
+/** Only a verified owner or same-owner peer can join a turn. Never group unrelated exclusions. */
+export const turnAuthority = Effect.fnUntraced(function* (
+  thread: OrchestrationV2AppThread,
+  message: Parameters<typeof messageExcludesOwnerLibrary>[1],
+  environmentId: string | undefined,
+  getThread: (id: ThreadId) => Effect.Effect<OrchestrationV2AppThread | undefined>,
+) {
+  if (thread.applicationAgent || messageExcludesOwnerLibrary(thread, message)) return;
+  const { senderThreadId } = message;
+  if (
+    senderThreadId !== undefined &&
+    !(yield* eligibleSenderThread({
+      getThread,
+      targetThread: thread,
+      senderThreadId,
+      environmentId,
+    }))
+  )
+    return;
+  let parent: OrchestrationV2AppThread | undefined;
+  if (localSubagent(thread)) {
+    if (thread.lineage.parentThreadId === null) return;
+    parent = yield* getThread(thread.lineage.parentThreadId);
+    if (!parent) return;
+  }
+  return {
+    ownerSubject: thread.ownerSubject ?? null,
+    privateOwner: eligibleForOwnerLibrary(thread) && eligibleParentForOwnerLibrary(thread, parent),
+    ownerLibraryEligible: eligibleOwnerThread(thread, environmentId, parent),
+  } satisfies TurnAuthority;
+});
 
 export const privateConversation = (thread: OrchestrationV2AppThread) =>
   (!requiresThread || thread.ownerSubject == null) &&

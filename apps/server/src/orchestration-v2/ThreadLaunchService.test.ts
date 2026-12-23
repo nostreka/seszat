@@ -1155,6 +1155,39 @@ it.effect("a run asked for a result stores what its agent submits once it fits t
   }).pipe(Effect.provide(harness.layer));
 });
 
+// A linked steer racing provider startup used to fail or join the owner's first turn.
+it.effect("keeps a linked steer as a separate queued message while the owner starts", () => {
+  const harness = makeHarness();
+  return Effect.gen(function* () {
+    const launches = yield* ThreadLaunch.ThreadLaunchService;
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    const { threadId } = yield* launches.launch(
+      launchInput({ command: "launch", thread: "owner", message: "First" }),
+    );
+    const linkedSender = {
+      environmentId: EnvironmentId.make("remote"),
+      threadId: ThreadId.make("sender"),
+      title: "Remote",
+    };
+    const result = yield* threads.sendToThread({
+      scope: { person: null, purpose: "control" },
+      commandId: CommandId.make("steer"),
+      threadId,
+      messageId: MessageId.make("linked"),
+      text: "Follow up",
+      attachments: [],
+      mode: "steer",
+      linkedSender,
+      createdBy: "agent",
+      creationSource: "mcp",
+    });
+    assert.equal(result.delivery, "queued");
+    assert.isUndefined(result.run.steerWhenReadyRunId);
+    assert.deepEqual(result.message.linkedSender, linkedSender);
+    assert.equal(result.run.userMessageId, result.message.id);
+  }).pipe(Effect.provide(harness.layer));
+});
+
 // Catches: a steer that comes after its run ended starting a run that owes no result.
 it.effect("a late steer with an output schema starts a run that requires that schema", () => {
   const harness = makeHarness();

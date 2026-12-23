@@ -1631,41 +1631,14 @@ export const layer: Layer.Layer<
       });
       const { isCurrentAttemptInStatus } = runControls;
       const isSubagentThread = isDelegatedAppThread(projection.thread);
-      const ownerLibraryEligible = yield* Effect.gen(function* () {
-        if (application || work) {
-          return false;
-        }
-        if (LocalGuidance.messageExcludesOwnerLibrary(projection.thread, message)) {
-          return false;
-        }
-        let parent: typeof projection.thread | undefined;
-        if (LocalGuidance.localSubagent(projection.thread)) {
-          const parentId = projection.thread.lineage.parentThreadId;
-          if (parentId === null) return false;
-          parent = yield* projectionStore
-            .getThread(parentId)
-            .pipe(Effect.catchCause(() => Effect.succeed(undefined)));
-        }
-        if (!LocalGuidance.eligibleOwnerThread(projection.thread, environmentId, parent)) {
-          return false;
-        }
-        if (
-          message.senderThreadId !== undefined &&
-          message.senderThreadId !== projection.thread.id
-        ) {
-          const senderAllowed = yield* LocalGuidance.eligibleSenderThread({
-            getThread: (id) =>
-              projectionStore
-                .getThread(id)
-                .pipe(Effect.catchCause(() => Effect.succeed(undefined))),
-            targetThread: projection.thread,
-            senderThreadId: message.senderThreadId,
-            environmentId,
-          });
-          if (!senderAllowed) return false;
-        }
-        return true;
-      });
+      const authority = yield* LocalGuidance.turnAuthority(
+        projection.thread,
+        message,
+        environmentId,
+        (id) =>
+          projectionStore.getThread(id).pipe(Effect.catchCause(() => Effect.succeed(undefined))),
+      );
+      const ownerLibraryEligible = authority?.ownerLibraryEligible === true;
       const ownerHasLibrary =
         Option.isSome(applications) &&
         applications.value.hasOwnerLibrary(projection.thread.ownerSubject ?? null);
@@ -4109,6 +4082,7 @@ export const layer: Layer.Layer<
               )
           : deliverySession.startTurn;
       return runExecution.startRootRun({
+        authority,
         commandId: CommandId.make(`command:effect:provider-turn.start:${run.id}`),
         appThread: projection.thread,
         providerSessionId,

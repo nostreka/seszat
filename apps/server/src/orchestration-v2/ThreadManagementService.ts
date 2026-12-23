@@ -996,7 +996,7 @@ const make = Effect.gen(function* () {
       mode === "queue"
         ? { ...(yield* getScopedThreadRecords(input, [])), runs: [], providerTurns: [] }
         : yield* getScopedThreadRecords(input, ["runs", "providerTurns"], {
-            runStatuses: ["running"],
+            runStatuses: mode === "steer" ? ACTIVE_RUN_STATUSES : ["running"],
             runningProviderTurnsOnly: true,
           });
     if (!threadDrivenBy(target.thread, input.scope.person)) {
@@ -1017,7 +1017,8 @@ const make = Effect.gen(function* () {
     }
     const steerableRun = mode === "queue" ? undefined : latestSteerableRun(target);
     const explicitSteer = mode === "steer" || mode === "restart";
-    const missingSteeringTarget = explicitSteer && steerableRun === undefined;
+    const waitingForTurn = mode === "steer" && !steerableRun && target.runs.some(isActiveRun);
+    const missingSteeringTarget = explicitSteer && steerableRun === undefined && !waitingForTurn;
     // A command receipt outlives its target turn. Dispatch validates and replays it.
     if (missingSteeringTarget && !(yield* hasReceipt(input.commandId))) {
       return yield* new ThreadManagementNoSteerableRunError({
@@ -1038,7 +1039,7 @@ const make = Effect.gen(function* () {
     } else {
       dispatchMode = {
         type:
-          mode === "queue" || (startsNewTurn && steerableRun !== undefined)
+          mode === "queue" || waitingForTurn || (startsNewTurn && steerableRun !== undefined)
             ? "queue_after_active"
             : "start_immediately",
       };
@@ -1087,7 +1088,7 @@ const make = Effect.gen(function* () {
       ...(input.freshContext ? { freshContext: true } : {}),
       ...(input.outputSchema === undefined ? {} : { outputSchema: input.outputSchema }),
       dispatchMode,
-      ...(mode === "auto" ? { deliveryIntent: "auto" } : {}),
+      ...(mode === "auto" || (mode === "steer" && !waitingForTurn) ? { deliveryIntent: mode } : {}),
       ...(mode === "queue" ? { explicitQueue: true as const } : {}),
       createdBy: input.createdBy,
       creationSource: input.creationSource,

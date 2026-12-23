@@ -284,6 +284,7 @@ import {
   eligibleSenderThread,
   GuidanceOwner,
   messageExcludesOwnerLibrary,
+  turnAuthority,
 } from "./LocalGuidance.ts";
 import {
   endOrphanedNativeSubagent,
@@ -789,14 +790,11 @@ function wakeWorkStartedAt(
 
 const threadPullRequestLinksEqual = Schema.toEquivalence(Schema.NullOr(ThreadLinkedPullRequest));
 
-/** The person a user message came from, when it was someone other than the environment owner. */
-function messageSenderSubject(command: {
-  readonly createdBy: OrchestrationV2Actor;
-  readonly personSubject?: string | undefined;
-}): { readonly senderSubject?: string } {
-  return command.createdBy === "user" && command.personSubject !== undefined
-    ? { senderSubject: command.personSubject }
-    : {};
+/** Preserve the authenticated person on direct and MCP sends. */
+function messageSenderSubject(command: { readonly personSubject?: string | undefined }): {
+  readonly senderSubject?: string;
+} {
+  return command.personSubject !== undefined ? { senderSubject: command.personSubject } : {};
 }
 
 /** Unfinished runs (including queued) or open requests block moving a thread to another project. */
@@ -2655,6 +2653,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const providerAdapters = yield* ProviderAdapterRegistryV2;
   const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
   const providerSessions = yield* ProviderSessionManagerV2;
+  const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
   const backgroundCompactions = yield* BackgroundCompactions;
   const providerSwitchService = yield* ProviderSwitchServiceV2;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
@@ -8888,6 +8887,27 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     },
   );
 
+  // Check under the destination thread lock, including when a parked message is promoted.
+  // The target or its parent may have been shared since the provider took its credentials.
+  const canJoinTurn = Effect.fnUntraced(function* (
+    thread: OrchestrationV2AppThread,
+    target: OrchestrationV2Run | undefined,
+    message: Parameters<typeof messageExcludesOwnerLibrary>[1],
+  ) {
+    if (target?.status !== "running" || target.activeAttemptId === null) return false;
+    const started = runExecution.authorityForAttempt(target.activeAttemptId);
+    if (!started) return false;
+    const incoming = yield* turnAuthority(thread, message, environmentId, (id) =>
+      projectionStore.getThread(id).pipe(Effect.catchCause(() => Effect.succeed(undefined))),
+    );
+    return (
+      incoming !== undefined &&
+      incoming.ownerSubject === started.ownerSubject &&
+      incoming.privateOwner === started.privateOwner &&
+      incoming.ownerLibraryEligible === started.ownerLibraryEligible
+    );
+  });
+
   const dispatchSteerIntoRun = Effect.fn("Orchestrator.dispatchSteerIntoRun")(function* (input: {
     readonly command: Extract<
       OrchestrationV2Command,
@@ -9795,6 +9815,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               ? runs[0]
               : (runs.find(isActiveRun) ?? latestExecutedRun(runs));
           if (targetRun?.userMessageId == null) return Effect.succeed(false);
+          // Closing a share cannot turn an already-running restricted sender into an owner.
+          if (targetRun.activeAttemptId !== null) {
+            const started = runExecution.authorityForAttempt(targetRun.activeAttemptId);
+            if (started !== undefined) return Effect.succeed(!started?.ownerLibraryEligible);
+          }
           return projectionStore
             .getThreadRecords(sourceThreadId, ["messages"], {
               messageIds: [targetRun.userMessageId],
@@ -10839,6 +10864,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
       }
     }
+    let requiresOwnTurn = false;
+    if (
+      dispatchMode.type === "steer_active" ||
+      (dispatchMode.type === "restart_active" && command.deliveryIntent === "auto")
+    ) {
+      const targetId = dispatchMode.targetRunId;
+      const target = projection.runs.find((run) => run.id === targetId);
+      requiresOwnTurn = !(yield* canJoinTurn(projection.thread, target, {
+        ...command,
+        ...messageGuidance,
+        ...messageSenderSubject(command),
+      }));
+      if (requiresOwnTurn) dispatchMode = { type: "queue_after_active" };
+    }
     if (dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active") {
       yield* ensureGoalCommandSupported(command, command, modelSelection.instanceId);
       yield* dispatchSteerIntoRun({
@@ -11031,6 +11070,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       // as a parked steer, so even a lone update reaches the turn when it becomes ready.
       if (
         autoAgent &&
+        !requiresOwnTurn &&
         !projection.thread.applicationAgent &&
         !freshContext &&
         outputSchema === undefined &&
@@ -15856,6 +15896,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         payload: { ...queuedRun, steerWhenReadyRunId: target.id },
       });
       return;
+    }
+    if (!(yield* canJoinTurn(projection.thread, target, queuedMessage))) {
+      return yield* unattendedRefusal;
     }
     yield* emitEvent({
       type: "run.updated",
@@ -22726,6 +22769,7 @@ export const layer: Layer.Layer<
   | ProviderSessionManagerV2
   | ProviderSwitchServiceV2
   | ProjectionStoreV2
+  | RunExecutionService.RunExecutionServiceV2
   | RuntimePolicyV2
   | ServerSettings.ServerSettingsService
   | TaskFolderStore.TaskFolderStore

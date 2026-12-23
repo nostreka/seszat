@@ -52,6 +52,7 @@ import { previewTurnContext } from "../mcp/BrowserTabs.ts";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as PreviewAgentActivity from "../preview/PreviewAgentActivity.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import type { TurnAuthority } from "./LocalGuidance.ts";
 import { updateRunLifecycle } from "./RunUpdates.ts";
 import * as CheckpointService from "./CheckpointService.ts";
 import { ThreadViewers } from "./ThreadViewers.ts";
@@ -700,6 +701,7 @@ export const RunExecutionServiceV2Error = Schema.Union([
 export type RunExecutionServiceV2Error = typeof RunExecutionServiceV2Error.Type;
 
 export interface RunExecutionServiceV2StartRootRunInput {
+  readonly authority: TurnAuthority | undefined;
   readonly commandId: CommandId;
   readonly appThread: OrchestrationV2AppThread;
   readonly providerSessionId: ProviderSessionId;
@@ -775,6 +777,7 @@ type RunBaselineInput = Pick<
 > & { readonly sourceOrdinalWithinScope?: number | undefined };
 
 export interface RunExecutionServiceV2Shape {
+  readonly authorityForAttempt: (id: RunAttemptId) => TurnAuthority | null | undefined;
   readonly startRootRun: (
     input: RunExecutionServiceV2StartRootRunInput,
   ) => Effect.Effect<void, RunExecutionServiceV2Error>;
@@ -1257,7 +1260,10 @@ export const layer: Layer.Layer<
         );
     });
 
+    // Bound to the provider event consumer, which outlives the startup worker.
+    const authorities = new Map<RunAttemptId, TurnAuthority | null>();
     return RunExecutionServiceV2.of({
+      authorityForAttempt: (id) => authorities.get(id),
       forkBaseline: (input) =>
         captureRunBaseline(input).pipe(
           Effect.forkChild({ startImmediately: true }),
@@ -2590,7 +2596,16 @@ export const layer: Layer.Layer<
         // Install the consumer's finalizers before Stop can interrupt startup. Once we
         // submit the turn, the consumer must outlive the startup worker.
         const prepared = yield* Effect.acquireUseRelease(
-          Effect.forkDetach(consumeEvents, { startImmediately: true }),
+          Effect.forkDetach(
+            Effect.acquireUseRelease(
+              Effect.sync(() => {
+                authorities.set(input.attemptId, input.authority ?? null);
+              }),
+              () => consumeEvents,
+              () => Effect.sync(() => authorities.delete(input.attemptId)),
+            ),
+            { startImmediately: true },
+          ),
           (providerEventFiber) =>
             Effect.gen(function* () {
               const executor = yield* touchMcpCredential(true);

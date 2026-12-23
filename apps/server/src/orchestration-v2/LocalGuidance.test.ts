@@ -509,6 +509,64 @@ it("gives the owner library to full-access link work and same-owner thread sends
   assert.isTrue(Guidance.messageExcludesOwnerLibrary(adopted, { createdBy: "agent", linkedSender }));
 });
 
+// A peer's linked display name must not block parent/child steering or let a foreign sender join.
+it.effect("matches parent and child authority in both directions until the parent is shared", () =>
+  Effect.gen(function* () {
+    const parent = {
+      id: ThreadId.make("parent"),
+      deletedAt: null,
+      archivedAt: null,
+      lineage: { rootThreadId: ThreadId.make("parent"), parentThreadId: null },
+    } as OrchestrationV2AppThread;
+    const child = {
+      ...parent,
+      id: ThreadId.make("child"),
+      lineage: {
+        ...parent.lineage,
+        parentThreadId: parent.id,
+        relationshipToParent: "subagent" as const,
+      },
+    };
+    const linkedSender = {
+      environmentId: EnvironmentId.make("home"),
+      threadId: child.id,
+      title: "Child",
+    };
+    const getThread = (id: ThreadId) => Effect.succeed(id === parent.id ? parent : child);
+    const owner = yield* Guidance.turnAuthority(parent, { createdBy: "user" }, "home", getThread);
+    assert.isTrue(owner?.privateOwner);
+    const report = { createdBy: "agent" as const, linkedSender, senderThreadId: child.id };
+    assert.deepEqual(yield* Guidance.turnAuthority(parent, report, "home", getThread), owner);
+    assert.deepEqual(
+      yield* Guidance.turnAuthority(
+        child,
+        { createdBy: "agent", senderThreadId: parent.id },
+        "home",
+        getThread,
+      ),
+      owner,
+    );
+    assert.isUndefined(
+      yield* Guidance.turnAuthority(
+        parent,
+        { createdBy: "agent", linkedSender },
+        "home",
+        getThread,
+      ),
+    );
+    const shared = { ...parent, sharedWith: ["other"] };
+    assert.notDeepEqual(yield* Guidance.turnAuthority(shared, report, "home", getThread), owner);
+    assert.isUndefined(
+      yield* Guidance.turnAuthority(
+        shared,
+        { createdBy: "user", senderSubject: "other" },
+        "home",
+        getThread,
+      ),
+    );
+  }),
+);
+
 // Owner library registration must require an authenticated owner session with no tools or installation key.
 it.effect("enforces owner session auth on ApplicationAgents turnContext owner registrations", () =>
   Effect.gen(function* () {
