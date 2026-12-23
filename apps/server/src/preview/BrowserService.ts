@@ -39,6 +39,20 @@ const publicOnly = () =>
   );
 const held = () => new BrowserControlInterrupted({ reason: "humanControl" });
 
+function dialogStatus(tab?: Tab) {
+  const dialog = tab && controls(tab) ? tab.automation?.scene.dialog : undefined;
+  if (!dialog) return {};
+  const { type, message, value } = dialog;
+  const leaving = "Leaving can discard unsaved changes. Accept to leave or dismiss to stay.";
+  return {
+    dialog: {
+      type,
+      message: type === "beforeunload" ? leaving : message,
+      defaultValue: value ?? "",
+    },
+  };
+}
+
 function status(tabs: Tab[], selected?: Tab): PreviewAutomationStatus {
   const entry = (t: Tab) => ({
     tabId: t.descriptor.tab,
@@ -58,6 +72,7 @@ function status(tabs: Tab[], selected?: Tab): PreviewAutomationStatus {
         ? (selected.automation?.scene.title ?? selected.record.title)
         : null,
     loading: !!selected?.automation?.scene.loading || selected?.state === "opening",
+    ...dialogStatus(selected),
     ...(selected?.record
       ? {
           control: {
@@ -357,7 +372,7 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
               await current();
               return { ...status(all, t), downloads: saved };
             }
-            if (!open && operation !== "navigate" && operation !== "status") {
+            if (!open && !["navigate", "status", "dialog"].includes(operation)) {
               await project(thread);
               await current();
               return result;

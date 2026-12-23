@@ -75,6 +75,7 @@ const fixture = Effect.gen(function* () {
     run: firstRun,
     owner: null as string | null,
     downloads: undefined as unknown,
+    dialog: undefined as object | undefined,
   };
   const held = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
@@ -136,6 +137,7 @@ const fixture = Effect.gen(function* () {
               text: "Contents",
               y: 0,
               controls: [{ id: 7, name: "Go", x: 10, v: 20 }],
+              dialog: state.dialog,
             });
           if (state.hold) {
             state.hold = false;
@@ -346,6 +348,35 @@ it.effect("switches between Chromium and Browser without losing or mixing tabs",
     yield* severalChecks;
     expect((yield* view(parent, tabId))._tag).toBe("ServerBrowserTabNotFoundError");
     expect(opened).toEqual([]);
+  }).pipe(
+    Effect.provide(liveThreadsLayer),
+    Effect.provide(NodeServices.layer),
+    Effect.provide(NodeCrypto.layer),
+  ),
+);
+
+// Catches an agent losing a page's question, or answering one it has not read.
+it.effect("reports a page's question and answers only the one the agent has read", () =>
+  Effect.gen(function* () {
+    const { start, state, commands } = yield* fixture;
+    const { call } = yield* start;
+    yield* call("open", { url });
+    const { accessibilityTree } = yield* call<PreviewAutomationSnapshot>("snapshot");
+    const locator = "aria-ref=" + String(accessibilityTree).match(/ref=([^\]]+)/)![1];
+    state.dialog = { id: 3, type: "prompt", origin: null, message: "Name?", value: "x" };
+    expect((yield* Effect.flip(call("click", { locator }))).message).toContain("preview_dialog");
+    yield* Effect.flip(call("dialog", { accept: true }));
+    expect((yield* call("status")).dialog).toEqual({
+      type: "prompt",
+      message: "Name?",
+      defaultValue: "x",
+    });
+    state.dialog = undefined;
+    const answered = yield* call("dialog", { accept: true, promptText: "Ala" });
+    expect(answered.dialog).toBeUndefined();
+    expect(commands.filter((q) => q.command?.op === "dialog").map((q) => q.command)).toEqual([
+      { op: "dialog", rev: 4, id: 3, accept: true, text: "Ala", frame: 0, metadataOnly: true },
+    ]);
   }).pipe(
     Effect.provide(liveThreadsLayer),
     Effect.provide(NodeServices.layer),

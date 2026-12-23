@@ -30,6 +30,8 @@ export interface Scene {
   newTabScope?: string;
   focus?: { id: number; value: string; start: number; end: number };
   tabstop?: { id: number };
+  /** The page waits for an answer. Absent from every reply once it goes on. */
+  dialog?: { id: number; type: string; origin: string | null; message: string; value?: string };
 }
 export type Command = Record<string, unknown> & { op: string };
 export type Reply = { meta: Partial<Scene>; packet: Buffer; pixels: Buffer };
