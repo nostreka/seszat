@@ -362,7 +362,7 @@ it.effect("reports a page's question and answers only the one the agent has read
     const { call } = yield* start;
     yield* call("open", { url });
     const { accessibilityTree } = yield* call<PreviewAutomationSnapshot>("snapshot");
-    const locator = "aria-ref=" + accessibilityTree.match(/ref=([^\]]+)/)![1];
+    const locator = "aria-ref=" + String(accessibilityTree).match(/ref=([^\]]+)/)![1];
     state.dialog = { id: 3, type: "prompt", origin: null, message: "Name?", value: "x" };
     expect((yield* Effect.flip(call("click", { locator }))).message).toContain("preview_dialog");
     yield* Effect.flip(call("dialog", { accept: true }));
