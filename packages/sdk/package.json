@@ -25,9 +25,17 @@
       "types": "./src/errors.ts",
       "default": "./src/errors.ts"
     },
+    "./gecko": {
+      "types": "./src/gecko.ts",
+      "default": "./src/gecko.ts"
+    },
     "./http": {
       "types": "./src/http.ts",
       "default": "./src/http.ts"
+    },
+    "./previewViewport": {
+      "types": "./src/previewViewport.ts",
+      "default": "./src/previewViewport.ts"
     },
     "./projection": {
       "types": "./src/projection.ts",

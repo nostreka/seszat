@@ -59,7 +59,12 @@ export const PREVIEW_AUTOMATION_SERVER_OPERATIONS = [
   "select",
   "drag",
 ] as const;
-export const PreviewAutomationOperation = Schema.Literals(PREVIEW_AUTOMATION_SERVER_OPERATIONS);
+/** A desktop has a disk of its own, so files travel to and from it in single `command` steps. */
+export const PREVIEW_AUTOMATION_DESKTOP_OPERATIONS = [
+  ...PREVIEW_AUTOMATION_SERVER_OPERATIONS,
+  "command",
+] as const;
+export const PreviewAutomationOperation = Schema.Literals(PREVIEW_AUTOMATION_DESKTOP_OPERATIONS);
 export type PreviewAutomationOperation = typeof PreviewAutomationOperation.Type;
 
 const PreviewAutomationTabTargetFields = {
@@ -784,7 +789,7 @@ export class PreviewAutomationNoAvailableHostError extends Schema.TaggedError<Pr
     if (this.browserReason === "disconnected")
       return "The desktop browser or tab this request needs is not connected. Call preview_status for current tabs. preview_open with only a url or target opens a new tab that does not need it. To use a desktop tab, ask the user to open Nostreka and share it again.";
     if (this.browserReason === "unsupported")
-      return `The selected browser does not allow ${this.operation} with its current access.`;
+      return `The selected browser does not allow ${this.operation}. If preview_status shows browserAccess "watch", ask the user to choose Give control. Otherwise this browser cannot do it.`;
     if (this.browserReason === "unauthorized")
       return "The selected browser is no longer authorized for this run.";
     return `No preview automation host is available for ${this.operation} in environment ${this.environmentId}. The server-owned browser may be starting or reconnecting. Retry preview_status, then call preview_open if no tab is available. If it remains unavailable, report the browser connection failure.`;

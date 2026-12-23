@@ -1,7 +1,7 @@
 // oxlint-disable effecttsgo/node-builtin-import -- The agent names files on this host.
 import { open } from "node:fs/promises";
 import { basename, isAbsolute } from "node:path";
-import type { Command, Reply } from "./GeckoConnection.ts";
+import type { Command, GeckoReply } from "@seszat/sdk/gecko";
 
 const CHUNK = 64 * 1024;
 const reasons: Record<string, string> = {
@@ -18,7 +18,7 @@ export async function answerPicker(
   picker: { id: number; multiple: boolean },
   paths: string[],
   deadline: number,
-  send: (command: Command) => Promise<Pick<Reply, "meta">>,
+  send: (command: Command) => Promise<Pick<GeckoReply, "meta">>,
 ) {
   if (!paths.length) {
     await send({ op: "upload", step: "cancel", picker: picker.id });

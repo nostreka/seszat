@@ -1,62 +1,7 @@
 // oxlint-disable effecttsgo/node-builtin-import -- The Gecko host speaks framed JSON on a private Unix socket.
 import { createConnection } from "node:net";
+import type { Command, Scene } from "@seszat/sdk/gecko";
 
-export interface Target {
-  id: number;
-  x: number;
-  v: number;
-  name: string;
-  link?: boolean;
-  field?: boolean;
-  /** An editor that owns its document. Its text is never mirrored here. */
-  rich?: boolean;
-  selected?: boolean;
-  options?: { id: number; label: string; value: string; selected: boolean; disabled: boolean }[];
-  truncated?: boolean;
-}
-export interface Scene {
-  rev: number;
-  y: number;
-  height: number;
-  url: string;
-  title: string;
-  loading: boolean;
-  text: string;
-  controls: Target[];
-  selected?: string[];
-  refused?: string;
-  outcome?: string;
-  closed?: boolean;
-  back?: boolean;
-  forward?: boolean;
-  loginScope?: string;
-  newTabScope?: string;
-  focus?: { id: number; value: string; start: number; end: number };
-  tabstop?: { id: number };
-  rich?: { id: number };
-  /** The page moved the focus before all of the text was typed. */
-  changed?: boolean;
-  /** Page width, height and density. Absent if the Browser cannot resize tabs. */
-  size?: [number, number, number];
-  /** An agent set this size. Otherwise the page follows the view of the person in control. */
-  pinned?: boolean;
-  /** The Browser supports modifier flags (`ctrl`, `shift`) on `point`. */
-  clickModifiers?: boolean;
-  canvasInput?: boolean;
-  shape?: number;
-  hit?: { id?: number; blocked?: boolean };
-  /** The page waits for an answer. Absent from every reply once it goes on. */
-  dialog?: { id: number; type: string; origin: string | null; message: string; value?: string };
-  /** The page waits for files. Absent once it has them or moved on. */
-  picker?: { id: number; multiple: boolean; accept: string };
-  passkey?: { type: string; url: string };
-  /** Where an unfinished upload goes on. */
-  upload?: string;
-  file?: number;
-  offset?: number;
-  received?: number;
-}
-export type Command = Record<string, unknown> & { op: string };
 export type Reply = { meta: Partial<Scene>; packet: Buffer; pixels: Buffer };
 
 // There are no wire request IDs. Never retry a write or let a late response

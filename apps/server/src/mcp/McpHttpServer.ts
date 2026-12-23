@@ -653,7 +653,7 @@ const boundSnapshotMetadata = (metadata: SnapshotMetadata) => {
   }
   if (visibleTextChars < metadata.visibleText.length) {
     omitted.push(
-      `visibleText after ${visibleTextChars} characters (use preview_evaluate for more)`,
+      `visibleText after ${visibleTextChars} characters (scroll for more, or use preview_evaluate where scripts are allowed)`,
     );
   }
   if (ariaTree !== undefined && ariaTreeChars < ariaTree.length) {

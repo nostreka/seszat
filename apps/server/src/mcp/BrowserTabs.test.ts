@@ -15,7 +15,12 @@ import {
 import { Deferred, Effect, Fiber, Stream } from "effect";
 import { PreviewTunnelDisabledError } from "../preview/PreviewTunnel.ts";
 import { browserDevServers } from "./BrowserDevServers.ts";
-import { authorizeOwnerBrowser, browserTabSession, makeBrowserVerifier } from "./BrowserTabs.ts";
+import {
+  authorizeOwnerBrowser,
+  browserTabSession,
+  desktopHost,
+  makeBrowserVerifier,
+} from "./BrowserTabs.ts";
 import { liveThreadShell } from "./McpToolAccess.testkit.ts";
 import { make } from "./PreviewAutomationBroker.ts";
 
@@ -65,6 +70,74 @@ it.effect("only a confirmed tab can keep its own port between turns", () =>
     yield* probe("8080");
     expect(dialed).toEqual([8080]);
   }),
+);
+
+// An older desktop would do a plain click instead of a modified one, and its texts explain nothing.
+it.effect("trusts a desktop to refuse input only after it says what it serves", () =>
+  Effect.gen(function* () {
+    const advertised = ["status", "click", "drag", "snapshot", "teleport"];
+    expect(desktopHost(advertised).supportedOperations).toEqual([
+      "status",
+      "snapshot",
+      "click",
+      "drag",
+    ]);
+    // Watching never becomes control because of what the desktop offers.
+    expect(desktopHost(advertised, true).supportedOperations).toEqual(["status", "snapshot"]);
+    expect(desktopHost(undefined).supportedOperations).not.toContain("drag");
+
+    const environmentId = EnvironmentId.make("host");
+    const threadId = ThreadId.make("one");
+    const click = (operations: string[] | undefined) =>
+      Effect.gen(function* () {
+        const broker = yield* make;
+        const ready = yield* Deferred.make<void>();
+        const { supportedOperations, explainsRefusals } = desktopHost(operations);
+        const events = yield* broker.connect(
+          { clientId: "desktop", environmentId, supportedOperations },
+          { explainsRefusals },
+        );
+        yield* events.pipe(
+          Stream.runForEach((event) =>
+            event.type === "connected"
+              ? Deferred.succeed(ready, undefined).pipe(Effect.asVoid)
+              : broker.respond({
+                  clientId: "desktop",
+                  connectionId: event.connectionId,
+                  requestId: event.request.requestId,
+                  ok: false,
+                  error: {
+                    _tag: "PreviewAutomationExecutionError",
+                    message: "The list is disabled.",
+                  },
+                }),
+          ),
+          Effect.forkScoped,
+        );
+        yield* Deferred.await(ready);
+        const error = yield* Effect.flip(
+          broker.invoke({
+            scope: {
+              environmentId,
+              thread: {
+                threadId,
+                providerSessionId: "ps",
+                providerInstanceId: liveThreadShell(threadId).providerInstanceId,
+              },
+              client: undefined,
+              issuedAt: 1,
+              requestNamespace: "test",
+              capabilities: new Set(["preview"] as const),
+            },
+            operation: "click",
+            input: { locator: "aria-ref=e1", modifiers: ["Shift"] },
+          }),
+        );
+        return error.message;
+      });
+    expect(yield* click(advertised)).toContain("The list is disabled.");
+    expect(yield* click(undefined)).toContain("do not support click modifiers");
+  }).pipe(Effect.provide(NodeCrypto.layer)),
 );
 
 // Catches a scoped browser inheriting a conversation grant or falling back to the server after disconnect.

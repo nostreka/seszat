@@ -26,7 +26,7 @@ import * as OwnerMcpServers from "./mcp/OwnerMcpServers.ts";
 import {
   type BrowserApproval,
   authorizeOwnerBrowser,
-  browserOperations,
+  desktopHost,
   browserTabSession,
   makeBrowserVerifier,
 } from "./mcp/BrowserTabs.ts";
@@ -3619,22 +3619,26 @@ export const layerWsRpc = (
               ),
             ),
           ),
-        [WS_METHODS.subscribeBrowserTabs]: ({ proof, scope }) =>
+        [WS_METHODS.subscribeBrowserTabs]: ({ proof, scope, operations }) =>
           Stream.unwrap(
             Effect.gen(function* () {
               if (scope) {
-                if (browserSession) return devServers.track(browserSession.subscribe(proof, scope));
+                if (browserSession) return devServers.track(browserSession.subscribe(proof, scope, operations));
                 return yield* rpcAuthorizationError(AuthOrchestrationOperateScope);
               }
               const broker = yield* browserFor(proof);
+              const { supportedOperations, explainsRefusals } = desktopHost(operations);
               return devServers.track(
                 yield* broker.connect(
                   {
                     clientId: browserClientId,
                     environmentId: yield* serverEnvironment.getEnvironmentId,
-                    supportedOperations: browserOperations,
+                    supportedOperations,
                   },
-                  { authorize: authorizeOwnerBrowser(threadManagement.getThreadShell, "native") },
+                  {
+                    explainsRefusals,
+                    authorize: authorizeOwnerBrowser(threadManagement.getThreadShell, "native"),
+                  },
                 ),
               );
             }),
