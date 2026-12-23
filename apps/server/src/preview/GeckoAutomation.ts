@@ -75,7 +75,7 @@ export function geckoAutomation(tabId: string, namespace = "") {
       "newTabScope",
     ] as const)
       if (m[field] !== undefined) Object.assign(scene, { [field]: m[field] });
-    Object.assign(scene, { dialog: m.dialog, picker: m.picker });
+    Object.assign(scene, { dialog: m.dialog, picker: m.picker, passkey: m.passkey });
   }
   async function action(
     req: Request,

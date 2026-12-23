@@ -126,6 +126,10 @@ export const PreviewAutomationStatus = Schema.Struct({
   fileChooser: Schema.optional(
     Schema.NullOr(Schema.Struct({ multiple: Schema.Boolean, accept: Schema.String })),
   ),
+  /** A page waits for a passkey or a security key. Only the owner's device can answer. */
+  passkey: Schema.optional(
+    Schema.NullOr(Schema.Struct({ url: Schema.String, message: Schema.String })),
+  ),
   downloads: Schema.optional(
     Schema.Array(
       Schema.Struct({
