@@ -33,6 +33,7 @@ import {
   type WorkflowRun,
   type WorkflowStep,
   AuthSessionId,
+  exhaustedUsageWindow,
   AuthSourceControlWriteScope,
   AuthTerminalOperateScope,
   CheckpointId,
@@ -2587,55 +2588,236 @@ it.effect("a scratch folder whose Git check recovers after the snapshot reaches 
   ),
 );
 
+const layerConfigRpcServices = Layer.mergeAll(
+  layerUnusedConfigRpcServices,
+  Layer.mock(ExternalLauncher.ExternalLauncher)({
+    resolveAvailableEditors: () => Effect.succeed([]),
+    resolveSettledAvailableEditors: () => Effect.succeed([]),
+    resolveFileManagerRevealKind: () => Effect.undefined,
+    resolveSettledFileManagerRevealKind: () => Effect.undefined,
+  }),
+  Layer.mock(ProviderRegistry.ProviderRegistry)({
+    getProviders: Effect.succeed([]),
+    streamChanges: Stream.never,
+  }),
+  Layer.mock(UsageLimitSources.UsageLimitSources)({ streamChanges: Stream.make([]) }),
+  Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({
+    resolveTargets: () => Effect.succeed([]),
+    resolveSettledTargets: () => Effect.succeed([]),
+  }),
+  Layer.mock(DirectEndpoints.DirectEndpoints)({
+    resolve: () => Effect.succeed([]),
+    resolveAvailable: () => Effect.succeed([]),
+  }),
+  Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+    scratchRoot: Effect.succeedNone,
+    settledScratchRoot: Effect.succeedNone,
+    namedProjectsRoot: process.cwd(),
+  }),
+  Layer.mock(ThreadWorkspaceService.ThreadWorkspaceService)({}),
+  Layer.mock(ServerEnvironment.ServerEnvironment)({
+    getDescriptor: Effect.succeed({
+      environmentId: EnvironmentId.make("config-observability-test"),
+      label: "Config observability test",
+      platform: { os: "linux", arch: "x64" },
+      serverVersion: "0.0.0",
+      capabilities: { repositoryIdentity: false },
+    }),
+  }),
+  Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+    getDescriptor: () =>
+      Effect.succeed({
+        policy: "loopback-browser",
+        bootstrapMethods: [],
+        sessionMethods: ["browser-session-cookie"],
+        sessionCookieName: "config-observability-test-session",
+      }),
+  }),
+);
+
+// A guest must get the same model and exhaustion signal without owner identities in any config frame.
+it.live("provider accounts and hubs stay with the owner across config snapshots and deltas", () =>
+  Effect.gen(function* () {
+    const config = yield* ServerConfigModule.ServerConfig;
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    yield* fs.writeFileString(
+      path.join(config.stateDir, "oidc.json"),
+      JSON.stringify({
+        issuer: "https://id.example",
+        audience: "seszat",
+        clientIds: ["web"],
+        ownerSubjects: ["owner", "guest"],
+        environmentOwnerSubject: "owner",
+      }),
+    );
+    const people = yield* ThreadPeople.make({});
+    const instanceId = ProviderInstanceId.make("codex");
+    const driver = ProviderDriverKind.make("codex");
+    const checkedAt = "2026-10-25T00:00:00.000Z";
+    const usageLimits: NonNullable<ServerProvider["usageLimits"]> = {
+      checkedAt,
+      credentialFingerprint: "private-fingerprint",
+      resetCredits: { availableCount: 1, nextCreditId: "private-reset" },
+      windows: [
+        { id: "primary", label: "Session", kind: "session", usedPercent: 100 },
+        { id: "budget_private-id", label: "Budget", kind: "other", usedPercent: 20 },
+      ],
+    };
+    const provider: ServerProvider = {
+      instanceId,
+      driver,
+      checkedAt,
+      installed: true,
+      enabled: true,
+      version: null,
+      status: "ready",
+      auth: {
+        status: "authenticated",
+        email: "private-owner@example.org",
+        workspaceId: "private-org",
+        endpoint: "https://private-host.example.org",
+        label: "private-login",
+      },
+      displayName: "private-name",
+      message: "private-message",
+      usageLimits,
+      continuation: { groupKey: "codex:home:/private-home" },
+      usageAccounts: [{ id: "private-id", label: "private-label", usageLimits }],
+      models: [{ slug: "demo", name: "Demo", isCustom: false, capabilities: null }],
+      slashCommands: [],
+      skills: [],
+    };
+    const source: UsageLimitSourceSnapshot = {
+      id: UsageLimitSourceId.make("private-hub"),
+      kind: "cliproxy",
+      label: "private-source",
+      checkedAt,
+      accounts: [{ id: "private-file", driver, email: "private-hub@example.org", usageLimits }],
+    };
+    const settings = yield* ServerSettings.ServerSettingsService;
+    yield* settings.updateSettings({
+      usageLimitSources: {
+        [source.id]: {
+          kind: "cliproxy",
+          url: "https://private-hub.example.org",
+          enabled: true,
+          managementKey: "",
+        },
+      },
+      providerInstances: { [instanceId]: { driver, displayName: "private-instance" } },
+    });
+    const scopes = [AuthOrchestrationReadScope];
+    for (const subject of ["owner", "guest"]) {
+      const session = {
+        sessionId: AuthSessionId.make(subject),
+        subject: "oidc:" + subject,
+        method: "bearer-access-token" as const,
+        scopes,
+      };
+      const person = yield* people.personForSession(session);
+      assert.equal(person, subject === "owner" ? null : "guest");
+      const changes = yield* Queue.unbounded<ReadonlyArray<ServerProvider>>();
+      const services = Layer.mergeAll(
+        layerConfigRpcServices,
+        Layer.succeed(ThreadPeople.ThreadPeople, people),
+        Layer.mock(SettingsSync.SettingsSync)({
+          get: Effect.succeed({
+            enabled: true,
+            revision: 1,
+            pending: false,
+            error: null,
+            values: { "providers.codex": { displayName: "private-sync" } },
+          }),
+        }),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: Effect.succeed([provider]),
+          streamChanges: Stream.fromQueue(changes),
+        }),
+        Layer.mock(UsageLimitSources.UsageLimitSources)({
+          current: Effect.succeed([source]),
+          streamChanges: Stream.make([source]),
+        }),
+      );
+      const client = yield* RpcTest.makeClient(WsRpcGroup).pipe(
+        Effect.provide(
+          layerWsRpc(session, yield* ServerBrowser.ServerBrowser, () => Effect.void, {
+            secretReferences: true,
+          }).pipe(
+            Layer.provide(services),
+            Layer.merge(
+              RpcAuthorization.layer(
+                scopes,
+                person === null
+                  ? undefined
+                  : {
+                      checkAccess: () => Effect.succeed({ sees: true, owns: true }),
+                    },
+              ),
+            ),
+          ),
+        ),
+      );
+      const initial = yield* client[WS_METHODS.serverGetConfig]({});
+      const current = yield* client[WS_METHODS.serverGetSettings]({});
+      const shared = yield* client[WS_METHODS.serverGetSharedSettings]({});
+      const first = initial.providers[0]!;
+      assert.equal(first.auth.status, "authenticated");
+      assert.equal(first.models[0]?.slug, "demo");
+      assert.equal(exhaustedUsageWindow(first, Date.now(), "demo")?.id, "primary");
+      const events = yield* Queue.unbounded<ServerConfigStreamEvent>();
+      yield* client[WS_METHODS.subscribeServerConfig]({
+        usageLimitSources: true,
+        usageLimitsCommand: true,
+        providerStatusDeltas: true,
+        checkStampDeltas: true,
+        discoveryDeltas: true,
+      }).pipe(
+        Stream.runForEach((event) => Queue.offer(events, event)),
+        Effect.forkScoped,
+      );
+      const read = Queue.take(events).pipe(Effect.map(encodeServerConfigEventJson));
+      const frames = [yield* read, yield* read];
+      const update = { ...provider, checkedAt: "2026-10-25T00:05:00.000Z" };
+      yield* Queue.offer(changes, [update]);
+      frames.push(yield* read);
+      yield* Queue.offer(changes, [{ ...update, version: "2", message: "private-update" }]);
+      frames.push(yield* read);
+      yield* settings.updateSettings({ defaultAutoPull: person === null });
+      frames.push(yield* read);
+      const wire = JSON.stringify([initial, current, shared, frames]);
+      assert.include(wire, "usageLimitSourcesUpdated");
+      assert.include(wire, "checkStampsUpdated");
+      assert.include(wire, "providerStatusDeltas");
+      assert.include(wire, "settingsUpdated");
+      assert.equal(wire.includes(USAGE_LIMITS_COMMAND.name), person === null);
+      if (person === null) {
+        for (const value of [
+          "private-owner",
+          "private-hub@example.org",
+          "private-fingerprint",
+          "private-update",
+          "private-reset",
+          "private-sync",
+        ])
+          assert.include(wire, value);
+      } else assert.notInclude(wire, "private-");
+    }
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(
+      Layer.mergeAll(
+        Layer.fresh(layerConfigSources),
+        Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({}),
+        Layer.mock(ServerBrowser.ServerBrowser)({}),
+      ),
+    ),
+  ),
+);
+
 it.effect("subscribeServerConfig emits otlpTracesEnabled and otlpMetricsEnabled booleans", () =>
   Effect.gen(function* () {
     const responses = yield* Queue.unbounded<ServerConfigStreamEvent>();
-    const configRpcServices = Layer.mergeAll(
-      layerUnusedConfigRpcServices,
-      Layer.mock(ExternalLauncher.ExternalLauncher)({
-        resolveAvailableEditors: () => Effect.succeed([]),
-        resolveSettledAvailableEditors: () => Effect.succeed([]),
-        resolveFileManagerRevealKind: () => Effect.undefined,
-        resolveSettledFileManagerRevealKind: () => Effect.undefined,
-      }),
-      Layer.mock(ProviderRegistry.ProviderRegistry)({
-        getProviders: Effect.succeed([]),
-        streamChanges: Stream.never,
-      }),
-      Layer.mock(UsageLimitSources.UsageLimitSources)({ streamChanges: Stream.make([]) }),
-      Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({
-        resolveTargets: () => Effect.succeed([]),
-        resolveSettledTargets: () => Effect.succeed([]),
-      }),
-      Layer.mock(DirectEndpoints.DirectEndpoints)({
-        resolve: () => Effect.succeed([]),
-        resolveAvailable: () => Effect.succeed([]),
-      }),
-      Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
-        scratchRoot: Effect.succeedNone,
-        settledScratchRoot: Effect.succeedNone,
-        namedProjectsRoot: process.cwd(),
-      }),
-      Layer.mock(ThreadWorkspaceService.ThreadWorkspaceService)({}),
-      Layer.mock(ServerEnvironment.ServerEnvironment)({
-        getDescriptor: Effect.succeed({
-          environmentId: EnvironmentId.make("config-observability-test"),
-          label: "Config observability test",
-          platform: { os: "linux", arch: "x64" },
-          serverVersion: "0.0.0",
-          capabilities: { repositoryIdentity: false },
-        }),
-      }),
-      Layer.mock(EnvironmentAuth.EnvironmentAuth)({
-        getDescriptor: () =>
-          Effect.succeed({
-            policy: "loopback-browser",
-            bootstrapMethods: [],
-            sessionMethods: ["browser-session-cookie"],
-            sessionCookieName: "config-observability-test-session",
-          }),
-      }),
-    );
     const server = yield* RpcServer.makeNoSerialization(RpcGroup.make(WsSubscribeServerConfigRpc), {
       ...WS_RPC_SERVER_OPTIONS,
       onFromServer: (response) =>
@@ -2656,7 +2838,7 @@ it.effect("subscribeServerConfig emits otlpTracesEnabled and otlpMetricsEnabled 
           yield* ServerBrowser.ServerBrowser,
           () => Effect.void,
           { secretReferences: true },
-        ).pipe(Layer.provide(configRpcServices)),
+        ).pipe(Layer.provide(layerConfigRpcServices)),
       ),
     );
     const requestId = RpcMessage.RequestId("config-observability");

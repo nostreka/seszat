@@ -188,7 +188,28 @@ export interface SettingsClient {
 export function redactServerSettingsForClient(
   settings: ServerSettings,
   client: SettingsClient,
+  person: string | null = null,
 ): ServerSettings {
+  if (person !== null) {
+    // Keep project and application routing intact, including drivers that set
+    // their enabled flag in config. The rest describes the owner's accounts.
+    settings = {
+      ...settings,
+      providerInstances: Object.fromEntries(
+        Object.entries(settings.providerInstances).map(([id, instance]) => [
+          id,
+          {
+            driver: instance.driver,
+            enabled: resolveProviderInstanceEnabled(instance),
+            ...(instance.applicationOnly && { applicationOnly: true }),
+          },
+        ]),
+      ),
+      usageLimitSources: {},
+      textGenerators: {},
+      secretProviders: {},
+    };
+  }
   const redacted = mapSettingsSecrets(settings, (secret) =>
     secret.sensitive
       ? { value: "", redacted: secret.redacted || secret.value.length > 0 }
