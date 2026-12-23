@@ -1,5 +1,10 @@
 import { NodeHttpServer } from "@effect/platform-node";
-import { type ExecutionEnvironmentDescriptor, OrchestratorMcpFailure } from "@seszat/contracts";
+import {
+  type ExecutionEnvironmentDescriptor,
+  OrchestratorMcpFailure,
+  PEER_LINK_THREAD_STREAM_ROUTE,
+  ThreadId,
+} from "@seszat/contracts";
 import { expect, it } from "@effect/vitest";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
@@ -11,6 +16,7 @@ import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 import { Tool, Toolkit } from "effect/ai";
@@ -23,6 +29,10 @@ import {
 } from "effect/http";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import { EnvironmentAuth } from "../auth/EnvironmentAuth.ts";
+import { HostPeerLinks, type HostPeerLink } from "../HostExtension.ts";
+import * as HostPeerSessions from "./HostPeerSessions.ts";
+import * as PeerThreadRelay from "./PeerThreadRelay.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as McpToolAccess from "../mcp/McpToolAccess.ts";
@@ -115,6 +125,107 @@ const serveApart = (descriptor: ExecutionEnvironmentDescriptor) =>
   Layer.build(Layer.fresh(NodeHttpServer.layerTest)).pipe(
     Effect.flatMap((server) => serveB(descriptor).pipe(Effect.provideContext(server))),
   );
+
+// Catches a hosted request leaking a bearer, buffering a live read, or falling back to HTTP on upload or disconnect.
+it.effect("uses the current host grant for MCP, streaming reads and signed bytes", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* serveB(
+        descriptorOf(box.environmentId, box.label, { linkThreadStream: true }),
+      );
+      const session = yield* HostPeerSessions.issue(laptop.label).pipe(
+        Effect.provideService(EnvironmentAuth, b.auth),
+        Effect.provideService(ServerSettings.ServerSettingsService, b.settings),
+      );
+      const calls: string[] = [];
+      const bundle = new Uint8Array(50 * 1024 * 1024);
+      bundle[bundle.length - 1] = 123;
+      const signed = "/api/attachments/upload/test.signed.path";
+      let streamSignal: AbortSignal | undefined;
+      const send: NonNullable<HostPeerLink["fetch"]> = async (path, init) => {
+        calls.push(path);
+        const headers = new Headers(init.headers);
+        expect(headers.has("authorization")).toBe(false);
+        if (path === signed) {
+          expect(init.method).toBe("POST");
+          expect(headers.get("content-type")).toBe("application/x-git-bundle");
+          expect(init.body).toBe(bundle);
+          return new Response(null, { status: 204 });
+        }
+        if (path.startsWith(PEER_LINK_THREAD_STREAM_ROUTE + "?")) {
+          expect(path).toContain("thread=thread%3A1");
+          streamSignal = init.signal ?? undefined;
+          return new Response(
+            new ReadableStream({
+              start(controller) {
+                controller.enqueue(new TextEncoder().encode('data: {"kind":"synchronized"}\n\n'));
+              },
+            }),
+            { headers: { "content-type": "text/event-stream" } },
+          );
+        }
+        if (path === "/mcp") headers.set("authorization", `Bearer ${session.token}`);
+        return fetch(b.url + path, { ...init, headers });
+      };
+      const metadata = {
+        id: "grant",
+        environmentId: box.environmentId,
+        label: box.label,
+        linkedAt: 0,
+        expiresAt: session.expiresAt,
+      };
+      let peers: HostPeerLink[] = [{ ...metadata, fetch: send }];
+      const a = yield* makeA(laptop).pipe(Effect.provideService(HostPeerLinks, () => peers));
+      expect(yield* a.links.list).toMatchObject([
+        { access: "auto", urls: [], status: "reachable" },
+      ]);
+      expect(yield* probe(a)).toEqual({ caller: "Seszat · Laptop", modes: "auto/default" });
+      const resolved = yield* a.links.resolve(box.environmentId);
+      expect(resolved.token).toBeUndefined();
+      const direct = HttpClient.make(() => Effect.die("unexpected direct request"));
+      const relay = yield* PeerThreadRelay.PeerThreadRelay.pipe(
+        Effect.provide(PeerThreadRelay.layer),
+        Effect.provideService(PeerLinks.PeerLinks, a.links),
+        Effect.provideService(HttpClient.HttpClient, direct),
+      );
+      const first = yield* relay
+        .subscribe({ environmentId: box.environmentId, threadId: ThreadId.make("thread:1") })
+        .pipe(Stream.runHead);
+      expect(Option.getOrThrow(first)).toEqual({ kind: "synchronized" });
+      expect(streamSignal?.aborted).toBe(true);
+      const upload = PeerLinks.postSignedUpload(
+        resolved,
+        direct,
+        signed,
+        bundle,
+        "application/x-git-bundle",
+      );
+      expect((yield* upload).status).toBe(204);
+      peers = [metadata];
+      expect((yield* a.links.resolve(box.environmentId).pipe(Effect.flip)).reason).toBe(
+        "unreachable",
+      );
+      peers = [{ ...metadata, fetch: send }];
+      expect((yield* probe(a)).modes).toBe("auto/default");
+      peers = [{ ...metadata, id: "replacement", fetch: send }];
+      yield* Effect.flip(upload);
+      expect(calls.filter((path) => path === signed)).toHaveLength(1);
+      peers = [];
+      expect(yield* a.links.list).toEqual([]);
+      expect(yield* a.links.get(box.environmentId)).toEqual(Option.none());
+      const pairing = yield* b.auth.issuePairingCredential({
+        access: "read-only",
+        purpose: "peer-link",
+      });
+      yield* a.links.link({ url: b.url, pairingCode: pairing.credential, access: "read-only" });
+      peers = [{ ...metadata, fetch: send }];
+      const manual = yield* a.links.resolve(box.environmentId);
+      expect(manual.link.access).toBe("read-only");
+      expect(manual.transport).toBeUndefined();
+      expect(yield* a.links.list).toMatchObject([{ urls: [b.url] }]);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
 
 it.effect("links with a pairing code, and the peer holds its agents to the limits they carry", () =>
   Effect.scoped(

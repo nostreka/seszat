@@ -205,6 +205,7 @@ const make = Effect.gen(function* () {
     const resolved = yield* links.resolve(input.environmentId).pipe(Effect.option);
     if (Option.isNone(resolved)) return unsupported("unreachable");
     const peer = resolved.value;
+    if (peer.transport) return unsupported("link_access");
     const request = payload(yield* clientLabelOf(sessionId));
     if (
       peer.capabilities.linkClientPairing !== true ||

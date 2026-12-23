@@ -116,6 +116,7 @@ import * as HandoffGit from "./peer/handoff/HandoffGit.ts";
 import * as HandoffImport from "./peer/handoff/HandoffImport.ts";
 import * as ThreadHandoff from "./peer/handoff/ThreadHandoff.ts";
 import * as PeerLinks from "./peer/PeerLinks.ts";
+import * as HostPeerSessions from "./peer/HostPeerSessions.ts";
 import * as PeerMcpClient from "./peer/PeerMcpClient.ts";
 import * as PeerThreadRelay from "./peer/PeerThreadRelay.ts";
 import * as McpSessionRegistry from "./mcp/McpSessionRegistry.ts";
@@ -934,7 +935,7 @@ const layerMakeRoutes = (host: HostLayers | undefined) =>
         ),
       ),
     ),
-    McpHttpServer.layer(host?.tools(McpHttpServer.seszatToolkitRegistration) ?? Layer.empty).pipe(
+    McpHttpServer.layer(host?.tools?.(McpHttpServer.seszatToolkitRegistration) ?? Layer.empty).pipe(
       Layer.provide(ProviderAdapterRegistry.layerFromProviderInstanceRegistry),
       Layer.provide(McpOAuth.layerMcpClientAuthenticator),
       Layer.provide(ProjectionStoreV2.layer),
@@ -1095,6 +1096,7 @@ const layerMakeServer = Layer.unwrap(
           }),
         ).pipe(Layer.provide(NetService.layer))
       : Layer.empty;
+    const host = yield* HostExtension;
     const layerRuntimeServices = ServerRuntimeStartup.layerWithOptions({
       activate: Deferred.succeed(activation, undefined).pipe(Effect.asVoid),
       abort: (error) => Deferred.die(activation, error).pipe(Effect.asVoid),
@@ -1107,9 +1109,12 @@ const layerMakeServer = Layer.unwrap(
         ],
         { concurrency: "unbounded" },
       ).pipe(Effect.asVoid),
-    }).pipe(Layer.provideMerge(layerRuntimeDependencies));
+    }).pipe(
+      Layer.provide(host?.peerSessions ? HostPeerSessions.layer(host.peerSessions) : Layer.empty),
+      Layer.provideMerge(layerRuntimeDependencies),
+    );
 
-    const layerRoutes = HttpRouter.serve(layerMakeRoutes(yield* HostExtension), {
+    const layerRoutes = HttpRouter.serve(layerMakeRoutes(host), {
       disableLogger: !config.logWebSocketEvents,
       routerConfig: HTTP_ROUTER_CONFIG,
     }).pipe(
