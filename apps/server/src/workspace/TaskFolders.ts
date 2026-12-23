@@ -229,6 +229,12 @@ export class TaskFolders extends Context.Service<
       /** Anything but permitted leaves the project's teardown command out. */
       readonly projectCommands: ProjectCommandsNow;
       readonly deleteBranch?: string | undefined;
+      /**
+       * Report what would be removed and kept without changing anything. The project's teardown
+       * command is left out, and checkouts are inspected in the "teardown" phase: their nested
+       * checkouts are still in place.
+       */
+      readonly dryRun?: boolean;
       readonly inspect?: (
         checkout: TaskFolderCheckout,
         phase: "teardown" | "remove",
@@ -976,17 +982,24 @@ const make = Effect.gen(function* () {
     });
 
   /** Whether `removeLinks` would leave nothing: only links and folders of links are inside. */
-  const holdsOnlyLinks: (target: string) => Effect.Effect<boolean, PlatformError.PlatformError> =
-    Effect.fnUntraced(function* (target) {
+  const holdsOnlyLinks: (
+    target: string,
+    /** Checkouts a dry run counts as already removed. */
+    gone?: ReadonlySet<string>,
+  ) => Effect.Effect<boolean, PlatformError.PlatformError> = Effect.fnUntraced(
+    function* (target, gone) {
+      if (gone?.has(target)) return true;
       if (Option.isSome(yield* fileSystem.readLink(target).pipe(Effect.option))) return true;
       if (!(yield* exists(target))) return true;
       if ((yield* fileSystem.stat(target)).type !== "Directory") return false;
       if (yield* isRepository(target)) return false;
       for (const { name, type } of yield* fileSystem.readDirectoryEntries(target)) {
-        if (type === "File" || !(yield* holdsOnlyLinks(path.join(target, name)))) return false;
+        if (type === "File" || !(yield* holdsOnlyLinks(path.join(target, name), gone)))
+          return false;
       }
       return true;
-    });
+    },
+  );
 
   const allocateRoot = Effect.fn("TaskFolders.allocateRoot")(function* (
     taskPlan: TaskFolderPlan,
@@ -1045,14 +1058,16 @@ const make = Effect.gen(function* () {
     force: boolean,
     deleteBranch: string | undefined,
     allowUntracked = false,
+    dryRun = false,
   ) {
     yield* git.removeWorktree({
       cwd: checkout.repositoryPath,
       path: checkout.worktreePath,
       force,
       allowUntracked,
+      ...(dryRun ? { dryRun } : {}),
     });
-    if (deleteBranch !== undefined) {
+    if (deleteBranch !== undefined && !dryRun) {
       yield* git
         .deleteLocalBranch({ cwd: checkout.repositoryPath, refName: deleteBranch, force: true })
         .pipe(Effect.ignoreCause({ log: true }));
@@ -1081,9 +1096,10 @@ const make = Effect.gen(function* () {
       Effect.succeed({ keep: null, force: input.force, allowUntracked: false });
     // The project's own teardown goes first; what it leaves is removed below as usual. Only when
     // every checkout may go: the command cannot be told which ones to keep.
-    const layout = laidOut
-      ? yield* layoutCommand(taskFolder, "remove", input.projectCommands)
-      : null;
+    const layout =
+      laidOut && !input.dryRun
+        ? yield* layoutCommand(taskFolder, "remove", input.projectCommands)
+        : null;
     if (layout !== null && "refusal" in layout) {
       yield* Effect.logInfo("The project's worktree layout remove command was left out", {
         root: taskFolder.root,
@@ -1124,14 +1140,17 @@ const make = Effect.gen(function* () {
       if (!(yield* exists(checkout.worktreePath))) {
         // Before layout, a missing checkout is one Git never made. A prune then could delete a
         // concurrent `git worktree add`'s folder before Git locks it.
-        if (laidOut) {
+        if (laidOut && !input.dryRun) {
           yield* git
             .pruneWorktrees({ cwd: checkout.repositoryPath })
             .pipe(Effect.ignoreCause({ log: true }));
         }
         return true;
       }
-      const { keep, force, allowUntracked } = yield* inspect(checkout, "remove");
+      const { keep, force, allowUntracked } = yield* inspect(
+        checkout,
+        input.dryRun ? "teardown" : "remove",
+      );
       if (keep !== null) {
         kept.push({ path: checkout.worktreePath, reason: keep });
         return false;
@@ -1141,6 +1160,7 @@ const make = Effect.gen(function* () {
         force,
         keepBranchIn.has(checkout.repositoryPath) ? undefined : input.deleteBranch,
         allowUntracked,
+        input.dryRun,
       ).pipe(
         Effect.as(true),
         Effect.tap(() => Effect.sync(() => removed.push(checkout.worktreePath))),
@@ -1163,7 +1183,8 @@ const make = Effect.gen(function* () {
         (entry) => !isWithinRoot(path, entry.worktreePath, worktreePath),
       );
       // After each one, so a crash leaves a record that matches the disk.
-      if (input.forget) yield* store.put({ ...taskFolder, repositories: remaining });
+      if (input.forget && !input.dryRun)
+        yield* store.put({ ...taskFolder, repositories: remaining });
     });
     // Children first: a worktree nested in another must go before the one that holds it.
     for (const repository of taskFolder.repositories.toSorted(
@@ -1183,6 +1204,8 @@ const make = Effect.gen(function* () {
       yield* forgetWithin(repository.worktreePath);
     }
     const projectPath = taskFolder.projectPath;
+    const unlink = (target: string) =>
+      input.dryRun ? holdsOnlyLinks(target, new Set(removed)) : removeLinks(target);
     const projectHoldsKept = kept.some((entry) => isWithinRoot(path, entry.path, projectPath));
     let projectGone = false;
     if (taskFolder.projectIsWorktree) {
@@ -1198,13 +1221,14 @@ const make = Effect.gen(function* () {
       }
     } else if (!projectHoldsKept) {
       // A folder that stays keeps its links: restoring relinks only a folder that is gone.
-      projectGone = yield* holdsOnlyLinks(projectPath).pipe(
-        Effect.flatMap((onlyLinks) =>
-          onlyLinks ? removeLinks(projectPath) : Effect.succeed(false),
-        ),
+      projectGone = yield* holdsOnlyLinks(
+        projectPath,
+        input.dryRun ? new Set(removed) : undefined,
+      ).pipe(
+        Effect.flatMap((onlyLinks) => (onlyLinks ? unlink(projectPath) : Effect.succeed(false))),
         Effect.orElseSucceed(() => false),
       );
-      if (!projectGone && input.force && input.inspect === undefined) {
+      if (!projectGone && input.force && !input.dryRun && input.inspect === undefined) {
         // Forced: what is left are files the thread wrote beside the links.
         projectGone = yield* fileSystem.remove(projectPath, { recursive: true, force: true }).pipe(
           Effect.as(true),
@@ -1215,8 +1239,8 @@ const make = Effect.gen(function* () {
       else kept.push({ path: projectPath, reason: "has files that exist only in this folder" });
     }
     if (kept.length === 0) {
-      let rootGone = yield* removeLinks(taskFolder.root).pipe(Effect.orElseSucceed(() => false));
-      if (!rootGone && input.force && input.inspect === undefined) {
+      let rootGone = yield* unlink(taskFolder.root).pipe(Effect.orElseSucceed(() => false));
+      if (!rootGone && input.force && !input.dryRun && input.inspect === undefined) {
         rootGone = yield* fileSystem.remove(taskFolder.root, { recursive: true, force: true }).pipe(
           Effect.as(true),
           Effect.orElseSucceed(() => false),
@@ -1224,7 +1248,7 @@ const make = Effect.gen(function* () {
       }
       if (!rootGone) {
         kept.push({ path: taskFolder.root, reason: "has files that exist only in this folder" });
-      } else if (input.forget) {
+      } else if (input.forget && !input.dryRun) {
         yield* store.remove(taskFolder.root);
         neverLaidOut.delete(taskFolder.root);
       }

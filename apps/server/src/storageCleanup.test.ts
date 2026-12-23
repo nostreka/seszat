@@ -60,6 +60,7 @@ import {
 } from "@seszat/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Path from "effect/Path";
+import * as Queue from "effect/Queue";
 import { storageCleanupPullRequestMerged, storageCleanupThreadIdle } from "./storageCleanup.ts";
 import { CodexProviderCapabilities } from "./orchestration-v2/Adapters/CodexAdapterSupport.ts";
 
@@ -3910,6 +3911,150 @@ describe("storage cleanup reports and local file policies", () => {
           });
         }),
       ),
+  );
+});
+
+describe("storage cleanup preview", () => {
+  it.live("previews unsaved settings, changes nothing, and matches the run that follows", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fixture = yield* cleanupFixture(DEFAULT_SERVER_SETTINGS.storageCleanup);
+        const { service, fs, repo, config, command, worktree } = fixture;
+        const dirty = `${config.worktreesDir}/dirty`;
+        yield* command(repo, ["worktree", "add", "-b", "dirty", dirty]);
+        yield* fs.writeFileString(`${dirty}/only-here.txt`, "unsaved work\n");
+        fixture.setThreads([
+          shell({ branch: "feature", worktreePath: worktree }),
+          shell({ id: ThreadId.make("thread-dirty"), branch: "dirty", worktreePath: dirty }),
+        ]);
+        fixture.setStoredWorktreePaths([worktree, dirty]);
+        yield* fs.makeDirectory(config.logsDir, { recursive: true });
+        const rotated = `${config.logsDir}/server.log.1`;
+        yield* fs.writeFileString(rotated, "old");
+        yield* fs.utimes(rotated, 1, 1);
+        yield* fs.writeFileString(`${config.logsDir}/server.log`, "current");
+        const storageCleanup = { worktreeAfterDays: 8, logsAfterDays: 8 };
+
+        const off = yield* service.preview({});
+        expect(off.entries.map(({ outcome, reason }) => ({ outcome, reason }))).toEqual([
+          { outcome: "keep", reason: "Cleanup is off" },
+          { outcome: "keep", reason: "No rules apply" },
+          { outcome: "keep", reason: "No rules apply" },
+        ]);
+        const preview = yield* service.preview({ storageCleanup });
+
+        expect(preview.entries).toMatchObject([
+          { kind: "logs", outcome: "remove", files: 1 },
+          { kind: "logs", outcome: "keep", files: 1 },
+          { kind: "worktree", outcome: "remove", path: worktree, bytesComplete: true },
+          {
+            kind: "worktree",
+            outcome: "keep",
+            path: dirty,
+            reason: "Has uncommitted changes (1 file)",
+            bytesComplete: true,
+          },
+        ]);
+        expect(yield* fs.exists(worktree)).toBe(true);
+        expect(yield* fs.exists(rotated)).toBe(true);
+        expect(yield* service.latestReport).toBeNull();
+
+        fixture.setSettings({
+          storageCleanup: { ...DEFAULT_SERVER_SETTINGS.storageCleanup, ...storageCleanup },
+        });
+        const report = yield* service.runNow;
+        const removed = report.entries.filter((entry) => entry.outcome === "removed");
+        expect(removed.map(({ kind, path }) => ({ kind, path }))).toEqual([
+          { kind: "worktree", path: worktree },
+          { kind: "logs", path: null },
+        ]);
+        expect(
+          preview.categories.reduce((bytes, category) => bytes + category.removable.bytes, 0),
+        ).toBe(report.bytesFreed);
+      }),
+    ),
+  );
+
+  it.live("fetches nothing and says when unfetched commits could decide", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const { service, fs, repo, command, worktree, setThreads } = yield* cleanupFixture({
+          ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+          worktreeUnchanged: true,
+        });
+        const remote = yield* fs.makeTempDirectoryScoped({ prefix: "cleanup-remote-" });
+        yield* command(remote, ["init", "--bare", "-b", "main"]);
+        yield* command(repo, ["remote", "add", "origin", remote]);
+        yield* command(repo, ["push", "origin", "main"]);
+        yield* fs.writeFileString(`${worktree}/tracked.txt`, "landed\n");
+        yield* command(worktree, ["commit", "-am", "land"]);
+        // Another clone lands the work under a new commit.
+        const other = yield* fs.makeTempDirectoryScoped({ prefix: "cleanup-other-" });
+        yield* command(other, ["clone", remote, "."]);
+        yield* command(other, ["fetch", repo, "feature"]);
+        yield* command(other, [
+          "-c",
+          "user.name=Other",
+          "-c",
+          "user.email=other@example.test",
+          "cherry-pick",
+          "FETCH_HEAD",
+        ]);
+        yield* command(other, ["push", "origin", "main"]);
+        setThreads([shell({ branch: "feature", worktreePath: worktree, settledAt: at(-DAY_MS) })]);
+        const refs = () =>
+          command(repo, ["for-each-ref"]).pipe(Effect.map((result) => result.stdout));
+        const before = yield* refs();
+
+        const preview = yield* service.preview({});
+
+        expect(preview.entries).toMatchObject([
+          { outcome: "unknown", path: worktree, reason: expect.stringContaining("not fetched") },
+        ]);
+        expect(yield* refs()).toBe(before);
+        expect((yield* service.runNow).entries).toMatchObject([
+          { outcome: "removed", path: worktree },
+        ]);
+      }),
+    ),
+  );
+
+  it.effect("stops when interrupted, and reports a walk it cut short as incomplete", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MS);
+        const fs = yield* FileSystem.FileSystem;
+        const walking = yield* Queue.unbounded<void>();
+        let interrupted = 0;
+        let slowPath: string | undefined;
+        const fixture = yield* cleanupFixture(DEFAULT_SERVER_SETTINGS.storageCleanup).pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            lstat: (target) =>
+              target === slowPath
+                ? Queue.offer(walking, undefined).pipe(
+                    Effect.andThen(Effect.never),
+                    Effect.onInterrupt(() => Effect.sync(() => interrupted++)),
+                  )
+                : fs.lstat(target),
+          }),
+        );
+        yield* fs.makeDirectory(`${fixture.worktree}/node_modules`);
+        slowPath = `${yield* fs.realPath(fixture.worktree)}/node_modules`;
+
+        const cancelled = yield* fixture.service.preview({}).pipe(Effect.forkChild);
+        yield* Queue.take(walking);
+        yield* Fiber.interrupt(cancelled);
+        expect(interrupted).toBe(1);
+
+        const preview = yield* fixture.service.preview({}).pipe(Effect.forkChild);
+        yield* Queue.take(walking);
+        yield* TestClock.adjust("15 seconds");
+        const { categories, entries } = yield* Fiber.join(preview);
+        expect(entries).toMatchObject([{ outcome: "keep", bytesComplete: false }]);
+        expect(categories[0]).toMatchObject({ kind: "worktree", bytesComplete: false });
+      }),
+    ),
   );
 });
 
