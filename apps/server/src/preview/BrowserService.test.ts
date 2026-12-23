@@ -617,5 +617,12 @@ it.effect(
       expect((yield* manager.list({ threadId: parent })).sessions).toMatchObject([
         { tabId, remoteBrowserState: "expired" },
       ]);
+      // The owner opened the address again in a new tab, then closed the expired row.
+      const again = (record.tab = crypto.randomUUID());
+      yield* manager.close({ threadId: parent, tabId });
+      expect((yield* manager.list({ threadId: parent })).sessions).toMatchObject([
+        { tabId: again, remoteBrowserState: "live" },
+      ]);
+      expect((yield* call("status", {}, again)).tabId).toBe(again);
     }).pipe(Effect.provide(liveThreadsLayer), Effect.provide(NodeCrypto.layer)),
 );

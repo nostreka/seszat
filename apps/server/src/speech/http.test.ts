@@ -246,6 +246,11 @@ effectIt.effect.each([false, true])(
       );
       expect(response.status).toBe(allowed ? 200 : 403);
       expect(catalog.status).toBe(allowed ? 200 : 403);
+      // Either scope reads the local models: one dictates with them, the other installs them.
+      const models = yield* Effect.promise(() =>
+        handler(new Request("http://localhost/api/voice/models"), context),
+      );
+      expect(models.status).toBe(200);
       // A provider without word timings offers the model that times them.
       if (allowed)
         expect(

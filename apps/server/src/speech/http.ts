@@ -417,7 +417,14 @@ export const speechHttpApiLayer = HttpApiBuilder.group(
       .handle(
         "models",
         Effect.fn("environment.voice.models")(function* (args) {
-          yield* guard(args.endpoint.identifier);
+          // Whoever may download a model may also follow its progress.
+          const { scopes } = yield* EnvironmentAuthenticatedPrincipal;
+          yield* guard(
+            args.endpoint.identifier,
+            scopes.has(AuthSettingsWriteScope)
+              ? AuthSettingsWriteScope
+              : AuthOrchestrationOperateScope,
+          );
           return yield* speech
             .models(args.query.benchmarks === "1")
             .pipe(mapSpeechError, Effect.flatMap(withoutHostPaths));

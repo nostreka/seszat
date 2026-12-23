@@ -37,6 +37,13 @@ export interface Scene {
   changed?: boolean;
   /** The page waits for an answer. Absent from every reply once it goes on. */
   dialog?: { id: number; type: string; origin: string | null; message: string; value?: string };
+  /** The page waits for files. Absent once it has them or moved on. */
+  picker?: { id: number; multiple: boolean; accept: string };
+  /** Where an unfinished upload goes on. */
+  upload?: string;
+  file?: number;
+  offset?: number;
+  received?: number;
 }
 export type Command = Record<string, unknown> & { op: string };
 export type Reply = { meta: Partial<Scene>; packet: Buffer; pixels: Buffer };

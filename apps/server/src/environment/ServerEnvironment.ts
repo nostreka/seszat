@@ -283,6 +283,7 @@ export const make = Effect.gen(function* () {
       voiceTranscription: isSpeechPlatformSupported(hostPlatform, hostArchitecture, hostLibc),
       cloudVoiceTranscription: true,
       voicePcm16: true,
+      dictationChoice: true,
       serverBrowser: true,
       peerLinks: true,
       threadHandoffBlocked: true,
