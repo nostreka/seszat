@@ -13,5 +13,6 @@ it("names the user's ask rule when Claude reports only the reason type", () => {
     }).fullAccessOverride;
   };
   expect(cause("rule")).toBe("ask_rule");
+  expect(cause("subcommandResults")).toBe("ask_rule");
   expect(cause("safetyCheck")).toBe("provider_check");
 });
