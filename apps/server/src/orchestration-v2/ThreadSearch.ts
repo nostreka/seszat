@@ -925,8 +925,17 @@ export const make = Effect.gen(function* () {
       now,
       { picks: input.picks ?? true },
     );
+    // Every thread's best passage precedes any second one, so a thread with many hits
+    // cannot fill the limit and hide the others.
+    const seen = new Set<ThreadId>();
+    const first: typeof ranked = [];
+    const more: typeof ranked = [];
+    for (const hit of ranked) {
+      (seen.has(hit.row.threadId) ? more : first).push(hit);
+      seen.add(hit.row.threadId);
+    }
     return {
-      matches: ranked.slice(0, limit).map(({ row, text, quality, offset }) => ({
+      matches: [...first, ...more].slice(0, limit).map(({ row, text, quality, offset }) => ({
         hits: hitCount(row.threadId),
         threadId: row.threadId,
         messageId: row.messageId,
