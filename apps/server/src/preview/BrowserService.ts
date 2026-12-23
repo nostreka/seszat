@@ -72,6 +72,7 @@ function status(tabs: Tab[], selected?: Tab): PreviewAutomationStatus {
     url: t.record && !t.record.private ? (t.automation?.scene.url ?? origin(t)) : null,
     ownedByCaller: controls(t),
     owner: controls(t) ? ("agent" as const) : ("human" as const),
+    ...(t.record?.opener ? { openerTabId: t.record.opener } : {}),
   });
   return {
     available: true,
@@ -123,6 +124,10 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
     if (catalog.owned(thread).length) projected.add(thread);
     else projected.delete(thread);
     const threadId = await run(resolveSharedPreviewThreadId(thread, threads.getThreadShell));
+    for (const { tab: tabId } of catalog.takeClosed(thread)) {
+      await downloads.discard(tabId);
+      await run(manager.close({ threadId, tabId }));
+    }
     for (const tab of catalog.owned(thread)) {
       // Late work must not bring back tabs that a switch to Chromium has removed.
       if (stopped) return threadId;
@@ -493,6 +498,15 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
       if (!queue.has(thread) && catalog.owned(thread).some((t) => t.state !== "expired"))
         await enqueue(thread, () => refresh(thread)).catch(() => {});
   }).pipe(Effect.andThen(Effect.sleep("15 seconds")), Effect.forever, Effect.forkScoped);
+  // A client asks right after a page opened a tab, so the person need not wait for the next look.
+  yield* manager.registerBeforeList((threadId) =>
+    Effect.promise(async () => {
+      for (const thread of knownThreads()) {
+        const shared = await run(resolveSharedPreviewThreadId(thread, threads.getThreadShell));
+        if (shared === threadId) await enqueue(thread, () => refresh(thread)).catch(() => {});
+      }
+    }).pipe(Effect.timeoutOption("5 seconds"), Effect.asVoid),
+  );
   // The owner closes an expired tab to forget it, often because Browser opened its address
   // again in a new tab. Look for that tab before the old row disappears.
   yield* manager.registerBeforeClose((snapshots) =>

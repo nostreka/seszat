@@ -76,6 +76,11 @@ export class PreviewManager extends Context.Service<
       handler: (snapshots: ReadonlyArray<PreviewSessionSnapshot>) => Effect.Effect<void>,
     ) => Effect.Effect<void, never, Scope.Scope>;
     readonly list: (input: PreviewListInput) => Effect.Effect<PreviewListResult>;
+    /** Lets a remote browser look for tabs its pages opened before a client reads the list. */
+    readonly registerBeforeList: (
+      handler: (threadId: string) => Effect.Effect<void>,
+    ) => Effect.Effect<void, never, Scope.Scope>;
+    readonly beforeList: (threadId: string) => Effect.Effect<void>;
     readonly events: Stream.Stream<PreviewEvent>;
     readonly subscribeEvents: Effect.Effect<PubSub.Subscription<PreviewEvent>, never, Scope.Scope>;
   }
@@ -151,6 +156,15 @@ export const make = Effect.gen(function* PreviewManagerMake() {
       Effect.sync(() => beforeClose.add(handler)),
       () => Effect.sync(() => beforeClose.delete(handler)),
     ).pipe(Effect.asVoid);
+
+  const listeners = new Set<(threadId: string) => Effect.Effect<void>>();
+  const registerBeforeList: PreviewManager["Service"]["registerBeforeList"] = (handler) =>
+    Effect.acquireRelease(
+      Effect.sync(() => listeners.add(handler)),
+      () => Effect.sync(() => listeners.delete(handler)),
+    ).pipe(Effect.asVoid);
+  const beforeList: PreviewManager["Service"]["beforeList"] = (threadId) =>
+    Effect.forEach([...listeners], (handler) => handler(threadId), { discard: true });
 
   /** Publish inside the lock to preserve state-transition order. */
   const mutateExistingSession = <R, E>(
@@ -571,6 +585,8 @@ export const make = Effect.gen(function* PreviewManagerMake() {
     adjust,
     close,
     registerBeforeClose,
+    registerBeforeList,
+    beforeList,
     list,
     events,
     subscribeEvents: PubSub.subscribe(eventsPubSub),
