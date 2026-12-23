@@ -1753,6 +1753,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           ...unsetInheritedRepositoryEnv(hostEnv, hostPlatform),
           // Concurrent status polls must not take index.lock to save refreshed indexes.
           GIT_OPTIONAL_LOCKS: "0",
+          // Git before 2.45 ignores GIT_NO_LAZY_FETCH, but no version fetches without a transport.
+          ...((yield* GitVcsDriver.NoGitDownloads)
+            ? {
+                GIT_NO_LAZY_FETCH: "1",
+                ...(input.args[0] === "ls-remote" ? {} : { GIT_ALLOW_PROTOCOL: "" }),
+              }
+            : {}),
           ...input.env,
           ...trace2Monitor.env,
         };
@@ -10823,13 +10830,14 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     // folder than this path. Resolving it once keeps Git, the folder deletion
     // in removeLinkedWorktree, and the leftover cleanup below on one directory.
     const target = path.resolve(input.cwd, input.path);
-    yield* FiberMap.remove(indexRefreshes, target);
+    if (!input.dryRun) yield* FiberMap.remove(indexRefreshes, target);
     const result = yield* removeLinkedWorktree({
       operation: "GitVcsDriver.removeWorktree",
       cwd: input.cwd,
       worktreePath: target,
       force: input.force === true,
       allowUntracked: input.allowUntracked === true,
+      dryRun: input.dryRun === true,
       execute,
       run: (args, cwd) =>
         executeGitWithStableDiagnostics("GitVcsDriver.removeWorktree", cwd, args, {
@@ -10842,6 +10850,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       Effect.provideService(Path.Path, path),
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, commandSpawner),
     );
+    if (result === undefined) return;
     if (result.exitCode === 0) {
       // Git for Windows reports success without removing NTFS junctions or their parent directories.
       // Log leftover cleanup failures: Git already unregistered the worktree, so removal cannot be retried.

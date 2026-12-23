@@ -540,6 +540,8 @@ export interface OrchestratorV2DispatchResult {
 }
 
 export interface OrchestratorV2Shape {
+  /** Called after the receiving host has fenced a revoked link and drained its requests. */
+  readonly stopLinkWork: (sessionId: string) => Effect.Effect<void, OrchestratorV2Error>;
   /** Recover delegated results and resume queues after provider runtime recovery. */
   readonly recover: Effect.Effect<void, OrchestratorV2Error>;
   readonly resumeQueuedRuns: Effect.Effect<number, OrchestratorV2Error>;
@@ -13898,6 +13900,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         payload: {
           ...rest,
           ...(command.handoff === null ? {} : { handoff: command.handoff }),
+          ...(next === "departed" ? { pinnedAt: null, pinOrderKey: null } : {}),
           updatedAt: now,
         },
       });
@@ -22479,7 +22482,70 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       Stream.mapError((cause) => new OrchestratorDomainEventStreamError({ cause })),
     );
 
+  const stopLinkWork: OrchestratorV2Shape["stopLinkWork"] = Effect.fn("Orchestrator.stopLinkWork")(
+    function* (sessionId) {
+      // Include archived threads and derived work, even if its parent has since been adopted.
+      const rows = yield* sql<{ thread_id: string }>`
+        SELECT thread_id FROM orchestration_v2_projection_threads
+        WHERE deleted_at IS NULL AND json_extract(payload_json, '$.linkOrigin.sessionId') = ${sessionId}
+          AND json_extract(payload_json, '$.linkOrigin.adopted') IS NOT 1
+      `.pipe(
+        Effect.mapError(
+          (cause) =>
+            new OrchestratorDispatchError({
+              commandId: CommandId.make(`command:revoke-link:${sessionId}`),
+              commandType: "thread.stop",
+              cause,
+            }),
+        ),
+      );
+      const failures: OrchestratorV2Error[] = [];
+      for (const row of rows) {
+        const threadId = ThreadId.make(row.thread_id);
+        const commandId = CommandId.make(`command:revoke-link:${sessionId}:${threadId}`);
+        yield* threadDispatch
+          .withLock(
+            threadId,
+            Effect.gen(function* () {
+              // Adoption and Stop take the same lock. A completed transfer belongs to its new owner.
+              const current = yield* findThread(threadId);
+              if (
+                !current ||
+                current.deletedAt !== null ||
+                current.linkOrigin?.sessionId !== sessionId ||
+                current.linkOrigin.adopted
+              )
+                return;
+              yield* dispatchWithReceiptEffect({
+                type: "thread.stop",
+                commandId,
+                threadId,
+                reason: "Link access revoked",
+              });
+              // A normal Stop holds queued messages and can release a background wait. Neither may run later.
+              const { runs } = yield* projectionStore
+                .getThreadRecords(threadId, ["runs"], { runStatuses: ["queued"] })
+                .pipe(
+                  Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })),
+                );
+              for (const run of runs) {
+                yield* dispatchWithReceiptEffect({
+                  type: "queued-run.cancel",
+                  commandId: CommandId.make(`${commandId}:${run.id}`),
+                  threadId,
+                  runId: run.id,
+                });
+              }
+            }),
+          )
+          .pipe(Effect.catch((error) => Effect.sync(() => failures.push(error))));
+      }
+      if (failures[0]) return yield* failures[0];
+    },
+  );
+
   return OrchestratorV2.of({
+    stopLinkWork,
     recover,
     resumeQueuedRuns,
     recoverDelegatedTasks,

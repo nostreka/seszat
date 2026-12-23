@@ -1425,6 +1425,47 @@ export const StorageCleanupReport = Schema.Struct({
 });
 export type StorageCleanupReport = typeof StorageCleanupReport.Type;
 
+const StorageCleanupPreviewCounts = {
+  remove: Schema.Number,
+  keep: Schema.Number,
+  unknown: Schema.Number,
+};
+/** `bytes` is what was counted so far: "at least this much" while `bytesComplete` is false. */
+const StorageCleanupPreviewSize = { bytes: Schema.Number, bytesComplete: Schema.Boolean };
+export const StorageCleanupPreviewEntry = Schema.Struct({
+  kind: StorageCleanupReportEntry.fields.kind,
+  /** `unknown`: the preview could not tell what a cleanup would do; `reason` says why. */
+  outcome: Schema.Literals(["remove", "keep", "unknown"]),
+  reason: Schema.String,
+  path: Schema.NullOr(Schema.String),
+  projectPath: Schema.NullOr(Schema.String),
+  threadId: Schema.NullOr(ThreadId),
+  threadTitle: Schema.NullOr(Schema.String),
+  /** How many files the entry stands for; null for worktrees. */
+  files: Schema.NullOr(Schema.Number),
+  ...StorageCleanupPreviewSize,
+});
+export type StorageCleanupPreviewEntry = typeof StorageCleanupPreviewEntry.Type;
+export const StorageCleanupPreview = Schema.Struct({
+  startedAt: Schema.String,
+  finishedAt: Schema.String,
+  /** One per kind, over every entry, including those `omittedCount` leaves out. */
+  categories: Schema.Array(
+    Schema.Struct({
+      kind: StorageCleanupReportEntry.fields.kind,
+      /** The space it takes now. */
+      ...StorageCleanupPreviewSize,
+      /** The part a cleanup would free, with the same meaning of complete. */
+      removable: Schema.Struct(StorageCleanupPreviewSize),
+      /** Worktrees, or files for the other kinds. */
+      counts: Schema.Struct(StorageCleanupPreviewCounts),
+    }),
+  ),
+  entries: Schema.Array(StorageCleanupPreviewEntry),
+  omittedCount: Schema.Number,
+});
+export type StorageCleanupPreview = typeof StorageCleanupPreview.Type;
+
 export const StorageCleanupSettings = Schema.Struct({
   worktreeKeepWhen: WorktreeKeepWhen.pipe(
     Schema.withDecodingDefault(Effect.succeed("uncommitted-changes")),
@@ -2503,6 +2544,13 @@ export const ServerSettingsPatch = Schema.Struct({
   disabledSkills: Schema.optionalKey(DisabledSkills),
 });
 export type ServerSettingsPatch = typeof ServerSettingsPatch.Type;
+
+/** The cleanup settings a client is about to save, as it would patch them. Empty: the saved ones. */
+export const StorageCleanupPreviewInput = Schema.Struct({
+  storageCleanup: ServerSettingsPatch.fields.storageCleanup,
+  worktreeCleanup: ServerSettingsPatch.fields.worktreeCleanup,
+});
+export type StorageCleanupPreviewInput = typeof StorageCleanupPreviewInput.Type;
 
 /** Clients choose approvals through the request that offered them. Theme tools validate their defaults. */
 export const ClientServerSettingsPatch = ServerSettingsPatch.mapFields(

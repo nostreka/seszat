@@ -141,6 +141,8 @@ export const removeLinkedWorktree = Effect.fn("WorktreeRemoval.removeLinkedWorkt
   readonly worktreePath: string;
   readonly force: boolean;
   readonly allowUntracked?: boolean;
+  /** Make every check, then stop before anything changes. */
+  readonly dryRun?: boolean;
   readonly execute: GitVcsDriver.GitVcsDriver["Service"]["execute"];
   readonly run: (args: ReadonlyArray<string>, cwd: string) => Effect.Effect<A, E, R>;
 }) {
@@ -161,7 +163,7 @@ export const removeLinkedWorktree = Effect.fn("WorktreeRemoval.removeLinkedWorkt
       ...(cause === undefined ? {} : { cause }),
     });
   const annexed = yield* annexedAdminDir(worktreePath);
-  if (Option.isSome(annexed)) {
+  if (Option.isSome(annexed) && !input.dryRun) {
     const adminDir = annexed.value;
     const writeGitFile = fileSystem.writeFileString(gitFile, `gitdir: ${adminDir}\n`);
     // A kept worktree's annexed files resolve only through the symlink; a gitdir
@@ -185,10 +187,12 @@ export const removeLinkedWorktree = Effect.fn("WorktreeRemoval.removeLinkedWorkt
     );
   }
   const linked = yield* fileSystem.stat(gitFile).pipe(
-    Effect.map((info) => info.type === "File"),
+    // A dry run leaves an annexed checkout's symlink, which Git reads like the file it stands for.
+    Effect.map((info) => info.type === "File" || (input.dryRun === true && Option.isSome(annexed))),
     Effect.orElseSucceed(() => false),
   );
   if (!linked) {
+    if (input.dryRun) return yield* refuse(`'${worktreePath}' is not a working tree`);
     return yield* input.run(
       [
         // Git's own check honors status.showUntrackedFiles=no and would delete untracked files.
@@ -326,6 +330,7 @@ export const removeLinkedWorktree = Effect.fn("WorktreeRemoval.removeLinkedWorkt
       );
   }
 
+  if (input.dryRun) return undefined;
   const failedToDelete = (cause: unknown) => refuse(`failed to delete '${worktreePath}'`, cause);
   const folderFailure = yield* removeFolder(worktreePath).pipe(
     Effect.mapError(failedToDelete),

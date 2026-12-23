@@ -95,6 +95,9 @@ import * as RuntimeRequest from "./RuntimeRequestService.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
+import * as HostPeerSessions from "../peer/HostPeerSessions.ts";
+import { layerEnvironmentAuth } from "../peer/PeerLinks.testkit.ts";
+import { EnvironmentAuth } from "../auth/EnvironmentAuth.ts";
 import * as IdAllocator from "@seszat/provider-core/server/IdAllocator";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
@@ -918,6 +921,99 @@ it.effect("lets only the application start an event turn and speak for it", () =
     );
     assert.deepEqual(shown(spoken.visibleTurnItems), ["assistant_message"]);
   }).pipe(Effect.provide(harness.layer));
+});
+
+// Catches a revoked link resuming queued work, losing its history or interrupting an unrelated or adopted thread.
+it.effect("revokes only the work that still belongs to the link session", () => {
+  const harness = makeHarness();
+  return Effect.gen(function* () {
+    const launches = yield* ThreadLaunch.ThreadLaunchService;
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    const auth = yield* EnvironmentAuth;
+    const { sessionId } = yield* HostPeerSessions.issue("Laptop");
+    const origin = { sessionId, label: "Laptop", access: "auto" } as const;
+    const linked = (thread: string, id: string = sessionId) =>
+      launches.launch({
+        ...launchInput({ command: `launch:${thread}`, thread, message: `Start ${thread}` }),
+        runtimeMode: "auto",
+        createdBy: "agent",
+        creationSource: "mcp",
+        linkOrigin: { ...origin, sessionId: id },
+      });
+    const target = yield* linked("thread:linked");
+    const derived = yield* forkSideChat(threads, target.threadId, "linked");
+    yield* threads.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("derived"),
+      threadId: derived,
+      messageId: MessageId.make("derived"),
+      text: "Derived",
+      attachments: [],
+      dispatchMode: { type: "start_immediately" },
+      createdBy: "agent",
+      creationSource: "mcp",
+    });
+    const other = yield* linked("thread:other", "other-session");
+    const adopted = yield* linked("thread:import:adopted");
+    yield* threads.dispatch({
+      type: "thread.link-origin.adopt",
+      commandId: CommandId.make("adopt"),
+      threadId: adopted.threadId,
+    });
+    const owner = yield* launches.launch(
+      launchInput({ command: "launch:owner", thread: "thread:owner", message: "Owner" }),
+    );
+    yield* threads.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("queue"),
+      threadId: target.threadId,
+      messageId: MessageId.make("follow-up"),
+      text: "Later",
+      attachments: [],
+      dispatchMode: { type: "queue_after_active" },
+      createdBy: "agent",
+      creationSource: "mcp",
+    });
+    const before = yield* threads.getThreadProjection(target.threadId);
+    assert.deepEqual(
+      before.runs.map((run) => run.status),
+      ["starting", "queued"],
+    );
+    const sink = yield* EventSink.EventSinkV2;
+    yield* sink.write({
+      commandId: CommandId.make("arm-recovery"),
+      events: [
+        {
+          id: EventId.make("event:arm-recovery"),
+          type: "thread.metadata-updated",
+          threadId: target.threadId,
+          occurredAt: yield* DateTime.now,
+          payload: {
+            ...before.thread,
+            limitRecovery: {
+              runId: before.runs[0]!.id,
+              resetAt: "2030-01-01T00:00:00.000Z",
+              autoResume: true,
+            },
+          },
+        },
+      ],
+    });
+    yield* HostPeerSessions.revoke(sessionId);
+    yield* HostPeerSessions.revoke(sessionId);
+    assert.isEmpty(yield* auth.listSessions());
+    const after = yield* threads.getThreadProjection(target.threadId);
+    assert.deepEqual(
+      after.runs.map((run) => run.status),
+      ["interrupted", "cancelled"],
+    );
+    assert.isFalse(after.thread.limitRecovery?.autoResume);
+    assert.equal((yield* threads.getThreadProjection(derived)).runs[0]?.status, "interrupted");
+    assert.equal(after.messages[0]?.text, before.messages[0]?.text);
+    for (const { threadId } of [other, adopted, owner]) {
+      assert.equal((yield* threads.getThreadProjection(threadId)).runs[0]?.status, "starting");
+    }
+  }).pipe(Effect.provide(Layer.merge(harness.layer, layerEnvironmentAuth("peer-revocation-"))));
 });
 
 it.effect("leaves delegated tasks and workflow agent steps out of the top-level list", () => {

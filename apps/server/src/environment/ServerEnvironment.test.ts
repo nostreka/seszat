@@ -74,6 +74,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("ServerEnvironmen
       expect(descriptor.capabilities).toMatchObject({
         settledWorktreeCleanup: true,
         storageCleanupRun: true,
+        storageCleanupPreview: true,
         projectWorktreeCleanup: true,
         worktreesDirectory: true,
         sharedSettingsSync: true,

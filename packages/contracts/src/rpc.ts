@@ -357,6 +357,7 @@ import {
   OrchestrationV2RpcSchemas,
   OrchestrationV2ThreadHistoryPage,
   OrchestrationV2ThreadHandoff,
+  ThreadHandoffNewProject,
   ApplicationAgent,
   ApplicationAgentCommand,
   ApplicationAgentEvent,
@@ -484,6 +485,8 @@ import {
   ProviderThreadLastAccount,
 } from "./providerUsageLimits.ts";
 import {
+  StorageCleanupPreview,
+  StorageCleanupPreviewInput,
   StorageCleanupReport,
   DatabaseReclaimError,
   DatabaseStorageStatus,
@@ -712,6 +715,7 @@ export const WS_METHODS = {
   serverRemoveKeybinding: "server.removeKeybinding",
   serverRunStorageCleanup: "server.runStorageCleanup",
   serverGetStorageCleanupReport: "server.getStorageCleanupReport",
+  serverPreviewStorageCleanup: "server.previewStorageCleanup",
   serverGetDatabaseStorage: "server.getDatabaseStorage",
   serverReclaimDatabaseSpace: "server.reclaimDatabaseSpace",
   peerLinksList: "peerLinks.list",
@@ -1096,6 +1100,13 @@ const WsServerGetStorageCleanupReportRpc = Rpc.make(WS_METHODS.serverGetStorageC
   error: EnvironmentAuthorizationError,
 });
 
+/** What a cleanup would remove and keep. Changes nothing; interrupting the request stops the work. */
+const WsServerPreviewStorageCleanupRpc = Rpc.make(WS_METHODS.serverPreviewStorageCleanup, {
+  payload: StorageCleanupPreviewInput,
+  success: StorageCleanupPreview,
+  error: Schema.Union([ServerSettingsError, EnvironmentAuthorizationError]),
+});
+
 const WsServerGetDatabaseStorageRpc = Rpc.make(WS_METHODS.serverGetDatabaseStorage, {
   payload: Schema.Struct({}),
   success: Schema.NullOr(DatabaseStorageStatus),
@@ -1115,7 +1126,11 @@ const ThreadHandoffOption = Schema.Struct({
   label: Schema.String,
   projectId: Schema.NullOr(ProjectId),
   reason: Schema.NullOr(Schema.String),
+  /** Stable client translation key. Fall back to reason for unrecognized values. */
+  reasonCode: Schema.optionalKey(Schema.String),
   projectSelectionRequired: Schema.optionalKey(Schema.Boolean),
+  /** Re-submit this choice to add the missing project as part of the move. */
+  addProject: Schema.optionalKey(ThreadHandoffNewProject),
   projectChoices: Schema.optionalKey(Schema.Array(ThreadHandoffProjectChoice)),
 });
 export type ThreadHandoffOption = typeof ThreadHandoffOption.Type;
@@ -1134,6 +1149,10 @@ const WsThreadHandoffStartRpc = Rpc.make(WS_METHODS.threadHandoffStart, {
     threadId: ThreadId,
     environmentId: EnvironmentId,
     projectId: Schema.optional(ProjectId),
+    addProject: Schema.optional(ThreadHandoffNewProject),
+    /** A fresh reservation for this source and destination, never a destination thread ID. */
+    handoffId: Schema.optional(Schema.String.check(Schema.isPattern(/^[a-f0-9]{32}$/))),
+    excludePersonalGuidance: Schema.optional(Schema.Literal(true)),
     /** The agent's request this accepts, when the move answers one. */
     turnItemId: Schema.optional(TurnItemId),
   }),
@@ -3025,6 +3044,7 @@ export const WsServerRpcGroup = RpcGroup.make(
   WsServerRemoveKeybindingRpc,
   WsServerRunStorageCleanupRpc,
   WsServerGetStorageCleanupReportRpc,
+  WsServerPreviewStorageCleanupRpc,
   WsServerGetDatabaseStorageRpc,
   WsServerGetSettingsRpc,
   WsServerReclaimDatabaseSpaceRpc,
