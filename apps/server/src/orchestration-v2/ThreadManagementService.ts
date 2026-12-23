@@ -581,13 +581,13 @@ export interface ThreadManagementServiceShape {
   readonly stopWorkflow: (
     input: OrchestrationV2StopWorkflowInput,
   ) => Effect.Effect<void, OrchestrationV2StopWorkflowError>;
+  readonly backgroundCommand: (
+    input: BackgroundCommandInput,
+  ) => Effect.Effect<BackgroundCommandResult>;
   /**
    * Kills the thread's agent for a provider that no longer responds, then ends
    * its turn as interrupted. Never kills a process other working threads share.
    */
-  readonly backgroundCommand: (
-    input: BackgroundCommandInput,
-  ) => Effect.Effect<BackgroundCommandResult>;
   readonly forceStopThread: (
     input: OrchestrationV2ForceStopThreadInput,
   ) => Effect.Effect<OrchestrationV2ForceStopThreadResult, OrchestrationV2ForceStopThreadError>;
@@ -1675,14 +1675,13 @@ const make = Effect.gen(function* () {
         return { status: "unsupported" } as const;
       return yield* runtime.value.backgroundCommand(input);
     },
-    (effect, input) =>
-      threadDispatch.withLock(
-        input.threadId,
-        effect.pipe(
-          Effect.timeout("15 seconds"),
-          Effect.catch(() => Effect.succeed({ status: "failed" } as const)),
-        ),
-      ),
+    (effect, input) => {
+      const bounded = effect.pipe(
+        Effect.timeout("15 seconds"),
+        Effect.catch(() => Effect.succeed({ status: "failed" } as const)),
+      );
+      return input.action === "stop" ? threadDispatch.withLock(input.threadId, bounded) : bounded;
+    },
   );
 
   const forceStopThread: ThreadManagementServiceShape["forceStopThread"] = Effect.fn(

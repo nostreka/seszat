@@ -4072,6 +4072,8 @@ export const OrchestrationV2Command = Schema.Union([
   Schema.Struct({ type: Schema.Literal("thread.message.react"), ...reactFields }),
   Schema.Struct({
     type: Schema.Literal("thread.settle"),
+    /** Closing a tab must not detach a command that appeared since the shell snapshot. */
+    onlyIfIdle: Schema.optional(Schema.Boolean),
     commandId: CommandId,
     threadId: ThreadId,
   }),

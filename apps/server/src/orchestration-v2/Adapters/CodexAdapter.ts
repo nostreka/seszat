@@ -2535,8 +2535,8 @@ export interface CodexAdapterOptions {
       request: ProviderContinuationRequests.ProviderContinuationRequest,
     ) => Effect.Effect<void>;
   };
-  /** Omitting this reports a command the user stopped as one that finished by itself. */
   readonly commandPorts?: PortScanner.PortDiscovery["Service"]["commandPorts"];
+  /** Omitting this reports a command the user stopped as one that finished by itself. */
   readonly watchCommandStops?: PortScanner.PortDiscovery["Service"]["watchAgentCommandStops"];
 }
 
