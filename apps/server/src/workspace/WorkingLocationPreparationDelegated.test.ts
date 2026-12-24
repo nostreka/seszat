@@ -8,12 +8,14 @@ import {
   ProviderInstanceId,
   ThreadId,
 } from "@seszat/contracts";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 
-import { layerTest as configLayer } from "../config.ts";
+import { layerTest as configLayer, type ServerConfig } from "../config.ts";
 import {
   ConversationLocationService,
   layer as conversationLocationServiceLayer,
@@ -32,10 +34,16 @@ import { layer as outboxLayer } from "../orchestration-v2/EffectOutbox.ts";
 import { layerFromAdapters } from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import {
+  make as makeReservations,
+  WorkspaceStorageReservations,
+} from "../maintenance/WorkspaceStorageReservations.ts";
 import { ManagedProjectFolders } from "../project/ManagedProjectFolders.ts";
 import {
   ProjectSetupScriptExecutionError,
   ProjectSetupScriptRunner,
+  type ProjectSetupScriptRunnerError,
+  type ProjectSetupScriptRunnerInput,
   type ProjectSetupScriptRunnerResult,
 } from "../project/ProjectSetupScriptRunner.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
@@ -56,7 +64,13 @@ import type * as ProviderAdapter from "@seszat/provider-core/server/ProviderAdap
 const makeTestLayer = (
   runSetup: (input: {
     readonly worktreePath: string;
-  }) => Effect.Effect<ProjectSetupScriptRunnerResult, ProjectSetupScriptExecutionError>,
+    readonly beforeRun?: ProjectSetupScriptRunnerInput["beforeRun"];
+  }) => Effect.Effect<ProjectSetupScriptRunnerResult, ProjectSetupScriptRunnerError>,
+  reservations: Layer.Layer<
+    WorkspaceStorageReservations,
+    never,
+    ServerConfig | Path.Path
+  > = Layer.succeed(WorkspaceStorageReservations, { reserve: () => Effect.void }),
 ) => {
   const git = GitVcsDriver.layer;
   const workflow = Layer.effect(
@@ -86,10 +100,10 @@ const makeTestLayer = (
   });
   const recording = SourceRecordingLive.pipe(Layer.provide(env));
   const setupRunner = Layer.succeed(ProjectSetupScriptRunner, {
-    runForThread: (input) => runSetup({ worktreePath: input.worktreePath }),
+    runForThread: runSetup,
   });
   const preparation = workingLocationPreparationLayer.pipe(
-    Layer.provide(Layer.mergeAll(git, workflow, recording, setupRunner)),
+    Layer.provide(Layer.mergeAll(git, workflow, recording, setupRunner, reservations)),
   );
   const adapter = {
     instanceId: ProviderInstanceId.make("codex"),
@@ -369,6 +383,71 @@ it.effect("refuses a missing commit instead of falling back to the default branc
           .pipe(Effect.flip);
         assert.equal(failure.reason, "ref_not_found");
       }
+    }),
+  ).pipe(Effect.provide(layer));
+});
+
+// Catches concurrent setups sharing the same free space, and refusing work that needs none of it.
+it.effect("reserves space for setup but not for source-only or read-only locations", () => {
+  const GiB = 1024 ** 3;
+  const setupEntered = Deferred.makeUnsafe<void>();
+  let hasScript = true;
+  const layer = makeTestLayer(
+    ({ beforeRun }) =>
+      hasScript
+        ? (beforeRun ?? Effect.void).pipe(
+            Effect.andThen(Deferred.succeed(setupEntered, undefined)),
+            Effect.andThen(Effect.never),
+          )
+        : Effect.succeed({ status: "no-script" }),
+    Layer.effect(
+      WorkspaceStorageReservations,
+      makeReservations({
+        setupBytes: Effect.succeed(10 * GiB),
+        disk: () => Effect.succeed({ freeBytes: 26 * GiB, totalBytes: 100 * GiB, used: 0 }),
+      }),
+    ),
+  );
+  return Effect.scoped(
+    Effect.gen(function* () {
+      const preparation = yield* WorkingLocationPreparation;
+      const fs = yield* FileSystem.FileSystem;
+      const threadId = ThreadId.make("thread:storage");
+      const { repo } = yield* setupSourceRepoAndAttachment(threadId, "storage");
+      const worktree = (operationId: string, runSetup?: false) =>
+        preparation.prepare({
+          operationId,
+          threadId,
+          source: {
+            type: "worktree",
+            repositoryRoot: repo,
+            baseRef: "main",
+            startFromOrigin: false,
+          },
+          ...(runSetup === undefined ? {} : { runSetup }),
+        });
+      const running = yield* worktree("running").pipe(Effect.forkChild);
+      yield* Deferred.await(setupEntered);
+
+      assert.include((yield* worktree("refused").pipe(Effect.flip)).message, "other preparations");
+      const source = yield* worktree("source", false);
+      yield* preparation.prepare({
+        operationId: "read",
+        threadId,
+        source: { type: "reference", path: repo },
+      });
+      const attach = preparation.prepare({
+        operationId: "attach",
+        threadId,
+        source: { type: "directory", path: source.cwd },
+      });
+      assert.include((yield* Effect.flip(attach)).message, "other preparations");
+      hasScript = false;
+      yield* attach;
+
+      yield* Fiber.interrupt(running);
+      const next = yield* worktree("refused");
+      assert.isTrue(yield* fs.exists(next.cwd));
     }),
   ).pipe(Effect.provide(layer));
 });

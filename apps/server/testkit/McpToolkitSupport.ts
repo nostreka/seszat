@@ -36,6 +36,7 @@ import * as ThreadImportService from "../src/orchestration-v2/ThreadImportServic
 import * as ThreadLaunch from "../src/orchestration-v2/ThreadLaunchService.ts";
 import { ModelRoutingService } from "../src/orchestration-v2/ModelRoutingService.ts";
 import { AutomaticWorkAdmission } from "../src/maintenance/AutomaticWorkAdmission.ts";
+import { WorkspaceStorageReservations } from "../src/maintenance/WorkspaceStorageReservations.ts";
 import { sourceRecordingTestLayer } from "../src/testkit/SourceRecording.ts";
 import * as WorkingLocationPreparation from "../src/workspace/WorkingLocationPreparation.ts";
 import { conversationContextTestLayer } from "./ProviderTurnStartFixtures.ts";
@@ -119,6 +120,7 @@ const layerFoundation = Layer.mergeAll(
   sourceRecordingTestLayer,
   conversationContextTestLayer,
   Layer.succeed(AutomaticWorkAdmission, { blockedReason: Effect.succeed(null) }),
+  Layer.succeed(WorkspaceStorageReservations, { reserve: () => Effect.void }),
   // Model-routed launches are outside these toolkit tests; a test that routes provides its own.
   Layer.mock(ModelRoutingService)({}),
 );

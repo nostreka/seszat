@@ -1,5 +1,9 @@
 import { ConversationLocationError } from "@seszat/contracts";
 import { AutomaticWorkAdmission } from "../maintenance/AutomaticWorkAdmission.ts";
+import {
+  WorkspaceStorageReservationError,
+  WorkspaceStorageReservations,
+} from "../maintenance/WorkspaceStorageReservations.ts";
 import * as ConversationLocationStore from "../conversationLocations/ConversationLocationStore.ts";
 import { ConversationLocationService } from "../conversationLocations/ConversationLocationService.ts";
 import * as WorkingLocationPreparation from "../workspace/WorkingLocationPreparation.ts";
@@ -186,6 +190,7 @@ interface HarnessOptions {
   readonly hasCommit?: GitWorkflow.GitWorkflowService["Service"]["hasCommit"];
   readonly renameBranch?: GitWorkflow.GitWorkflowService["Service"]["renameBranch"];
   readonly runSetup?: ProjectSetupScriptRunner.ProjectSetupScriptRunner["Service"]["runForThread"];
+  readonly reserveStorage?: WorkspaceStorageReservations["Service"]["reserve"];
   readonly generateTitle?: TextGeneration.TextGeneration["Service"]["generateThreadTitle"];
   readonly generateBranchName?: TextGeneration.TextGeneration["Service"]["generateBranchName"];
   readonly serverSettings?: Parameters<typeof ServerSettings.layerTest>[0];
@@ -262,7 +267,11 @@ function makeHarness(options: HarnessOptions = {}) {
   const generateThreadTitle = vi.fn(
     options.generateTitle ?? (() => Effect.succeed({ title: "Generated title" })),
   );
+  const layerStorageReservations = Layer.succeed(WorkspaceStorageReservations, {
+    reserve: options.reserveStorage ?? (() => Effect.void),
+  });
   const layerExternalServices = Layer.mergeAll(
+    layerStorageReservations,
     Layer.mock(SourceLocationRegistry)({
       isForgeMirror: () => Effect.succeed(options.forgeMirror ?? false),
     }),
@@ -1922,6 +1931,103 @@ function scheduledTaskInput(id: string, targetProjectId: ProjectId) {
     interactionMode: "default" as const,
   };
 }
+
+// catches: a launch failing while other setups hold the space, or its reservation ending before setup does.
+it.effect("waits for other preparations and holds storage until its setup ends", () =>
+  Effect.gen(function* () {
+    const setupEntered = yield* Deferred.make<void>();
+    const allowSetup = yield* Deferred.make<void>();
+    const released = yield* Deferred.make<void>();
+    const refusal = new WorkspaceStorageReservationError({
+      directory: "/worktrees",
+      freeBytes: 25 * 1024 ** 3,
+      reservedBytes: 10 * 1024 ** 3,
+      requiredBytes: 20 * 1024 ** 3,
+    });
+    let attempts = 0;
+    const harness = makeHarness({
+      reserveStorage: () =>
+        Effect.suspend(() =>
+          ++attempts === 1
+            ? Effect.fail(refusal)
+            : Effect.addFinalizer(() => Deferred.succeed(released, undefined)),
+        ),
+      runSetup: () =>
+        Deferred.succeed(setupEntered, undefined).pipe(
+          Effect.andThen(Deferred.await(allowSetup)),
+          Effect.as({ status: "no-script" as const }),
+        ),
+    });
+    yield* Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const { threadId } = yield* launches.launch(
+        launchInput({
+          command: "storage-wait",
+          thread: "storage-wait-thread",
+          message: "Fix the parser",
+          workspace: { type: "worktree", baseRef: "main" },
+        }),
+      );
+      yield* threads.streamStoredEventsFrom({ threadId }).pipe(
+        Stream.filter(
+          ({ event }) =>
+            event.type === "turn-item.updated" &&
+            "title" in event.payload &&
+            event.payload.title === refusal.message,
+        ),
+        Stream.runHead,
+      );
+      assert.equal(harness.createWorktree.mock.calls.length, 0);
+      // The wait is published just before the launch starts sleeping.
+      yield* TestClock.adjust("30 seconds").pipe(
+        Effect.andThen(Effect.yieldNow),
+        Effect.forever,
+        Effect.raceFirst(Deferred.await(setupEntered)),
+      );
+      assert.isFalse(yield* Deferred.isDone(released));
+      yield* Deferred.succeed(allowSetup, undefined);
+      yield* Deferred.await(released);
+      assert.equal(attempts, 2);
+    }).pipe(Effect.provide(harness.layer));
+  }),
+);
+
+// catches: checking the default volume when the worktree location setting moves task folders.
+it.effect("reserves storage where the task folder will be created", () =>
+  Effect.gen(function* () {
+    const reserved = yield* Deferred.make<string | undefined>();
+    const harness = makeHarness({
+      reserveStorage: ({ directory }) =>
+        Deferred.succeed(reserved, directory).pipe(Effect.andThen(Effect.never)),
+      taskFolders: Layer.mock(TaskFolders.TaskFolders)({
+        parentDirectory: Effect.succeed("/volumes/tasks"),
+        plan: () =>
+          Effect.succeed({
+            projectId,
+            projectRoot: project.workspaceRoot,
+            projectIsRepository: true,
+            anchor: project.workspaceRoot,
+            repositories: [{ path: "/repo/app", name: "app" }],
+            trackedRepositories: ["/repo/app"],
+            laysOutFolder: false,
+          }),
+      }),
+    });
+    yield* Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      yield* launches.launch(
+        launchInput({
+          command: "storage-task-folder",
+          thread: "storage-task-folder-thread",
+          message: "Fix the parser",
+          workspace: { type: "worktree", baseRef: "main" },
+        }),
+      );
+      assert.equal(yield* Deferred.await(reserved), "/volumes/tasks");
+    }).pipe(Effect.provide(harness.layer));
+  }),
+);
 
 it.effect("records the checkout's branch on a root launch that names none", () => {
   const harness = makeHarness({

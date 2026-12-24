@@ -157,6 +157,8 @@ export class TaskFolders extends Context.Service<
        */
       readonly discoveredOptional?: boolean | undefined;
     }) => Effect.Effect<TaskFolderPlan | null, TaskFolderError>;
+    /** Where new task folders go, or null when the setting names no usable folder here. */
+    readonly parentDirectory: Effect.Effect<string | null>;
     /**
      * Creates the folder and every worktree on one branch name, which is `branch` unless a
      * selected repository already has it. A failure removes what this call created.
@@ -1008,17 +1010,21 @@ const make = Effect.gen(function* () {
     },
   );
 
-  const allocateRoot = Effect.fn("TaskFolders.allocateRoot")(function* (
-    taskPlan: TaskFolderPlan,
-    branch: string,
-  ) {
-    const parent = resolveWorktreesDirectory(
+  const parentDirectory = Effect.gen(function* () {
+    return resolveWorktreesDirectory(
       (yield* settings.getSettings.pipe(Effect.orElseSucceed(() => ({ worktreesDirectory: "" }))))
         .worktreesDirectory,
       config.worktreesDir,
       path,
       yield* HostProcess.HomeDirectory,
     );
+  });
+
+  const allocateRoot = Effect.fn("TaskFolders.allocateRoot")(function* (
+    taskPlan: TaskFolderPlan,
+    branch: string,
+  ) {
+    const parent = yield* parentDirectory;
     if (parent === null) {
       return yield* new TaskFolderError({
         operation: "create",
@@ -2180,6 +2186,7 @@ const make = Effect.gen(function* () {
 
   return TaskFolders.of({
     plan,
+    parentDirectory,
     create,
     createForProjectFolder,
     addRepository,

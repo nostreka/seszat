@@ -1,5 +1,6 @@
 import * as ApplicationAgents from "./ApplicationAgents.ts";
 import * as AutomaticWorkAdmission from "../maintenance/AutomaticWorkAdmission.ts";
+import * as WorkspaceStorageReservations from "../maintenance/WorkspaceStorageReservations.ts";
 import * as ThreadRetentionService from "./ThreadRetentionService.ts";
 import * as WorkspaceMaintenance from "../maintenance/WorkspaceMaintenanceService.ts";
 import { ProviderHistoryMaintenanceLive } from "../maintenance/ProviderHistoryRuntime.ts";
@@ -607,6 +608,8 @@ export const layerProduction = Layer.mergeAll(
 ).pipe(
   Layer.provide(ResourceCleanupService.layer.pipe(Layer.provide(layerScheduledTaskProvided))),
   Layer.provide(AutomaticWorkAdmission.layer),
+  // One instance: every preparation must see the storage the others hold.
+  Layer.provideMerge(WorkspaceStorageReservations.layer),
   Layer.provideMerge(layerModelRoutingProvided),
   Layer.provideMerge(layerLeaves),
   Layer.provideMerge(layerProjectService),
