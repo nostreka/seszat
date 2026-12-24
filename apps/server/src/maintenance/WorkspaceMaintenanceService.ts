@@ -39,6 +39,8 @@ const SOFT_PRESSURE = 0.75;
 const HARD_PRESSURE = 0.85;
 const PROCESS_SCAN_TIMEOUT = Duration.seconds(10);
 const PRIVILEGED_PROCESS_SCAN_MAX_BYTES = 1024 * 1024;
+// Busy Macs exceed 5 MiB of lsof output.
+const MAC_PROCESS_SCAN_MAX_BYTES = 32 * 1024 * 1024;
 const MAX_GIT_OUTPUT_BYTES = 4 * 1024 * 1024;
 const MAX_LINUX_PROCESSES = 32_768;
 const MAX_LINUX_OPEN_FILES = 65_536;
@@ -308,6 +310,15 @@ function processUsesWorkspace(
   );
 }
 
+const isCompleteScan = (output: ProcessRunner.ProcessRunOutput) =>
+  output.code === 0 &&
+  !output.timedOut &&
+  !output.stdoutTruncated &&
+  !output.stderrTruncated &&
+  !output.stdoutInvalidUtf8 &&
+  !output.stderrInvalidUtf8 &&
+  output.stderr.trim().length === 0;
+
 const scanLinuxProc = (ownUid: number) => {
   const processFailure = (detail: string, cause?: unknown) =>
     new WorkspaceMaintenanceError({
@@ -431,7 +442,7 @@ export const readLinuxProcessCwds = Effect.fn("WorkspaceMaintenance.readLinuxPro
     const privileged = yield* runner
       .run({
         command: "sudo",
-        args: ["-n", "lsof", "-a", "-u", String(ownUid), "-Fn"],
+        args: ["-n", "lsof", "-P", "-a", "-u", String(ownUid), "-Fn"],
         timeout: PROCESS_SCAN_TIMEOUT,
         maxOutputBytes: PRIVILEGED_PROCESS_SCAN_MAX_BYTES,
       })
@@ -445,15 +456,7 @@ export const readLinuxProcessCwds = Effect.fn("WorkspaceMaintenance.readLinuxPro
       } satisfies ProcessCwdSnapshot;
     }
     const output = privileged.value;
-    if (
-      output.code !== 0 ||
-      output.timedOut ||
-      output.stdoutTruncated ||
-      output.stderrTruncated ||
-      output.stdoutInvalidUtf8 ||
-      output.stderrInvalidUtf8 ||
-      output.stderr.trim().length > 0
-    ) {
+    if (!isCompleteScan(output)) {
       return {
         available: false,
         cwds: [],
@@ -495,46 +498,42 @@ const readMacProcessCwds = Effect.fn("WorkspaceMaintenance.readMacProcessCwds")(
       reason: "The current process UID is unavailable.",
     } satisfies ProcessCwdSnapshot;
   }
+  const scan = (command: string, args: ReadonlyArray<string>) =>
+    runner
+      .run({
+        command,
+        args,
+        timeout: PROCESS_SCAN_TIMEOUT,
+        maxOutputBytes: MAC_PROCESS_SCAN_MAX_BYTES,
+      })
+      .pipe(
+        Effect.map((output) =>
+          isCompleteScan(output)
+            ? { stdout: output.stdout, problem: null }
+            : { stdout: "", problem: `${command} returned an error or incomplete output.` },
+        ),
+        Effect.catch((error) => Effect.succeed({ stdout: "", problem: error.message })),
+      );
   const [openFiles, commands] = yield* Effect.all([
-    runner
-      .run({
-        command: "lsof",
-        args: ["-n", "-P", "-u", String(ownUid), "-Fn"],
-        timeout: PROCESS_SCAN_TIMEOUT,
-        maxOutputBytes: MAX_GIT_OUTPUT_BYTES,
-      })
-      .pipe(Effect.option),
-    runner
-      .run({
-        command: "ps",
-        args: ["-axo", "uid=,command="],
-        timeout: PROCESS_SCAN_TIMEOUT,
-        maxOutputBytes: MAX_GIT_OUTPUT_BYTES,
-      })
-      .pipe(Effect.option),
+    scan("lsof", ["-n", "-P", "-u", String(ownUid), "-Fn"]),
+    scan("ps", ["-axo", "uid=,command="]),
   ]);
-  if (
-    Option.isNone(openFiles) ||
-    openFiles.value.code !== 0 ||
-    openFiles.value.stdoutTruncated ||
-    Option.isNone(commands) ||
-    commands.value.code !== 0 ||
-    commands.value.stdoutTruncated
-  ) {
+  const problem = openFiles.problem ?? commands.problem;
+  if (problem !== null) {
     return {
       available: false,
       cwds: [],
-      reason: "macOS process path scan was unavailable or incomplete.",
+      reason: `macOS process path scan was unavailable or incomplete: ${problem}`,
     } satisfies ProcessCwdSnapshot;
   }
   return {
     available: true,
     cwds: [
-      ...openFiles.value.stdout
+      ...openFiles.stdout
         .split("\n")
         .filter((line) => line.startsWith("n/"))
         .map((line) => line.slice(1)),
-      ...commands.value.stdout.split("\n").flatMap((line) => {
+      ...commands.stdout.split("\n").flatMap((line) => {
         const match = /^\s*(\d+)\s+(.*)$/u.exec(line);
         return match?.[1] === String(ownUid) && match[2] !== undefined ? [match[2]] : [];
       }),
@@ -1543,7 +1542,15 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
             continue;
           }
           const busy = yield* processCwds;
-          if (!busy.available || processUsesWorkspace(path, busy.cwds, folder)) continue;
+          if (!busy.available) {
+            entries.push({
+              ...entry,
+              status: "protected",
+              reason: busy.reason ?? "Process path protection is unavailable.",
+            });
+            continue;
+          }
+          if (processUsesWorkspace(path, busy.cwds, folder)) continue;
           // Recursive rm unlinks symlinks instead of following them.
           const removed = yield* Effect.tryPromise(() =>
             NodeFSP.rm(target, { recursive: true }),
@@ -1877,7 +1884,12 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
         apply: input.apply,
         scannedRepositories: discovery.repositories,
         entries,
-        warnings: discovery.warnings,
+        warnings: processes.available
+          ? discovery.warnings
+          : [
+              ...discovery.warnings,
+              processes.reason ?? "Process path protection is unavailable.",
+            ],
       } satisfies WorkspaceMaintenanceReport;
     },
   );

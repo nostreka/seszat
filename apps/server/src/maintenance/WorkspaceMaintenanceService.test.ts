@@ -4,6 +4,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import { ThreadId } from "@seszat/contracts";
+import * as HostProcess from "@seszat/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -294,6 +295,101 @@ it.effect("managed sweep keeps personal files, unreachable commits and retained 
   ).pipe(
     Effect.provide(
       Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, SqlitePersistence.layerMemory),
+    ),
+  ),
+);
+
+it.effect("managed sweep cleans idle worktrees when the macOS process scan exceeds 4 MiB", () =>
+  // Catches: a busy Mac protecting every idle worktree, or an incomplete scan losing its protection or warning.
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const sql = yield* SqlClient.SqlClient;
+      const runner = yield* ProcessRunner.ProcessRunner;
+      const root = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "ws-maint-scan-" }),
+      );
+      const git = (...args: Array<string>) =>
+        execFileSync(
+          "git",
+          ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...args],
+          { cwd: repo, encoding: "utf8" },
+        );
+      const repo = path.join(root, "repo");
+      const wt = (name: string) => path.join(root, "worktrees", "repo", name);
+      yield* fs.makeDirectory(repo, { recursive: true });
+      git("init", "-q", "-b", "main");
+      git("commit", "-q", "--allow-empty", "-m", "init");
+      const nowMs = Date.now() + 30 * 86_400_000;
+      const old = new Date(nowMs - 20 * 86_400_000).toISOString();
+      for (const name of ["idle", "live"]) {
+        git("worktree", "add", "-q", "-b", name, wt(name));
+        yield* sql`INSERT INTO orchestration_v2_projection_threads
+          (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+          VALUES (${name}, NULL, ${name}, 'codex', 'full-access', 'default', ${old}, ${old}, ${JSON.stringify({ workspaceRoot: wt(name), branch: name })})`;
+      }
+
+      // The live path comes last, so losing any of the output would lose its protection.
+      const emit = `
+        const [size, last, stderr] = process.argv.slice(1);
+        process.stderr.write(stderr);
+        process.stdout.write(("n/" + "x".repeat(125) + "\\n").repeat(Number(size) / 128) + last + "\\n");
+      `;
+      let scan = { bytes: 5 * 1024 * 1024, stderr: "lsof: WARNING: output may be incomplete" };
+      const service = yield* WorkspaceMaintenanceService.make({
+        homeDir: root,
+        nowMs: Effect.succeed(nowMs),
+        disk: Effect.succeed({ freeBytes: 1, totalBytes: 2, used: 0.5 }),
+      }).pipe(
+        Effect.provideService(HostProcess.Platform, "darwin"),
+        Effect.provide(
+          Layer.mergeAll(
+            GitVcsDriverLayer,
+            Layer.mock(SourceRecordingService)({ beforeRemove: () => Effect.void }),
+            Layer.succeed(ProcessRunner.ProcessRunner, {
+              run: (input) =>
+                runner.run({
+                  ...input,
+                  command: process.execPath,
+                  args:
+                    input.command === "lsof"
+                      ? ["-e", emit, String(scan.bytes), `n${wt("live")}/file`, scan.stderr]
+                      : ["-e", emit, "0", "0 launchd", ""],
+                }),
+            }),
+          ).pipe(Layer.provideMerge(ServerConfig.ServerConfig.layerTest(root, root))),
+        ),
+      );
+      const sweep = service.run({ apply: true, managedOnly: true });
+      const statuses = (report: Effect.Success<typeof sweep>) =>
+        Object.fromEntries(
+          report.entries.map((entry) => [path.basename(entry.path), entry.status]),
+        );
+
+      for (const incomplete of [scan, { bytes: 33 * 1024 * 1024, stderr: "" }]) {
+        scan = incomplete;
+        const report = yield* sweep;
+        expect(statuses(report)).toEqual({ idle: "protected", live: "protected" });
+        expect(report.warnings).toEqual([
+          expect.stringContaining("macOS process path scan was unavailable or incomplete"),
+        ]);
+        expect(report.entries[0]?.reason).toBe(report.warnings[0]);
+      }
+
+      scan = { bytes: 5 * 1024 * 1024, stderr: "" };
+      const report = yield* sweep;
+      expect(statuses(report)).toEqual({ idle: "removed", live: "protected" });
+      expect(report.warnings).toEqual([]);
+      expect(yield* fs.exists(wt("live"))).toBe(true);
+    }),
+  ).pipe(
+    Effect.provide(
+      Layer.mergeAll(
+        ProcessRunner.layer.pipe(Layer.provideMerge(NodeServices.layer)),
+        NodeCrypto.layer,
+        SqlitePersistence.layerMemory,
+      ),
     ),
   ),
 );
