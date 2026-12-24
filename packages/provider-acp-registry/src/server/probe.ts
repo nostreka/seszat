@@ -556,7 +556,7 @@ const makeProbeDeadline = Effect.fnUntraced(function* (timeoutMs: number) {
   return { pause, resume, timeout };
 });
 
-const probeOnce = Effect.fn("AcpRegistryProbe.probeConfiguration")(
+const probeAcpRegistryConfigurationOnce = Effect.fn("AcpRegistryProbe.probeConfigurationOnce")(
   function* (input: AcpRegistryConfigurationProbeInput, onLink: (accepted: boolean) => void) {
     const catalog = yield* AcpRegistrySupport.AcpRegistryCatalog;
     const probeTimeoutMs = resolveProviderProbeTimeoutMs(
@@ -608,13 +608,17 @@ const probeOnce = Effect.fn("AcpRegistryProbe.probeConfiguration")(
           startupRequestTimeout: Duration.infinity,
           authenticateOnAuthRequired: false,
           onInitialized: (initializeResult) =>
-            timing.resume().pipe(Effect.andThen(Ref.set(
-              authMethodsRef,
-              normalizeAcpRegistryAuthMethods(initializeResult.authMethods, {
-                command: resolved.spawn.command,
-                args: resolved.spawn.args,
-              }),
-            ))),
+            timing.resume().pipe(
+              Effect.andThen(
+                Ref.set(
+                  authMethodsRef,
+                  normalizeAcpRegistryAuthMethods(initializeResult.authMethods, {
+                    command: resolved.spawn.command,
+                    args: resolved.spawn.args,
+                  }),
+                ),
+              ),
+            ),
           ...(input.settings.authMethodId ? { authMethodId: input.settings.authMethodId } : {}),
         }).pipe(
           Layer.provide(
@@ -661,10 +665,11 @@ const probeOnce = Effect.fn("AcpRegistryProbe.probeConfiguration")(
           yield* Ref.set(authActionRef, action);
           const accepted = yield* Option.match(runtimeCoordinator, {
             onNone: () => Effect.succeed(false),
-            onSome: (coordinator) => coordinator.requestUrlAuthentication(input.instanceId, action, (expiresAt) => {
-              onLink(false);
-              return timing.pause(elicitationId, expiresAt);
-            }),
+            onSome: (coordinator) =>
+              coordinator.requestUrlAuthentication(input.instanceId, action, (expiresAt) => {
+                onLink(false);
+                return timing.pause(elicitationId, expiresAt);
+              }),
           });
           if (accepted) onLink(true);
           return accepted ? ({ action: "accept" } as const) : ({ action: "decline" } as const);
@@ -789,11 +794,13 @@ export const probeAcpRegistryConfiguration = Effect.fnUntraced(function* (
   while (true) {
     let offered = false;
     let accepted = false;
-    const result = yield* Effect.result(probeOnce(input, (opened) => {
-      offered = true;
-      accepted = opened;
-      onBrowserSignIn();
-    }));
+    const result = yield* Effect.result(
+      probeAcpRegistryConfigurationOnce(input, (opened) => {
+        offered = true;
+        accepted = opened;
+        onBrowserSignIn();
+      }),
+    );
     if (Result.isSuccess(result)) return result.success;
     if (!offered || (replacement && !accepted)) return yield* result.failure;
     replacement = true;

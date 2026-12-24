@@ -349,7 +349,12 @@ const make = Effect.gen(function* () {
               const previous = yield* Ref.modify(pendingUrlAuthActions, (current) => {
                 const next = new Map(current);
                 const existing = next.get(instanceId);
-                next.set(instanceId, { action: publishedAction, consent, expiresAt, tracksCompletion: !!onOpen });
+                next.set(instanceId, {
+                  action: publishedAction,
+                  consent,
+                  expiresAt,
+                  tracksCompletion: !!onOpen,
+                });
                 return [existing, next] as const;
               });
               if (previous !== undefined) {

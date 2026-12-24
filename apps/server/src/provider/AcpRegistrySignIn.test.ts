@@ -44,14 +44,16 @@ const layer = Layer.mergeAll(
   Layer.mock(McpProviderSessions)({}),
   Layer.succeed(ProviderEventLoggers, { native: undefined, canonical: undefined }),
   Layer.mock(AcpRegistryCatalog)({
+    refreshIndex: () => Effect.succeed(false),
     inspect: () =>
       Effect.succeed({ status: "ready", agentId: "test", distribution: "local", version: null }),
     resolve: () => Effect.succeed({ distribution: "local", spawn: { command: "agent", args: [] } }),
   }),
 ).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
 
-const instanceId = ProviderInstanceId.make("acpRegistry_test");
-const setup = Effect.gen(function* () {
+const setup = Effect.fnUntraced(function* (
+  instanceId = ProviderInstanceId.make("acpRegistry_test"),
+) {
   const coordinator = yield* Coordinator.AcpRegistryRuntimeCoordinator;
   const sessions = yield* Queue.unbounded<{
     send: (message: object) => Effect.Effect<boolean>;
@@ -108,7 +110,7 @@ const setup = Effect.gen(function* () {
     displayName: undefined,
     enabled: true,
     environment: [],
-    config: Schema.decodeSync(AcpRegistrySettings)({ source: "local", commandPath: "agent" }),
+    config: Schema.decodeSync(AcpRegistrySettings)({ source: "registry", agentId: "test" }),
   }).pipe(
     Effect.provideService(Child.ChildProcessSpawner, spawner),
     Effect.provideService(Scope.Scope, scope),
@@ -146,7 +148,7 @@ const setup = Effect.gen(function* () {
     yield* Deferred.await(session.accepted);
     return reply;
   });
-  return { coordinator, scope, next, link, accept, snapshot: provider.snapshot };
+  return { instanceId, coordinator, scope, next, link, accept, snapshot: provider.snapshot };
 });
 
 it.layer(layer)("registry browser sign-in", (it) => {
@@ -154,7 +156,7 @@ it.layer(layer)("registry browser sign-in", (it) => {
     "allows three minutes in the browser, including an old client refreshing the list",
     () =>
       Effect.gen(function* () {
-        const { next, accept, snapshot } = yield* setup;
+        const { next, accept, snapshot } = yield* setup();
         const session = yield* next;
         const reply = yield* accept(session);
         const old = Schema.Struct({ accepted: Schema.Boolean });
@@ -162,7 +164,9 @@ it.layer(layer)("registry browser sign-in", (it) => {
           Schema.decodeUnknownSync(old)(Schema.encodeSync(AcpRegistryAcceptUrlAuthResult)(reply)),
         ).toEqual({ accepted: true });
         yield* TestClock.adjust("1 minute");
-        yield* snapshot.refresh;
+        const pending = yield* snapshot.refresh;
+        expect(pending.auth.action).toBeUndefined();
+        expect(pending.setup?.canAuthenticate).toBe(false);
         yield* TestClock.adjust("2 minutes");
         expect(yield* Deferred.isDone(session.closed)).toBe(false);
         const completed = yield* snapshot.streamChanges.pipe(
@@ -179,7 +183,7 @@ it.layer(layer)("registry browser sign-in", (it) => {
   );
   it.effect("replaces an abandoned link only when its original deadline passes", () =>
     Effect.gen(function* () {
-      const { next, accept, link } = yield* setup;
+      const { next, accept, link } = yield* setup();
       const session = yield* next;
       yield* TestClock.adjust("10 seconds");
       yield* accept(session);
@@ -193,7 +197,7 @@ it.layer(layer)("registry browser sign-in", (it) => {
   );
   it.effect("still limits an agent that never offers a link", () =>
     Effect.gen(function* () {
-      const { next } = yield* setup;
+      const { next } = yield* setup();
       const session = yield* next;
       yield* TestClock.adjust("59 seconds");
       expect(yield* Deferred.isDone(session.closed)).toBe(false);
@@ -203,7 +207,7 @@ it.layer(layer)("registry browser sign-in", (it) => {
   );
   it.effect("shares one minute of agent work across the browser hand-off", () =>
     Effect.gen(function* () {
-      const { next, accept } = yield* setup;
+      const { next, accept } = yield* setup();
       const session = yield* next;
       yield* TestClock.adjust("20 seconds");
       yield* accept(session);
@@ -217,7 +221,7 @@ it.layer(layer)("registry browser sign-in", (it) => {
   );
   it.effect("interrupts a pending sign-in when the provider scope closes", () =>
     Effect.gen(function* () {
-      const { next, scope, link, coordinator } = yield* setup;
+      const { instanceId, next, scope, link, coordinator } = yield* setup();
       const session = yield* next;
       yield* link(session, "first");
       yield* Scope.close(scope, Exit.void);
@@ -229,11 +233,24 @@ it.layer(layer)("registry browser sign-in", (it) => {
   );
   it.effect("yields to a foreground thread after acceptance", () =>
     Effect.gen(function* () {
-      const { next, accept, coordinator } = yield* setup;
+      const { next, accept, coordinator } = yield* setup();
       const session = yield* next;
       yield* accept(session);
-      yield* coordinator.withForegroundStartup(`local:${instanceId}`, Effect.void);
+      yield* coordinator.withForegroundStartup("test", Effect.void);
       yield* Deferred.await(session.closed);
+    }),
+  );
+  it.effect("leaves other accounts free to start and stops accepted sign-ins on disable", () =>
+    Effect.gen(function* () {
+      const first = yield* setup();
+      const session = yield* first.next;
+      yield* first.accept(session);
+      const second = yield* setup(ProviderInstanceId.make("acpRegistry_other"));
+      const other = yield* second.next;
+      yield* second.link(other, "another");
+      yield* Scope.close(first.scope, Exit.void);
+      expect(yield* Deferred.isDone(session.closed)).toBe(true);
+      expect(yield* Deferred.isDone(other.closed)).toBe(false);
     }),
   );
 });

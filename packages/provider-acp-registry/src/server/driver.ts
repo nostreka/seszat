@@ -896,8 +896,14 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
         (input) =>
           loadProbe("probe_failed").pipe(
             Effect.flatMap(({ probeAcpRegistryConfiguration }) =>
-              probeAcpRegistryConfiguration(input, () => { browserSignIn = true; }).pipe(
-                Effect.ensuring(Effect.sync(() => { browserSignIn = false; })),
+              probeAcpRegistryConfiguration(input, () => {
+                browserSignIn = true;
+              }).pipe(
+                Effect.ensuring(
+                  Effect.sync(() => {
+                    browserSignIn = false;
+                  }),
+                ),
               ),
             ),
             Effect.tap((result) =>
@@ -1210,11 +1216,19 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
           (action) =>
             liveSnapshotSemaphore.withPermit(
               getSnapshot.pipe(
-                Effect.flatMap((current) =>
-                  publishSnapshot(
-                    applyAcpRegistryUrlAuthAction(current, Option.fromNullishOr(action)),
-                  ),
-                ),
+                Effect.flatMap((current) => {
+                  const updated = applyAcpRegistryUrlAuthAction(
+                    current,
+                    Option.fromNullishOr(action),
+                  );
+                  // A registry entry advertises generic login until discovery finishes. After
+                  // hand-off that would look like a second sign-in is already available.
+                  return publishSnapshot(
+                    browserSignIn && !action && updated.setup?.canAuthenticate
+                      ? { ...updated, setup: { ...updated.setup, canAuthenticate: false } }
+                      : updated,
+                  );
+                }),
               ),
             ),
         );
@@ -1316,22 +1330,28 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
       snapshot: {
         ...snapshot,
         // Older clients refresh all providers immediately after accepting the link.
-        refresh: Effect.suspend(() => browserSignIn
-          ? snapshot.getSnapshot
-          : snapshot.refresh.pipe(Effect.tap(() => controller.refreshMethods ?? Effect.void))),
+        refresh: Effect.suspend(() =>
+          browserSignIn
+            ? snapshot.getSnapshot
+            : snapshot.refresh.pipe(Effect.tap(() => controller.refreshMethods ?? Effect.void)),
+        ),
       },
-      invalidateCaches: Effect.suspend(() => browserSignIn ? Effect.void : liveSnapshotSemaphore
-        .withPermit(
-          (Option.isSome(runtimeCoordinator)
-            ? runtimeCoordinator.value.clearLiveConfiguration(instanceId)
-            : Effect.void
-          ).pipe(
-            Effect.andThen(clearLearnedModels),
-            Effect.andThen(Ref.set(lastAcceptedCatalog, null)),
-            Effect.andThen(invalidateEnrichmentCache),
-          ),
-        )
-        .pipe(Effect.andThen(hasRegistryAgent ? catalog.invalidateIndex() : Effect.void))),
+      invalidateCaches: Effect.suspend(() =>
+        browserSignIn
+          ? Effect.void
+          : liveSnapshotSemaphore
+              .withPermit(
+                (Option.isSome(runtimeCoordinator)
+                  ? runtimeCoordinator.value.clearLiveConfiguration(instanceId)
+                  : Effect.void
+                ).pipe(
+                  Effect.andThen(clearLearnedModels),
+                  Effect.andThen(Ref.set(lastAcceptedCatalog, null)),
+                  Effect.andThen(invalidateEnrichmentCache),
+                ),
+              )
+              .pipe(Effect.andThen(hasRegistryAgent ? catalog.invalidateIndex() : Effect.void)),
+      ),
       orchestrationAdapter,
       textGeneration: yield* makeLazyProviderTextGeneration({
         driver: DRIVER_KIND,
