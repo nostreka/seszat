@@ -15976,7 +15976,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             options: [
               {
                 label: pageReturned,
-                description: "Let the agent check the page and continue.",
+                // Only clients without a button to the page show this.
+                description: `Open the page from this thread's tabs and choose ${page.private ? "Private sign-in" : "Take over"} there. When you're done, hand it back and answer here.`,
               },
             ],
             allowCustomAnswer: true,

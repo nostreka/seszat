@@ -1618,7 +1618,10 @@ it.live.each(["written answer", "Browser return"] as const)(
           question: "Enter the code on the page",
           allowCustomAnswer: true,
         });
-        assert.equal(decoded.questions[0]!.options[0]!.label, "The page is yours again");
+        const [answer] = decoded.questions[0]!.options;
+        assert.equal(answer!.label, "The page is yours again");
+        // Without a button to the page, a code can only be typed in private sign-in.
+        assert.include(answer!.description, "choose Private sign-in there");
         assert.notProperty(decoded, "page");
         yield* Effect.flip(
           engine.dispatch({
