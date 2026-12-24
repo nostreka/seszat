@@ -311,7 +311,7 @@ function makeScheduledTaskDepsLayer(options: ScheduledTaskDepsOptions = {}) {
   const layerNoScriptRunner = Layer.succeed(ProjectSetupScriptRunner.ProjectSetupScriptRunner, {
     runForThread: () => Effect.succeed({ status: "no-script" as const }),
   });
-  const layerStorageReservations = Layer.succeed(WorkspaceStorageReservations, {
+  const layerStorageReservations = Layer.mock(WorkspaceStorageReservations)({
     reserve: () => Effect.void,
   });
   const layerWorkingLocations = WorkingLocationPreparation.layer.pipe(

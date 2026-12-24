@@ -1,3 +1,6 @@
+import { ServerSettingsService } from "../serverSettings.ts";
+import * as Effect from "effect/Effect";
+import * as Clock from "effect/Clock";
 import * as ApplicationAgents from "./ApplicationAgents.ts";
 import * as AutomaticWorkAdmission from "../maintenance/AutomaticWorkAdmission.ts";
 import * as WorkspaceStorageReservations from "../maintenance/WorkspaceStorageReservations.ts";
@@ -377,6 +380,44 @@ export const layerProviderContinuationWorkerProvided = ProviderContinuationServi
 const layerThreadTitleRegenerationProvided = ThreadTitleRegenerationService.layer.pipe(
   Layer.provide(Layer.merge(layerThreadManagementProvided, ProjectStore.layer)),
 );
+const layerStorageReservations = Layer.effect(
+  WorkspaceStorageReservations.WorkspaceStorageReservations,
+  Effect.gen(function* () {
+    const settings = yield* ServerSettingsService;
+    const maintenance = yield* WorkspaceMaintenance.WorkspaceMaintenanceService;
+    let retryAfter = 0;
+    return yield* WorkspaceStorageReservations.make({
+      setupBytes: settings.getSettings.pipe(
+        Effect.map(({ storageCleanup }) =>
+          storageCleanup.setupReserveGiB === undefined
+            ? WorkspaceStorageReservations.DEFAULT_WORKSPACE_SETUP_BYTES
+            : storageCleanup.setupReserveGiB * 1024 ** 3,
+        ),
+        Effect.orElseSucceed(() => WorkspaceStorageReservations.DEFAULT_WORKSPACE_SETUP_BYTES),
+      ),
+      recover: (preparing) =>
+        Effect.gen(function* () {
+          const now = yield* Clock.currentTimeMillis;
+          // Queued launches share a sweep instead of repeatedly scanning the same busy host.
+          if (now < retryAfter) return;
+          retryAfter = now + 60_000;
+          const { storageCleanup } = yield* settings.getSettings;
+          yield* maintenance.run({
+            apply: true,
+            managedOnly: true,
+            preparing,
+            ...(storageCleanup.managedRetention && { retention: storageCleanup.managedRetention }),
+            budgetGiB: storageCleanup.managedBudgetGiB,
+          });
+        }).pipe(
+          Effect.catch(() =>
+            Effect.logWarning("Unable to reclaim managed workspace storage before setup."),
+          ),
+        ),
+    });
+  }),
+);
+
 const layerThreadRetentionProvided = ThreadRetentionService.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
@@ -384,7 +425,6 @@ const layerThreadRetentionProvided = ThreadRetentionService.layer.pipe(
       layerThreadLifecycleProvided,
       layerCheckpointServiceProvided,
       ProjectStore.layer,
-      WorkspaceMaintenance.layer,
       ProviderHistoryMaintenanceLive,
     ),
   ),
@@ -607,9 +647,10 @@ export const layerProduction = Layer.mergeAll(
   EffectOutbox.layerPruneWorker.pipe(Layer.provide(EffectOutbox.layer)),
 ).pipe(
   Layer.provide(ResourceCleanupService.layer.pipe(Layer.provide(layerScheduledTaskProvided))),
-  Layer.provide(AutomaticWorkAdmission.layer),
+  Layer.provide(AutomaticWorkAdmission.layerRecovering),
   // One instance: every preparation must see the storage the others hold.
-  Layer.provideMerge(WorkspaceStorageReservations.layer),
+  Layer.provideMerge(layerStorageReservations),
+  Layer.provideMerge(WorkspaceMaintenance.layer),
   Layer.provideMerge(layerModelRoutingProvided),
   Layer.provideMerge(layerLeaves),
   Layer.provideMerge(layerProjectService),

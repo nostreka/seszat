@@ -1372,6 +1372,9 @@ const make = Effect.gen(function* () {
               .runForThread({
                 threadId,
                 waitForCompletion: true,
+                beforeRun: reservations
+                  .reserve({ operationId: input.commandId, directory: cwd })
+                  .pipe(Scope.provide(yield* Effect.scope)),
                 projectId: project.id,
                 projectCwd: project.workspaceRoot,
                 worktreePath: cwd,
