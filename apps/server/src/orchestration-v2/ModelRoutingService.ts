@@ -173,6 +173,8 @@ interface AllocationRow {
 
 const wireId = (id: string) => NodeCrypto.createHash("sha256").update(id).digest("hex");
 export const REMOTE_DELEGATE_PREFIX = "thread:remote-delegate:";
+/** Followed by the child's thread id; its receipt is this host's record that the parent closed it. */
+export const REMOTE_CLOSE_COMMAND_PREFIX = "command:remote-close:";
 export const isModelRoutingError = Schema.is(ModelRoutingError);
 const decodeFamilies = Schema.decodeUnknownEffect(Schema.Array(ModelFamily));
 const encodeAllocation = Schema.encodeEffect(Schema.fromJsonString(ModelRoutingAllocation));
@@ -485,6 +487,25 @@ const make = Effect.gen(function* () {
       AND allocation_json IS NOT NULL AND NOT EXISTS (
         SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id = execution_id
       )`.pipe(Effect.orDie);
+
+  // Earlier versions also gave up a child's model when a start failed, such as the first one after
+  // its host moved to another coordinator. Its task is still open, so a follow-up can use it again.
+  // `startFailed` never stands for a cancel or a close, and nothing here starts work.
+  yield* sql`UPDATE model_routing_allocations AS allocation
+    SET release_requested = 0, settlement = 'cancelled'
+    WHERE release_requested <> 0 AND settlement = 'startFailed' AND allocation_json IS NOT NULL
+      AND (EXISTS (
+        SELECT 1 FROM orchestration_v2_projection_subagents AS subagent
+        WHERE subagent.subagent_id = COALESCE(allocation.task_id, allocation.execution_id)
+          AND json_extract(subagent.payload_json, '$.closedAt') IS NULL
+          AND json_extract(subagent.payload_json, '$.childThreadId') IS NOT NULL
+      ) OR (execution_id LIKE ${REMOTE_DELEGATE_PREFIX + "%"} AND EXISTS (
+        SELECT 1 FROM orchestration_v2_projection_threads
+        WHERE thread_id = execution_id AND deleted_at IS NULL
+      ) AND NOT EXISTS (
+        SELECT 1 FROM orchestration_command_receipts
+        WHERE command_id = ${REMOTE_CLOSE_COMMAND_PREFIX} || execution_id
+      )))`.pipe(Effect.orDie);
 
   const request = Effect.fn("ModelRoutingService.request")(
     function* <A, I, Body>(
@@ -959,6 +980,9 @@ const make = Effect.gen(function* () {
       return yield* routingError("The child's model allocation is not available.");
     yield* sql`INSERT INTO model_routing_runs (run_id, execution_id, thread_id)
       VALUES (${input.runId}, ${row.execution_id}, ${input.threadId}) ON CONFLICT DO NOTHING`;
+    // A coordinator keeps every allocation it made, so one it does not know was made by another: this
+    // host moved between the shared and the local coordinator when it restarted. The row here still
+    // owns the child, and only a release here ends it.
     if (!row.ever_started) {
       const confirmed = yield* request(
         MODEL_ROUTING_PATHS.confirmations,
@@ -966,7 +990,8 @@ const make = Effect.gen(function* () {
         { environmentId, executionId: ModelRoutingExecutionId.make(row.wire_execution_id) },
         (store, body) => store.confirm(body),
       );
-      if (!confirmed.confirmed) return yield* routingError(confirmed.reason);
+      if (!confirmed.confirmed && confirmed.reasonCode !== "unknown-allocation")
+        return yield* routingError(confirmed.reason);
     }
     const started = request(
       MODEL_ROUTING_PATHS.activity,
@@ -980,7 +1005,7 @@ const make = Effect.gen(function* () {
       (store, body) => store.reportActivity(body),
     ).pipe(
       Effect.flatMap((result) =>
-        result.allocation === null || result.allocation.state === "settled"
+        result.allocation?.state === "settled"
           ? routingError("The child allocation has been settled; create a new delegated task.")
           : Effect.void,
       ),
@@ -997,8 +1022,9 @@ const make = Effect.gen(function* () {
   });
 
   const reconcileUnlocked = Effect.gen(function* () {
-    // Closing a task releases the collaboration. Idle open tasks retain their
-    // allocation, while only canonical non-terminal runs contribute load.
+    // Closing a task or deleting its thread releases the collaboration. Idle open tasks, and
+    // those whose start failed, retain their allocation, while only canonical non-terminal
+    // runs contribute load.
     // The explicit <> 2 predicate selects the partial index of open allocations.
     yield* sql`
       UPDATE model_routing_allocations AS allocation
@@ -1008,6 +1034,8 @@ const make = Effect.gen(function* () {
       WHERE allocation.release_requested <> 2 AND allocation.release_requested = 0
         AND subagent.subagent_id = COALESCE(allocation.task_id, allocation.execution_id)
         AND (json_extract(subagent.payload_json, '$.closedAt') IS NOT NULL
+          OR EXISTS (SELECT 1 FROM orchestration_v2_projection_threads AS child
+            WHERE child.thread_id = subagent.child_thread_id AND child.deleted_at IS NOT NULL)
           OR (json_extract(subagent.payload_json, '$.childThreadId') IS NULL AND subagent.status IN ('cancelled', 'failed')))
     `;
     yield* sql`UPDATE model_routing_allocations SET release_requested = 1, settlement = 'cancelled'
