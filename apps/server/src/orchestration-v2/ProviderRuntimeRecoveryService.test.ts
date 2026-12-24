@@ -1021,8 +1021,14 @@ it.live.each(["fresh context", "Stop"] as const)(
             timeoutMs: 1000,
           });
           assert.isFalse(result.timedOut);
-          if (boundary === "Stop") assert.isTrue(result.run?.queueHeld);
-          else assert.equal(result.run?.id, ask.runId);
+          if (boundary === "Stop") {
+            assert.isTrue(result.run?.queueHeld);
+            // Stop unblocks thread_wait before Git finishes writing the interrupted run.
+            yield* (yield* EffectOutbox.EffectOutboxV2).awaitSettled(
+              `effect:checkpoint.capture:${ask.runId}`,
+            );
+            assert.isNotNull((yield* read).runs[0]?.checkpointId);
+          } else assert.equal(result.run?.id, ask.runId);
         }),
       { type: "object" },
     ),
