@@ -2744,6 +2744,10 @@ describe("orphan worktree reports", () => {
         const orphan = `${fixture.config.worktreesDir}/repository/orphan`;
         yield* fixture.fs.makeDirectory(orphan, { recursive: true });
         yield* fixture.fs.utimes(orphan, 1, 1);
+        // The pnpm store worktrees share is not a repository folder with worktrees in it.
+        const store = `${fixture.config.worktreesDir}/.pnpm-store-501-077/v11`;
+        yield* fixture.fs.makeDirectory(store, { recursive: true });
+        yield* fixture.fs.utimes(store, 1, 1);
         const report = yield* fixture.service.runNow;
         expect(report.counts.failed).toBe(0);
         expect(

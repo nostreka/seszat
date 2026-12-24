@@ -79,6 +79,7 @@ import * as VcsDriverRegistry from "../src/vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../src/vcs/VcsProcess.ts";
 import * as VcsProjectConfig from "../src/vcs/VcsProjectConfig.ts";
 import * as LayoutCommandApprovals from "../src/workspace/LayoutCommandApprovals.ts";
+import * as ManagedPnpmStore from "../src/workspace/ManagedPnpmStore.ts";
 import * as TaskFolders from "../src/workspace/TaskFolders.ts";
 import * as TaskFolderStore from "../src/workspace/TaskFolderStore.ts";
 import * as WorkspacePaths from "../src/workspace/WorkspacePaths.ts";
@@ -158,7 +159,7 @@ const layerWorkspaceServices = Layer.mergeAll(
 
 const layerProjectOrchestration = Layer.mergeAll(
   ProjectCloneTracker.layer,
-  ProjectSetupScriptRunner.layer,
+  ProjectSetupScriptRunner.layer.pipe(Layer.provide(ManagedPnpmStore.layerNone)),
   Layer.fresh(RemoteDelegation.layer),
   Layer.fresh(ThreadHandoff.layer),
 ).pipe(

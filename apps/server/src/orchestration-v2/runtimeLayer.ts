@@ -91,6 +91,8 @@ import * as ThreadForkService from "./ThreadForkService.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
+import * as ConversationLocationStore from "../conversationLocations/ConversationLocationStore.ts";
+import * as ManagedPnpmStore from "../workspace/ManagedPnpmStore.ts";
 import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
 import * as AgentSourceControlEnvironment from "../sourceControl/AgentSourceControlEnvironment.ts";
 import * as TaskFolderStore from "../workspace/TaskFolderStore.ts";
@@ -104,7 +106,12 @@ const layerWorkspaceFoldersProvided = WorkspaceFolders.layer.pipe(
   Layer.provide(Layer.mergeAll(ProjectStore.layer, TaskFolderStore.layer, GitVcsDriver.layer)),
 );
 
+export const layerManagedPnpmStore = ManagedPnpmStore.layer.pipe(
+  Layer.provide(ConversationLocationStore.layer),
+);
+
 const layerRuntimePolicyProvided = RuntimePolicy.layer.pipe(
+  Layer.provide(layerManagedPnpmStore),
   Layer.provide(layerWorkspaceFoldersProvided),
   Layer.provide(OwnerInstructions.layer),
   Layer.provide(ApplicationAgents.layer),
@@ -304,6 +311,7 @@ const layerThreadManagementProvided = ThreadManagementService.layerWithWorktreeR
   ),
 );
 export const layerProjectSetupScriptRunner = ProjectSetupScriptRunner.layer.pipe(
+  Layer.provide(layerManagedPnpmStore),
   Layer.provide(Layer.merge(layerProjectService, projectFileLoaderLayer)),
   // Whether a thread came from a linked environment, which skips setup.
   Layer.provide(ProjectionStore.layer),

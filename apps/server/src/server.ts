@@ -540,6 +540,7 @@ const layerTerminal = TerminalManager.layer(
   Layer.provide(layerPtyAdapter),
   Layer.provide(layerPortScanner),
   Layer.provide(layerNativeTelemetry),
+  Layer.provide(RuntimeLayer.layerManagedPnpmStore),
 );
 
 /** Neovim uses the terminal manager PTY. */

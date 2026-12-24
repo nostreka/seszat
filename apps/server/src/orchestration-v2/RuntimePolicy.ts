@@ -13,6 +13,8 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Record from "effect/Record";
+import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
@@ -21,6 +23,7 @@ import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.
 import * as ProviderAdapter from "@seszat/provider-core/server/ProviderAdapter";
 import * as ServerSettings from "../serverSettings.ts";
 import * as AgentSourceControlEnvironment from "../sourceControl/AgentSourceControlEnvironment.ts";
+import * as ManagedPnpmStore from "../workspace/ManagedPnpmStore.ts";
 import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
 import * as ApplicationAgents from "./ApplicationAgents.ts";
 import * as OwnerInstructions from "./OwnerInstructions.ts";
@@ -151,11 +154,13 @@ export const layer: Layer.Layer<
   | ServerSettings.ServerSettingsService
   | WorkspaceFolders.WorkspaceFolders
   | AgentSourceControlEnvironment.AgentSourceControlEnvironment
+  | ManagedPnpmStore.ManagedPnpmStore
 > = Layer.effect(
   RuntimePolicyV2,
   Effect.gen(function* () {
     const environmentId = yield* (yield* ServerEnvironmentIdentity).getEnvironmentId;
     const agentEnvironment = yield* AgentSourceControlEnvironment.AgentSourceControlEnvironment;
+    const pnpmStore = yield* ManagedPnpmStore.ManagedPnpmStore;
     const workspaceFolders = yield* WorkspaceFolders.WorkspaceFolders;
     const providerInstances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
     const applications = yield* Effect.serviceOption(ApplicationAgents.ApplicationAgents);
@@ -233,16 +238,25 @@ export const layer: Layer.Layer<
                 provider.driver,
               )
             : undefined;
-        // A GitHub token set on the provider instance itself names who that agent is.
-        const instanceSetsToken = yield* serverSettings.getSettings.pipe(
+        const instanceVariables = yield* serverSettings.getSettings.pipe(
           Effect.map((settings) =>
-            (settings.providerInstances[input.modelSelection.instanceId]?.environment ?? []).some(
-              (variable) => variable.name === "GH_TOKEN" || variable.name === "GITHUB_TOKEN",
+            (settings.providerInstances[input.modelSelection.instanceId]?.environment ?? []).map(
+              (variable) => variable.name,
             ),
           ),
-          Effect.orElseSucceed(() => false),
+          Effect.orElseSucceed((): ReadonlyArray<string> => []),
         );
-        const environment = instanceSetsToken ? {} : yield* agentEnvironment.forCheckout(cwd);
+        // A GitHub token set on the provider instance itself names who that agent is.
+        const instanceSetsToken = instanceVariables.some(
+          (name) => name === "GH_TOKEN" || name === "GITHUB_TOKEN",
+        );
+        const store = instanceVariables.some(ManagedPnpmStore.isPnpmStoreVariable)
+          ? {}
+          : yield* pnpmStore.forThread({ thread: input.thread, cwd });
+        const environment = {
+          ...Record.map(store, (value) => Redacted.make(value)),
+          ...(instanceSetsToken ? {} : yield* agentEnvironment.forCheckout(cwd)),
+        };
         return ProviderAdapter.ProviderAdapterRuntimePolicy.make({
           ...policy,
           ...(workspace === undefined || workspace.folders.length === 0 ? {} : { workspace }),

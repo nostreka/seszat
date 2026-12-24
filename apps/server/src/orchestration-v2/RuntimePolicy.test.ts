@@ -31,6 +31,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as TaskFolderStore from "../workspace/TaskFolderStore.ts";
+import * as ManagedPnpmStore from "../workspace/ManagedPnpmStore.ts";
 import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as RuntimePolicy from "./RuntimePolicy.ts";
@@ -169,6 +170,7 @@ const layerWithPolicy = (
   options?: {
     readonly workspaceFolders?: Layer.Layer<WorkspaceFolders.WorkspaceFolders>;
     readonly agentEnvironment?: Layer.Layer<AgentSourceControlEnvironment.AgentSourceControlEnvironment>;
+    readonly pnpmStore?: Layer.Layer<ManagedPnpmStore.ManagedPnpmStore>;
     readonly settings?: Parameters<typeof ServerSettings.layerTest>[0];
     readonly trackedFolders?: ReadonlyArray<{ readonly name: string; readonly path: string }>;
   },
@@ -176,6 +178,7 @@ const layerWithPolicy = (
   RuntimePolicy.layer.pipe(
     Layer.provide(ServerSettings.layerTest(options?.settings ?? {}, policy)),
     Layer.provide(options?.agentEnvironment ?? AgentSourceControlEnvironment.layerNone),
+    Layer.provide(options?.pnpmStore ?? ManagedPnpmStore.layerNone),
     Layer.provide(layerEnvironmentIdentity),
     Layer.provide(
       Layer.mock(OwnerInstructions.OwnerInstructions)({
@@ -295,6 +298,37 @@ it.effect("leaves a provider instance's own GitHub token in charge of its agents
     ),
   ),
 );
+
+it.effect("gives agents the managed pnpm store unless their provider instance sets one", () => {
+  const pnpmStore = Layer.mock(ManagedPnpmStore.ManagedPnpmStore)({
+    forThread: ({ cwd }) => Effect.succeed({ pnpm_config_store_dir: `${cwd}/store` }),
+  });
+  const environment = Effect.gen(function* () {
+    const policy = yield* RuntimePolicy.RuntimePolicyV2;
+    const thread = makeThread({ now: yield* DateTime.now, worktreePath: "/worktree" });
+    return ProviderAdapter.runtimePolicyEnvironment(
+      yield* policy.resolve({ thread, modelSelection }),
+    );
+  });
+  return Effect.gen(function* () {
+    assert.deepEqual(
+      yield* environment.pipe(Effect.provide(layerWithPolicy(undefined, { pnpmStore }))),
+      { pnpm_config_store_dir: "/worktree/store" },
+    );
+    const settings = {
+      providerInstances: {
+        [modelSelection.instanceId]: {
+          driver: "codex",
+          environment: [{ name: "PNPM_CONFIG_STORE_DIR", value: "/data/pnpm", sensitive: false }],
+        },
+      },
+    };
+    assert.deepEqual(
+      yield* environment.pipe(Effect.provide(layerWithPolicy(undefined, { pnpmStore, settings }))),
+      {},
+    );
+  });
+});
 
 it.layer(layerTest)("RuntimePolicyV2", (it) => {
   it.effect("keeps the recorded directory when the catalogue points somewhere else", () =>
@@ -442,6 +476,7 @@ const layerOwnerLibrary = RuntimePolicy.layer.pipe(
     Layer.mergeAll(
       layerEnvironmentIdentity,
       AgentSourceControlEnvironment.layerNone,
+      ManagedPnpmStore.layerNone,
       Layer.mock(WorkspaceFolders.WorkspaceFolders)({
         forThread: () => Effect.succeed({ folders: [], extraRoots: [] }),
       }),
