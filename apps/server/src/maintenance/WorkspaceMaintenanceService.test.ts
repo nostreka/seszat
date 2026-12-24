@@ -168,11 +168,18 @@ it.effect("managed sweep keeps personal files, unreachable commits and retained 
       const wt = (name: string) => path.join(root, "worktrees", "repo", name);
       yield* fs.makeDirectory(repo, { recursive: true });
       git(repo, "init", "-q", "-b", "main");
-      yield* fs.writeFileString(path.join(repo, ".gitignore"), ".env\nnode_modules/\n/upstream/\n");
+      yield* fs.writeFileString(
+        path.join(repo, ".gitignore"),
+        ".env\nnode_modules/\n/upstream/\n/.t3/\n/.seszat/\n",
+      );
       git(repo, "add", ".");
       git(repo, "commit", "-qm", "init");
       git(repo, "worktree", "add", "-q", "-b", "feat/env", wt("env"));
       yield* fs.writeFileString(path.join(wt("env"), ".env"), "KEEP=personal\n");
+      for (const dir of [".t3", ".seszat", "node_modules"]) {
+        yield* fs.makeDirectory(path.join(wt("env"), dir));
+        yield* fs.writeFileString(path.join(wt("env"), dir, "setup-done"), "");
+      }
       git(repo, "worktree", "add", "-q", "--detach", wt("detached"));
       git(wt("detached"), "commit", "-q", "--allow-empty", "-m", "only here");
       git(repo, "worktree", "add", "-q", "-b", "feat/idle", wt("idle"));
@@ -180,6 +187,13 @@ it.effect("managed sweep keeps personal files, unreachable commits and retained 
         git(repo, "worktree", "add", "-q", "-b", `feat/${name}`, wt(name));
         git(wt(name), "commit", "-q", "--allow-empty", "-m", name);
       }
+      // The marker is source in this checkout, so its dependencies have to stay too.
+      yield* fs.makeDirectory(path.join(wt("new"), ".t3"));
+      yield* fs.writeFileString(path.join(wt("new"), ".t3", "setup-done"), "tracked");
+      git(wt("new"), "add", "-f", ".t3/setup-done");
+      git(wt("new"), "commit", "-qm", "keep tracked setup marker");
+      yield* fs.makeDirectory(path.join(wt("new"), "node_modules"));
+      yield* fs.writeFileString(path.join(wt("new"), "node_modules", "keep"), "keep");
       // A tagged download folder is recreated on demand, so it must not keep an expired worktree.
       yield* fs.makeDirectory(path.join(wt("old"), "upstream"));
       yield* fs.writeFileString(
@@ -259,14 +273,19 @@ it.effect("managed sweep keeps personal files, unreachable commits and retained 
         "worktrees/repo/detached": "protected: A detached HEAD must be preserved before cleanup.",
         "worktrees/repo/env": "protected: The workspace still contains ignored files.",
         "worktrees/repo/idle": "protected: An owning Seszat thread is active.",
-        "worktrees/repo/new": "retained: The workspace has not reached its inactivity threshold.",
+        "worktrees/repo/new":
+          "retained: Generated dependencies are retained because the setup marker cannot be safely invalidated.",
         "worktrees/repo/old":
           "removed: Removed the expired registered worktree; its local branch was preserved.",
       });
       expect(git(repo, "rev-parse", "--verify", "-q", checkpointRef).trim()).toBe(
         git(repo, "rev-parse", "feat/old").trim(),
       );
+      expect(yield* fs.exists(path.join(wt("new"), "node_modules", "keep"))).toBe(true);
       expect(yield* fs.exists(path.join(wt("env"), ".env"))).toBe(true);
+      for (const dir of [".t3", ".seszat", "node_modules"]) {
+        expect(yield* fs.exists(path.join(wt("env"), dir, "setup-done"))).toBe(false);
+      }
       expect(yield* fs.exists(path.join(scratch("user"), "node_modules"))).toBe(false);
       expect(yield* fs.exists(path.join(scratch("user"), "notes.txt"))).toBe(true);
       expect(yield* fs.exists(path.join(scratch("child"), "node_modules"))).toBe(true);

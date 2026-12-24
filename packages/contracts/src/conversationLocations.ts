@@ -77,6 +77,7 @@ const attachLocation = Schema.Struct({
 });
 
 const prepareOptions = {
+  sourceOnly: Schema.optional(Schema.Boolean),
   baseRef: Schema.optional(TrimmedNonEmptyString),
   branch: Schema.optional(TrimmedNonEmptyString),
 };

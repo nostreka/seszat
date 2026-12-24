@@ -624,7 +624,9 @@ export const layer = Layer.effect(
                       operationId: id,
                       threadId,
                       source: checkout,
-                      ...(preparedWorktree ? { runSetup: false } : {}),
+                      ...(preparedWorktree || (change.type === "prepare" && change.sourceOnly)
+                        ? { runSetup: false }
+                        : {}),
                       ...(projectId === null ? {} : { projectId }),
                       ...(index === 0
                         ? { onResolved: (resolved) => update({ preparation: resolved }) }

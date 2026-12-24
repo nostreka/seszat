@@ -45,6 +45,7 @@ const NamedRepositoryChange = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("prepare"),
     source: repositorySource,
+    sourceOnly: Schema.optional(Schema.Boolean),
     baseRef: Schema.optional(TrimmedNonEmptyString),
     branch: Schema.optional(TrimmedNonEmptyString),
   }),
@@ -52,7 +53,7 @@ const NamedRepositoryChange = Schema.Union([
 
 const ConversationLocationsChangeTool = Tool.make("t3_location_change", {
   description:
-    "Attach a folder, prepare a Git worktree, detach an attachment, or refresh location instructions in this conversation. To prepare directly from a repository or forge mirror, use change: { type: 'prepare', source: { type: 'path', cwd: '/absolute/repo/path' } }. When you know the repository but not its folder, use source: { type: 'repository', name: 'owner/name' } (GitHub; otherwise 'host/owner/name' or a clone URL) with prepare or a reference attach: Seszat finds its checkout on this machine or clones it. You can also prepare an attached repository by sourceLocationId. A reference attach fetches first and says when the checkout is outdated. Forge mirrors are reference-only. Preparation uses a local branch, tag or commit as-is and fetches `origin/<branch>` or the default branch first; it pins the base, records adopted changes, and waits for setup. Calls may run in parallel and Seszat applies them one at a time per conversation. Each call waits for its result and returns the ready revision, paths, and applicable ancestor instructions within the current turn. Use the same clientRequestId to retry the same request. Paths belong to this environment. Detach leaves files and source history intact.",
+    "Attach a folder, prepare a Git worktree, detach an attachment, or refresh location instructions in this conversation. To prepare directly from a repository or forge mirror, use change: { type: 'prepare', source: { type: 'path', cwd: '/absolute/repo/path' } }. When you know the repository but not its folder, use source: { type: 'repository', name: 'owner/name' } (GitHub; otherwise 'host/owner/name' or a clone URL) with prepare or a reference attach: Seszat finds its checkout on this machine or clones it. You can also prepare an attached repository by sourceLocationId. A reference attach fetches first and says when the checkout is outdated. Forge mirrors are reference-only. Preparation uses a local branch, tag or commit as-is and fetches `origin/<branch>` or the default branch first; it pins the base, records adopted changes, and waits for setup. Set sourceOnly: true on prepare to skip project setup. To run it later, attach the prepared path as working with a new clientRequestId, reusing that ID for retries. Calls may run in parallel and Seszat applies them one at a time per conversation. Each call waits for its result and returns the ready revision, paths, and applicable ancestor instructions within the current turn. Use the same clientRequestId to retry the same request. Paths belong to this environment. Detach leaves files and source history intact.",
   parameters: Schema.Struct({
     clientRequestId: TrimmedNonEmptyString,
     change: Schema.Union([ConversationLocationChange, NamedRepositoryChange]),
