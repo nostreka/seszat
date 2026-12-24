@@ -297,6 +297,10 @@ try {
       throw new Error("Invalid ref transaction phase: " + describe(phase));
     if (!["prepared", "committed", "aborted"].includes(phase)) { removePending(); process.exit(0); }
     const zero = value => /^0+$/.test(value);
+    // pack-refs reports pruning a loose copy as a deletion, though the packed ref is still
+    // there. Only the repository can tell which of the two a committed deletion was.
+    const known = ({ oldOid, newOid }) => oid(oldOid) && oid(newOid) &&
+      (phase === "committed" ? zero(oldOid) || !zero(newOid) : !zero(oldOid));
     const parsed = [];
     for (const line of lines) {
       const [oldOid, newOid, ref, ...extra] = line.split(" ");
@@ -309,9 +313,7 @@ try {
     const needFullRef = [];
     const needOtherRef = [];
     for (const item of parsed) {
-      const directKnown = oid(item.oldOid) && oid(item.newOid) &&
-        (phase === "committed" || !zero(item.oldOid));
-      if (!directKnown) {
+      if (!known(item)) {
         if (item.ref.startsWith("refs/")) needFullRef.push(item.ref);
         else needOtherRef.push(item.ref);
       }
@@ -342,7 +344,7 @@ try {
     const updates = [];
     for (const { ref, oldOid, newOid } of parsed) {
       let resolvedOid;
-      if (oid(oldOid) && oid(newOid) && (phase === "committed" || !zero(oldOid))) {
+      if (known({ oldOid, newOid })) {
         resolvedOid = phase === "committed"
           ? (zero(newOid) ? null : newOid)
           : oldOid;
@@ -883,7 +885,10 @@ export async function readGitRecordingLocation(
   return parseManifest(text).bindings[input.gitDirectory]?.locationId ?? null;
 }
 
-/** Read-only: whether this location's recorder is installed, current and has nothing pending. */
+/**
+ * Read-only: whether this location's recorder is installed and current. Callbacks still
+ * running are not a fault here: the importer owns their evidence.
+ */
 export async function checkGitRecordingHooks(
   input: InstallGitRecordingHooksOptions,
 ): Promise<{ ready: boolean; error: string | null }> {
@@ -934,15 +939,6 @@ async function checkHooks(
     const spoolFiles = await NodeFSP.readdir(registered.spoolDirectory);
     if (spoolFiles.some((file) => file.endsWith(".error")))
       throw new Error(`Git recording failed; inspect ${registered.spoolDirectory}`);
-    if (
-      spoolFiles.some(
-        (file) =>
-          file.endsWith(".pending") || file.endsWith(".owner") || file.startsWith("launch-"),
-      )
-    )
-      throw new Error(
-        `Git recording has unreconciled pending input in ${registered.spoolDirectory}`,
-      );
     return { ready: true, error: null };
   } catch (error) {
     return { ready: false, error: error instanceof Error ? error.message : String(error) };

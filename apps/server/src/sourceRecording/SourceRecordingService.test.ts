@@ -430,6 +430,93 @@ it.live(
   },
 );
 
+// Catches Git maintenance in one attached repository refusing every turn until it finishes.
+it.live("starts a turn while Git still runs in its location", () => {
+  const harness = makeHarness();
+  return Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const registry = yield* SourceLocationRegistry.SourceLocationRegistry;
+    const recording = yield* SourceRecordingService.SourceRecordingService;
+    const store = yield* SourceLocationStore.SourceLocationStore;
+    const cwd = yield* makeRepository(yield* temporaryRoot, "busy");
+    const location = yield* registry.adopt({ cwd, mode: "working" });
+    const runId = RunId.make("run:busy");
+    const prepare = (baselineKey: string) =>
+      recording.prepare({ threadId, runId, cwd, baselineKey, location });
+    const state = store.get(location.id).pipe(Effect.map((stored) => stored?.health.state));
+    yield* prepare("idle");
+
+    // The launch file of a hook shell that is still alive: this process stands in for it.
+    const { spool } = gitRecordingHookPaths({
+      gitDirectory: location.gitDirectory!,
+      gitCommonDirectory: location.gitCommonDirectory!,
+    });
+    const launch = path.join(spool, `launch-${process.pid}-running0`);
+    yield* fs.writeFileString(launch, "");
+    const started = yield* prepare("running");
+    assert.strictEqual(started.headCommit, yield* git(cwd, ["rev-parse", "HEAD"]));
+    assert.strictEqual(yield* state, "incomplete");
+    assert.isTrue(yield* fs.exists(launch));
+    // The end of a turn and removal still wait for complete evidence.
+    assert.isTrue(
+      Result.isFailure(yield* recording.capture({ threadId, runId }).pipe(Effect.result)),
+    );
+    assert.isTrue(
+      Result.isFailure(yield* recording.beforeRemove({ path: cwd }).pipe(Effect.result)),
+    );
+
+    yield* fs.remove(launch);
+    yield* prepare("finished");
+    assert.strictEqual(yield* state, "ready");
+  }).pipe(Effect.scoped, Effect.provide(harness.layer));
+});
+
+// Catches loose refs piling up until Git packs them through the hooks, and that packing being
+// recorded as the deletion of every branch.
+it.live("packs refs at the end of a turn and tells packing from deletion", () => {
+  const harness = makeHarness();
+  return Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const registry = yield* SourceLocationRegistry.SourceLocationRegistry;
+    const recording = yield* SourceRecordingService.SourceRecordingService;
+    const cwd = yield* makeRepository(yield* temporaryRoot, "packed");
+    const location = yield* registry.adopt({ cwd, mode: "working" });
+    const runId = RunId.make("run:packed");
+    yield* recording.prepare({ threadId, runId, cwd, baselineKey: "packed", location });
+    const head = yield* git(cwd, ["rev-parse", "HEAD"]);
+    const loose = path.join(cwd, ".git", "refs", "seszat", "backlog");
+    yield* fs.makeDirectory(loose, { recursive: true });
+    yield* Effect.forEach(
+      Array.from({ length: 300 }, (_, index) => index),
+      (index) => fs.writeFileString(path.join(loose, `${index}`), `${head}\n`),
+    );
+    yield* recording.capture({ threadId, runId });
+    assert.isFalse(yield* fs.exists(path.join(loose, "0")));
+    assert.strictEqual(yield* git(cwd, ["rev-parse", "refs/seszat/backlog/0"]), head);
+
+    yield* git(cwd, ["branch", "kept"]);
+    yield* git(cwd, ["branch", "gone"]);
+    yield* git(cwd, ["pack-refs", "--all", "--prune"]);
+    yield* git(cwd, ["branch", "-D", "gone"]);
+    const { events } = yield* recording.read({ threadId, locationId: location.id });
+    const removals = (ref: string) =>
+      events.flatMap(({ payload }) =>
+        payload.type === "reference-transaction" && payload.phase === "committed"
+          ? payload.updates.filter(
+              (update) => update.ref === ref && /^0+$/.test(update.newOid),
+            )
+          : [],
+      );
+    assert.deepStrictEqual(
+      removals("refs/heads/kept").map((update) => update.resolvedOid),
+      [head],
+    );
+    assert.isNull(removals("refs/heads/gone").at(-1)?.resolvedOid);
+  }).pipe(Effect.scoped, Effect.provide(harness.layer));
+});
+
 // Catches dangling symlink cycles causing infinite recursion in ForgePathAccess.resolveTarget.
 it.live(
   "terminates on cyclic dangling symlinks and recognizes forge mirrors via single marker stat",
