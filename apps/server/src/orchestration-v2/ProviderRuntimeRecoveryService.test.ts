@@ -1,3 +1,15 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as OrchestratorMcp from "../mcp/OrchestratorMcpService.ts";
+import type { McpInvocationScope } from "../mcp/McpInvocationContext.ts";
+import { RemoteDelegation } from "../peer/RemoteDelegation.ts";
+import { ProjectService } from "../project/ProjectService.ts";
+import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
+import { ScheduledTaskService } from "../scheduledTasks/ScheduledTaskService.ts";
+import { SecretRequests } from "../secrets/SecretRequests.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
+import { GitVcsDriver } from "../vcs/GitVcsDriver.ts";
+import { ThreadLaunchService } from "./ThreadLaunchService.ts";
+import { runOutputChain } from "./RunOutputChain.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Fiber from "effect/Fiber";
 import * as Deferred from "effect/Deferred";
@@ -57,7 +69,7 @@ const restartedServer = Effect.fn(function* (
   firstOutputSchema?: Readonly<Record<string, Schema.Json>>,
 ) {
   const release = yield* Deferred.make<void>();
-  const releaseNext = yield* Deferred.make<void>();
+  let releaseNext = yield* Deferred.make<void>();
   const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
   let held = 0;
   let holdNext = false;
@@ -218,11 +230,12 @@ const restartedServer = Effect.fn(function* (
   });
   return {
     layer,
-    holdNext: Effect.sync(() => {
+    holdNext: Effect.gen(function* () {
+      releaseNext = yield* Deferred.make<void>();
       holdNext = true;
     }),
     release: Deferred.succeed(release, undefined),
-    releaseNext: Deferred.succeed(releaseNext, undefined),
+    releaseNext: Effect.suspend(() => Deferred.succeed(releaseNext, undefined)),
     duringRecovery,
     turns: Ref.get(turns),
     create,
@@ -763,6 +776,77 @@ it.live.each(
   30_000,
 );
 
+it.live(
+  "a rolled-back page report leaves the other tab's report outstanding",
+  () =>
+    withPageRequest(
+      ({ server, engine, ask, requestId }) =>
+        Effect.gen(function* () {
+          const threads = yield* ThreadManagementService;
+          const read = engine.getThreadProjection(threadId);
+          yield* engine.dispatch({
+            ...ask,
+            commandId: CommandId.make("second-page"),
+            page: {
+              ...ask.page,
+              tabId: "second",
+              remoteBrowser: { ...ask.page.remoteBrowser, tab: "second" },
+            },
+          });
+          const { checkpoints, runs } = yield* finishAskingTurn(server);
+          const checkpoint = checkpoints.find((c) => c.id === runs[0]!.checkpointId)!;
+          yield* EffectWorker.runDaemon.pipe(Effect.forkScoped);
+          yield* server.holdNext;
+          yield* engine.dispatch(browserReturn(requestId));
+          yield* server.eventually(read, (p) => p.providerTurns[1]?.status === "running");
+          const submit = (id: string) =>
+            threads.submitRunOutput({
+              threadId,
+              commandId: CommandId.make(id),
+              json: '{"done":true}',
+            });
+          yield* submit("first");
+          yield* server.releaseNext;
+          yield* server.eventually(read, (p) => p.runs[1]?.checkpointId != null);
+          yield* engine.dispatch({
+            type: "checkpoint.rollback",
+            threadId,
+            commandId: CommandId.make("rewind"),
+            scopeId: checkpoint.scopeId,
+            checkpointId: checkpoint.id,
+            restoreFiles: false,
+          });
+          const rolled = yield* server.eventually(read, (p) => p.runs[1]?.status === "rolled_back");
+          assert.isUndefined(runOutputChain(rolled.runs, rolled.runs[0]!).report);
+          assert.isUndefined(runOutputChain(rolled.runs, rolled.runs[1]!).report);
+          yield* server.holdNext;
+          yield* engine.dispatch({
+            ...browserReturn(RuntimeRequestId.make("page:second-page"), "return-second"),
+            tabId: "second",
+          });
+          const next = (yield* server.eventually(
+            read,
+            (p) => p.providerTurns[2]?.status === "running",
+          )).runs[2]!;
+          assert.deepEqual(next.outputSchema, { type: "object" });
+          assert.equal((yield* submit("replacement")).runId, next.id);
+          yield* server.releaseNext;
+          const result = yield* threads.waitForThread({
+            scope: { person: null, purpose: "read" },
+            threadId,
+            runId: ask.runId,
+            untilOutput: true,
+            timeoutMs: 5000,
+          });
+          assert.equal(result.run?.id, next.id);
+          assert.isFalse(result.timedOut);
+          yield* server.eventually(read, (p) => p.runs[2]?.checkpointId != null);
+        }),
+      { type: "object" },
+    ),
+  30_000,
+);
+
 it.live.each(["first", "first while second queued", "second after interruption"] as const)(
   "two returned pages share one report, delivered by the %s",
   (order) =>
@@ -1123,7 +1207,8 @@ const makeOrdinaryQuestion = Effect.fn(function* (threadId: ThreadId, requestId:
   // Keep the same message-mode question, without the Browser extension.
   const sink = yield* EventSink.EventSinkV2;
   const { turnItems, runtimeRequests } = yield* engine.getThreadProjection(threadId);
-  const item = turnItems.find((i) => i.type === "user_input_request")!;
+  const item = turnItems.find((i) => i.type === "user_input_request" && i.requestId === requestId);
+  assert(item?.type === "user_input_request");
   const request = runtimeRequests.find((r) => r.id === requestId)!;
   const occurredAt = yield* DateTime.now;
   yield* sink.write({
@@ -1217,6 +1302,173 @@ it.live(
         );
       }),
     ),
+  30_000,
+);
+
+const taskMcp = OrchestratorMcp.layer.pipe(
+  Layer.provide(
+    Layer.mergeAll(
+      NodeCrypto.layer,
+      Layer.mock(RemoteDelegation)({}),
+      Layer.mock(ProjectService)({}),
+      Layer.mock(ProviderRegistry)({}),
+      Layer.mock(ScheduledTaskService)({}),
+      Layer.mock(SecretRequests)({}),
+      Layer.mock(ServerSettingsService)({}),
+      Layer.mock(GitVcsDriver)({}),
+      Layer.mock(ThreadLaunchService)({}),
+      Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({}),
+    ),
+  ),
+);
+const parentScope: McpInvocationScope = {
+  thread: { threadId, providerSessionId: "parent", providerInstanceId: modelSelection.instanceId },
+  client: undefined,
+  environmentId: EnvironmentId.make("local"),
+  requestNamespace: "parent",
+  capabilities: new Set(["orchestration"]),
+  issuedAt: 1,
+};
+
+it.live.each(
+  (["task_cancel", "parent Stop"] as const).flatMap((action) =>
+    (["asking", "waiting", "queued", "following"] as const).map((phase) => ({ action, phase })),
+  ),
+)(
+  "$action cancels a delegated page task while $phase",
+  ({ action, phase }) =>
+    Effect.gen(function* () {
+      const server = yield* restartedServer(2);
+      yield* Effect.gen(function* () {
+        const engine = yield* Orchestrator.OrchestratorV2;
+        const mcp = yield* OrchestratorMcp.OrchestratorMcpService;
+        yield* EffectWorker.runDaemon.pipe(Effect.forkScoped);
+        const { childThreadId, childRun } = yield* delegate(server);
+        const { ask, requestId } = yield* askForPage(childThreadId, childRun.id);
+        const other = RuntimeRequestId.make("page:ordinary");
+        if (phase === "following") {
+          yield* engine.dispatch({
+            ...ask,
+            commandId: CommandId.make("ordinary"),
+            page: {
+              ...ask.page,
+              tabId: "other",
+              remoteBrowser: { ...ask.page.remoteBrowser, tab: "other" },
+            },
+          });
+        }
+        const parent = engine.getThreadProjection(threadId);
+        const child = engine.getThreadProjection(childThreadId);
+        const taskId = (yield* parent).subagents[0]!.id;
+        const status = mcp.taskStatus(parentScope, taskId);
+        const receipt = { ...browserReturn(requestId), threadId: childThreadId };
+        if (phase === "waiting" || phase === "following") {
+          yield* server.release;
+          yield* server.eventually(child, (p) => p.runs[0]?.checkpointId != null);
+        }
+        if (phase === "following") yield* makeOrdinaryQuestion(childThreadId, other);
+        if (phase === "queued" || phase === "following") {
+          yield* server.holdNext;
+          yield* engine.dispatch(receipt);
+          if (phase === "queued") assert.equal((yield* child).runs[1]?.status, "queued");
+          else yield* server.eventually(child, (p) => p.providerTurns[1]?.status === "running");
+          assert.isNull((yield* status).latestTerminalRunId);
+        }
+        if (action === "task_cancel") {
+          const response = yield* mcp.cancelTask(parentScope, {
+            taskId,
+            clientRequestId: "cancel",
+          });
+          assert.equal(response.status, "cancelled");
+        } else {
+          yield* engine.dispatch({
+            type: "thread.stop",
+            threadId,
+            commandId: CommandId.make("parent-stop"),
+          });
+          const outbox = yield* EffectOutbox.EffectOutboxV2;
+          assert.equal(
+            (yield* outbox.awaitSettled("effect:parent-stop:delegated-tasks.stop")).status,
+            "succeeded",
+          );
+        }
+        const stopped = yield* child;
+        assert.equal(
+          stopped.runtimeRequests.find((r) => r.id === requestId)?.status,
+          phase === "asking" || phase === "waiting" ? "cancelled" : "resolved",
+        );
+        assert.isEmpty(stopped.runs.filter((run) => run.status === "queued"));
+        assert.isEmpty(
+          (yield* engine.dispatch({ ...receipt, commandId: CommandId.make("late") })).storedEvents,
+        );
+        const cancelled = yield* status;
+        assert.include(cancelled, { status: "cancelled", workState: "result_available" });
+        assert.isUndefined(cancelled.waitingFor);
+        assert.isUndefined(cancelled.next);
+        assert.equal((yield* parent).subagents[0]?.status, "cancelled");
+        if (phase === "following") {
+          // The original turn's ordinary question is dismissed when its continuation ends.
+          yield* server.eventually(
+            child,
+            (p) => p.runtimeRequests.find((r) => r.id === other)?.status === "resolved",
+          );
+        }
+        const done = yield* server.eventually(parent, (p) => p.subagents[0]?.result != null);
+        assert.lengthOf(done.runs, 1);
+        assert.lengthOf(done.subagents, 1);
+        assert.equal(done.subagents[0]?.status, "cancelled");
+        assert.equal(done.subagents[0]?.completionDelivery?.state, "disposed");
+        assert.equal((yield* status).status, "cancelled");
+        // Neither the child nor parent may still be writing Git objects at teardown.
+        yield* server.release;
+        yield* server.eventually(child, (p) =>
+          p.runs.every((run) => run.startedAt === null || run.checkpointId != null),
+        );
+        yield* server.eventually(parent, (p) => p.runs[0]?.checkpointId != null);
+        assert.lengthOf((yield* parent).runs, 1);
+        if (action === "parent Stop") {
+          yield* engine.dispatch({
+            type: "thread.archive",
+            threadId,
+            commandId: CommandId.make("archive-parent"),
+          });
+          assert.isNotNull((yield* parent).thread.archivedAt);
+        }
+      }).pipe(Effect.provide(taskMcp), Effect.provide(server.layer));
+    }).pipe(Effect.scoped),
+  30_000,
+);
+
+it.live(
+  "task_status tells the parent only that the child awaits the person",
+  () =>
+    Effect.gen(function* () {
+      const server = yield* restartedServer(2);
+      yield* Effect.gen(function* () {
+        const engine = yield* Orchestrator.OrchestratorV2;
+        const mcp = yield* OrchestratorMcp.OrchestratorMcpService;
+        yield* EffectWorker.runDaemon.pipe(Effect.forkScoped);
+        const { childThreadId, childRun } = yield* delegate(server);
+        const { ask } = yield* askForPage(childThreadId, childRun.id);
+        yield* server.release;
+        yield* server.eventually(
+          engine.getThreadProjection(childThreadId),
+          (p) => p.runs[0]?.checkpointId != null,
+        );
+        const taskId = (yield* engine.getThreadProjection(threadId)).subagents[0]!.id;
+        const status = yield* mcp.taskStatus(parentScope, taskId);
+        assert.include(status, {
+          waitingFor: "person",
+          hasPendingQuestion: false,
+          summary: null,
+          latestTerminalSummary: null,
+        });
+        assert.include(status.next, "person");
+        assert.notMatch(status.next!, /page|tab/i);
+        for (const privateText of [ask.instruction, ask.page.origin, '"page"', '"tab"'])
+          assert.notInclude(JSON.stringify(status), privateText);
+      }).pipe(Effect.provide(taskMcp), Effect.provide(server.layer));
+    }).pipe(Effect.scoped),
   30_000,
 );
 
@@ -1606,21 +1858,27 @@ it.live.each(
           );
         }
         yield* server.restart;
+        const delivered = state === "had not begun";
+        if (delivered) {
+          assert.equal(
+            (yield* outbox.awaitSettled("effect:stop-parent:delegated-tasks.stop")).status,
+            "succeeded",
+          );
+        }
         if (handback === "none")
           yield* server.eventually(
             outbox.get(`effect:restart-continuation:${childRun.id}`),
             Option.exists((effect) => effect.status === "succeeded"),
           );
         const { runs } = yield* orchestrator.getThreadProjection(childThreadId);
-        assert.deepEqual(
-          runs.map((run) => run.status),
-          handback === "starting"
-            ? ["completed", "queued"]
-            : handback === "queued"
-              ? ["cancelled", "queued"]
-              : ["cancelled"],
-        );
-        if (handback !== "none") assert.isTrue(runs[1]?.queueHeld);
+        assert.equal(runs[0]?.status, handback === "starting" ? "completed" : "cancelled");
+        if (handback === "none") assert.lengthOf(runs, 1);
+        else {
+          // Recovery holds the answer until the parent's durable Stop reaches the child.
+          assert.lengthOf(runs, 2);
+          assert.equal(runs[1]?.status, delivered ? "cancelled" : "queued");
+          if (!delivered) assert.isTrue(runs[1]?.queueHeld);
+        }
       }).pipe(Effect.provide(server.layer));
     }).pipe(Effect.scoped),
   30_000,

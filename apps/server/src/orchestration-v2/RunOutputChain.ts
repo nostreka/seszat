@@ -9,7 +9,9 @@ export const continuationSource = (run: OrchestrationV2Run | undefined) =>
  * example, still continues a page request but starts without the schema.
  */
 export function runOutputChain(runs: readonly OrchestrationV2Run[], run: OrchestrationV2Run) {
-  const byId = new Map(runs.map((candidate) => [candidate.id, candidate]));
+  if (run.status === "rolled_back") return { root: run, runs: [], report: undefined };
+  const retained = runs.filter((candidate) => candidate.status !== "rolled_back");
+  const byId = new Map(retained.map((candidate) => [candidate.id, candidate]));
   let root = run;
   for (;;) {
     const source = continuationSource(root);
@@ -20,7 +22,7 @@ export function runOutputChain(runs: readonly OrchestrationV2Run[], run: Orchest
   // Projection reads are in ordinal order, including after a queue reorder.
   const ids = new Set([root.id]);
   const chain = [root];
-  for (const candidate of runs) {
+  for (const candidate of retained) {
     if (!candidate.outputSchema || candidate.ordinal <= root.ordinal) continue;
     const source = continuationSource(candidate);
     if (source !== undefined && ids.has(source)) {
@@ -36,7 +38,7 @@ export function outstandingOutputSchema(
   run: OrchestrationV2Run | undefined,
   boundary: number,
 ) {
-  if (!run?.outputSchema) return undefined;
+  if (!run?.outputSchema || run.status === "rolled_back") return undefined;
   const { root, report } = runOutputChain(runs, run);
   return report === undefined && root.ordinal >= boundary ? run.outputSchema : undefined;
 }

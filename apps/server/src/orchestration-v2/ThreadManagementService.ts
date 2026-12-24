@@ -621,7 +621,7 @@ export interface ThreadManagementServiceShape {
     ThreadManagementBackgroundWaitError
   >;
   readonly stopDelegatedTasks: (input: {
-    readonly remoteDispatch?: Orchestrator.OrchestratorV2["Service"]["dispatch"];
+    readonly dispatchUnderParentLock?: Orchestrator.OrchestratorV2["Service"]["dispatch"];
     readonly threadId: ThreadId;
     readonly commandId: CommandId;
     readonly reason?: string | undefined;
@@ -1365,7 +1365,7 @@ const make = Effect.gen(function* () {
       let run = latestRestartContinuation(runs, current);
       let waitingForPage = false;
       let forgotten = false;
-      if (input.untilOutput && current.outputSchema) {
+      if (input.untilOutput && current.outputSchema && current.status !== "rolled_back") {
         // The cut turn may already have delivered its report. Its restart then has no schema.
         const chain = runOutputChain(runs, current);
         run = chain.report ?? chain.runs.find(isActiveRun) ?? chain.runs.at(-1)!;
@@ -2168,7 +2168,7 @@ const make = Effect.gen(function* () {
         // One with its result keeps it, but its thread there may run follow-up work.
         if (task.remoteChild === undefined) continue;
         const commandId = CommandId.make(`${input.commandId}:stop:${task.id}`);
-        yield* (input.remoteDispatch ?? dispatch)(
+        yield* (input.dispatchUnderParentLock ?? dispatch)(
           task.result === null
             ? {
                 type: "delegated_task.remote.complete",
@@ -2220,13 +2220,16 @@ const make = Effect.gen(function* () {
           );
         }
         if (shouldStop) {
-          yield* dispatch({
-            type: "thread.stop",
+          const command = {
+            type: "thread.stop" as const,
             commandId: CommandId.make(`${input.commandId}:stop:${threadId}`),
             threadId,
             stopDelegatedTasks: false,
             ...(input.reason === undefined ? {} : { reason: input.reason }),
-          });
+          };
+          yield* input.dispatchUnderParentLock
+            ? input.dispatchUnderParentLock(command)
+            : orchestrator.stopDelegatedChild(input.threadId, command);
         }
         if (hasAppOwnedChildren) {
           yield* stopDelegatedTasks({ threadId, commandId: input.commandId, reason: input.reason });

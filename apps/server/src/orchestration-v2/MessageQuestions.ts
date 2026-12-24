@@ -22,7 +22,10 @@ export const cancelMessageQuestions = Effect.fn("cancelMessageQuestions")(functi
   store: ProjectionStoreV2Shape,
   threadId: ThreadId,
   now: DateTime.Utc,
-  removed: { readonly runs: ReadonlySet<RunId> } | { readonly departed: true },
+  removed:
+    | { readonly runs: ReadonlySet<RunId> }
+    | { readonly departed: true }
+    | { readonly taskStopped: true },
 ) {
   const { runtimeRequests } = yield* store.getThreadRecords(threadId, ["runtimeRequests"], {
     runtimeRequestStatuses: ["pending"],
@@ -35,7 +38,11 @@ export const cancelMessageQuestions = Effect.fn("cancelMessageQuestions")(functi
     if ("runs" in removed ? item.runId === null || !removed.runs.has(item.runId) : !item.page)
       continue;
     const reason =
-      "runs" in removed ? "The turn was rolled back." : "The thread moved to another host.";
+      "runs" in removed
+        ? "The turn was rolled back."
+        : "taskStopped" in removed
+          ? "The delegated task was cancelled."
+          : "The thread moved to another host.";
     const scope = {
       threadId,
       nodeId: request.nodeId,
