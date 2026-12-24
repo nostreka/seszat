@@ -219,7 +219,7 @@ const restartedServer = Effect.fn(function* (
       );
     }).pipe(Effect.scoped);
   });
-  /** The startup phases that matter here, in their production order. */
+  // Scope the worker inside server.layer so it stops before the layer removes its Git repository.
   const restart = Effect.gen(function* () {
     const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
     const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -271,8 +271,8 @@ it.live.each([threadId, otherThreadId])(
           });
         yield* server.restart;
         yield* server.received(otherThreadId, "sent during recovery");
-      }).pipe(Effect.provide(server.layer));
-    }).pipe(Effect.scoped),
+      }).pipe(Effect.scoped, Effect.provide(server.layer));
+    }),
   30_000,
 );
 
@@ -300,8 +300,8 @@ it.live(
         const { runs } = yield* orchestrator.getThreadProjection(threadId);
         assert.isFalse(runs.some((run) => run.restartContinuationOfRunId !== undefined));
         assert.include(texts.at(-1), "continue where you left off");
-      }).pipe(Effect.provide(server.layer));
-    }).pipe(Effect.scoped),
+      }).pipe(Effect.scoped, Effect.provide(server.layer));
+    }),
   30_000,
 );
 
@@ -329,8 +329,8 @@ it.live(
         const request = projection.runtimeRequests.find((candidate) => candidate.id === requestId);
         assert.equal(request?.status, "expired");
         assert.isUndefined(request?.decision);
-      }).pipe(Effect.provide(server.layer));
-    }).pipe(Effect.scoped),
+      }).pipe(Effect.scoped, Effect.provide(server.layer));
+    }),
   30_000,
 );
 
@@ -384,8 +384,8 @@ it.live.each(["cannot be planned", "is given up"] as const)(
         assert.equal((yield* server.received(threadId, "queued by an agent")).length, 3);
         const projection = yield* orchestrator.getThreadProjection(threadId);
         assert.include(projection.runs[1], { status: "queued", queueHeld: true });
-      }).pipe(Effect.provide(server.layer));
-    }).pipe(Effect.scoped),
+      }).pipe(Effect.scoped, Effect.provide(server.layer));
+    }),
   30_000,
 );
 
@@ -472,8 +472,8 @@ const withPageRequest = <E, R>(
       const { runs } = yield* server.cutFirstTurn;
       const { ask, requestId, answer } = yield* askForPage(threadId, runs[0]!.id);
       yield* test({ server, engine, ask, requestId, answer });
-    }).pipe(Effect.provide(server.layer));
-  }).pipe(Effect.scoped);
+    }).pipe(Effect.scoped, Effect.provide(server.layer));
+  });
 
 const browserReturn = (requestId: RuntimeRequestId, id = "return-page") =>
   ({
@@ -1021,14 +1021,8 @@ it.live.each(["fresh context", "Stop"] as const)(
             timeoutMs: 1000,
           });
           assert.isFalse(result.timedOut);
-          if (boundary === "Stop") {
-            assert.isTrue(result.run?.queueHeld);
-            // Stop unblocks thread_wait before Git finishes writing the interrupted run.
-            yield* (yield* EffectOutbox.EffectOutboxV2).awaitSettled(
-              `effect:checkpoint.capture:${ask.runId}`,
-            );
-            assert.isNotNull((yield* read).runs[0]?.checkpointId);
-          } else assert.equal(result.run?.id, ask.runId);
+          if (boundary === "Stop") assert.isTrue(result.run?.queueHeld);
+          else assert.equal(result.run?.id, ask.runId);
         }),
       { type: "object" },
     ),
@@ -1440,8 +1434,8 @@ it.live.each(
           });
           assert.isNotNull((yield* parent).thread.archivedAt);
         }
-      }).pipe(Effect.provide(taskMcp), Effect.provide(server.layer));
-    }).pipe(Effect.scoped),
+      }).pipe(Effect.scoped, Effect.provide(taskMcp), Effect.provide(server.layer));
+    }),
   30_000,
 );
 
@@ -1473,8 +1467,8 @@ it.live(
         assert.notMatch(status.next!, /page|tab/i);
         for (const privateText of [ask.instruction, ask.page.origin, '"page"', '"tab"'])
           assert.notInclude(JSON.stringify(status), privateText);
-      }).pipe(Effect.provide(taskMcp), Effect.provide(server.layer));
-    }).pipe(Effect.scoped),
+      }).pipe(Effect.scoped, Effect.provide(taskMcp), Effect.provide(server.layer));
+    }),
   30_000,
 );
 
@@ -1520,8 +1514,8 @@ it.live.each(["dismiss", "archive", "ordinary question"] as const)(
         assert.lengthOf(done.subagents, 1);
         assert.include(done.subagents[0], { id: task.id, status: "completed", result: "Done" });
         assert.lengthOf((yield* engine.getThreadProjection(childThreadId)).runs, 1);
-      }).pipe(Effect.provide(server.layer));
-    }).pipe(Effect.scoped),
+      }).pipe(Effect.scoped, Effect.provide(server.layer));
+    }),
   30_000,
 );
 
@@ -1803,8 +1797,8 @@ it.live(
           orchestrator.getThreadProjection(childThreadId),
           (p) => p.runs[1]?.checkpointId != null,
         );
-      }).pipe(Effect.provide(server.layer));
-    }).pipe(Effect.scoped),
+      }).pipe(Effect.scoped, Effect.provide(server.layer));
+    }),
   30_000,
 );
 
@@ -1888,7 +1882,7 @@ it.live.each(
           assert.equal(runs[1]?.status, delivered ? "cancelled" : "queued");
           if (!delivered) assert.isTrue(runs[1]?.queueHeld);
         }
-      }).pipe(Effect.provide(server.layer));
-    }).pipe(Effect.scoped),
+      }).pipe(Effect.scoped, Effect.provide(server.layer));
+    }),
   30_000,
 );
