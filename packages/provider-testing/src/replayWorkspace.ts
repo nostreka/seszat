@@ -1,3 +1,5 @@
+// oxlint-disable effecttsgo/node-builtin-import -- Only Node's rm retries a directory that is still being written.
+import * as NodeFSP from "node:fs/promises";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -82,8 +84,11 @@ const makeCheckpointWorkspaceEffect = Effect.fn("makeCheckpointWorkspace")(funct
 const removeCheckpointWorkspaceEffect = Effect.fn("removeCheckpointWorkspace")(function* (
   cwd: string,
 ) {
-  const fs = yield* FileSystem.FileSystem;
-  yield* fs.remove(cwd, { recursive: true });
+  // An interrupted run can leave a git process writing checkpoint objects for a moment. Node retries
+  // ENOTEMPTY on real time, which a test clock does not stop.
+  yield* Effect.promise(() =>
+    NodeFSP.rm(cwd, { recursive: true, maxRetries: 20, retryDelay: 25 }),
+  );
 });
 
 export const checkpointWorkspace = (fixtureName: string, files?: ReplayWorkspaceFiles) =>
