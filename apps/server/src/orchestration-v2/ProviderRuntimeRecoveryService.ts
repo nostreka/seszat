@@ -32,7 +32,7 @@ import {
   restartStopRequested,
 } from "./RestartContinuation.ts";
 import { isBufferedProviderNotification } from "./NotificationMailbox.ts";
-import { queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
+import { isPageAnswer, queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 import {
   endOrphanedNativeSubagent,
   endRunlessRootTurns,
@@ -661,6 +661,8 @@ export const make = Effect.gen(function* () {
           runs.push(run);
           continue;
         }
+        // A queued hand-back already authorizes the next turn. Preserve any explicit Stop.
+        if (run.status === "queued" && isPageAnswer(run)) continue;
         if (run.queueHeld === true && retryableRuns.length === 0) continue;
         if (startsUnattendedQueue && !retryableMessageIds.has(run.userMessageId)) continue;
         events.push({

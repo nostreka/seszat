@@ -17,6 +17,10 @@ function queueLane(
   return message.notification === undefined ? "message" : "notification";
 }
 
+/** The message-mode answer to a page request must start its own turn. */
+export const isPageAnswer = (run: OrchestrationV2Run) =>
+  run.userMessageId.startsWith("async-answer:page:");
+
 /** A delegated completion or wake notification: delivered in request order, never moved by hand. */
 export function isAutomaticCompletionRun(
   projection: Pick<OrchestrationV2ThreadProjection, "runs" | "messages">,

@@ -27,6 +27,7 @@ import { ConversationLocationStore } from "../conversationLocations/Conversation
 import { EventStoreV2 } from "./EventStore.ts";
 import { SourceLocationStore } from "../sourceRecording/SourceLocationStore.ts";
 import { SourceLocationRegistry } from "../sourceRecording/SourceLocationRegistry.ts";
+import { cancelMessageQuestions } from "./MessageQuestions.ts";
 import { updateRunLifecycle } from "./RunUpdates.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
 import {
@@ -668,6 +669,10 @@ export const layer: Layer.Layer<
               }),
             );
           }
+          const cancellations = yield* cancelMessageQuestions(projections, input.threadId, now, {
+            runs: new Set(runsToRollback.map((run) => run.id)),
+          });
+          for (const event of cancellations) events.push(yield* makeEvent(event));
           for (const run of runsToRollback) {
             const rootNode =
               run.rootNodeId === null ? undefined : rootNodesById.get(run.rootNodeId);

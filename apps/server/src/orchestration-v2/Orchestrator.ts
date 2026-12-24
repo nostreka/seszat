@@ -1,5 +1,6 @@
 import * as KeyedLock from "@seszat/shared/KeyedLock";
 import { waitsForBackgroundWork } from "./BackgroundWorkWait.ts";
+import { cancelMessageQuestions } from "./MessageQuestions.ts";
 import { updateRunLifecycle } from "./RunUpdates.ts";
 import { SourceLocationRegistry } from "../sourceRecording/SourceLocationRegistry.ts";
 import { SourceLocationStore } from "../sourceRecording/SourceLocationStore.ts";
@@ -279,7 +280,11 @@ import {
   ProviderSwitchServiceV2,
 } from "./ProviderSwitchService.ts";
 import { ServerEnvironmentIdentity } from "../environment/ServerEnvironment.ts";
-import { isAutomaticCompletionRun, queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
+import {
+  isAutomaticCompletionRun,
+  isPageAnswer,
+  queuedRunsInDeliveryOrder,
+} from "./QueuedRunOrder.ts";
 import { isRuntimePolicyAboveCeilingError, RuntimePolicyV2 } from "./RuntimePolicy.ts";
 import {
   eligibleSenderThread,
@@ -13967,6 +13972,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           });
         }
       }
+      if (next === "departed") {
+        const cancellations = yield* cancelMessageQuestions(projectionStore, thread.id, now, {
+          departed: true,
+        }).pipe(mapDispatchError(command));
+        for (const event of cancellations) yield* emit(events, command)(event);
+      }
       const { handoff: _previous, ...rest } = thread;
       yield* emit(
         events,
@@ -15802,6 +15813,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       !run ||
       !isActiveRun(run) ||
       run.rootNodeId === null ||
+      (thread.handoff !== undefined && thread.handoff.state !== "failed") ||
       page.remoteBrowser.thread !== threadId ||
       page.remoteBrowser.tab !== page.tabId ||
       (yield* closedTaskForThread(thread).pipe(mapDispatchError(command))) !== undefined
@@ -15946,6 +15958,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         commandId: command.commandId,
         commandType: command.type,
         cause: `Queued run ${command.queuedRunId} is not queued.`,
+      });
+    }
+    if (isPageAnswer(queuedRun)) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "A page hand-back must start a separate turn.",
       });
     }
     // As with a send, an application turn takes no steer, and an event turn steers nothing.
@@ -17460,6 +17479,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         .filter((subagent) => subagent.origin === "app_owned")
         .map((subagent) => subagent.id),
     );
+    // Page questions are answered by a later turn, independently of this session.
+    const pageNodes = new Set(
+      input.projection.runtimeRequests
+        .filter((request) => request.userOnly)
+        .map((request) => request.nodeId),
+    );
     // Callers load only tool and message items; the request cards close with the requests below.
     const requestCards = yield* projectionStore
       .getThreadRecords(run.threadId, ["turnItems"], {
@@ -17485,7 +17510,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ),
         nodes: new Map(
           input.projection.nodes
-            .filter((node) => node.runId === run.id && !delegatedNodeIds.has(node.id))
+            .filter(
+              (node) =>
+                node.runId === run.id && !delegatedNodeIds.has(node.id) && !pageNodes.has(node.id),
+            )
             .map((node) => [node.id, node]),
         ),
         turnItems: new Map(),
@@ -17496,7 +17524,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 item.runId === run.id &&
                 (item.type === "assistant_message" || item.type === "reasoning"),
             ),
-            ...requestCards.turnItems,
+            ...requestCards.turnItems.filter(
+              (item) => item.type !== "user_input_request" || !item.page,
+            ),
           ].map((item) => [item.id, item]),
         ),
         linkedChildThreadIds: new Set([run.threadId]),
@@ -17506,6 +17536,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     for (const request of input.projection.runtimeRequests) {
       if (
         request.status !== "pending" ||
+        request.userOnly ||
         !input.projection.nodes.some((node) => node.id === request.nodeId && node.runId === run.id)
       )
         continue;
