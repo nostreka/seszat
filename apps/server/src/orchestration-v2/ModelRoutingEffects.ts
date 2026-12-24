@@ -476,32 +476,15 @@ export const layer = Layer.effect(
               }
             }
             if (allocationId !== undefined) {
-              yield* routing
-                .beforeStart({
-                  allocationId,
-                  threadId: effect.threadId,
-                  runId,
-                })
-                .pipe(
-                  Effect.tapError((error) =>
-                    execution?.willRetry === false && !isModelRoutingWaiting(error)
-                      ? starts
-                          .failStart({ threadId: effect.threadId, runId, cause: error })
-                          .pipe(Effect.andThen(routing.release(allocationId, "startFailed")))
-                      : Effect.void,
-                  ),
-                );
-              return yield* base
-                .execute(effect, execution)
-                .pipe(
-                  Effect.tapError((error) =>
-                    execution?.willRetry === false && !isModelRoutingWaiting(error)
-                      ? routing
-                          .release(allocationId, "startFailed")
-                          .pipe(Effect.ignore({ log: true }))
-                      : Effect.void,
-                  ),
-                );
+              // A start that fails ends its run, not the task: the child keeps its model for the next
+              // restart attempt or a follow-up, until its task is closed.
+              yield* routing.beforeStart({ allocationId, threadId: effect.threadId, runId }).pipe(
+                Effect.tapError((error) =>
+                  execution?.willRetry === false && !isModelRoutingWaiting(error)
+                    ? starts.failStart({ threadId: effect.threadId, runId, cause: error })
+                    : Effect.void,
+                ),
+              );
             }
           }
           return yield* base.execute(effect, execution);

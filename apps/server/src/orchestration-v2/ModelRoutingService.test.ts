@@ -7,6 +7,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
+  MODEL_ROUTING_PATHS,
   ModelRoutingPolicy,
   type ServerSettings,
   ModelRoutingAllocationRequest,
@@ -474,6 +475,121 @@ it.effect("keeps the model policy local when only preferences are shared", () =>
       ).pipe(Layer.provideMerge(NodeServices.layer)),
     ),
   ),
+);
+
+// seszat#fp2w: a restart that moved to another coordinator ended every open child, since the new
+// coordinator had no record of the allocation and that read as settled.
+it.effect.each(["started", "admitted"] as const)(
+  "keeps a child %s under the shared coordinator when a restart moves it to the local one",
+  (progress) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const directory = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "seszat-routing-moved-")),
+          ),
+          (path) => Effect.promise(() => NodeFSP.rm(path, { recursive: true, force: true })),
+        );
+        const tokenFile = NodePath.join(directory, "token");
+        const sharedStore = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            openModelRoutingStore({ dataDir: NodePath.join(directory, "shared") }),
+          ),
+          (store) => Effect.sync(() => store.close()),
+        );
+        sharedStore.writePolicy({
+          environmentId: EnvironmentId.make("moved-test"),
+          expectedRevision: null,
+          policy,
+        });
+        const answer = (path: string, body: never) => {
+          switch (path) {
+            case MODEL_ROUTING_PATHS.policy:
+              return sharedStore.readPolicy();
+            case MODEL_ROUTING_PATHS.state:
+              return sharedStore.readState(EnvironmentId.make("moved-test"));
+            case MODEL_ROUTING_PATHS.allocations:
+              return sharedStore.allocate(body);
+            case MODEL_ROUTING_PATHS.confirmations:
+              return sharedStore.confirm(body);
+            case MODEL_ROUTING_PATHS.activity:
+              return sharedStore.reportActivity(body);
+            case MODEL_ROUTING_PATHS.settlements:
+              return sharedStore.settle(body);
+            default:
+              return sharedStore.reconcile(body);
+          }
+        };
+        const coordinator = Layer.succeed(
+          HttpClient.HttpClient,
+          HttpClient.make((request) =>
+            Effect.sync(() => {
+              const body =
+                request.body._tag === "Uint8Array"
+                  ? JSON.parse(new TextDecoder().decode(request.body.body))
+                  : undefined;
+              return HttpClientResponse.fromWeb(
+                request,
+                Response.json(answer(new URL(request.url).pathname, body as never)),
+              );
+            }),
+          ),
+        );
+        const connect = (modelRouting: boolean) =>
+          Effect.gen(function* () {
+            const config = yield* ServerConfig;
+            yield* Effect.promise(async () => {
+              await NodeFSP.writeFile(tokenFile, "token");
+              await NodeFSP.writeFile(
+                NodePath.join(config.stateDir, "settings-sync.json"),
+                json({ url: "http://127.0.0.1:1234", tokenFile, modelRouting }),
+              );
+            });
+          });
+        const deps = Layer.mergeAll(
+          configLayerTest(directory, directory).pipe(Layer.provide(NodeServices.layer)),
+          Layer.mock(ServerEnvironmentIdentity)({
+            getEnvironmentId: Effect.succeed(EnvironmentId.make("moved-test")),
+          }),
+          Layer.mock(ProviderRegistry)({ getProviders: Effect.succeed([provider]) }),
+          coordinator,
+          NodeServices.layer,
+        );
+        const boot = () => Layer.fresh(layer.pipe(Layer.provide(deps)));
+        const threadId = ThreadId.make("moved-child");
+        const start = (allocationId: string, runId: string) =>
+          Effect.flatMap(ModelRoutingService, (routing) =>
+            routing.beforeStart({ allocationId, threadId, runId: RunId.make(runId) }),
+          );
+        yield* Effect.gen(function* () {
+          yield* connect(true).pipe(Effect.provide(deps));
+          const { allocationId } = yield* Effect.gen(function* () {
+            const routing = yield* ModelRoutingService;
+            const decision = yield* routing.allocate({
+              executionId: threadId,
+              complexity: "standard",
+              role: "implementer",
+            });
+            if (progress === "started") yield* start(decision.allocationId, "before");
+            return decision;
+          }).pipe(Effect.provide(boot()));
+          yield* connect(false).pipe(Effect.provide(deps));
+          yield* Effect.gen(function* () {
+            const routing = yield* ModelRoutingService;
+            expect((yield* routing.getState).allocations).toHaveLength(0);
+            yield* start(allocationId, "after");
+            yield* start(allocationId, "later");
+            // Closing it here is still final, whatever a coordinator knows.
+            yield* routing.releaseExecution(threadId);
+            expect((yield* start(allocationId, "late").pipe(Effect.flip)).message).toBe(
+              "The child's model allocation is not available.",
+            );
+          }).pipe(Effect.provide(boot()));
+        }).pipe(
+          Effect.provide(SqlitePersistence.layerMemory.pipe(Layer.provide(NodeServices.layer))),
+        );
+      }),
+    ),
 );
 
 it.effect("retains a durable selection across client restart and stops counting idle work", () =>
