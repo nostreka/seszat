@@ -1,5 +1,6 @@
 import {
   type AcpRegistryAcceptUrlAuthInput,
+  type AcpRegistryAcceptUrlAuthResult,
   type AcpRegistryUrlAuthAction,
   type ProviderInstanceId,
 } from "@seszat/contracts";
@@ -54,6 +55,7 @@ interface PendingUrlAuthAction {
   readonly action: AcpRegistryUrlAuthAction;
   readonly consent: Deferred.Deferred<boolean>;
   readonly expiresAt: DateTime.Utc;
+  readonly tracksCompletion: boolean;
 }
 
 export class AcpRegistryRuntimeCoordinator extends Context.Service<
@@ -108,10 +110,11 @@ export class AcpRegistryRuntimeCoordinator extends Context.Service<
     readonly requestUrlAuthentication: (
       instanceId: ProviderInstanceId,
       action: AcpRegistryUrlAuthAction,
+      onOpen?: (expiresAt: number) => Effect.Effect<void>,
     ) => Effect.Effect<boolean>;
     readonly acceptUrlAuthentication: (
       input: AcpRegistryAcceptUrlAuthInput,
-    ) => Effect.Effect<boolean>;
+    ) => Effect.Effect<AcpRegistryAcceptUrlAuthResult>;
     readonly getUrlAuthAction: (
       instanceId: ProviderInstanceId,
     ) => Effect.Effect<Option.Option<AcpRegistryUrlAuthAction>>;
@@ -318,7 +321,7 @@ const make = Effect.gen(function* () {
 
   const requestUrlAuthentication: AcpRegistryRuntimeCoordinator["Service"]["requestUrlAuthentication"] =
     Effect.fn("AcpRegistryRuntimeCoordinator.requestUrlAuthentication")(
-      function* (instanceId, action) {
+      function* (instanceId, action, onOpen) {
         const consent = yield* Deferred.make<boolean>();
         const createdAt = yield* DateTime.now;
         const expiresAt = DateTime.addDuration(createdAt, URL_AUTH_ACTION_TTL);
@@ -340,12 +343,13 @@ const make = Effect.gen(function* () {
           ),
         );
         return yield* Effect.gen(function* () {
+          if (onOpen) yield* onOpen(DateTime.toEpochMillis(expiresAt));
           yield* urlAuthActionPermit.withPermits(1)(
             Effect.gen(function* () {
               const previous = yield* Ref.modify(pendingUrlAuthActions, (current) => {
                 const next = new Map(current);
                 const existing = next.get(instanceId);
-                next.set(instanceId, { action: publishedAction, consent, expiresAt });
+                next.set(instanceId, { action: publishedAction, consent, expiresAt, tracksCompletion: !!onOpen });
                 return [existing, next] as const;
               });
               if (previous !== undefined) {
@@ -367,12 +371,15 @@ const make = Effect.gen(function* () {
   const acceptUrlAuthentication: AcpRegistryRuntimeCoordinator["Service"]["acceptUrlAuthentication"] =
     Effect.fn("AcpRegistryRuntimeCoordinator.acceptUrlAuthentication")(function* (input) {
       const pending = (yield* Ref.get(pendingUrlAuthActions)).get(input.instanceId);
-      if (pending?.action.elicitationId !== input.elicitationId) return false;
+      if (pending?.action.elicitationId !== input.elicitationId) return { accepted: false };
       if (DateTime.isGreaterThanOrEqualTo(yield* DateTime.now, pending.expiresAt)) {
         yield* Deferred.succeed(pending.consent, false).pipe(Effect.ignore);
-        return false;
+        return { accepted: false };
       }
-      return yield* Deferred.succeed(pending.consent, true);
+      const accepted = yield* Deferred.succeed(pending.consent, true);
+      return accepted && pending.tracksCompletion
+        ? { accepted, openUntil: DateTime.formatIso(pending.expiresAt) }
+        : { accepted };
     });
 
   const getUrlAuthAction: AcpRegistryRuntimeCoordinator["Service"]["getUrlAuthAction"] = Effect.fn(

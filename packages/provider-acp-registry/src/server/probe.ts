@@ -15,7 +15,9 @@ import {
 } from "@seszat/contracts";
 import { AcpRegistrySettings } from "../settings.ts";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
+import * as Queue from "effect/Queue";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -520,8 +522,42 @@ const isolateDeepSeekProbeHistory = Effect.fn("AcpRegistryProbe.isolateDeepSeekP
   },
 );
 
-export const probeAcpRegistryConfiguration = Effect.fn("AcpRegistryProbe.probeConfiguration")(
-  function* (input: AcpRegistryConfigurationProbeInput) {
+// The agent can signal completion explicitly or finish session/new directly. Accepting
+// the URL only tells it that the browser opened, so the clock stays paused then.
+const makeProbeDeadline = Effect.fnUntraced(function* (timeoutMs: number) {
+  const changed = yield* Queue.sliding<void>(1);
+  let deadline = (yield* Clock.currentTimeMillis) + timeoutMs;
+  let browser: { id: string; remaining: number } | undefined;
+  const pause = Effect.fnUntraced(function* (id: string, expiresAt: number) {
+    const now = yield* Clock.currentTimeMillis;
+    browser = { id, remaining: browser?.remaining ?? deadline - now };
+    deadline = expiresAt;
+    yield* Queue.offer(changed, undefined);
+  });
+  const resume = Effect.fnUntraced(function* (id?: string) {
+    if (!browser || (id !== undefined && id !== browser.id)) return;
+    deadline = (yield* Clock.currentTimeMillis) + browser.remaining;
+    browser = undefined;
+    yield* Queue.offer(changed, undefined);
+  });
+  const timeout = Effect.gen(function* () {
+    while (true) {
+      const left = deadline - (yield* Clock.currentTimeMillis);
+      if (left <= 0) break;
+      yield* Queue.take(changed).pipe(Effect.timeoutOption(left));
+    }
+    return yield* new AcpRegistryOperationError({
+      reason: browser ? "authentication_failed" : "probe_failed",
+      message: browser
+        ? "The browser sign-in did not finish in time."
+        : `The ACP agent did not create a test session within ${timeoutMs / 1_000} seconds. Agent startup may be slow; this check retries on the next provider refresh.`,
+    });
+  });
+  return { pause, resume, timeout };
+});
+
+const probeOnce = Effect.fn("AcpRegistryProbe.probeConfiguration")(
+  function* (input: AcpRegistryConfigurationProbeInput, onLink: (accepted: boolean) => void) {
     const catalog = yield* AcpRegistrySupport.AcpRegistryCatalog;
     const probeTimeoutMs = resolveProviderProbeTimeoutMs(
       "acp_registry",
@@ -537,6 +573,7 @@ export const probeAcpRegistryConfiguration = Effect.fn("AcpRegistryProbe.probeCo
       .resolve(input.settings, input.cwd, input.environment)
       .pipe(Effect.mapError(AcpRegistrySupport.toAcpRegistryOperationError));
 
+    const timing = yield* makeProbeDeadline(probeTimeoutMs);
     const openSession = Effect.gen(function* () {
       const spawn = yield* isolateDeepSeekProbeHistory(
         input.settings.commandPath,
@@ -567,15 +604,17 @@ export const probeAcpRegistryConfiguration = Effect.fn("AcpRegistryProbe.probeCo
             terminal: false,
           },
           clientInfo: { name: "seszat-provider-test", version: "0.0.0" },
+          // The probe owns the startup deadline, including URL prompts during the handshake.
+          startupRequestTimeout: Duration.infinity,
           authenticateOnAuthRequired: false,
           onInitialized: (initializeResult) =>
-            Ref.set(
+            timing.resume().pipe(Effect.andThen(Ref.set(
               authMethodsRef,
               normalizeAcpRegistryAuthMethods(initializeResult.authMethods, {
                 command: resolved.spawn.command,
                 args: resolved.spawn.args,
               }),
-            ),
+            ))),
           ...(input.settings.authMethodId ? { authMethodId: input.settings.authMethodId } : {}),
         }).pipe(
           Layer.provide(
@@ -597,6 +636,7 @@ export const probeAcpRegistryConfiguration = Effect.fn("AcpRegistryProbe.probeCo
         ReadonlyArray<EffectAcpSchema.SessionConfigOption> | undefined
       >(undefined);
       const modelsAdvertised = yield* Deferred.make<void>();
+      yield* runtime.handleElicitationComplete(({ elicitationId }) => timing.resume(elicitationId));
       yield* runtime.handleElicitation((request) =>
         Effect.gen(function* () {
           if (
@@ -621,8 +661,12 @@ export const probeAcpRegistryConfiguration = Effect.fn("AcpRegistryProbe.probeCo
           yield* Ref.set(authActionRef, action);
           const accepted = yield* Option.match(runtimeCoordinator, {
             onNone: () => Effect.succeed(false),
-            onSome: (coordinator) => coordinator.requestUrlAuthentication(input.instanceId, action),
+            onSome: (coordinator) => coordinator.requestUrlAuthentication(input.instanceId, action, (expiresAt) => {
+              onLink(false);
+              return timing.pause(elicitationId, expiresAt);
+            }),
           });
+          if (accepted) onLink(true);
           return accepted ? ({ action: "accept" } as const) : ({ action: "decline" } as const);
         }),
       );
@@ -654,6 +698,7 @@ export const probeAcpRegistryConfiguration = Effect.fn("AcpRegistryProbe.probeCo
           yield* Ref.get(authActionRef),
         );
       }
+      yield* timing.resume();
       const started = startResult.success;
       // Agents that persist sessions (OpenCode) would otherwise keep one empty session per probe.
       // The runtime only sends session/delete when the agent advertises it.
@@ -695,20 +740,9 @@ export const probeAcpRegistryConfiguration = Effect.fn("AcpRegistryProbe.probeCo
         liveConfiguration,
         runtime,
       };
-    }).pipe(
-      Effect.timeoutOrElse({
-        duration: probeTimeoutMs,
-        orElse: () =>
-          Effect.fail(
-            new AcpRegistryOperationError({
-              reason: "probe_failed",
-              message: `The ACP agent did not create a test session within ${probeTimeoutMs / 1_000} seconds. Agent startup may be slow; this check retries on the next provider refresh.`,
-            }),
-          ),
-      }),
-    );
+    });
     return yield* Effect.gen(function* () {
-      const session = yield* openSession;
+      const session = yield* Effect.raceFirst(openSession, timing.timeout);
       const result: AcpRegistryConfigurationProbeResult = {
         probe: acpRegistryProbeResult(
           input.instanceId,
@@ -744,6 +778,27 @@ export const probeAcpRegistryConfiguration = Effect.fn("AcpRegistryProbe.probeCo
   },
   Effect.scoped,
 );
+
+export const probeAcpRegistryConfiguration = Effect.fnUntraced(function* (
+  input: AcpRegistryConfigurationProbeInput,
+  onBrowserSignIn: () => void,
+) {
+  // A retry needs a new, live agent process. Never replay a consumed URL or keep
+  // launching replacements for an unattended account.
+  let replacement = false;
+  while (true) {
+    let offered = false;
+    let accepted = false;
+    const result = yield* Effect.result(probeOnce(input, (opened) => {
+      offered = true;
+      accepted = opened;
+      onBrowserSignIn();
+    }));
+    if (Result.isSuccess(result)) return result.success;
+    if (!offered || (replacement && !accepted)) return yield* result.failure;
+    replacement = true;
+  }
+});
 
 const MANAGEMENT_TIMEOUT = Duration.seconds(60);
 
