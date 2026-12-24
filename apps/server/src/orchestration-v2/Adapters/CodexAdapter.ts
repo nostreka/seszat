@@ -178,7 +178,10 @@ import {
   shouldPersistProviderEvent,
 } from "../../provider/EventNdjsonLogger.ts";
 import * as ProviderEventLoggers from "@seszat/provider-core/server/ProviderEventLoggers";
-import { CODEX_APPLICATION_CONFIG, resolveCodexLaunchArgs } from "../../provider/codexLaunchArgs.ts";
+import {
+  CODEX_APPLICATION_CONFIG,
+  resolveCodexLaunchArgs,
+} from "../../provider/codexLaunchArgs.ts";
 import {
   mergeProviderInstanceEnvironment,
   withVendorCliInstallPath,
@@ -591,12 +594,7 @@ export interface CodexDynamicToolProjection extends McpToolPresentation {
 
 // Private skill reads carry turn-scoped content; redact them from protocol logs and remote lending items.
 function isGuidanceRead(item: unknown) {
-  return (
-    typeof item === "object" &&
-    item !== null &&
-    "tool" in item &&
-    item.tool === "read_skill"
-  );
+  return typeof item === "object" && item !== null && "tool" in item && item.tool === "read_skill";
 }
 
 // An event turn reaches the conversation only through its application's tools. An asynchronous
@@ -1145,13 +1143,23 @@ function providerSession(input: {
   };
 }
 
+interface CodexMcpStartupFailure {
+  readonly signIn: { readonly signInExpired?: boolean } | undefined;
+  readonly error?: string | null | undefined;
+}
+
 /** Codex names an expired sign-in, but a missing one only in text that says to run `codex mcp login`. */
-const codexMcpStartupNeedsSignIn = (payload: {
+export const codexMcpStartupFailure = (payload: {
   readonly failureReason?: string | null;
   readonly error?: string | null;
-}) =>
-  payload.failureReason === "reauthenticationRequired" ||
-  (payload.error ?? "").includes("mcp login");
+}): CodexMcpStartupFailure => {
+  const signInExpired = payload.failureReason === "reauthenticationRequired";
+  return {
+    signIn:
+      signInExpired || (payload.error ?? "").includes("mcp login") ? { signInExpired } : undefined,
+    error: payload.error,
+  };
+};
 
 /** A sign-in Codex started, waiting for its callback page on this machine to be opened. */
 interface CodexMcpSignIn {
@@ -2553,7 +2561,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
       .pipe(
         Effect.flatMap((session) =>
           session?.gatewaySignInRequired === undefined
-            ? Effect.succeed(false)
+            ? Effect.undefined
             : session.gatewaySignInRequired(server),
         ),
       );
@@ -2937,7 +2945,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           }),
         );
         // Codex reports MCP startup on thread start, usually before the turn context exists.
-        const pendingMcpStartup = new Map<string, Map<string, boolean | null>>();
+        const pendingMcpStartup = new Map<string, Map<string, CodexMcpStartupFailure | null>>();
         // By server name: the shared app-server signs a server in for every thread at once.
         const mcpSignIns = new Map<string, CodexMcpSignIn>();
         const turnTokenUsageByThread = new Map<string, CodexTurnTokenUsageState>();
@@ -3432,19 +3440,20 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           const threadId = root?.appThreadId ?? appThreadByNativeThread.get(nativeThreadId);
           if (threadId === undefined) return;
           pendingMcpStartup.delete(nativeThreadId);
-          for (const [name, needsAuth] of failures) {
-            if (needsAuth === null) {
+          for (const [name, failure] of failures) {
+            if (failure === null) {
               yield* mcpSessions.reportStartup(threadId, adapterOptions.instanceId, name, null);
               continue;
             }
-            const signIn = needsAuth || (yield* gatewaySignInRequired(threadId, name));
+            const signIn = failure.signIn ?? (yield* gatewaySignInRequired(threadId, name));
             const providerThreadId =
               root?.id ??
               idAllocator.derive.providerThread({ driver: CODEX_PROVIDER, nativeThreadId });
             yield* mcpSessions.reportStartup(threadId, adapterOptions.instanceId, name, {
               // Codex splits config override keys on every dot.
               canDisable: !name.includes("."),
-              ...(signIn ? { signIn: { threadId, providerThreadId } } : {}),
+              error: failure.error,
+              ...(signIn ? { signIn: { threadId, providerThreadId }, ...signIn } : {}),
             });
           }
         });
@@ -6441,7 +6450,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             yield* reportStartupPhase();
             if (CODEX_T3_MCP_SERVERS.has(payload.name)) return;
             const pending =
-              pendingMcpStartup.get(payload.threadId) ?? new Map<string, boolean | null>();
+              pendingMcpStartup.get(payload.threadId) ??
+              new Map<string, CodexMcpStartupFailure | null>();
             if (payload.status !== "failed" && payload.status !== "ready") {
               pending.delete(payload.name);
               if (!pending.size) pendingMcpStartup.delete(payload.threadId);
@@ -6449,7 +6459,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             }
             pending.set(
               payload.name,
-              payload.status === "failed" ? codexMcpStartupNeedsSignIn(payload) : null,
+              payload.status === "failed" ? codexMcpStartupFailure(payload) : null,
             );
             pendingMcpStartup.set(payload.threadId, pending);
             yield* reportMcpStartup(payload.threadId);

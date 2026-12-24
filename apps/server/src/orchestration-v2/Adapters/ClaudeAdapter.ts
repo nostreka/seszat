@@ -6766,7 +6766,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       .pipe(
         Effect.flatMap((session) =>
           session?.gatewaySignInRequired === undefined
-            ? Effect.succeed(false)
+            ? Effect.undefined
             : session.gatewaySignInRequired(server),
         ),
       );
@@ -7838,9 +7838,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             };
           }
           const shown = application === undefined ? event : applicationEvent(event);
-          return shown === undefined
-            ? Effect.void
-            : Queue.offer(events, shown).pipe(Effect.asVoid);
+          return shown === undefined ? Effect.void : Queue.offer(events, shown).pipe(Effect.asVoid);
         };
         // An application's tools may read or change private context, so a call keeps only its name
         // and status. An event turn reaches the conversation only through those tools.
@@ -10554,13 +10552,18 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 );
               if (status.status !== "needs-auth" && status.status !== "failed") continue;
               const threadId = context.input.threadId;
+              // Claude reports the same status for an expired sign-in and one never made.
               const signIn =
-                status.status === "needs-auth" ||
-                (yield* gatewaySignInRequired(threadId, status.name));
+                (yield* gatewaySignInRequired(threadId, status.name)) ??
+                (status.status === "needs-auth" ? {} : undefined);
               yield* mcpSessions.reportStartup(threadId, adapterOptions.instanceId, status.name, {
                 canDisable: true,
+                error: status.error,
                 ...(signIn
-                  ? { signIn: { threadId, providerThreadId: context.input.providerThread.id } }
+                  ? {
+                      signIn: { threadId, providerThreadId: context.input.providerThread.id },
+                      ...signIn,
+                    }
                   : {}),
               });
             }

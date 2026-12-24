@@ -22,8 +22,31 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { ServerConfig } from "../../config.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import { linkApplicationCodexHome } from "../../provider/Drivers/CodexHomeLayout.ts";
-import { codexApplicationThreadParams, makeCodexAdapter } from "./CodexAdapter.ts";
+import {
+  codexApplicationThreadParams,
+  codexMcpStartupFailure,
+  makeCodexAdapter,
+} from "./CodexAdapter.ts";
 import type { CodexAppServerClientFactoryShape } from "./CodexAdapterSupport.ts";
+
+// Recorded from Codex 0.180.0. Telling someone who never signed in that their sign-in expired is wrong.
+it("tells an expired MCP sign-in from one that was never made", () => {
+  assert.deepEqual(
+    codexMcpStartupFailure({
+      error: "The x MCP server requires OAuth reauthentication. Run `codex mcp login x`.",
+      failureReason: "reauthenticationRequired",
+    }).signIn,
+    { signInExpired: true },
+  );
+  assert.deepEqual(
+    codexMcpStartupFailure({
+      error: "The x MCP server is not logged in. Run `codex mcp login x`.",
+      failureReason: null,
+    }).signIn,
+    { signInExpired: false },
+  );
+  assert.isUndefined(codexMcpStartupFailure({ error: "connection closed" }).signIn);
+});
 
 // Opting into interactive tools must not grant execution or widen other applications' access.
 it("keeps web lookups and default-mode questions opt-in for isolated applications", () => {

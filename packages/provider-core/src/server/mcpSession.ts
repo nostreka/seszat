@@ -34,6 +34,11 @@ export function parseMcpToolExposureMode(
   return trimmed === "deferred" || trimmed === "deferred-proxy" ? trimmed : undefined;
 }
 
+/** `signInExpired` only when Seszat held a sign-in that stopped working; it forgets lapsed ones. */
+export interface McpGatewaySignInRequired {
+  readonly signInExpired?: true;
+}
+
 /**
  * The user's tools for one thread, resolved from settings and the thread's overrides when the
  * session is prepared. Adapters add the servers next to `seszat` and hide
@@ -84,10 +89,12 @@ export interface McpProviderSessionConfig {
     | { readonly id: ProjectId; readonly servers: ReadonlySet<string> }
     | undefined;
   /**
-   * Labs MCP gateway: whether Seszat must sign this routed server in again before it can serve it.
+   * Labs MCP gateway: set when Seszat must sign this routed server in again before it can serve it.
    * Only then should Settings offer sign-in for a failed startup.
    */
-  readonly gatewaySignInRequired?: (server: string) => Effect.Effect<boolean>;
+  readonly gatewaySignInRequired?: (
+    server: string,
+  ) => Effect.Effect<McpGatewaySignInRequired | undefined>;
 }
 
 export function withAgentDeviceEnvironment(

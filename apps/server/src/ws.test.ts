@@ -2733,7 +2733,17 @@ it.live("provider accounts and hubs stay with the owner across config snapshots 
       },
       providerInstances: { [instanceId]: { driver, displayName: "private-instance" } },
     });
-    const scopes = [AuthOrchestrationReadScope];
+    const scopes = [AuthOrchestrationReadScope, AuthProvidersManageScope];
+    const failures = [
+      {
+        instanceId,
+        name: "private-server",
+        canDisable: true,
+        definedBy: "agent" as const,
+        projectId: null,
+        reason: "private-reason",
+      },
+    ];
     for (const subject of ["owner", "guest"]) {
       const session = {
         sessionId: AuthSessionId.make(subject),
@@ -2747,6 +2757,10 @@ it.live("provider accounts and hubs stay with the owner across config snapshots 
       const services = Layer.mergeAll(
         layerConfigRpcServices,
         Layer.succeed(ThreadPeople.ThreadPeople, people),
+        Layer.mock(McpProviderSessions.McpProviderSessions)({
+          startupFailures: Effect.succeed(failures),
+          startupFailureChanges: Stream.make(failures),
+        }),
         Layer.mock(SettingsSync.SettingsSync)({
           get: Effect.succeed({
             enabled: true,
@@ -2832,6 +2846,7 @@ it.live("provider accounts and hubs stay with the owner across config snapshots 
           "private-fixture-only",
           "private-theme",
           "private-project",
+          "private-reason",
         ])
           assert.include(wire, value);
       } else {

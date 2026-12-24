@@ -19,6 +19,7 @@ import type * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
 import type { McpProviderSessionConfig } from "./mcpSession.ts";
+import { mcpStartupReason } from "./mcpStartupReason.ts";
 import { randomUuidV4 } from "./randomUuid.ts";
 
 // Other providers may never consume these references.
@@ -88,7 +89,12 @@ export class McpProviderSessions extends Context.Service<
       threadId: ThreadId,
       instanceId: ProviderInstanceId,
       name: string,
-      failure: Pick<McpStartupFailure, "canDisable" | "signIn"> | null,
+      failure:
+        | (Pick<McpStartupFailure, "canDisable" | "signIn" | "signInExpired"> & {
+            /** The agent's own message, untrusted; only a recognized reason is kept. */
+            readonly error?: string | null | undefined;
+          })
+        | null,
     ) => Effect.Effect<void>;
     readonly clearStartupFailures: (
       matches: (failure: StartupFailure) => boolean,
@@ -341,11 +347,21 @@ const make = Effect.gen(function* () {
           );
           if (status === null)
             return index < 0 ? Option.none() : Option.some(current.toSpliced(index, 1));
-          const failure: StartupFailure = { instanceId, name, definedBy, projectId, ...status };
+          const { error, ...known } = status;
+          const failure: StartupFailure = {
+            instanceId,
+            name,
+            definedBy,
+            projectId,
+            ...known,
+            ...(status.signIn === undefined ? { reason: mcpStartupReason(error) } : {}),
+          };
           if (index < 0) return Option.some([...current, failure]);
           const previous = current[index]!;
           return previous.canDisable === failure.canDisable &&
-            previous.signIn?.providerThreadId === failure.signIn?.providerThreadId
+            previous.signIn?.providerThreadId === failure.signIn?.providerThreadId &&
+            previous.signInExpired === failure.signInExpired &&
+            previous.reason === failure.reason
             ? Option.none()
             : Option.some(current.with(index, failure));
         });

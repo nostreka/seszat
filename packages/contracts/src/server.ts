@@ -276,6 +276,10 @@ export const McpStartupFailure = Schema.Struct({
   signIn: Schema.optionalKey(
     Schema.Struct({ threadId: ThreadId, providerThreadId: ProviderThreadId }),
   ),
+  /** Whether an earlier sign-in expired, or none was made; absent when nobody can tell. */
+  signInExpired: Schema.optionalKey(Schema.Boolean),
+  /** Why a server that needs no sign-in didn't start; null when the agent gave no reason. */
+  reason: Schema.optionalKey(Schema.NullOr(Schema.String)),
 });
 export type McpStartupFailure = typeof McpStartupFailure.Type;
 
