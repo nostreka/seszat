@@ -2,7 +2,8 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as NodeCrypto from "node:crypto";
-import { lstat } from "node:fs/promises";
+import { lstat, lutimes } from "node:fs/promises";
+import { withWorkspaceLease } from "./workspaceLease.ts";
 
 /**
  * The folder name of a thread's temporary directory. Derived from the id alone, so cleanup can
@@ -39,17 +40,27 @@ export const ensureThreadTempDir = Effect.fn("ensureThreadTempDir")(function* (
         throw new Error("Temporary directory is not private or belongs to another user.");
       }
     });
-  return yield* fileSystem.makeDirectory(root, { recursive: true, mode: 0o700 }).pipe(
-    Effect.andThen(check(root)),
-    Effect.andThen(fileSystem.makeDirectory(directory, { recursive: true, mode: 0o700 })),
-    Effect.andThen(check(directory)),
-    Effect.as(directory),
-    Effect.catch((cause) =>
-      Effect.logWarning("Could not create the thread's temporary directory.", {
-        threadId,
-        directory,
-        cause,
-      }).pipe(Effect.as(undefined)),
+  return yield* withWorkspaceLease(
+    directory,
+    fileSystem.makeDirectory(root, { recursive: true, mode: 0o700 }).pipe(
+      Effect.andThen(check(root)),
+      Effect.andThen(fileSystem.makeDirectory(directory, { recursive: true, mode: 0o700 })),
+      Effect.andThen(check(directory)),
+      // A terminal can request this folder before its session appears in the live list.
+      Effect.andThen(
+        Effect.tryPromise(() => {
+          const now = new Date();
+          return lutimes(directory, now, now);
+        }),
+      ),
+      Effect.as(directory),
+      Effect.catch((cause) =>
+        Effect.logWarning("Could not create the thread's temporary directory.", {
+          threadId,
+          directory,
+          cause,
+        }).pipe(Effect.as(undefined)),
+      ),
     ),
   );
 });

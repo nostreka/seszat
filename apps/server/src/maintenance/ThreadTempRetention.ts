@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import { threadTempKey, threadTempRoot } from "../workspace/threadTempDir.ts";
+import { withWorkspaceLease } from "../workspace/workspaceLease.ts";
 import * as fs from "node:fs/promises";
 import type { ManagedRetention } from "@seszat/contracts";
 import * as Effect from "effect/Effect";
@@ -73,6 +74,7 @@ export const make = Effect.fn("ThreadTempRetention.make")(function* (input: {
       const key = threadTempKey(thread_id);
       if (keys.has(key)) owners.set(key, owners.has(key) ? null : thread_id);
     }
+    let snapshot: ProcessCwdSnapshot | undefined;
     for (const [key, id] of owners) {
       if (!id || (options.threadId && options.threadId !== id)) continue;
       const folder = path.join(root, key);
@@ -90,7 +92,7 @@ export const make = Effect.fn("ThreadTempRetention.make")(function* (input: {
         retained.push(id);
         continue;
       }
-      const snapshot = yield* input.processes;
+      snapshot ??= yield* input.processes;
       if (!snapshot.available || processUsesWorkspace(path, snapshot.cwds, folder)) {
         retained.push(id);
         continue;
@@ -129,32 +131,38 @@ export const make = Effect.fn("ThreadTempRetention.make")(function* (input: {
         retained.push(id);
         continue;
       }
-      const fresh = yield* input.processes;
-      const [current] = yield* ownerOf(id);
-      if (
-        !fresh.available ||
-        processUsesWorkspace(path, fresh.cwds, folder) ||
-        !current ||
-        current.protected ||
-        current.activity !== owner.activity ||
-        current.finished !== owner.finished ||
-        (yield* input.terminalThreads).has(id)
-      ) {
-        retained.push(id);
-        continue;
-      }
-      const cleaned = yield* Effect.tryPromise(async () => {
-        const latest = await fs.lstat(folder);
-        if (
-          !(await fs.lstat(root)).isDirectory() ||
-          latest.dev !== safe.dev ||
-          latest.ino !== safe.ino ||
-          latest.mtimeMs !== safe.mtimeMs
-        )
-          return false;
-        await fs.rm(folder, { recursive: true });
-        return true;
-      }).pipe(Effect.orElseSucceed(() => false));
+      const cleaned = yield* withWorkspaceLease(
+        folder,
+        Effect.gen(function* () {
+          const fresh = yield* input.processes;
+          const [current] = yield* ownerOf(id);
+          if (
+            !fresh.available ||
+            processUsesWorkspace(path, fresh.cwds, folder) ||
+            !current ||
+            current.protected ||
+            current.activity !== owner.activity ||
+            current.finished !== owner.finished ||
+            (yield* input.terminalThreads).has(id)
+          ) {
+            return false;
+          }
+          return yield* Effect.tryPromise(async () => {
+            const latest = await fs.lstat(folder);
+            if (
+              !(await fs.lstat(root)).isDirectory() ||
+              latest.uid !== safe.uid ||
+              latest.mode !== safe.mode ||
+              latest.dev !== safe.dev ||
+              latest.ino !== safe.ino ||
+              latest.mtimeMs !== safe.mtimeMs
+            )
+              return false;
+            await fs.rm(folder, { recursive: true });
+            return true;
+          }).pipe(Effect.orElseSucceed(() => false));
+        }),
+      );
       (cleaned ? removed : retained).push(id);
     }
     return { removed, retained };

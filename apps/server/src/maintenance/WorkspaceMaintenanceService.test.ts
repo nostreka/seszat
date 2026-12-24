@@ -16,7 +16,7 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { SourceRecordingService } from "../sourceRecording/SourceRecordingService.ts";
 import { GitVcsDriver, layer as GitVcsDriverLayer } from "../vcs/GitVcsDriver.ts";
-import { threadTempKey, threadTempRoot } from "../workspace/threadTempDir.ts";
+import { ensureThreadTempDir, threadTempKey, threadTempRoot } from "../workspace/threadTempDir.ts";
 import * as ThreadTempRetention from "./ThreadTempRetention.ts";
 import * as WorkspaceMaintenanceService from "./WorkspaceMaintenanceService.ts";
 
@@ -432,7 +432,7 @@ it.effect("only expires a known private temp directory after a fresh owner and p
         yield* fs.makeTempDirectoryScoped({ prefix: "ws-maint-temp-" }),
       );
       const folder = (id: string) => path.join(threadTempRoot(root, path), threadTempKey(id));
-      const now = Date.now() + 3_600_000;
+      const now = Date.now();
       const at = new Date(now - 45 * 60_000).toISOString();
       const ids = [
         "child",
@@ -448,6 +448,9 @@ it.effect("only expires a known private temp directory after a fresh owner and p
       for (const id of ids) {
         yield* fs.makeDirectory(folder(id), { recursive: true, mode: 0o700 });
         yield* fs.writeFileString(path.join(folder(id), "data"), "temp");
+        const old = new Date(at);
+        yield* fs.utimes(path.join(folder(id), "data"), old, old);
+        yield* fs.utimes(folder(id), old, old);
         if (id === "unknown") continue;
         const payload = {
           settledAt: at,
@@ -460,6 +463,9 @@ it.effect("only expires a known private temp directory after a fresh owner and p
       }
       yield* fs.makeDirectory(path.join(folder("git"), ".git"));
       yield* fs.symlink(folder("parent"), path.join(folder("link"), "symlink"));
+      const old = new Date(at);
+      for (const id of ["git", "link"]) yield* fs.utimes(folder(id), old, old);
+      yield* fs.utimes(path.join(folder("git"), ".git"), old, old);
       let available = false;
       let scans = 0;
       const make = ThreadTempRetention.make({
@@ -482,9 +488,11 @@ it.effect("only expires a known private temp directory after a fresh owner and p
       expect(scans).toBe(2);
       expect((yield* sweep({ ...apply, apply: false })).removed).toEqual([]);
       expect(yield* fs.exists(folder("child"))).toBe(true);
+      expect(yield* ensureThreadTempDir(root, "child")).toBe(folder("child"));
+      expect((yield* sweep({ ...apply, threadId: "child" })).removed).toEqual([]);
       // Rebuild the service to simulate restarting after a failed scan.
       const restarted = yield* make;
-      expect((yield* restarted(apply)).removed).toEqual(["child"]);
+      expect((yield* restarted({ ...apply, now: now + 31 * 60_000 })).removed).toEqual(["child"]);
       for (const id of ids)
         expect(yield* fs.exists(path.join(folder(id), "data"))).toBe(id !== "child");
       expect(
