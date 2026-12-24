@@ -12,7 +12,10 @@ import {
 
 import * as OneDevCli from "./OneDevCli.ts";
 import { parseDiffFileRevisions } from "@seszat/source-control-core/server/diffFileRevisions";
-import { dedupeChecks } from "@seszat/source-control-core/server/pullRequestChecks";
+import {
+  dedupeChecks,
+  rollupCheckStatuses,
+} from "@seszat/source-control-core/server/pullRequestChecks";
 import {
   PullRequestProviderError,
   type ProviderChangeRequest,
@@ -197,6 +200,7 @@ export const make = Effect.gen(function* () {
           ],
           { concurrency: 2 },
         );
+        const checks = toChecks([...headBuilds, ...mergeBuilds]);
         const closedAt = pullRequest.state === "open" ? null : timestamp(pullRequest.updatedAt);
         return {
           ...toChangeRequest(pullRequest),
@@ -206,7 +210,8 @@ export const make = Effect.gen(function* () {
           mergedAt: pullRequest.state === "merged" ? closedAt : null,
           closedAt: pullRequest.state === "closed" ? closedAt : null,
           reviewers: [],
-          checks: toChecks([...headBuilds, ...mergeBuilds]),
+          checks,
+          checksState: rollupCheckStatuses(checks.map((check) => check.status)),
           mergeCapabilities: { merge: false, squash: false, rebase: false },
           viewerPermissions: VIEWER_PERMISSIONS,
         } satisfies ProviderChangeRequestDetail;
