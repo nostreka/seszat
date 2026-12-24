@@ -215,7 +215,7 @@ it.effect("managed sweep keeps personal files, unreachable commits and retained 
         yield* fs.writeFileString(path.join(scratch(name), "notes.txt"), "personal\n");
       }
 
-      for (const name of ["settled", "pinned", "idle"]) {
+      for (const name of ["settled", "pinned", "personal-pin", "idle"]) {
         if (name !== "idle") git(repo, "worktree", "add", "-q", "-b", `feat/${name}`, wt(name));
         for (const dir of ["node_modules", "dist"]) {
           yield* fs.makeDirectory(path.join(wt(name), dir));
@@ -233,6 +233,15 @@ it.effect("managed sweep keeps personal files, unreachable commits and retained 
       yield* thread(
         "t-pinned",
         { workspaceRoot: wt("pinned"), settledAt: ago(80), pinnedAt: ago(80) },
+        ago(80),
+      );
+      yield* thread(
+        "t-personal",
+        {
+          workspaceRoot: wt("personal-pin"),
+          settledAt: ago(80),
+          personalStates: { guest: { pinnedAt: ago(80) } },
+        },
         ago(80),
       );
       yield* thread("t-env", { workspaceRoot: wt("env"), branch: "feat/env" }, ago(200), ago(120));
@@ -280,7 +289,7 @@ it.effect("managed sweep keeps personal files, unreachable commits and retained 
       const sweep = { apply: true, managedOnly: true, retention: { buildHours: 2 } };
       yield* service.run(sweep);
       const report = yield* service.run(sweep);
-      for (const name of ["pinned", "idle", "settled"]) {
+      for (const name of ["pinned", "personal-pin", "idle", "settled"]) {
         expect(yield* fs.exists(path.join(wt(name), "node_modules", "output"))).toBe(true);
         expect(yield* fs.exists(path.join(wt(name), "dist", "output"))).toBe(name !== "settled");
       }
@@ -293,6 +302,7 @@ it.effect("managed sweep keeps personal files, unreachable commits and retained 
       expect(status).toEqual({
         "worktrees/repo/detached": "protected: A detached HEAD must be preserved before cleanup.",
         "worktrees/repo/env": "protected: The workspace still contains ignored files.",
+        "worktrees/repo/personal-pin": "protected: An owning Seszat thread is pinned.",
         "worktrees/repo/pinned": "protected: An owning Seszat thread is pinned.",
         "worktrees/repo/settled":
           "retained: The workspace has not reached its inactivity threshold.",
@@ -438,6 +448,7 @@ it.effect("only expires a known private temp directory after a fresh owner and p
         "child",
         "parent",
         "pinned",
+        "personal-pin",
         "terminal",
         "busy",
         "git",
@@ -455,6 +466,7 @@ it.effect("only expires a known private temp directory after a fresh owner and p
         const payload = {
           settledAt: at,
           ...(id === "pinned" && { pinnedAt: at }),
+          personalStates: { guest: { pinnedAt: id === "personal-pin" ? at : null } },
           ...(id !== "parent" && { lineage: { parentThreadId: "parent" } }),
         };
         yield* sql`INSERT INTO orchestration_v2_projection_threads

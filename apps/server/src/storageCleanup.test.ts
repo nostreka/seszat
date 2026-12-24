@@ -1899,6 +1899,7 @@ describe("subagent worktree ownership", () => {
     "pending-parent",
     "unsettled-child",
     "pinned-child",
+    "personal-pin",
     "fork",
     "missing-parent",
     "cycle",
@@ -1943,6 +1944,15 @@ describe("subagent worktree ownership", () => {
         latestRunCompletedAt: scenario === "recent-child-activity" ? at(-2 * DAY_MS) : null,
         settledOverride: scenario === "unsettled-child" ? "active" : null,
         pinnedAt: scenario === "pinned-child" ? at(-DAY_MS) : null,
+        personalStates: {
+          guest: {
+            pinnedAt: scenario === "personal-pin" ? at(-DAY_MS) : null,
+            lastVisitedAt: null,
+            pinOrderKey: null,
+            snoozedUntil: null,
+            snoozedAt: null,
+          },
+        },
       });
       const middle = shell({
         id: ThreadId.make("middle"),
@@ -1966,7 +1976,7 @@ describe("subagent worktree ownership", () => {
           ? scenario === "immediate"
             ? "Settled for 0 days"
             : "Settled for 20 days"
-          : scenario === "pinned-child"
+          : scenario === "pinned-child" || scenario === "personal-pin"
             ? "Thread is pinned"
             : scenario === "settle-grace"
               ? "Settled moments ago"

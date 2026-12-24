@@ -34,6 +34,8 @@ export const make = Effect.fn("ThreadTempRetention.make")(function* (input: {
       ), t.updated_at)) AS activity,
       json_extract(t.payload_json, '$.lineage.parentThreadId') IS NOT NULL AS child,
       (json_extract(t.payload_json, '$.pinnedAt') IS NOT NULL
+       OR EXISTS (SELECT 1 FROM json_each(t.payload_json, '$.personalStates') AS person
+          WHERE json_extract(person.value, '$.pinnedAt') IS NOT NULL)
        OR EXISTS (SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id = t.thread_id
           AND status IN ('queued', 'preparing', 'starting', 'running', 'waiting'))
        OR EXISTS (SELECT 1 FROM orchestration_v2_projection_provider_sessions WHERE thread_id = t.thread_id

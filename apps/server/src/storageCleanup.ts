@@ -343,6 +343,13 @@ function worktreeOwner<T extends Pick<OrchestrationV2ThreadShell, "id" | "lineag
   return owner;
 }
 
+function isThreadPinned(thread: Pick<OrchestrationV2ThreadShell, "pinnedAt" | "personalStates">) {
+  return (
+    thread.pinnedAt != null ||
+    Object.values(thread.personalStates ?? {}).some((state) => state.pinnedAt != null)
+  );
+}
+
 function worktreeSettlementChain(
   thread: OrchestrationV2ThreadShell,
   byId: ReadonlyMap<ThreadId, OrchestrationV2ThreadShell>,
@@ -355,7 +362,7 @@ function worktreeSettlementChain(
     if (
       current.lineage.relationshipToParent !== "subagent" ||
       current.settledOverride === "active" ||
-      current.pinnedAt != null
+      isThreadPinned(current)
     )
       return [];
     const parent = byId.get(current.lineage.parentThreadId!);
@@ -2126,7 +2133,7 @@ const make = Effect.gen(function* () {
         if (!exists) return;
         if (preview && (yield* occupies(preview.gone, guardedPath))) return;
         if (!enabled) return keep("no rules apply");
-        if (group.some((member) => member.pinnedAt != null)) return keep("thread is pinned");
+        if (group.some(isThreadPinned)) return keep("thread is pinned");
         if (deleted && !settings.worktreeOnDelete) return keep("no rules apply");
         const elsewhere = yield* threadsElsewhereInFolder(liveKeys);
         if (elsewhere > 0 || (members.length > 1 && worktreeOwner(members) === undefined))
@@ -2267,7 +2274,7 @@ const make = Effect.gen(function* () {
                 const previous = group.find((member) => member.id === shell.id);
                 return (
                   previous === undefined ||
-                  shell.pinnedAt != null ||
+                  isThreadPinned(shell) ||
                   shell.branch !== thread.branch ||
                   !Equal.equals(shell.settledAt, previous.settledAt) ||
                   (shell.settledAt !== null &&
