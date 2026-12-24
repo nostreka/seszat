@@ -1966,15 +1966,17 @@ describe("subagent worktree ownership", () => {
           ? scenario === "immediate"
             ? "Settled for 0 days"
             : "Settled for 20 days"
-          : scenario === "settle-grace"
-            ? "Settled moments ago"
-            : scenario === "recent-settle"
-              ? "Settled for 0 of 8 days"
-              : scenario === "recent-child-activity"
-                ? "Settled for 2 of 8 days"
-                : scenario === "running-child" || scenario === "pending-child"
-                  ? "Thread is running or has pending work"
-                  : "Not settled",
+          : scenario === "pinned-child"
+            ? "Thread is pinned"
+            : scenario === "settle-grace"
+              ? "Settled moments ago"
+              : scenario === "recent-settle"
+                ? "Settled for 0 of 8 days"
+                : scenario === "recent-child-activity"
+                  ? "Settled for 2 of 8 days"
+                  : scenario === "running-child" || scenario === "pending-child"
+                    ? "Thread is running or has pending work"
+                    : "Not settled",
       });
     }).pipe(Effect.provide(cleanupTestLayer)),
   );
