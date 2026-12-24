@@ -379,6 +379,11 @@ it.effect("gives each thread a private temporary directory that stays the same",
     assert.equal((yield* policy.resolve({ thread, modelSelection })).tempDir, directory);
     assert.isTrue(yield* fs.exists(directory));
 
+    if (process.platform !== "win32") {
+      yield* fs.remove(directory, { recursive: true });
+      yield* fs.symlink(second.tempDir!, directory);
+      assert.isUndefined((yield* policy.resolve({ thread, modelSelection })).tempDir);
+    }
     yield* fs.remove(`${baseDir}/tmp`, { recursive: true });
     yield* fs.writeFileString(`${baseDir}/tmp`, "in the way");
     const unavailable = yield* policy.resolve({ thread, modelSelection });

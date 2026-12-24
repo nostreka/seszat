@@ -2,6 +2,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as NodeCrypto from "node:crypto";
+import { lstat } from "node:fs/promises";
 
 /**
  * The folder name of a thread's temporary directory. Derived from the id alone, so cleanup can
@@ -24,8 +25,24 @@ export const ensureThreadTempDir = Effect.fn("ensureThreadTempDir")(function* (
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const directory = path.join(threadTempRoot(baseDir, path), threadTempKey(threadId));
-  return yield* fileSystem.makeDirectory(directory, { recursive: true, mode: 0o700 }).pipe(
+  const root = threadTempRoot(baseDir, path);
+  const directory = path.join(root, threadTempKey(threadId));
+  const check = (target: string) =>
+    Effect.tryPromise(async () => {
+      const info = await lstat(target);
+      if (
+        !info.isDirectory() ||
+        (process.getuid &&
+          (info.uid !== process.getuid() ||
+            (target === directory && (info.mode & 0o777) !== 0o700)))
+      ) {
+        throw new Error("Temporary directory is not private or belongs to another user.");
+      }
+    });
+  return yield* fileSystem.makeDirectory(root, { recursive: true, mode: 0o700 }).pipe(
+    Effect.andThen(check(root)),
+    Effect.andThen(fileSystem.makeDirectory(directory, { recursive: true, mode: 0o700 })),
+    Effect.andThen(check(directory)),
     Effect.as(directory),
     Effect.catch((cause) =>
       Effect.logWarning("Could not create the thread's temporary directory.", {

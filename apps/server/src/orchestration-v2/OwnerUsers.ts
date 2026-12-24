@@ -44,7 +44,7 @@ export const ownerTempRoot = (owner: OwnerUser) => `${owner.home}/.local/share/s
 
 // Only the folder itself is private: the parents also hold scratch folders the server reads.
 const PRIVATE_FOLDER_SCRIPT =
-  'mkdir -p -- "$1" && { mkdir -m 700 -- "$2" 2>/dev/null || [ -d "$2" ]; } && chmod 700 "$2"';
+  'mkdir -p -- "$1" && [ ! -L "$1" ] && { mkdir -m 700 -- "$2" 2>/dev/null || [ -d "$2" ]; } && [ ! -L "$2" ] && [ "$(stat -c %u:%a -- "$2")" = "$(id -u):700" ]';
 
 // mkdir's own exit status does not tell an existing folder from a failure.
 const CLAIM_FOLDER_SCRIPT =
