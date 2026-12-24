@@ -71,6 +71,7 @@ const fixture = Effect.gen(function* () {
     opener: null as string | null,
     replaces: undefined as typeof tabId | undefined,
     returned: undefined as string | undefined,
+    personal: undefined as boolean | undefined,
     generation: 2,
     state: "live",
     origin: "https://example.test" as string | null,
@@ -140,7 +141,7 @@ const fixture = Effect.gen(function* () {
           reply({
             online: state.online ? ["browser"] : [],
             closed: state.closed,
-            tabs: state.live && state.online ? [record, ...state.otherTabs] : [],
+            tabs: state.online ? [...(state.live ? [record] : []), ...state.otherTabs] : [],
           });
         else if (q.op === "close") {
           state.live = false;
@@ -169,7 +170,7 @@ const fixture = Effect.gen(function* () {
           }
           const respond = () =>
             reply({
-              record,
+              record: state.otherTabs.find((t) => t.tab === q.tab) ?? record,
               ...(q.command?.op === "keep" && {
                 kept: state.kept,
                 origin: "https://login.example.test/account#secret",
@@ -1135,6 +1136,139 @@ it.effect(
       });
       expect((yield* manager.list({ threadId: parent })).sessions).toEqual([]);
     }).pipe(Effect.provide(liveThreadsLayer), Effect.provide(NodeCrypto.layer)),
+);
+
+// The person invites a conversation to a page of their own in Browser. Seszat hears about it only
+// by asking, and must neither keep the page after the invitation ends nor act on it by itself.
+const invitation = Effect.gen(function* () {
+  const { state, record, ...rest } = yield* fixture;
+  const other = ThreadId.make("other");
+  const page = {
+    ...record,
+    tab: crypto.randomUUID(),
+    thread: parent,
+    personal: true,
+    controller: "owner",
+  };
+  record.thread = parent;
+  const invite = (thread: ThreadId | null) => {
+    page.generation++;
+    page.thread = thread ?? parent;
+    state.otherTabs = thread ? [page] : [];
+  };
+  return { ...rest, state, record, page, other, invite };
+});
+
+it.effect("finds an invited page in an empty thread, moves it and forgets it on detach", () =>
+  Effect.gen(function* () {
+    const { start, state, commands, dir, page, other, invite } = yield* invitation;
+    state.threads = { [parent]: { activeRunId: null }, [other]: { activeRunId: null } };
+    yield* Effect.gen(function* () {
+      const { manager, dispatched } = yield* start;
+      const rows = Effect.map(manager.list({}), ({ sessions }) =>
+        sessions.map((s) => [s.threadId, s.tabId, s.remoteBrowserState]),
+      );
+      invite(parent);
+      for (const shell of [
+        { ownerSubject: "different-person" },
+        { activeRunId: null, archivedAt: liveThreadShell(parent).createdAt },
+        null,
+      ]) {
+        state.threads[parent] = shell;
+        yield* manager.beforeList(parent);
+      }
+      expect(commands).toEqual([]);
+
+      // An empty thread is asked about only when a client lists it.
+      state.threads[parent] = { activeRunId: null };
+      invite(null);
+      yield* manager.beforeList(parent);
+      expect(commands.map((q) => q.op)).toEqual(["hello", "catalog"]);
+      const reads = state.shellReads;
+      yield* TestClock.adjust("30 seconds");
+      expect(state.shellReads).toBe(reads);
+
+      invite(parent);
+      yield* manager.beforeList(parent);
+      expect(yield* rows).toEqual([[parent, page.tab, "live"]]);
+      invite(null);
+      yield* manager.beforeList(parent);
+      expect(yield* rows).toEqual([]);
+      invite(parent);
+      yield* manager.beforeList(parent);
+      invite(other);
+      yield* manager.beforeList(other);
+      expect(yield* rows).toEqual([[other, page.tab, "live"]]);
+
+      // An answer from before the move arrives late.
+      state.otherTabs = [{ ...page, thread: parent, generation: page.generation - 1 }];
+      yield* manager.beforeList(parent);
+      expect(yield* rows).toEqual([[other, page.tab, "live"]]);
+      state.online = false;
+      yield* manager.beforeList(other);
+      expect(yield* rows).toEqual([[other, page.tab, "offline"]]);
+      expect(dispatched).toEqual([]);
+      expect(new Set(commands.map((q) => q.op))).toEqual(new Set(["hello", "catalog"]));
+    }).pipe(Effect.scoped);
+
+    // The invitation ends while this server is down.
+    const stored = JSON.parse(yield* Effect.promise(() => readFile(dir + "/tabs.json", "utf8")));
+    expect(stored.tabs).toMatchObject([{ tab: page.tab, thread: other, personal: true }]);
+    const { manager } = yield* start;
+    yield* manager.beforeList(other);
+    expect((yield* manager.list({})).sessions).toMatchObject([{ remoteBrowserState: "offline" }]);
+    state.online = true;
+    invite(null);
+    yield* manager.beforeList(other);
+    expect((yield* manager.list({})).sessions).toEqual([]);
+  }).pipe(Effect.provide(liveThreadsLayer), Effect.provide(NodeCrypto.layer)),
+);
+
+it.effect("shows the first run an invited page without opening over it or closing it", () =>
+  Effect.gen(function* () {
+    const { start, state, record, commands, page, invite } = yield* invitation;
+    const { call, manager, dispatched } = yield* start;
+    const count = (op: string) => commands.filter((q) => q.op === op).length;
+    invite(parent);
+    // No client listed the thread before this run.
+    expect((yield* call("status", {}, undefined, parent)).tabs).toMatchObject([
+      { tabId: page.tab, owner: "human", ownedByCaller: false },
+    ]);
+    page.controller = "executor";
+    page.generation++;
+    const opened = yield* call("open", { url }, undefined, parent);
+    expect([opened.tabId, count("open"), count("command")]).toEqual([record.tab, 1, 0]);
+
+    expect((yield* Effect.flip(call("close", {}, page.tab, parent))).message).toContain(
+      "owner's own page",
+    );
+    yield* call("requestTakeover", { instruction: "Sign in" }, page.tab, parent);
+    state.threads[parent] = {
+      pendingRuntimeRequest: { id: "request", kind: "user_input", userOnly: true },
+    };
+    // The person ends the invitation while the agent acts. Its question has no page any more.
+    yield* call("snapshot", {}, page.tab, parent);
+    state.refuse = true;
+    invite(null);
+    yield* Effect.flip(call("press", { key: "Enter" }, page.tab, parent));
+    const { sessions } = yield* manager.list({});
+    expect(sessions.map((s) => [s.tabId, s.remoteBrowserState])).toEqual([[record.tab, "live"]]);
+    expect(dispatched.map((command) => command.type)).toEqual([
+      "page_request.record",
+      "thread.user-input.dismiss",
+    ]);
+
+    // Archiving closes the agent's own tab only.
+    state.refuse = false;
+    invite(parent);
+    page.controller = "executor";
+    state.threads[parent] = {
+      activeRunId: null,
+      archivedAt: liveThreadShell(parent).createdAt,
+    };
+    yield* manager.beforeList(parent);
+    expect(commands.filter((q) => q.op === "close").map((q) => q.tab)).toEqual([record.tab]);
+  }).pipe(Effect.provide(liveThreadsLayer), Effect.provide(NodeCrypto.layer)),
 );
 
 // Catches a finished conversation's tab holding back Browser updates, and closing one that a person

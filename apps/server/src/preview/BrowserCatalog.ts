@@ -31,6 +31,8 @@ const recordSchema = Schema.Struct({
   opener: Schema.optional(Schema.NullOr(Schema.String)),
   /** A page the owner opened again after its tab expired. */
   replaces: Schema.optional(descriptor.fields.tab),
+  /** The person's own page. It is listed only while this thread is invited to it. */
+  personal: Schema.optional(Schema.Boolean),
 });
 type Record = typeof recordSchema.Type;
 const isRecord = Schema.is(recordSchema);
@@ -42,10 +44,16 @@ const isCatalog = Schema.is(
     closed: Schema.optional(Schema.Array(Schema.String)),
   }),
 );
-const saved = Schema.Struct({ environment: Schema.String, tabs: Schema.Array(descriptor) });
+const saved = Schema.Struct({
+  environment: Schema.String,
+  tabs: Schema.Array(
+    Schema.Struct({ ...descriptor.fields, personal: Schema.optional(Schema.Boolean) }),
+  ),
+});
 export type Tab = {
   descriptor: RemoteBrowserDescriptor;
   state: NonNullable<PreviewSessionSnapshot["remoteBrowserState"]>;
+  personal?: boolean | undefined;
   record?: Record | undefined;
   automation?: ReturnType<typeof geckoAutomation> | undefined;
 };
@@ -81,7 +89,8 @@ export async function browserCatalog(dir: string, environment: EnvironmentId) {
   if (stored !== null) {
     const data = Schema.decodeUnknownSync(Schema.fromJsonString(saved))(stored);
     if (data.environment === environment)
-      for (const d of data.tabs) tabs.set(d.tab, { descriptor: d, state: "offline" });
+      for (const { personal, ...d } of data.tabs)
+        tabs.set(d.tab, { descriptor: d, personal, state: "offline" });
   }
   let writing = Promise.resolve();
   let dirty = false;
@@ -90,7 +99,10 @@ export async function browserCatalog(dir: string, environment: EnvironmentId) {
     dirty = false;
     const data = JSON.stringify({
       environment,
-      tabs: Array.from(tabs.values(), (t) => t.descriptor),
+      tabs: Array.from(tabs.values(), (t) => ({
+        ...t.descriptor,
+        ...(t.personal && { personal: true }),
+      })),
     });
     const write = writing.then(async () => {
       // Creating the directory here would turn Browser back on after its access ended.
@@ -126,7 +138,9 @@ export async function browserCatalog(dir: string, environment: EnvironmentId) {
     t.record = record;
     t.state = state;
   }
-  let closed: RemoteBrowserDescriptor[] = [];
+  let closed: { by: ThreadId; descriptor: RemoteBrowserDescriptor }[] = [];
+  // Every change of an invitation raises the generation of its page.
+  const invited = new Map<string, number>();
   function accept(thread: ThreadId, record: unknown, expected?: Tab) {
     if (!isRecord(record) || record.environment !== environment || record.thread !== thread)
       throw new Error("Invalid Browser tab scope.");
@@ -142,6 +156,11 @@ export async function browserCatalog(dir: string, environment: EnvironmentId) {
       tabs.set(tab, t);
       dirty = true;
     }
+    if (record.personal) {
+      if (!t.personal) dirty = true;
+      t.personal = true;
+      invited.set(tab, record.generation);
+    }
     set(t, record.state, record);
     return t;
   }
@@ -153,18 +172,36 @@ export async function browserCatalog(dir: string, environment: EnvironmentId) {
     const seen = new Set<string>();
     for (const r of meta.tabs) {
       if (r.environment !== environment || r.thread !== thread || !online.has(r.browser)) continue;
-      const current = tabs.get(r.tab);
+      let current = tabs.get(r.tab);
+      if (r.personal) {
+        // A late answer from before the page went to another thread.
+        if (r.generation < (invited.get(r.tab) ?? 0)) {
+          seen.add(r.tab);
+          continue;
+        }
+        if (
+          current?.descriptor.browser === r.browser &&
+          (!matches(current.descriptor, r) || current.state === "expired")
+        ) {
+          discard(current);
+          if (current.descriptor.thread !== thread)
+            closed.push({ by: thread, descriptor: current.descriptor });
+          current = undefined;
+        }
+      }
       if (current && (!matches(current.descriptor, r) || current.state === "expired")) continue;
       if (seen.has(r.tab)) throw new Error("Ambiguous Browser tab.");
       seen.add(r.tab);
       accept(thread, r);
     }
     for (const t of owned(thread)) {
-      if (seen.has(t.descriptor.tab) || t.state === "expired") continue;
-      if (meta.closed?.includes(t.descriptor.tab)) {
+      const { browser, tab } = t.descriptor;
+      if (seen.has(tab) || (t.state === "expired" && !t.personal)) continue;
+      // Without an invitation the thread has nothing left to reopen.
+      if (meta.closed?.includes(tab) || (t.personal && online.has(browser))) {
         discard(t);
-        closed.push(t.descriptor);
-      } else set(t, online.has(t.descriptor.browser) ? "expired" : "offline");
+        closed.push({ by: thread, descriptor: t.descriptor });
+      } else set(t, online.has(browser) ? "expired" : "offline");
     }
     return online.size > 0;
   }
@@ -177,11 +214,11 @@ export async function browserCatalog(dir: string, environment: EnvironmentId) {
       if ((thread === undefined || thread === t.descriptor.thread) && t.state !== "expired")
         set(t, "offline");
   }
-  /** Tabs that reconcile() removed since the last call. Their rows can go. */
+  /** Tabs that reconcile(thread) removed since the last call, also from another thread. */
   const takeClosed = (thread: ThreadId) => {
-    const taken = closed.filter((d) => d.thread === thread);
-    closed = closed.filter((d) => d.thread !== thread);
-    return taken;
+    const taken = closed.filter((c) => c.by === thread);
+    closed = closed.filter((c) => c.by !== thread);
+    return taken.map((c) => c.descriptor);
   };
   return { tabs, owned, reconcile, accept, discard, flush, offline, takeClosed };
 }
