@@ -49,7 +49,7 @@ const OBSERVATIONS_FILE_NAME = "workspace-maintenance.json";
 const CHECKPOINT_REFS_PREFIX = "refs/t3/orchestration-v2/checkpoints/";
 const isSourceRecordingError = Schema.is(SourceRecordingError);
 const isSourceLocationStoreError = Schema.is(SourceLocationStoreError);
-const SETUP_DONE_MARKER = ".seszat/setup-done";
+const SETUP_DONE_MARKERS = [".seszat/setup-done", ".t3/setup-done"];
 // Install metadata proves that a package manager created and can rebuild the tree.
 const NODE_MODULES_MARKERS = [
   ".modules.yaml",
@@ -1177,12 +1177,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
           directories.push({ path: relative, dependency });
         }
       }
-      return {
-        directories,
-        setupMarkerIgnored: ignored.some(
-          (entry) => entry === ".seszat/" || entry === SETUP_DONE_MARKER,
-        ),
-      };
+      return { directories, ignored };
     },
   );
 
@@ -1192,32 +1187,33 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
     before: number,
   ) {
     if (!(yield* pathExists(workspacePath))) return null;
-    const { directories, setupMarkerIgnored } = yield* listGeneratedDirectories(
-      workspacePath,
-      before,
-    );
+    const { directories, ignored } = yield* listGeneratedDirectories(workspacePath, before);
     if (directories.length === 0) return null;
     const names = directories.map((directory) => directory.path).join(", ");
-    const markerPath = path.join(workspacePath, SETUP_DONE_MARKER);
-    const invalidateSetup =
-      directories.some((directory) => directory.dependency) && (yield* pathExists(markerPath));
-    if (invalidateSetup) {
-      const setupDirectory = path.dirname(markerPath);
-      const info = yield* Effect.tryPromise({
-        try: () => NodeFSP.lstat(setupDirectory),
-        catch: (cause) => fail("generated-scan", "Could not inspect the setup marker.", cause),
-      }).pipe(Effect.option);
-      if (
-        !setupMarkerIgnored ||
-        Option.isNone(info) ||
-        !info.value.isDirectory() ||
-        (yield* pathExists(path.join(setupDirectory, ".git")))
-      ) {
-        return {
-          status: "protected" as const,
-          reason:
-            "Generated dependencies are retained because the setup marker cannot be safely invalidated.",
-        };
+    const markers: string[] = [];
+    if (directories.some((directory) => directory.dependency)) {
+      // Validate both generations before removing either. A project may still use .t3.
+      for (const relative of SETUP_DONE_MARKERS) {
+        const marker = path.join(workspacePath, relative);
+        if (!(yield* pathExists(marker))) continue;
+        const parent = path.dirname(marker);
+        const safe = yield* Effect.tryPromise({
+          try: async () =>
+            (await NodeFSP.lstat(parent)).isDirectory() && (await NodeFSP.lstat(marker)).isFile(),
+          catch: (cause) => fail("generated-scan", "Could not inspect the setup marker.", cause),
+        }).pipe(Effect.orElseSucceed(() => false));
+        if (
+          !safe ||
+          !(ignored.includes(relative) || ignored.includes(path.dirname(relative) + "/")) ||
+          (yield* pathExists(path.join(parent, ".git")))
+        ) {
+          return {
+            status: "protected" as const,
+            reason:
+              "Generated dependencies are retained because the setup marker cannot be safely invalidated.",
+          };
+        }
+        markers.push(relative);
       }
     }
     if (!apply) {
@@ -1239,13 +1235,14 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
         reason: "A running process references a path inside this workspace.",
       };
     }
-    if (invalidateSetup) {
+    if (markers.length > 0) {
       yield* executeGit(
         workspacePath,
-        ["--literal-pathspecs", "clean", "-f", "-d", "-X", "-q", "--", SETUP_DONE_MARKER],
+        ["--literal-pathspecs", "clean", "-f", "-d", "-X", "-q", "--", ...markers],
         "workspace.maintenance.invalidate-setup",
       );
-      if (yield* pathExists(markerPath)) {
+      for (const marker of markers) {
+        if (!(yield* pathExists(path.join(workspacePath, marker)))) continue;
         return {
           status: "protected" as const,
           reason:

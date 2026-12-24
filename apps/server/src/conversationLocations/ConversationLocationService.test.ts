@@ -1129,17 +1129,27 @@ it.effect("attaches and prepares locations through MCP while the original run st
       const preparing = yield* Effect.forEach(
         [...preparedPaths],
         ([branch]) =>
-          submit(branch, { type: "prepare", source: { type: "path", cwd: repo }, branch }),
+          submit(branch, {
+            type: "prepare",
+            source: { type: "path", cwd: repo },
+            branch,
+            ...(branch === "one" ? { sourceOnly: true } : {}),
+          }),
         { concurrency: "unbounded" },
       );
       yield* applyNextLocation;
       yield* applyNextLocation;
       const prepared = yield* Effect.forEach(preparing, Fiber.join);
+      for (const input of harness.preparations) {
+        if (input.source.type !== "worktree") continue;
+        assert.equal(input.runSetup !== false, input.source.branch !== "one");
+      }
       // A replay is the same operation; its context is the one current when it replies.
       const replay = yield* change("one", {
         type: "prepare",
         source: { type: "path", cwd: repo },
         branch: "one",
+        sourceOnly: true,
       });
       assert.include(replay, { contextRevision: 3 });
       assert.deepEqual(
@@ -1248,6 +1258,20 @@ it.effect("attaches and prepares locations through MCP while the original run st
           ?.contextRevision,
         3,
       );
+
+      // Reattaching the prepared path runs setup once even if two callers retry the same request.
+      const cwd = preparedPaths.get("one")!;
+      const finish = { type: "attach", role: "working", source: { type: "path", cwd } } as const;
+      const before = harness.preparations.length;
+      const first = yield* submit("setup-one", finish);
+      const retry = yield* submit("setup-one", finish);
+      yield* applyNextLocation;
+      for (const result of [yield* Fiber.join(first), yield* Fiber.join(retry)]) {
+        assert.include(result, { status: "ready" });
+      }
+      assert.equal(harness.preparations.length, before + 1);
+      assert.deepEqual(harness.preparations.at(-1)?.source, { type: "directory", path: cwd });
+      assert.notEqual(harness.preparations.at(-1)?.runSetup, false);
     }).pipe(Effect.provide(harness.layer));
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
