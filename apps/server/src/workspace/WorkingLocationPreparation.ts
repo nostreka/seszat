@@ -13,9 +13,11 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import { ServerConfig } from "../config.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
 import { parseRemoteNames, parseRemoteRefWithRemoteNames } from "../git/remoteRefs.ts";
+import { WorkspaceStorageReservations } from "../maintenance/WorkspaceStorageReservations.ts";
 import {
   ProjectSetupScriptRunner,
   type ProjectSetupScriptRunnerInput,
@@ -24,7 +26,7 @@ import {
 import { SourceRecordingService } from "../sourceRecording/SourceRecordingService.ts";
 import { GitVcsDriver, type CreateWorktreeProgress } from "../vcs/GitVcsDriver.ts";
 import { makeForgePathAccess } from "./ForgePathAccess.ts";
-import { worktreeDisk } from "./worktreeDisk.ts";
+import { worktreeDisk, worktreeMinimumFreeBytes } from "./worktreeDisk.ts";
 
 export interface WorkingLocationPreparationInput {
   /** Durable caller command/attachment identity; reuse it after interruption. */
@@ -49,7 +51,10 @@ export interface WorkingLocationPreparationInput {
       };
   readonly project?: ProjectSetupScriptRunnerInput["project"];
   readonly projectId?: ProjectId;
-  /** Launch runs setup after publishing the resolved workspace to the thread. */
+  /**
+   * False prepares only the source and reserves no storage for setup. A launch, which runs
+   * setup after publishing the resolved workspace to the thread, holds its own reservation.
+   */
   readonly runSetup?: boolean;
   /** Skip setup when resuming an already-registered worktree whose setup already completed. */
   readonly skipSetupIfExisting?: boolean;
@@ -111,6 +116,7 @@ export const layer = Layer.effect(
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const config = yield* ServerConfig;
+    const reservations = yield* WorkspaceStorageReservations;
     const access = makeForgePathAccess({ fileSystem: fs, path });
     const stdout = (cwd: string, args: ReadonlyArray<string>) =>
       git
@@ -131,6 +137,14 @@ export const layer = Layer.effect(
           ),
         );
     const fail = (message: string) => new WorkingLocationPreparationError({ message });
+    const reserveSetup = (operationId: string, directory: string) =>
+      reservations
+        .reserve({ operationId, directory })
+        .pipe(
+          Effect.mapError(
+            (cause) => new WorkingLocationPreparationError({ message: cause.message, cause }),
+          ),
+        );
     const fallbackBase = Effect.fn("WorkingLocationPreparation.fallbackBase")(function* (
       cwd: string,
       remoteName: string | null,
@@ -255,13 +269,17 @@ export const layer = Layer.effect(
             } else {
               if (yield* fs.exists(cwd))
                 return yield* fail(`Prepared worktree ${cwd} is missing its Git registration.`);
-              const disk = yield* worktreeDisk(path.dirname(cwd), path);
-              if (disk) {
-                const minimum = Math.min(15 * 1024 ** 3, disk.totalBytes * 0.15);
-                if (disk.freeBytes < minimum) {
-                  return yield* fail(
-                    `Preparing a worktree requires ${(minimum / 1024 ** 3).toFixed(1)} GiB free on this volume. Free some space and try again.`,
-                  );
+              if (input.runSetup !== false) {
+                yield* reserveSetup(input.operationId, path.dirname(cwd));
+              } else {
+                const disk = yield* worktreeDisk(path.dirname(cwd), path);
+                if (disk) {
+                  const minimum = worktreeMinimumFreeBytes(disk.totalBytes);
+                  if (disk.freeBytes < minimum) {
+                    return yield* fail(
+                      `Preparing a worktree requires ${(minimum / 1024 ** 3).toFixed(1)} GiB free on this volume. Free some space and try again.`,
+                    );
+                  }
                 }
               }
               const looksLikeObjectId = /^[0-9a-f]{4,64}$/i.test(source.baseRef);
@@ -490,6 +508,10 @@ export const layer = Layer.effect(
                 ...(input.project ? { project: input.project } : {}),
                 ...(input.projectId ? { projectId: input.projectId } : {}),
                 waitForCompletion: true,
+                // A new worktree already holds this; an existing folder needs it only for a script.
+                beforeRun: reservations
+                  .reserve({ operationId: input.operationId, directory: cwd })
+                  .pipe(Scope.provide(yield* Effect.scope)),
               });
           return {
             cwd,
@@ -501,6 +523,8 @@ export const layer = Layer.effect(
             setupScript,
           };
         },
+        // Storage stays reserved until setup has ended, however it ends.
+        Effect.scoped,
         Effect.mapError((cause) =>
           isPreparationError(cause)
             ? cause

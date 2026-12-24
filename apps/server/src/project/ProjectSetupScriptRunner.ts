@@ -23,6 +23,7 @@ import * as T3ProjectFileLoader from "./T3ProjectFileLoader.ts";
 
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { WorkspaceStorageReservationError } from "../maintenance/WorkspaceStorageReservations.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
 import * as ManagedPnpmStore from "../workspace/ManagedPnpmStore.ts";
 import * as ProjectService from "./ProjectService.ts";
@@ -81,6 +82,8 @@ export interface ProjectSetupScriptRunnerInput {
   /** Which project script to run. Defaults to the worktree setup script. */
   readonly trigger?: "setup" | "settle";
   readonly canWriteCommand?: Effect.Effect<boolean>;
+  /** Runs only when there is a script to start; failing starts nothing. */
+  readonly beforeRun?: Effect.Effect<void, WorkspaceStorageReservationError>;
   readonly project?: {
     readonly id: ProjectId;
     readonly workspaceRoot: string;
@@ -150,6 +153,7 @@ export const ProjectSetupScriptRunnerError = Schema.Union([
   ProjectSetupScriptProjectNotFoundError,
   ProjectSetupScriptExecutionError,
   ProjectSetupScriptUnsupportedShellError,
+  WorkspaceStorageReservationError,
 ]);
 export type ProjectSetupScriptRunnerError = typeof ProjectSetupScriptRunnerError.Type;
 
@@ -599,6 +603,7 @@ export const make = Effect.gen(function* () {
         status: "no-script",
       } as const;
     }
+    if (input.beforeRun !== undefined) yield* input.beforeRun;
 
     // Earlier settle shells may still run foreground programs; do not type resumed settles into them.
     const terminalId =
