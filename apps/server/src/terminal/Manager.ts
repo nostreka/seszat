@@ -96,6 +96,7 @@ import * as WindowsProcessTable from "../process/windowsProcessTable.ts";
 import * as PortScanner from "../preview/PortScanner.ts";
 import * as NativeTelemetryClient from "../resourceTelemetry/NativeTelemetryClient.ts";
 import { terminalOutputStream } from "./OutputProtocol.ts";
+import * as ManagedPnpmStore from "../workspace/ManagedPnpmStore.ts";
 import * as PtyAdapter from "@seszat/shared/PtyAdapter";
 
 export {
@@ -2090,6 +2091,8 @@ interface TerminalManagerOptions {
     readonly threadId: string;
     readonly terminalId: string;
   }) => Effect.Effect<void>;
+  /** The pnpm store a checkout was installed from, for terminals that were not given one. */
+  installedPnpmStore?: (checkout: string) => Effect.Effect<Readonly<Record<string, string>>>;
   resolveProviderInstanceEnvironment?: (
     providerInstanceId: string,
     env: Record<string, string> | undefined,
@@ -2181,6 +2184,7 @@ export const make = Effect.fn("TerminalManager.make")(function* (
   const ptyAdapter = yield* PtyAdapter.PtyAdapter;
   const portDiscovery = yield* PortScanner.PortDiscovery;
   const nativeTelemetry = yield* NativeTelemetryClient.NativeTelemetryClient;
+  const pnpmStore = yield* ManagedPnpmStore.ManagedPnpmStore;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const path = yield* Path.Path;
   const resolveProviderInstanceEnvironment = Effect.fn(
@@ -2214,6 +2218,7 @@ export const make = Effect.fn("TerminalManager.make")(function* (
     ...(browserCommand === undefined ? {} : { browserCommand }),
     registerTerminalProcesses: portDiscovery.registerTerminalProcesses,
     unregisterTerminal: portDiscovery.unregisterTerminal,
+    installedPnpmStore: pnpmStore.forInstalled,
     resolveProviderInstanceEnvironment,
   });
 });
@@ -3593,8 +3598,11 @@ if (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }`,
                           : [...(candidate.args ?? []), "-c", input.command];
                     return { ...candidate, args };
                   });
+            const installedPnpmStore = yield* options.installedPnpmStore?.(
+              session.worktreePath ?? session.cwd,
+            ) ?? Effect.succeed({});
             const terminalEnv = createTerminalSpawnEnv(
-              baseEnv,
+              { ...installedPnpmStore, ...baseEnv },
               session.runtimeEnv,
               session.runtimeUnsetEnv,
               platform,

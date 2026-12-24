@@ -24,6 +24,7 @@ import * as T3ProjectFileLoader from "./T3ProjectFileLoader.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
+import * as ManagedPnpmStore from "../workspace/ManagedPnpmStore.ts";
 import * as ProjectService from "./ProjectService.ts";
 import { cutGraphemes } from "./WorktreeSetupTracker.ts";
 
@@ -306,6 +307,7 @@ export const make = Effect.gen(function* () {
   const projects = yield* ProjectService.ProjectService;
   const threads = yield* ProjectionStore.ProjectionStoreV2;
   const terminalManager = yield* TerminalManager.TerminalManager;
+  const pnpmStore = yield* ManagedPnpmStore.ManagedPnpmStore;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const random = yield* SecureRandom.SecureRandom;
   const serviceScope = yield* Effect.scope;
@@ -625,6 +627,12 @@ export const make = Effect.gen(function* () {
             .pipe(Effect.ignoreCause({ log: true }))
         : Effect.void;
     const env = {
+      // The same choice the thread's agent gets, so it can add packages to what setup installs.
+      ...(yield* pnpmStore.forThread({
+        thread: { id: ThreadId.make(input.threadId), linkOrigin: thread?.linkOrigin },
+        cwd: thread?.workspaceRoot ?? input.worktreePath,
+        checkout: input.worktreePath,
+      })),
       ...projectScriptRuntimeEnv({
         project: { cwd: project?.workspaceRoot ?? input.projectCwd! },
         worktreePath: input.worktreePath,

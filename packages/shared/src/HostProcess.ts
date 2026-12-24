@@ -192,4 +192,9 @@ export const UserId = Context.Reference<number | undefined>("@seszat/shared/Host
   defaultValue: () => process.getuid?.(),
 });
 
+/** Files the host's child processes create lose these permission bits. */
+export const Umask = Context.Reference<number>("@seszat/shared/HostProcess/Umask", {
+  defaultValue: () => process.umask(),
+});
+
 export const isWindows = Effect.map(Platform, (platform) => platform === "win32");

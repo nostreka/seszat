@@ -109,6 +109,8 @@ State defaults to `~/.seszat`. Select another installation with `SESZAT_HOME` or
 
 Every six hours, the server checks idle worktrees and provider histories under its own home. It can remove expired clean worktrees while keeping branches, and reclaim old generated files in ignored build directories and directories tagged with [`CACHEDIR.TAG`](https://bford.info/cachedir/). Keep personal files outside build outputs and installed dependency directories. Under disk pressure the oldest idle worktrees go first. New checkouts need 15 GiB free or 15% of the volume, whichever is smaller.
 
+Worktrees that Seszat creates share one pnpm store, `.pnpm-store-<user>-<umask>` in the worktrees folder, for setup scripts and agents. Your own checkouts keep pnpm's usual store, and so does a worktree already installed from it. A `storeDir` in the project's `pnpm-workspace.yaml` or `pnpm_config_store_dir` in the server's or provider's environment takes precedence. A `storeDir` in pnpm's global configuration does not.
+
 ## Connect a client
 
 Run `seszat pair` on the server machine. Treat full access to a host as shell access under the account running Seszat. Its pairing URL is a one-time credential. Give it only to the client you intend to authorize. The default loopback address works on the same machine. For another device, use an address it can reach and protect the connection with HTTPS. Use `seszat auth --help` to inspect and revoke access.
