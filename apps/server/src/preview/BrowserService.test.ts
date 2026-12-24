@@ -70,6 +70,7 @@ const fixture = Effect.gen(function* () {
     private: false,
     opener: null as string | null,
     replaces: undefined as typeof tabId | undefined,
+    returned: undefined as string | undefined,
     generation: 2,
     state: "live",
     origin: "https://example.test" as string | null,
@@ -97,7 +98,7 @@ const fixture = Effect.gen(function* () {
     kept: "kept-id" as string | null,
     keepRefusal: undefined as string | undefined,
     shellReads: 0,
-    failPage: undefined as "move" | "lookup" | "dismiss" | undefined,
+    failPage: undefined as "move" | "lookup" | "dismiss" | "return" | undefined,
     run: firstRun,
     owner: null as string | null,
     // What happened to a thread. A deleted one is null.
@@ -241,11 +242,14 @@ const fixture = Effect.gen(function* () {
       Effect.provideService(ThreadManagementService, {
         ...threads,
         dispatch: (command) =>
+          (state.failPage === "return" && command.type === "page_request.return") ||
           (state.failPage === "move" && command.type === "page_request.move") ||
           (state.failPage === "dismiss" && command.type === "thread.user-input.dismiss")
             ? Effect.fail(new OrchestratorProjectionError({ threadId: child }))
             : Effect.sync(() => {
                 dispatched.push(command);
+                if (command.type === "page_request.return")
+                  state.threads[command.threadId] = { pendingRuntimeRequest: null };
                 return { sequence: dispatched.length, storedEvents: [] };
               }),
         getThreadRecords: (id) => {
@@ -637,6 +641,78 @@ it.effect.each(["reopened", "old worker", "forgotten", "chain"] as const)(
       } else {
         expect(dispatched).toHaveLength(1);
       }
+    }).pipe(Effect.provide(liveThreadsLayer), Effect.provide(NodeCrypto.layer)),
+);
+
+it.effect(
+  "answers only a matching Browser return after moving a reopened page and retries on failure",
+  () =>
+    Effect.gen(function* () {
+      const { start, state, record } = yield* fixture;
+      const { call, dispatched, manager } = yield* start;
+      yield* call("open", { url });
+      yield* call("requestTakeover", { instruction: "Sign in" });
+      state.threads[child] = {
+        pendingRuntimeRequest: { id: "request", kind: "user_input", userOnly: true },
+      };
+      record.returned = "previous-request";
+      state.otherTabs = [{ ...record, tab: crypto.randomUUID(), returned: "request" }];
+      yield* manager.beforeList(parent);
+      expect(dispatched).toHaveLength(1);
+      state.otherTabs = [];
+      record.controller = "owner";
+      record.returned = "request";
+      yield* manager.beforeList(parent);
+      expect(dispatched).toHaveLength(1);
+      record.controller = "executor";
+      record.replaces = tabId;
+      record.tab = crypto.randomUUID();
+      state.failPage = "return";
+      yield* manager.beforeList(parent);
+      expect(dispatched.slice(1)).toMatchObject([
+        { type: "page_request.move", remoteBrowser: { tab: record.tab } },
+      ]);
+      state.failPage = undefined;
+      yield* manager.beforeList(parent);
+      yield* manager.beforeList(parent);
+      expect(dispatched.slice(2)).toMatchObject([
+        { type: "page_request.return", threadId: child, requestId: "request", tabId: record.tab },
+      ]);
+    }).pipe(Effect.provide(liveThreadsLayer), Effect.provide(NodeCrypto.layer)),
+);
+
+it.effect(
+  "checks an owner-held waiting page every five seconds and leaves ordinary tabs at fifteen",
+  () =>
+    Effect.gen(function* () {
+      const { start, state, record, commands } = yield* fixture;
+      const { call, dispatched, manager } = yield* start;
+      yield* call("open", { url });
+      yield* call("requestTakeover", { instruction: "Sign in" });
+      state.threads[child] = {
+        pendingRuntimeRequest: { id: "request", kind: "user_input", userOnly: true },
+      };
+      const catalogs = () => commands.filter((q) => q.op === "catalog").length;
+      const before = catalogs();
+      yield* TestClock.adjust("5 seconds");
+      expect(catalogs()).toBe(before);
+      record.controller = "owner";
+      yield* manager.beforeList(parent);
+      record.controller = "executor";
+      record.returned = "request";
+      yield* TestClock.adjust("5 seconds");
+      for (let i = 0; i < 100 && dispatched.length === 1; i++)
+        yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 5)));
+      expect(dispatched.slice(1)).toMatchObject([
+        { type: "page_request.return", threadId: child, requestId: "request", tabId },
+      ]);
+      yield* manager.beforeList(parent);
+      yield* TestClock.adjust("5 seconds");
+      yield* manager.beforeList(parent);
+      const settled = catalogs();
+      yield* TestClock.adjust("5 seconds");
+      expect(catalogs()).toBe(settled);
+      expect(dispatched).toHaveLength(2);
     }).pipe(Effect.provide(liveThreadsLayer), Effect.provide(NodeCrypto.layer)),
 );
 

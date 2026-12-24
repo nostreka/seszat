@@ -4702,6 +4702,13 @@ export type OrchestrationV2Command = typeof OrchestrationV2Command.Type;
 // Excluded from dispatchCommand so only the server can send these.
 const OrchestrationV2InternalCommand = Schema.Union([
   Schema.Struct({
+    type: Schema.Literal("page_request.return"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    requestId: RuntimeRequestId,
+    tabId: PreviewTabId,
+  }),
+  Schema.Struct({
     type: Schema.Literal("page_request.move"),
     commandId: CommandId,
     threadId: ThreadId,

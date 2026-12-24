@@ -92,6 +92,8 @@ import { contextBoundaryOrdinal } from "./contextBoundary.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { ModelRoutingService } from "./ModelRoutingService.ts";
 import { ThreadWorktreeRestore } from "../workspace/restoreMissingWorktree.ts";
+import { isPageReturn } from "./MessageQuestions.ts";
+import { isPageAnswer } from "./QueuedRunOrder.ts";
 import { checkOutput, outputRequestProblem } from "./runOutput.ts";
 
 export type ThreadManagementSendMode = "auto" | "queue" | "steer" | "restart";
@@ -1340,6 +1342,7 @@ const make = Effect.gen(function* () {
     let targetRunId = selectedRun.id;
     // Work counts from the run that answers, so sends queued after it are left out.
     let anchorRun = selectedRun;
+    const followedReturns = new Set<RunId>();
     const outcome = Effect.fnUntraced(function* (runs: ReadonlyArray<OrchestrationV2Run>) {
       const found = runs.find((candidate) => candidate.id === targetRunId);
       if (found === undefined) {
@@ -1357,12 +1360,46 @@ const make = Effect.gen(function* () {
             : found;
       if (current.id === steeredIntoRunId) anchorRun = current;
       targetRunId = current.id;
-      const run = latestRestartContinuation(runs, current);
+      let run = latestRestartContinuation(runs, current);
+      // A caller waiting for the original result follows only explicit page returns.
+      // The question and its answer message already form a durable link across restarts.
+      followedReturns.clear();
+      let waitingForPage = false;
+      while (
+        input.untilOutput &&
+        isTerminalRunStatus(run.status) &&
+        run.outputSchema &&
+        !run.output
+      ) {
+        const { turnItems } = yield* getScopedThreadRecords(input, ["turnItems"], {
+          turnItemRunIds: [run.id],
+          turnItemTypes: ["user_input_request"],
+        });
+        let next: OrchestrationV2Run | undefined;
+        for (const item of turnItems) {
+          if (item.type !== "user_input_request" || !item.page) continue;
+          if (item.status === "waiting") waitingForPage = true;
+          if (!isPageReturn(item.questionAnswer?.answers.takeover)) continue;
+          const {
+            runs: [answer],
+          } = yield* getScopedThreadRecords(input, ["runs"], {
+            runForMessageId: MessageId.make(`async-answer:${item.requestId}`),
+          });
+          if (answer?.outputSchema && answer.ordinal > run.ordinal) {
+            next = answer;
+            break;
+          }
+        }
+        if (!next) break;
+        waitingForPage = false;
+        followedReturns.add(next.id);
+        run = latestRestartContinuation(yield* readRunsWith([next.id]), next);
+      }
       const pending =
         isTerminalRunStatus(run.status) && (yield* orchestrator.restartContinuationPending(run));
       const owesOutput =
         input.untilOutput === true &&
-        run.status === "completed" &&
+        (run.status === "completed" || waitingForPage) &&
         run.outputSchema !== undefined &&
         run.output === undefined;
       return {
@@ -1414,6 +1451,7 @@ const make = Effect.gen(function* () {
         }
       }
       for (const run of laterRuns) {
+        if (followedReturns.has(run.id)) continue;
         if (run.restartContinuationOfRunId !== undefined) {
           if (dropped.has(run.restartContinuationOfRunId)) dropped.add(run.id);
           continue;
@@ -1542,7 +1580,9 @@ const make = Effect.gen(function* () {
           [
             "run.updated",
             "thread.deleted",
-            ...(input.questionCursor === undefined ? [] : (["runtime-request.updated"] as const)),
+            ...(input.questionCursor === undefined && !input.untilOutput
+              ? []
+              : (["runtime-request.updated"] as const)),
             ...(input.untilOutput === true ? (["run.output-submitted"] as const) : []),
             // What delegated work reads besides runs: tasks and their
             // deliveries, and a provider thread's background tasks.
@@ -1565,6 +1605,7 @@ const make = Effect.gen(function* () {
             untilDelegatedWorkSettled ||
             stored.event.type !== "run.updated" ||
             stored.event.payload.id === targetRunId ||
+            (input.untilOutput && isPageAnswer(stored.event.payload)) ||
             (input.runId === undefined && stored.event.payload.ordinal < selectedRun.ordinal) ||
             stored.event.payload.restartContinuationOfRunId !== undefined,
         ),

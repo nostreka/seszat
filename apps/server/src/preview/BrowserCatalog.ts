@@ -25,6 +25,8 @@ const recordSchema = Schema.Struct({
   private: Schema.Boolean,
   origin: Schema.NullOr(Schema.String),
   title: Schema.NullOr(Schema.String),
+  /** The last request the owner explicitly returned with this tab. */
+  returned: Schema.optional(Schema.String),
   /** The tab whose page opened this one. */
   opener: Schema.optional(Schema.NullOr(Schema.String)),
   /** A page the owner opened again after its tab expired. */

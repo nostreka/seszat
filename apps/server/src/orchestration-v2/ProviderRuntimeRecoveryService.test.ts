@@ -1,4 +1,5 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Fiber from "effect/Fiber";
 import * as Deferred from "effect/Deferred";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -42,6 +43,7 @@ import * as EffectWorker from "./EffectWorker.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import { ThreadManagementService } from "./ThreadManagementService.ts";
 import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
 import * as ProviderRuntimeRecoveryService from "./ProviderRuntimeRecoveryService.ts";
 
@@ -52,8 +54,10 @@ const otherThreadId = ThreadId.make("thread:other");
 const restartedServer = Effect.fn(function* (
   heldTurns = 1,
   databaseLayer?: ProviderReplayHarness.ProviderReplayLayerOptions["databaseLayer"],
+  firstOutputSchema?: Readonly<Record<string, Schema.Json>>,
 ) {
   const release = yield* Deferred.make<void>();
+  const releaseNext = yield* Deferred.make<void>();
   const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
   let held = 0;
   let holdNext = false;
@@ -63,7 +67,7 @@ const restartedServer = Effect.fn(function* (
     holdTurn: Effect.suspend(() => {
       if (holdNext) {
         holdNext = false;
-        return Effect.never;
+        return Deferred.await(releaseNext);
       }
       if (held === heldTurns) return Effect.void;
       held += 1;
@@ -111,13 +115,19 @@ const restartedServer = Effect.fn(function* (
       creationSource: "web",
     });
   });
-  const send = Effect.fn(function* (id: ThreadId, text: string, from: "user" | "agent" | "server") {
+  const send = Effect.fn(function* (
+    id: ThreadId,
+    text: string,
+    from: "user" | "agent" | "server",
+    outputSchema?: Readonly<Record<string, Schema.Json>>,
+  ) {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     yield* orchestrator.dispatch({
       type: "message.dispatch",
       commandId: CommandId.make(`send:${text}`),
       threadId: id,
       messageId: MessageId.make(`message:${text}`),
+      ...(outputSchema && { outputSchema }),
       text,
       attachments: [],
       dispatchMode: { type: "queue_after_active" },
@@ -183,7 +193,7 @@ const restartedServer = Effect.fn(function* (
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     yield* create(threadId);
     yield* create(otherThreadId);
-    yield* send(threadId, "first", "user");
+    yield* send(threadId, "first", "user", firstOutputSchema);
     return yield* Effect.gen(function* () {
       yield* EffectWorker.runDaemon.pipe(Effect.forkScoped);
       yield* received(threadId, "first");
@@ -212,6 +222,7 @@ const restartedServer = Effect.fn(function* (
       holdNext = true;
     }),
     release: Deferred.succeed(release, undefined),
+    releaseNext: Deferred.succeed(releaseNext, undefined),
     duringRecovery,
     turns: Ref.get(turns),
     create,
@@ -439,9 +450,10 @@ const withPageRequest = <E, R>(
     requestId: RuntimeRequestId;
     answer: Extract<OrchestrationV2ServerCommand, { type: "runtime-request.respond" }>;
   }) => Effect.Effect<void, E, R>,
+  outputSchema?: Readonly<Record<string, Schema.Json>>,
 ) =>
   Effect.gen(function* () {
-    const server = yield* restartedServer();
+    const server = yield* restartedServer(1, undefined, outputSchema);
     yield* Effect.gen(function* () {
       const engine = yield* Orchestrator.OrchestratorV2;
       const { runs } = yield* server.cutFirstTurn;
@@ -450,7 +462,17 @@ const withPageRequest = <E, R>(
     }).pipe(Effect.provide(server.layer));
   }).pipe(Effect.scoped);
 
+const browserReturn = (requestId: RuntimeRequestId, id = "return-page") =>
+  ({
+    type: "page_request.return",
+    commandId: CommandId.make(id),
+    threadId,
+    requestId,
+    tabId: "tab",
+  }) as const;
+
 const pageStates = [
+  { state: "returned after restart", before: undefined, deliveries: 1, continuations: 0 },
   { state: "waiting", before: undefined, deliveries: 0, continuations: 0 },
   { state: "queued", before: "queued", deliveries: 1, continuations: 0 },
   { state: "starting", before: "starting", deliveries: 1, continuations: 0 },
@@ -466,7 +488,7 @@ it.live.each(pageStates.flatMap((row) => [false, true].map((extra) => ({ ...row,
         const read = engine.getThreadProjection(threadId);
         const accepted = state === "running" || state === "answered";
         if (state === "starting" || accepted) yield* finishAskingTurn(server);
-        if (state !== "waiting") yield* engine.dispatch(answer);
+        if (status !== undefined) yield* engine.dispatch(answer);
         if (extra) yield* server.send(threadId, "another message", "user");
         if (state === "stopped") {
           yield* engine.dispatch({
@@ -497,22 +519,43 @@ it.live.each(pageStates.flatMap((row) => [false, true].map((extra) => ({ ...row,
           yield* Effect.gen(function* () {
             yield* EffectWorker.runDaemon.pipe(Effect.forkScoped);
             yield* server.received(threadId, "Finished signing in");
-            yield* server.eventually(read, (p) =>
+            const { runs } = yield* server.eventually(read, (p) =>
               state === "running"
                 ? p.providerTurns[1]?.status === "running"
                 : p.runs[1]?.checkpointId != null,
             );
+            if (state === "answered")
+              yield* (yield* EffectOutbox.EffectOutboxV2).awaitSettled(
+                `effect:checkpoint.capture:${runs[1]!.id}`,
+              );
           }).pipe(Effect.scoped);
         }
         const before = yield* read;
         if (extra) assert.equal(before.runs.at(-1)?.status, "queued");
-        if (state !== "waiting") {
+        if (status !== undefined) {
           assert.equal(before.runs[1]?.status, status);
           assert.equal(before.runs[1]?.queueHeld === true, state === "stopped");
         }
         yield* server.restart;
-        const expected =
-          state === "running"
+        const reported = state === "returned after restart";
+        if (reported) {
+          const stale = yield* engine.dispatch({
+            ...browserReturn(requestId, "wrong-tab"),
+            tabId: "another",
+          });
+          assert.isEmpty(stale.storedEvents);
+          yield* Effect.all(
+            [
+              engine.dispatch(browserReturn(requestId)),
+              engine.dispatch(browserReturn(requestId, "again")),
+            ],
+            { concurrency: 2 },
+          );
+          yield* Effect.flip(engine.dispatch(answer));
+        }
+        const expected = reported
+          ? "The page is yours again"
+          : state === "running"
             ? "Continue where you left off"
             : state === "queued" || state === "starting"
               ? "Finished signing in"
@@ -525,7 +568,7 @@ it.live.each(pageStates.flatMap((row) => [false, true].map((extra) => ({ ...row,
                 run.checkpointId != null &&
                 (state === "running"
                   ? run.restartContinuationOfRunId === before.runs[1]?.id
-                  : run.id === before.runs[1]?.id),
+                  : run.userMessageId === `async-answer:${requestId}`),
             ),
           );
         }
@@ -543,14 +586,16 @@ it.live.each(pageStates.flatMap((row) => [false, true].map((extra) => ({ ...row,
           .filter((t) => t.threadId === threadId)
           .map((t) => t.text);
         assert.lengthOf(
-          texts.filter((text) => text.includes("Finished signing in")),
+          texts.filter((text) =>
+            text.includes(reported ? "The page is yours again" : "Finished signing in"),
+          ),
           deliveries,
         );
         assert.lengthOf(
           texts.filter((text) => text.includes("Continue where you left off")),
           continuations,
         );
-        assert.lengthOf(after.runs, before.runs.length + continuations);
+        assert.lengthOf(after.runs, before.runs.length + continuations + Number(reported));
         if (state === "stopped")
           assert.include(after.runs[1], { status: "queued", queueHeld: true });
         if (extra)
@@ -569,11 +614,76 @@ const finishAskingTurn = Effect.fn(function* (
   const engine = yield* Orchestrator.OrchestratorV2;
   yield* EffectWorker.runDaemon.pipe(Effect.forkScoped);
   yield* server.release;
-  return yield* server.eventually(
+  const projection = yield* server.eventually(
     engine.getThreadProjection(threadId),
     (p) => p.runs[0]?.checkpointId != null,
   );
+  // The checkpoint is visible before the worker releases its claim. Stopping it
+  // between those writes would block the next start before the simulated restart.
+  yield* (yield* EffectOutbox.EffectOutboxV2).awaitSettled(
+    `effect:checkpoint.capture:${projection.runs[0]!.id}`,
+  );
+  return projection;
 }, Effect.scoped);
+
+it.live.each(["owed", "submitted", "written", "interrupted", "legacy option"] as const)(
+  "carries an outstanding result only across a page hand-back (%s)",
+  (state) => {
+    const schema = { type: "object", properties: { done: { type: "boolean" } } };
+    return withPageRequest(
+      ({ server, engine, ask, answer, requestId }) =>
+        Effect.gen(function* () {
+          const threads = yield* ThreadManagementService;
+          const submit = threads.submitRunOutput({
+            threadId,
+            commandId: CommandId.make("output"),
+            json: '{"done":true}',
+          });
+          if (state === "submitted") yield* submit;
+          if (state !== "interrupted") yield* finishAskingTurn(server);
+          yield* server.restart;
+          const owed = state === "owed" || state === "interrupted" || state === "legacy option";
+          const wait = threads.waitForThread({
+            scope: { person: null, purpose: "read" },
+            threadId,
+            runId: ask.runId,
+            untilOutput: true,
+            untilDelegatedWorkSettled: state === "owed",
+            timeoutMs: 5000,
+          });
+          const waiter = owed ? yield* wait.pipe(Effect.forkScoped) : undefined;
+          yield* server.holdNext;
+          yield* engine.dispatch(
+            state === "written"
+              ? answer
+              : state === "legacy option"
+                ? { ...answer, answers: { takeover: ["The page is yours again"] } }
+                : browserReturn(requestId),
+          );
+          const read = engine.getThreadProjection(threadId);
+          const { runs } = yield* server.eventually(
+            read,
+            (p) => p.providerTurns.at(-1)?.status === "running" && p.runs.length === 2,
+          );
+          const next = runs[1]!;
+          assert.deepEqual(next.outputSchema, owed ? schema : undefined);
+          if (owed) assert.equal((yield* submit).runId, next.id);
+          yield* server.releaseNext;
+          yield* server.eventually(read, (p) => p.runs[1]?.checkpointId != null);
+          if (waiter) {
+            const observed = yield* Fiber.join(waiter);
+            assert.isFalse(observed.timedOut);
+            assert.equal(observed.run?.id, next.id);
+            if (state === "owed") assert.equal(observed.resultRun?.id, next.id);
+            assert.deepEqual(observed.run?.output?.value, { done: true });
+            assert.equal((yield* wait).run?.id, next.id);
+          }
+        }),
+      schema,
+    );
+  },
+  30_000,
+);
 
 it.live(
   "continues an unrelated cut turn before delivering an earlier page's answer once",
@@ -847,9 +957,9 @@ it.live(
   30_000,
 );
 
-it.live(
-  "a delegated page request reaches the person and resumes the child once after reopening SQLite",
-  () =>
+it.live.each(["written answer", "Browser return"] as const)(
+  "a delegated page request resumes the child once after reopening SQLite (%s)",
+  (source) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const directory = yield* fs.makeTempDirectoryScoped({ prefix: "page-restart-" });
@@ -1019,8 +1129,18 @@ it.live(
           creationSource: "web",
           answers: { takeover: "I could not find the code" },
         } as const;
-        yield* engine.dispatch(answer);
-        assert.isTrue((yield* engine.dispatch(answer)).replayed);
+        const returned = {
+          ...browserReturn(requestId),
+          threadId: childThreadId,
+          tabId: current.tab,
+        };
+        const response = source === "Browser return" ? returned : answer;
+        yield* engine.dispatch(response);
+        assert.isTrue((yield* engine.dispatch(response)).replayed);
+        assert.isEmpty(
+          (yield* engine.dispatch({ ...returned, commandId: CommandId.make("refresh-return") }))
+            .storedEvents,
+        );
         const afterAnswer = yield* engine.dispatch({
           ...reopen,
           commandId: CommandId.make("reopen-answered"),
@@ -1031,13 +1151,18 @@ it.live(
         yield* Effect.flip(
           engine.dispatch({ ...answer, commandId: CommandId.make("other-device") }),
         );
-        yield* after.received(childThreadId, "I could not find the code");
+        yield* after.received(
+          childThreadId,
+          source === "Browser return" ? "The page is yours again" : "I could not find the code",
+        );
         const resumed = yield* after.eventually(
           engine.getThreadProjection(childThreadId),
           (p) => p.runs[1]?.checkpointId != null,
         );
         assert.lengthOf(
-          resumed.messages.filter((message) => message.id === `async-answer:${requestId}`),
+          resumed.messages.filter(
+            (message) => message.id === `async-answer:${requestId}` && message.createdBy === "user",
+          ),
           1,
         );
         assert.lengthOf(resumed.runs, 2);

@@ -3,6 +3,11 @@ import type * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import type { ProjectionStoreV2Shape } from "./ProjectionStore.ts";
 
+export const pageReturned = "The page is yours again";
+export const isPageReturn = (answer: unknown) =>
+  answer === pageReturned ||
+  (Array.isArray(answer) && answer.length === 1 && answer[0] === pageReturned);
+
 // Called under the thread lock. A question, its node and its card end in the same commit
 // as the operation that removed the turn or left its Browser behind.
 export const cancelMessageQuestions = Effect.fn("cancelMessageQuestions")(function* (

@@ -119,6 +119,7 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
   // A tab can outlive a provider run and even the server. Look up its question on the
   // owning thread, never the parent where the tab happens to be displayed.
   const refreshExpired = new Set<ThreadId>();
+  const ownerHoldingPage = new Set<ThreadId>();
   async function readWaitingPages(thread: ThreadId) {
     const shell = await run(threads.getThreadShell(thread));
     if (!shell?.pendingRuntimeRequest) return [];
@@ -146,7 +147,7 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
     }
   }
 
-  async function moveReopenedPages(thread: ThreadId, tabs: Tab[]) {
+  async function reconcilePages(thread: ThreadId, tabs: Tab[]) {
     // Once only expired rows remain, remember which threads still need polling. On
     // restart the first refresh of the saved descriptors rebuilds this set.
     if (tabs.length && tabs.every((tab) => tab.state === "expired")) {
@@ -160,8 +161,15 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
       if (tab.state === "live" && tab.record?.replaces)
         replacements.set(tab.record.replaces, tab.descriptor);
     }
-    if (!replacements.size) return;
-    for (const { requestId, tabId } of (await waitingPages(thread)) ?? []) {
+    if (
+      !replacements.size &&
+      !tabs.some((tab) => tab.record?.controller === "owner" || tab.record?.returned)
+    )
+      return;
+    const pages = await waitingPages(thread);
+    if (!pages) return;
+    for (const page of pages) {
+      const { requestId, tabId } = page;
       // A single catalog can contain several generations in any order.
       const seen = new Set([tabId]);
       let target = replacements.get(tabId);
@@ -170,17 +178,42 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
         target = replacements.get(target.tab);
       }
       if (!target || seen.has(target.tab)) continue;
+      try {
+        await run(
+          threads.dispatch({
+            type: "page_request.move",
+            commandId: CommandId.make(crypto.randomUUID()),
+            threadId: thread,
+            requestId,
+            fromTabId: tabId,
+            remoteBrowser: target,
+          }),
+        );
+        page.tabId = target.tab;
+      } catch {
+        await run(Effect.logWarning("Could not move a reopened tab’s page request", { requestId }));
+      }
+    }
+    for (const { requestId, tabId } of pages) {
+      const tab = tabs.find((t) => t.descriptor.tab === tabId);
+      if (tab?.state !== "live" || !tab.record) continue;
+      if (tab.record.controller === "owner") {
+        ownerHoldingPage.add(thread);
+        continue;
+      }
+      if (tab.record.returned !== requestId) continue;
+      // Browser authenticates this hand-back and keeps the receipt across reconnects.
+      // Retry with a fresh command id: dispatch also remembers rejected commands.
       await run(
         threads.dispatch({
-          type: "page_request.move",
+          type: "page_request.return",
           commandId: CommandId.make(crypto.randomUUID()),
           threadId: thread,
           requestId,
-          fromTabId: tabId,
-          remoteBrowser: target,
+          tabId,
         }),
       ).catch(() =>
-        run(Effect.logWarning("Could not move a reopened tab’s page request", { requestId })),
+        run(Effect.logWarning("Could not answer a returned page request", { requestId })),
       );
     }
   }
@@ -220,8 +253,9 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
     if (tabs.length) projected.add(thread);
     else projected.delete(thread);
     const threadId = await run(resolveSharedPreviewThreadId(thread, threads.getThreadShell));
+    ownerHoldingPage.delete(thread);
     if (hasPendingRequest === false) refreshExpired.delete(thread);
-    else await moveReopenedPages(thread, tabs);
+    else await reconcilePages(thread, tabs);
     for (const descriptor of catalog.takeClosed(thread)) await dropRow(descriptor);
     for (const tab of tabs) {
       // Late work must not bring back tabs that a switch to Chromium has removed.
@@ -645,7 +679,10 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
   // The host currently has no push events. Refresh owner rows without capturing a frame.
   async function refresh(thread: ThreadId) {
     const shell = await run(threads.getThreadShell(thread));
-    if (shell && (shell.ownerSubject != null || shell.linkOrigin !== undefined)) return;
+    if (!shell || shell.ownerSubject != null || shell.linkOrigin !== undefined) {
+      ownerHoldingPage.delete(thread);
+      if (shell) return;
+    }
     const closing = !shell?.activeRunId && (await abandoned(shell));
     let binding = active.get(thread);
     if (
@@ -670,14 +707,17 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
     if (shell) await project(thread, !!shell.pendingRuntimeRequest);
     else for (const descriptor of catalog.takeClosed(thread)) await dropRow(descriptor);
   }
+  // Only a question on a tab in the person's hands needs the shorter interval.
+  let tick = 0;
   yield* Effect.promise(async () => {
-    for (const thread of knownThreads())
+    const regular = tick++ % 3 === 0;
+    for (const thread of regular ? knownThreads() : [...ownerHoldingPage])
       if (
         !queue.has(thread) &&
         (refreshExpired.has(thread) || catalog.owned(thread).some((t) => t.state !== "expired"))
       )
         await enqueue(thread, () => refresh(thread)).catch(() => {});
-  }).pipe(Effect.andThen(Effect.sleep("15 seconds")), Effect.forever, Effect.forkScoped);
+  }).pipe(Effect.andThen(Effect.sleep("5 seconds")), Effect.forever, Effect.forkScoped);
   // A client asks right after a page opened a tab, so the person need not wait for the next look.
   yield* manager.registerBeforeList((threadId) =>
     Effect.promise(async () => {

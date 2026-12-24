@@ -1,6 +1,6 @@
 import * as KeyedLock from "@seszat/shared/KeyedLock";
 import { waitsForBackgroundWork } from "./BackgroundWorkWait.ts";
-import { cancelMessageQuestions } from "./MessageQuestions.ts";
+import { cancelMessageQuestions, isPageReturn, pageReturned } from "./MessageQuestions.ts";
 import { updateRunLifecycle } from "./RunUpdates.ts";
 import { SourceLocationRegistry } from "../sourceRecording/SourceLocationRegistry.ts";
 import { SourceLocationStore } from "../sourceRecording/SourceLocationStore.ts";
@@ -913,6 +913,7 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
     case "thread.created.record":
       return command.parentThreadId;
     case "page_request.move":
+    case "page_request.return":
     case "page_request.record":
     case "secret_request.record":
     case "link_request.record":
@@ -9924,9 +9925,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     rawCommand: Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
+    pageReturnRunId?: RunId,
   ) {
     yield* ensureWithinTurnInputLimit(rawCommand, rawCommand.text);
     const keepRunIds = [
+      pageReturnRunId,
       rawCommand.manualContinuationOfRunId,
       rawCommand.restartContinuationOfRunId,
       rawCommand.usageLimitContinuationOfRunId,
@@ -9964,6 +9967,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             (m) => m.id === rawCommand.messageId && m.runId === rawCommand.steerFollowUpOfRunId,
           );
     const continuesRunId =
+      pageReturnRunId ??
       rawCommand.manualContinuationOfRunId ??
       rawCommand.usageLimitContinuationOfRunId ??
       rawCommand.restartContinuationOfRunId;
@@ -10587,11 +10591,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       dispatchMode = { type: "queue_after_active" };
     }
     const freshContext = command.freshContext === true;
+    const continuedRun =
+      continuesRunId === undefined
+        ? undefined
+        : projection.runs.find((run) => run.id === continuesRunId);
     const outputSchema =
       command.outputSchema ??
-      (continuesRunId === undefined
+      (pageReturnRunId !== undefined && continuedRun?.output !== undefined
         ? undefined
-        : projection.runs.find((run) => run.id === continuesRunId)?.outputSchema);
+        : continuedRun?.outputSchema);
     const schemaProblem =
       command.outputSchema === undefined
         ? null
@@ -15151,6 +15159,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command: Extract<OrchestrationV2Command, { readonly type: "runtime-request.respond" }>,
       events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
       effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
+      returnedTabId?: string,
     ) {
       const context = yield* projectionStore
         .getRuntimeResponseContext(command.threadId, command.requestId)
@@ -15160,6 +15169,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ),
         );
       const runtimeRequest = context.request;
+      // A refresh can race a replacement, a move, or the person's written answer.
+      // Only a Browser receipt for the still-waiting page can answer on their behalf.
+      if (
+        returnedTabId !== undefined &&
+        (runtimeRequest?.status !== "pending" ||
+          !runtimeRequest.userOnly ||
+          runtimeRequest.responseCapability.type !== "message" ||
+          context.item?.type !== "user_input_request" ||
+          context.item.status !== "waiting" ||
+          context.item.page?.tabId !== returnedTabId ||
+          context.item.page.remoteBrowser.thread !== command.threadId)
+      )
+        return;
       if (runtimeRequest === undefined) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
@@ -15622,7 +15644,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ...(command.freshContext === true ? { freshContext: true } : {}),
           dispatchMode,
         };
-        yield* dispatchMessage(answer, events, effects);
+        // The fixed option also works from clients that predate Browser receipts.
+        // A written reply starts its own turn, as for any other question.
+        const pageReturnRunId =
+          approvalTurnItem?.type === "user_input_request" &&
+          approvalTurnItem.page &&
+          isPageReturn(answers?.takeover)
+            ? (approvalTurnItem.runId ?? undefined)
+            : undefined;
+        yield* dispatchMessage(answer, events, effects, pageReturnRunId);
         return yield* recordSubagentFollowup(answer, events).pipe(mapDispatchError(answer));
       }
       if (providerSessionId === null) return;
@@ -15919,7 +15949,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             question: command.instruction,
             options: [
               {
-                label: "The page is yours again",
+                label: pageReturned,
                 description: "Let the agent check the page and continue.",
               },
             ],
@@ -21330,6 +21360,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "thread.created.record":
         yield* dispatchCreatedThreadRecord(command, events);
         break;
+      case "page_request.return":
+        yield* dispatchRuntimeRequestRespond(
+          {
+            type: "runtime-request.respond",
+            commandId: command.commandId,
+            threadId: command.threadId,
+            requestId: command.requestId,
+            createdBy: "user",
+            creationSource: "server",
+            answers: { takeover: pageReturned },
+          },
+          events,
+          effects,
+          command.tabId,
+        );
+        break;
       case "page_request.move":
         yield* dispatchPageRequestMove(command, events);
         break;
@@ -21498,6 +21544,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             command.applicationAgent !== undefined) ||
           command.type === "thread.background-work.settle" ||
           command.type === "page_request.move" ||
+          command.type === "page_request.return" ||
           command.type === "thread.message.react" ||
           command.type === "thread.message.agent-react" ||
           // A stale visit changes no read state.
@@ -21944,7 +21991,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         : outgoingMessages.withLock(message.senderThreadId, intake);
     }
     // Answering a message-mode question can also start a follow-up.
-    return yield* command.type === "runtime-request.respond"
+    return yield* command.type === "runtime-request.respond" ||
+    command.type === "page_request.return"
       ? withSubagentParentLock(command.threadId, dispatch)
       : dispatch;
   });
