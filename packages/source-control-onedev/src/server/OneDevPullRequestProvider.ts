@@ -105,22 +105,21 @@ function remark(
   };
 }
 
-const toChecks = (builds: ReadonlyArray<OneDevCli.OneDevBuild>) =>
-  dedupeChecks(
-    builds.map((build) => ({
-      workflowName: null,
-      at: Option.match(build.submittedAt, {
-        onNone: () => null,
-        onSome: DateTime.formatIso,
-      }),
-      check: {
-        name: build.jobName,
-        status: checkStatus(build.status),
-        description: `Build #${build.number}`,
-        url: build.url,
-      },
-    })),
-  );
+const checkEntries = (builds: ReadonlyArray<OneDevCli.OneDevBuild>, workflowName: string | null) =>
+  builds.map((build) => ({
+    workflowName,
+    sequence: build.number,
+    at: Option.match(build.submittedAt, {
+      onNone: () => null,
+      onSome: DateTime.formatIso,
+    }),
+    check: {
+      name: build.jobName,
+      status: checkStatus(build.status),
+      description: `Build #${build.number}`,
+      url: build.url,
+    },
+  }));
 
 export const make = Effect.gen(function* () {
   const cli = yield* OneDevCli.OneDevCli;
@@ -200,7 +199,16 @@ export const make = Effect.gen(function* () {
           ],
           { concurrency: 2 },
         );
-        const checks = toChecks([...headBuilds, ...mergeBuilds]);
+        // The same build can appear in both reads. Distinct builds with the same job name
+        // on the head and merge preview must both pass.
+        const previewUrls = new Set(mergeBuilds.map((build) => build.url));
+        const checks = dedupeChecks([
+          ...checkEntries(
+            headBuilds.filter((build) => !previewUrls.has(build.url)),
+            "Head",
+          ),
+          ...checkEntries(mergeBuilds, "Merge preview"),
+        ]);
         const closedAt = pullRequest.state === "open" ? null : timestamp(pullRequest.updatedAt);
         return {
           ...toChangeRequest(pullRequest),
@@ -227,7 +235,7 @@ export const make = Effect.gen(function* () {
           repository: input.repository,
           commit: commitSha,
         });
-        return { commitSha, checks: toChecks(builds) };
+        return { commitSha, checks: dedupeChecks(checkEntries(builds, null)) };
       },
       Effect.mapError(fail("getMergeCommitChecks")),
     ),

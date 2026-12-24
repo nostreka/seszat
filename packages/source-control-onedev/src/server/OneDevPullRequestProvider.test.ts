@@ -6,11 +6,11 @@ import { expect, it } from "vite-plus/test";
 import { OneDevCli, type OneDevBuild } from "./OneDevCli.ts";
 import { make } from "./OneDevPullRequestProvider.ts";
 
-const build = (jobName: string, status: string): OneDevBuild => ({
-  number: 1,
+const build = (jobName: string, status: string, number = 1): OneDevBuild => ({
+  number,
   jobName,
   status,
-  url: "https://forge.example/project/~builds/1",
+  url: `https://forge.example/project/~builds/${number}`,
   submittedAt: Option.none(),
 });
 
@@ -46,10 +46,24 @@ it("reports OneDev checks that finish before a watch starts", async () => {
 
   merge = [build("verify", "SUCCESSFUL")];
   expect((await read()).checksState).toBe("passing");
-  head = [build("lint", "RUNNING")];
+  head = [build("lint", "RUNNING", 2)];
   expect((await read()).checksState).toBe("pending");
-  head = [build("lint", "FAILED")];
+  head = [build("lint", "FAILED", 2)];
   expect((await read()).checksState).toBe("failing");
+
+  // Branch and merge preview jobs can share a name without being reruns of each other.
+  merge = [build("lint", "SUCCESSFUL", 3)];
+  const mixed = await read();
+  expect(mixed.checksState).toBe("failing");
+  expect(mixed.checks.map(({ name, status }) => [name, status])).toEqual([
+    ["Head / lint", "failure"],
+    ["Merge preview / lint", "success"],
+  ]);
+  head = [build("lint", "SUCCESSFUL", 4), build("lint", "FAILED", 2)];
+  expect((await read()).checksState).toBe("passing");
+  head = merge;
+  expect((await read()).checks).toHaveLength(1);
+
   head = [];
   merge = [];
   expect((await read()).checksState).toBeNull();
