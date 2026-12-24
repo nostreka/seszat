@@ -5,7 +5,6 @@ import {
   type OrchestrationV2DomainEvent,
   type ProviderThreadId,
   type RunAttemptId,
-  RuntimeRequestId,
   type OrchestrationV2RestartCancelledBackgroundWork,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
@@ -33,7 +32,7 @@ import {
   restartStopRequested,
 } from "./RestartContinuation.ts";
 import { isBufferedProviderNotification } from "./NotificationMailbox.ts";
-import { isPageAnswer, queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
+import { isPageAnswer, pageAnswerRequestId, queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 import {
   endOrphanedNativeSubagent,
   endRunlessRootTurns,
@@ -266,15 +265,11 @@ export const make = Effect.gen(function* () {
   const recoveryProjection = Effect.fn("ProviderRuntimeRecoveryService.recoveryProjection")(
     function* (stored: ProjectionStore.ProjectionRuntimeRecoveryState) {
       const projection = yield* rewindUnacceptedRuns(stored);
-      const turnItemNodeIds = projection.runs.flatMap((run) =>
-        run.status === "queued" && !run.queueHeld && isPageAnswer(run)
-          ? [
-              ids.derive.approvalNode({
-                requestId: RuntimeRequestId.make(run.userMessageId.slice("async-answer:".length)),
-              }),
-            ]
-          : [],
-      );
+      const turnItemNodeIds = projection.runs.flatMap((run) => {
+        if (run.status !== "queued" || run.queueHeld) return [];
+        const requestId = pageAnswerRequestId(run);
+        return requestId === undefined ? [] : [ids.derive.approvalNode({ requestId })];
+      });
       if (turnItemNodeIds.length === 0) return projection;
       const { turnItems } = yield* projections
         .getThreadRecords(projection.thread.id, ["turnItems"], {

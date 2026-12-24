@@ -685,6 +685,61 @@ it.live.each(["owed", "submitted", "written", "interrupted", "legacy option"] as
   30_000,
 );
 
+it.live.each(
+  ["the asking turn", "an intervening turn"].flatMap((sender) =>
+    ["before", "after"].map((timing) => ({ sender, timing })),
+  ),
+)(
+  "omits the schema when $sender delivers the report $timing the hand-back is queued",
+  ({ sender, timing }) =>
+    withPageRequest(
+      ({ server, engine, ask, requestId }) =>
+        Effect.gen(function* () {
+          const threads = yield* ThreadManagementService;
+          const read = engine.getThreadProjection(threadId);
+          const intervening = sender === "an intervening turn";
+          if (intervening) {
+            yield* finishAskingTurn(server);
+            yield* server.holdNext;
+            yield* server.send(threadId, "check progress", "user");
+          }
+          yield* EffectWorker.runDaemon.pipe(Effect.forkScoped);
+          if (intervening)
+            yield* server.eventually(read, (p) => p.providerTurns[1]?.status === "running");
+          const submit = threads.submitRunOutput({
+            threadId,
+            commandId: CommandId.make("already-delivered"),
+            json: '{"done":true}',
+          });
+          if (timing === "before") assert.equal((yield* submit).runId, ask.runId);
+          yield* engine.dispatch(browserReturn(requestId));
+          const queued = (yield* read).runs.at(-1)!;
+          assert.equal(queued.status, "queued");
+          assert.equal(queued.outputSchema !== undefined, timing === "after");
+          if (timing === "after") assert.equal((yield* submit).runId, ask.runId);
+          yield* intervening ? server.releaseNext : server.release;
+          const texts = yield* server.received(threadId, "The page is yours again");
+          const { runs } = yield* server.eventually(read, (p) =>
+            p.runs.some((run) => run.id === queued.id && run.checkpointId != null),
+          );
+          assert.isUndefined(runs.find((run) => run.id === queued.id)?.outputSchema);
+          assert.notInclude(texts.at(-1)!, "t3_submit_output");
+          const result = yield* threads.waitForThread({
+            scope: { person: null, purpose: "read" },
+            threadId,
+            runId: ask.runId,
+            untilOutput: true,
+            timeoutMs: 1000,
+          });
+          assert.isFalse(result.timedOut);
+          assert.equal(result.run?.id, ask.runId);
+          assert.deepEqual(result.run?.output?.value, { done: true });
+        }),
+      { type: "object", properties: { done: { type: "boolean" } } },
+    ),
+  30_000,
+);
+
 it.live(
   "continues an unrelated cut turn before delivering an earlier page's answer once",
   () =>

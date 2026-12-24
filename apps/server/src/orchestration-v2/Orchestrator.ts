@@ -283,6 +283,7 @@ import { ServerEnvironmentIdentity } from "../environment/ServerEnvironment.ts";
 import {
   isAutomaticCompletionRun,
   isPageAnswer,
+  pageAnswerRequestId,
   queuedRunsInDeliveryOrder,
 } from "./QueuedRunOrder.ts";
 import { isRuntimePolicyAboveCeilingError, RuntimePolicyV2 } from "./RuntimePolicy.ts";
@@ -4300,6 +4301,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ))
           ? "explicit-queue"
           : "automatic-queue";
+      // The asking turn or an intervening turn may have submitted the result
+      // since hand-back. Recheck under the thread lock before sending the prompt.
+      const pageRequestId = queuedRun.outputSchema && pageAnswerRequestId(queuedRun);
+      if (pageRequestId !== undefined) {
+        const { item } = yield* projectionStore
+          .getRuntimeResponseContext(threadId, pageRequestId)
+          .pipe(mapQueuedStartError);
+        if (item?.type === "user_input_request" && item.page && item.runId !== null) {
+          const { runs } = yield* projectionStore
+            .getThreadRecords(threadId, ["runs"], { runIds: [item.runId] })
+            .pipe(mapQueuedStartError);
+          if (runs[0]?.output !== undefined) delete queuedRun.outputSchema;
+        }
+      }
       const startingRun = updateRunLifecycle(queuedRun, {
         providerThreadId: queuedProviderThread.id,
         ordinal,

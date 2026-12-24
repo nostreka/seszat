@@ -1,8 +1,9 @@
-import type {
-  MessageId,
-  OrchestrationV2ConversationMessage,
-  OrchestrationV2Run,
-  OrchestrationV2ThreadProjection,
+import {
+  type MessageId,
+  type OrchestrationV2ConversationMessage,
+  type OrchestrationV2Run,
+  type OrchestrationV2ThreadProjection,
+  RuntimeRequestId,
 } from "@seszat/contracts";
 import * as DateTime from "effect/DateTime";
 
@@ -20,6 +21,11 @@ function queueLane(
 /** The message-mode answer to a page request must start its own turn. */
 export const isPageAnswer = (run: OrchestrationV2Run) =>
   run.userMessageId.startsWith("async-answer:page:");
+
+export const pageAnswerRequestId = (run: OrchestrationV2Run) =>
+  isPageAnswer(run)
+    ? RuntimeRequestId.make(run.userMessageId.slice("async-answer:".length))
+    : undefined;
 
 /** A delegated completion or wake notification: delivered in request order, never moved by hand. */
 export function isAutomaticCompletionRun(
