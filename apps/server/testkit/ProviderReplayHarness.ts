@@ -490,7 +490,7 @@ export function layerWithRegistry<Error>(
     ),
     Layer.provide(Layer.mock(ConversationLocationService)({})),
     Layer.provide(Layer.succeed(AutomaticWorkAdmission, { blockedReason: Effect.succeed(null) })),
-    Layer.provide(Layer.succeed(WorkspaceStorageReservations, { reserve: () => Effect.void })),
+    Layer.provide(Layer.mock(WorkspaceStorageReservations)({ reserve: () => Effect.void })),
     Layer.provide(sourceLocationStoreLayer),
     Layer.provide(conversationLocationStoreLayer),
     Layer.provide(ProviderTurnStartServiceTestkit.layer),

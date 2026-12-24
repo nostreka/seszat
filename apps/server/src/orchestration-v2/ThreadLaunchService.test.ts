@@ -267,7 +267,7 @@ function makeHarness(options: HarnessOptions = {}) {
   const generateThreadTitle = vi.fn(
     options.generateTitle ?? (() => Effect.succeed({ title: "Generated title" })),
   );
-  const layerStorageReservations = Layer.succeed(WorkspaceStorageReservations, {
+  const layerStorageReservations = Layer.mock(WorkspaceStorageReservations)({
     reserve: options.reserveStorage ?? (() => Effect.void),
   });
   const layerExternalServices = Layer.mergeAll(

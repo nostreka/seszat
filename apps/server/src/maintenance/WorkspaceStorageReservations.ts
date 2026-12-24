@@ -1,6 +1,7 @@
+import type { ManagedStoragePreview, StorageCleanupSettings } from "@seszat/contracts";
+import type { WorkspaceMaintenanceService } from "./WorkspaceMaintenanceService.ts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
-import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
@@ -47,6 +48,8 @@ export class WorkspaceStorageReservationError extends Schema.TaggedError<Workspa
 export class WorkspaceStorageReservations extends Context.Service<
   WorkspaceStorageReservations,
   {
+    readonly recover: (directory: string) => Effect.Effect<void>;
+    readonly volumes: Effect.Effect<ManagedStoragePreview["volumes"]>;
     /**
      * Holds room for one workspace setup until the scope closes. Repeating an `operationId`
      * that already holds room on the volume adds nothing, so nested steps can each ask.
@@ -67,6 +70,7 @@ interface VolumeReservations {
 export const make = Effect.fn("WorkspaceStorageReservations.make")(function* (options?: {
   /** Read for every reservation, so a changed setting applies to the next one. */
   readonly setupBytes?: Effect.Effect<number>;
+  readonly recover?: (directory: string) => Effect.Effect<void>;
   readonly volume?: typeof worktreeVolume;
   readonly disk?: typeof worktreeDisk;
 }) {
@@ -76,6 +80,13 @@ export const make = Effect.fn("WorkspaceStorageReservations.make")(function* (op
   const volumeOf = options?.volume ?? worktreeVolume;
   const diskOf = options?.disk ?? worktreeDisk;
   const volumes = new Map<bigint, VolumeReservations>();
+
+  const recover = Effect.fn("WorkspaceStorageReservations.recover")(function* (directory: string) {
+    if (!options?.recover) return;
+    const device = yield* volumeOf(directory, path);
+    if (device !== null && device === (yield* volumeOf(config.worktreesDir, path)))
+      yield* options.recover(directory);
+  });
 
   const reserve = Effect.fn("WorkspaceStorageReservations.reserve")(function* (input: {
     readonly operationId: string;
@@ -98,9 +109,15 @@ export const make = Effect.fn("WorkspaceStorageReservations.make")(function* (op
         // Sum before probing: a preparation that ends in between must not free room its
         // final writes already used but this probe has not seen.
         const reservedBytes = [...held.values()].reduce((sum, value) => sum + value, 0);
-        const disk = yield* diskOf(directory, path);
+        let disk = yield* diskOf(directory, path);
         if (disk === null) return;
         const requiredBytes = worktreeMinimumFreeBytes(disk.totalBytes) + bytes;
+        // A reservation that will shortly be released is not a reason to delete anything.
+        if (disk.freeBytes < requiredBytes && options?.recover) {
+          yield* recover(directory);
+          const after = yield* diskOf(directory, path);
+          if (after !== null) disk = after;
+        }
         if (disk.freeBytes - reservedBytes < requiredBytes)
           return yield* new WorkspaceStorageReservationError({
             directory,
@@ -116,7 +133,74 @@ export const make = Effect.fn("WorkspaceStorageReservations.make")(function* (op
     );
   });
 
-  return WorkspaceStorageReservations.of({ reserve });
+  return WorkspaceStorageReservations.of({
+    reserve,
+    recover,
+    volumes: Effect.sync(() =>
+      [...volumes].flatMap(([device, { held }]) =>
+        held.size === 0
+          ? []
+          : [
+              {
+                volume: String(device),
+                active: held.size,
+                reservedBytes: [...held.values()].reduce((sum, bytes) => sum + bytes, 0),
+              },
+            ],
+      ),
+    ),
+  });
 });
 
-export const layer = Layer.effect(WorkspaceStorageReservations, make());
+export const managedStoragePreview = Effect.fn("managedStoragePreview")(function* (
+  maintenance: WorkspaceMaintenanceService["Service"],
+  reservations: WorkspaceStorageReservations["Service"],
+  settings: StorageCleanupSettings,
+) {
+  const report = yield* maintenance
+    .run({
+      apply: false,
+      managedOnly: true,
+      measureGenerated: true,
+      ...(settings.managedRetention && { retention: settings.managedRetention }),
+      budgetGiB: settings.managedBudgetGiB,
+    })
+    .pipe(
+      Effect.timeout("15 seconds"),
+      Effect.orElseSucceed(() => null),
+    );
+  const largest = (report?.entries ?? [])
+    .flatMap((entry) =>
+      entry.owner.kind === "thread" && entry.owner.id && entry.logicalBytes !== undefined
+        ? [
+            {
+              threadId: entry.owner.id,
+              logicalBytes:
+                entry.logicalBytes +
+                (entry.generated?.build ?? 0) +
+                (entry.generated?.dependency ?? 0),
+              // File lengths alone cannot establish exclusive block ownership on cloning filesystems.
+              reclaimableBytes: entry.status === "eligible" || entry.generated ? null : 0,
+              reason: entry.reason,
+            },
+          ]
+        : [],
+    )
+    .sort((a, b) => b.logicalBytes - a.logicalBytes)
+    .slice(0, 10);
+  return {
+    volumes: yield* reservations.volumes,
+    idleLogicalBytes: report?.idleLogicalBytes ?? 0,
+    expiredBuildBytes:
+      report?.entries.reduce((sum, entry) => sum + (entry.generated?.build ?? 0), 0) ?? 0,
+    expiredDependencyBytes:
+      report?.entries.reduce((sum, entry) => sum + (entry.generated?.dependency ?? 0), 0) ?? 0,
+    protectedCount: report?.entries.filter((entry) => entry.status === "protected").length ?? 0,
+    complete:
+      report !== null &&
+      report.status === "completed" &&
+      report.warnings.length === 0 &&
+      report.entries.every((e) => e.generated?.complete !== false),
+    largest,
+  } satisfies ManagedStoragePreview;
+});

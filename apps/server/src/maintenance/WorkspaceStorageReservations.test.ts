@@ -31,7 +31,7 @@ const reservationsWith = (free: { bytes: number }, onProbe: Effect.Effect<void> 
 
 it.effect("admits only the concurrent preparations that fit on each volume", () =>
   Effect.gen(function* () {
-    const { reserve } = yield* reservationsWith({ bytes: 36 * GiB });
+    const { reserve, volumes } = yield* reservationsWith({ bytes: 36 * GiB });
     const attempt = (operationId: string, directory = "/work") =>
       reserve({ operationId, directory }).pipe(Effect.exit);
     const exits = yield* Effect.forEach(["a", "b", "c", "d"], (id) => attempt(id), {
@@ -44,6 +44,10 @@ it.effect("admits only the concurrent preparations that fit on each volume", () 
     // The nested step of an admitted operation shares its reservation.
     assert.isTrue(Exit.isSuccess(yield* attempt("a")));
     assert.isTrue(Exit.isSuccess(yield* attempt("e", "/other")));
+    assert.deepEqual(yield* volumes, [
+      { volume: "1", active: 2, reservedBytes: 20 * GiB },
+      { volume: "2", active: 1, reservedBytes: 10 * GiB },
+    ]);
   }).pipe(Effect.scoped, Effect.provide(layer)),
 );
 
@@ -88,4 +92,30 @@ it.effect("still counts a preparation that ends while free space is being measur
     assert.equal((yield* Effect.flip(second)).reservedBytes, 10 * GiB);
     yield* second;
   }).pipe(Effect.provide(layer)),
+);
+
+it.effect("retries after reclaiming on the managed volume only for a real shortage", () =>
+  Effect.gen(function* () {
+    let freeBytes = 17 * GiB;
+    const recoveries: string[] = [];
+    const options = {
+      disk: () => Effect.sync(() => ({ freeBytes, totalBytes: 100 * GiB, used: 0.83 })),
+      volume: (directory: string) => Effect.succeed(directory === "/external" ? 2n : 1n),
+      recover: (directory: string) =>
+        Effect.sync(() => {
+          recoveries.push(directory);
+          freeBytes += 4 * GiB;
+        }),
+    };
+    const service = yield* make(options);
+    const attempt = (id: string) => service.reserve({ operationId: id, directory: id });
+    yield* Effect.flip(attempt("/external"));
+    yield* attempt("/managed");
+    assert.isTrue((yield* Effect.flip(attempt("/wait"))).waitsForOthers);
+    assert.deepEqual(recoveries, ["/managed"]);
+    assert.deepEqual(yield* (yield* make(options)).volumes, []);
+    freeBytes = GiB;
+    assert.isFalse((yield* Effect.flip(attempt("/still-low"))).waitsForOthers);
+    assert.deepEqual(recoveries, ["/managed", "/still-low"]);
+  }).pipe(Effect.scoped, Effect.provide(layer)),
 );

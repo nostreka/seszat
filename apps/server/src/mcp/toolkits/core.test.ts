@@ -539,6 +539,7 @@ it("keeps MCP preference output allowlisted and Unicode-bounded", () => {
     },
   };
   const result = EnvironmentHandlers.preferences(settings);
+  expect(result.storageCleanup).toEqual({ managedBudgetGiB: null, setupReserveGiB: 5 });
   expect(result).not.toHaveProperty("privateCredential");
   expect(result).not.toHaveProperty("providers");
   expect(result.sourceControlWritingStyle).toMatchObject({

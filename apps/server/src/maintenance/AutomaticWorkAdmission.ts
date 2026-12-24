@@ -6,6 +6,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import { ServerConfig } from "../config.ts";
+import { WorkspaceStorageReservations } from "./WorkspaceStorageReservations.ts";
 
 const GiB = 1024 ** 3;
 
@@ -26,27 +27,35 @@ export class AutomaticWorkAdmission extends Context.Service<
   { readonly blockedReason: Effect.Effect<string | null> }
 >()("@seszat/server/maintenance/AutomaticWorkAdmission") {}
 
-export const layer = Layer.effect(
-  AutomaticWorkAdmission,
-  Effect.gen(function* () {
-    const config = yield* ServerConfig;
-    const blockedReason = Effect.fn("AutomaticWorkAdmission.blockedReason")(function* () {
-      for (const path of new Set([config.stateDir, NodeOS.homedir()])) {
-        const reason = yield* Effect.tryPromise({
-          try: async () => {
-            const space = await NodeFSP.statfs(path);
-            return storageBlockReason(path, space.bavail * space.bsize, space.blocks * space.bsize);
-          },
-          catch: (cause) => new AutomaticWorkStorageProbeError({ path, cause }),
-        }).pipe(
-          Effect.orElseSucceed(
-            () => `Automatic work is waiting: disk space at ${path} could not be checked.`,
-          ),
-        );
-        if (reason !== null) return reason;
+const make = Effect.fn("AutomaticWorkAdmission.make")(function* (
+  recover?: (directory: string) => Effect.Effect<void>,
+) {
+  const config = yield* ServerConfig;
+  const blockedReason = Effect.fn("AutomaticWorkAdmission.blockedReason")(function* () {
+    for (const path of new Set([config.stateDir, NodeOS.homedir()])) {
+      const probe = Effect.tryPromise({
+        try: async () => {
+          const space = await NodeFSP.statfs(path);
+          return storageBlockReason(path, space.bavail * space.bsize, space.blocks * space.bsize);
+        },
+        catch: (cause) => new AutomaticWorkStorageProbeError({ path, cause }),
+      }).pipe(Effect.orElseSucceed(() => undefined));
+      let reason = yield* probe;
+      if (reason && recover) {
+        yield* recover(path);
+        reason = yield* probe;
       }
-      return null;
-    });
-    return AutomaticWorkAdmission.of({ blockedReason: blockedReason() });
-  }),
+      if (reason === undefined)
+        return `Automatic work is waiting: disk space at ${path} could not be checked.`;
+      if (reason !== null) return reason;
+    }
+    return null;
+  });
+  return AutomaticWorkAdmission.of({ blockedReason: blockedReason() });
+});
+
+export const layer = Layer.effect(AutomaticWorkAdmission, make());
+export const layerRecovering = Layer.effect(
+  AutomaticWorkAdmission,
+  WorkspaceStorageReservations.pipe(Effect.flatMap(({ recover }) => make(recover))),
 );

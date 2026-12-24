@@ -1,9 +1,10 @@
 import { execFileSync } from "node:child_process";
+import { link } from "node:fs/promises";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
-import { ThreadId } from "@seszat/contracts";
+import { DEFAULT_SERVER_SETTINGS, ThreadId } from "@seszat/contracts";
 import * as HostProcess from "@seszat/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -17,6 +18,7 @@ import * as ProcessRunner from "../processRunner.ts";
 import { SourceRecordingService } from "../sourceRecording/SourceRecordingService.ts";
 import { GitVcsDriver, layer as GitVcsDriverLayer } from "../vcs/GitVcsDriver.ts";
 import { ensureThreadTempDir, threadTempKey, threadTempRoot } from "../workspace/threadTempDir.ts";
+import { managedStoragePreview, make as makeReservations } from "./WorkspaceStorageReservations.ts";
 import * as ThreadTempRetention from "./ThreadTempRetention.ts";
 import * as WorkspaceMaintenanceService from "./WorkspaceMaintenanceService.ts";
 
@@ -147,7 +149,7 @@ it.effect(
     ).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, SqlitePersistence.layerMemory))),
 );
 
-it.effect("managed sweep keeps personal files, unreachable commits and retained checkpoints", () =>
+const managedSweep = (trigger: "pressure" | "budget") =>
   // Catches: background cleanup deleting an ignored .env, an unreachable detached commit,
   // a retained thread's checkpoint ref, a live attachment or personal and recent scratch data.
   Effect.scoped(
@@ -261,7 +263,7 @@ it.effect("managed sweep keeps personal files, unreachable commits and retained 
       );
 
       // 90% at both sweep starts, then 80% after nothing and 70% after the first removal.
-      const usage = [0.9, 0.9, 0.8, 0.7];
+      const usage = trigger === "pressure" ? [0.9, 0.9, 0.8, 0.7] : [];
       const service = yield* WorkspaceMaintenanceService.make({
         homeDir: root,
         nowMs: Effect.succeed(nowMs),
@@ -278,8 +280,43 @@ it.effect("managed sweep keeps personal files, unreachable commits and retained 
       );
 
       const sweep = { apply: true, managedOnly: true, retention: { buildHours: 2 } };
+      if (trigger === "budget") {
+        const source = path.join(wt("settled"), "node_modules", "output");
+        yield* Effect.promise(() => link(source, path.join(wt("settled"), "dist", "alias")));
+        const reservations = yield* makeReservations().pipe(
+          Effect.provide(ServerConfig.ServerConfig.layerTest(root, root)),
+        );
+        const preview = yield* managedStoragePreview(service, reservations, {
+          ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+          managedRetention: sweep.retention,
+        });
+        expect(preview.expiredBuildBytes).toBeGreaterThanOrEqual(8);
+        expect(
+          preview.largest.find((entry) => entry.threadId === "t-settled")?.reclaimableBytes,
+        ).toBeNull();
+        expect(yield* fs.exists(source)).toBe(true);
+      }
       yield* service.run(sweep);
-      const report = yield* service.run(sweep);
+      if (trigger === "budget") {
+        const saved = yield* service.run({ ...sweep, apply: false });
+        expect(saved.entries.find((entry) => entry.path === wt("old"))?.status).toBe("retained");
+        expect(saved.idleLogicalBytes).toBeGreaterThan(0);
+        const preview = yield* service.run({ ...sweep, apply: false, budgetGiB: 0 });
+        expect(preview.entries.find((entry) => entry.path === wt("old"))?.status).toBe("eligible");
+        const preparing = yield* service.run({
+          ...sweep,
+          apply: false,
+          budgetGiB: 0,
+          preparing: wt("old"),
+        });
+        expect(preparing.entries.find((entry) => entry.path === wt("old"))?.status).toBe(
+          "protected",
+        );
+      }
+      const report = yield* service.run({
+        ...sweep,
+        ...(trigger === "budget" && { budgetGiB: 0 }),
+      });
       for (const name of ["pinned", "idle", "settled"]) {
         expect(yield* fs.exists(path.join(wt(name), "node_modules", "output"))).toBe(true);
         expect(yield* fs.exists(path.join(wt(name), "dist", "output"))).toBe(name !== "settled");
@@ -319,7 +356,11 @@ it.effect("managed sweep keeps personal files, unreachable commits and retained 
     Effect.provide(
       Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, SqlitePersistence.layerMemory),
     ),
-  ),
+  );
+
+it.effect.each(["pressure", "budget"] as const)(
+  "managed sweep under %s keeps personal files, unreachable commits and retained checkpoints",
+  managedSweep,
 );
 
 it.effect("managed sweep cleans idle worktrees when the macOS process scan exceeds 4 MiB", () =>
