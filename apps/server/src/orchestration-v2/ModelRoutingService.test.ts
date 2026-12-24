@@ -447,6 +447,35 @@ it.effect("consults the shared budget only for automatic allocation", () =>
   ),
 );
 
+// Catches a preferences-only connection still sending model choices to the shared service.
+it.effect("keeps the model policy local when only preferences are shared", () =>
+  Effect.gen(function* () {
+    const config = yield* ServerConfig;
+    yield* Effect.promise(() =>
+      NodeFSP.writeFile(
+        NodePath.join(config.stateDir, "settings-sync.json"),
+        json({ url: "http://127.0.0.1:1234", tokenFile: "/missing", modelRouting: false }),
+      ),
+    );
+    yield* Effect.gen(function* () {
+      const routing = yield* ModelRoutingService;
+      expect((yield* routing.getPolicy).document).toBeNull();
+    }).pipe(Effect.provide(layer));
+  }).pipe(
+    Effect.provide(
+      Layer.mergeAll(
+        SqlitePersistence.layerMemory,
+        configLayerTest("/test", { prefix: "seszat-preferences-only-" }),
+        Layer.mock(ServerEnvironmentIdentity)({
+          getEnvironmentId: Effect.succeed(EnvironmentId.make("preferences-only-test")),
+        }),
+        Layer.mock(ProviderRegistry)({ getProviders: Effect.succeed([provider]) }),
+        noHttp,
+      ).pipe(Layer.provideMerge(NodeServices.layer)),
+    ),
+  ),
+);
+
 it.effect("retains a durable selection across client restart and stops counting idle work", () =>
   Effect.scoped(
     Effect.gen(function* () {
