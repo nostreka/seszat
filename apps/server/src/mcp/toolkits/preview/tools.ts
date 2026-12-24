@@ -8,6 +8,7 @@ import {
   PreviewAutomationEvaluateInput,
   PreviewAutomationNavigateInput,
   PreviewAutomationOpenInput,
+  PreviewRequestTakeoverInput,
   PreviewAutomationRecordingArtifact,
   PreviewAutomationRecordingStatus,
   PreviewAutomationResizeInput,
@@ -89,6 +90,17 @@ const PreviewOpenTool = browserTool(
     .annotate(Tool.Title, "Open browser preview")
     .annotate(Tool.Destructive, false),
 );
+
+const PreviewRequestTakeoverTool = safeBrowserTool(
+  Tool.make("preview_request_takeover", {
+    description:
+      "Ask the person to take over your current tab in the owner's Browser (remote Firefox). Give a short plain instruction. Choose a locator from the latest snapshot or a kind for a protected field, or omit both for a whole-page step. Private sign-in defaults on for kind and off otherwise. End your turn after asking. After the answer take a fresh preview_snapshot before continuing.",
+    parameters: PreviewRequestTakeoverInput,
+    success: Schema.Struct({ message: Schema.String }),
+    failure: PreviewToolFailure,
+    dependencies,
+  }).annotate(Tool.Title, "Ask for help on a page"),
+).annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenWithoutOwnerBrowser);
 
 const PreviewDialogTool = browserTool(
   Tool.make("preview_dialog", {
@@ -246,6 +258,7 @@ const PreviewCloseTool = browserTool(
 
 export const PreviewToolkit = Toolkit.make(
   PreviewCloseTool,
+  PreviewRequestTakeoverTool,
   PreviewDialogTool,
   PreviewStatusTool,
   PreviewOpenTool,
@@ -262,6 +275,7 @@ export const PreviewToolkit = Toolkit.make(
 
 export const PreviewStandardToolkit = Toolkit.make(
   PreviewCloseTool,
+  PreviewRequestTakeoverTool,
   PreviewDialogTool,
   PreviewStatusTool,
   PreviewOpenTool,

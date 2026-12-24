@@ -162,6 +162,11 @@ const readQuestion = Effect.fn("mcp.readQuestion")(function* (input: {
       code: "invalid_request",
       message: "The pending user-input request was not found.",
     });
+  if (request.userOnly)
+    return yield* new OrchestratorMcpFailure({
+      code: "capability_denied",
+      message: "Only the person can answer this request.",
+    });
   if (request.status !== "pending")
     return yield* new OrchestratorMcpFailure({
       code: "invalid_request",
@@ -410,7 +415,12 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
           const { projection } = yield* readThread(input.threadId, ["runtimeRequests"]);
           return {
             requestIds: projection.runtimeRequests
-              .filter((request) => request.kind === "user_input" && request.status === "pending")
+              .filter(
+                (request) =>
+                  !request.userOnly &&
+                  request.kind === "user_input" &&
+                  request.status === "pending",
+              )
               .map((request) => request.id),
           };
         }

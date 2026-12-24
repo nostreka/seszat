@@ -64,7 +64,10 @@ export const PREVIEW_AUTOMATION_DESKTOP_OPERATIONS = [
   ...PREVIEW_AUTOMATION_SERVER_OPERATIONS,
   "command",
 ] as const;
-export const PreviewAutomationOperation = Schema.Literals(PREVIEW_AUTOMATION_DESKTOP_OPERATIONS);
+export const PreviewAutomationOperation = Schema.Literals([
+  ...PREVIEW_AUTOMATION_DESKTOP_OPERATIONS,
+  "requestTakeover",
+]);
 export type PreviewAutomationOperation = typeof PreviewAutomationOperation.Type;
 
 const PreviewAutomationTabTargetFields = {
@@ -73,6 +76,20 @@ const PreviewAutomationTabTargetFields = {
 
 export const PreviewAutomationTabTargetInput = Schema.Struct(PreviewAutomationTabTargetFields);
 export type PreviewAutomationTabTargetInput = typeof PreviewAutomationTabTargetInput.Type;
+
+export const PreviewRequestTakeoverInput = Schema.Struct({
+  ...PreviewAutomationTabTargetFields,
+  instruction: TrimmedNonEmptyString.check(Schema.isMaxLength(500)),
+  locator: Schema.optional(Schema.String.check(Schema.isPattern(/^aria-ref=\S+$/))),
+  kind: Schema.optional(Schema.Literals(["code", "password", "card"])),
+  private: Schema.optional(Schema.Boolean),
+}).check(
+  Schema.makeFilter(
+    ({ locator, kind }) =>
+      locator === undefined || kind === undefined || "Choose either locator or kind.",
+  ),
+);
+export type PreviewRequestTakeoverInput = typeof PreviewRequestTakeoverInput.Type;
 
 export const PreviewAutomationTabOwner = Schema.Literals(["agent", "human", "unclaimed"]);
 const BrowserAccess = Schema.Literals(["watch", "control"]);

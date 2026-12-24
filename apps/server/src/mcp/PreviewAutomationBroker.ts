@@ -1111,6 +1111,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
           : undefined;
       const chromiumThreadId = input.sharedThreadId ?? callerThreadId;
       const supportsRequest = (host: ClientConnection) =>
+        (input.operation !== "requestTakeover" || host.personalBrowser) &&
         (input.pageGuard === undefined || isServerClient(host.clientId)) &&
         supportsOperation(host, input.operation);
       const ownsTargetTab = (host: ClientConnection, visibleOnly = false) => {

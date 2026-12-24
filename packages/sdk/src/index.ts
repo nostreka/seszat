@@ -1,4 +1,4 @@
-export type { ApplicationAgent } from "@seszat/contracts";
+export type { ApplicationAgent, PageRequest, RemoteBrowserDescriptor } from "@seszat/contracts";
 export {
   authFromPairedConnection,
   connectSeszat,

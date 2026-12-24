@@ -1,3 +1,4 @@
+import { PageRequest, PreviewTabId, RemoteBrowserDescriptor } from "./preview.ts";
 import { SourceLocation } from "./sourceLocations.ts";
 import { OrchestrationMessageContext } from "./composerContext.ts";
 import { withRecordIdTable } from "./orchestrationV2IdTable.ts";
@@ -1223,6 +1224,8 @@ export const OrchestrationV2Run = Schema.Struct({
   checkpointId: Schema.NullOr(CheckpointId),
   contextHandoffId: Schema.NullOr(ContextHandoffId),
   restartContinuationOfRunId: Schema.optional(RunId),
+  /** The run whose page request the person answered to start this turn. */
+  pageContinuationOfRunId: Schema.optional(RunId),
   manualContinuationOfRunId: Schema.optional(RunId),
   /** Links an automatic usage-limit resume to the limited run dispatch validated it continues. */
   usageLimitContinuationOfRunId: Schema.optional(RunId),
@@ -1912,6 +1915,8 @@ export const OrchestrationV2RuntimeRequest = Schema.Struct({
   nodeId: NodeId,
   providerTurnId: Schema.NullOr(ProviderTurnId),
   nativeRequestRef: Schema.NullOr(OrchestrationV2ProviderRef),
+  /** A coordinating agent may neither answer this request nor take it over. */
+  userOnly: Schema.optional(Schema.Boolean),
   kind: Schema.Union([
     ProviderRequestKind,
     Schema.Literals(["dynamic_tool_call", "user_input", "auth_refresh"]),
@@ -2612,6 +2617,7 @@ function turnItemSchema<T extends Schema.DateTimeUtc | Schema.DateTimeUtcFromStr
       questions: Schema.Array(OrchestrationV2UserInputQuestion),
       questionAnswer: Schema.optional(UserInputAttachmentAnswerPayload),
       responseMode: Schema.optional(Schema.Literal("message")),
+      page: Schema.optional(PageRequest),
     }),
     Schema.Struct({
       ...base,
@@ -3066,7 +3072,7 @@ export const OrchestrationV2PendingRuntimeRequestSummary = Schema.Struct({
   createdAt: Schema.DateTimeUtc,
   /** False for async questions the run keeps working past. Absent from older servers. */
   blocking: Schema.optional(Schema.Boolean),
-  /** Secret and link cards: only the user can answer them, never a coordinating agent. */
+  /** Secret, link and page cards: only the user can answer them, never a coordinating agent. */
   userOnly: Schema.optional(Schema.Boolean),
 });
 export type OrchestrationV2PendingRuntimeRequestSummary =
@@ -4697,6 +4703,29 @@ export type OrchestrationV2Command = typeof OrchestrationV2Command.Type;
 
 // Excluded from dispatchCommand so only the server can send these.
 const OrchestrationV2InternalCommand = Schema.Union([
+  Schema.Struct({
+    type: Schema.Literal("page_request.return"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    requestId: RuntimeRequestId,
+    tabId: PreviewTabId,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("page_request.move"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    requestId: RuntimeRequestId,
+    fromTabId: PreviewTabId,
+    remoteBrowser: RemoteBrowserDescriptor,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("page_request.record"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    runId: RunId,
+    instruction: TrimmedNonEmptyString,
+    page: PageRequest,
+  }),
   Schema.Struct({ type: Schema.Literal("thread.message.agent-react"), ...reactFields }),
   // The server issues this after checking the value against the run's declared schema.
   Schema.Struct({

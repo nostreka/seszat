@@ -661,6 +661,13 @@ export const make = Effect.gen(function* () {
           runs.push(run);
           continue;
         }
+        // A hand-back authorizes its own turn, including a start the provider
+        // never accepted. Respect a Stop even if it is still on its way from a parent.
+        const resumeAnswer =
+          run.pageContinuationOfRunId !== undefined &&
+          !run.queueHeld &&
+          !(yield* stopRequested(cutRun ?? run));
+        if (resumeAnswer && run.status === "queued") continue;
         if (run.queueHeld === true && retryableRuns.length === 0) continue;
         if (startsUnattendedQueue && !retryableMessageIds.has(run.userMessageId)) continue;
         events.push({
@@ -673,7 +680,7 @@ export const make = Effect.gen(function* () {
           payload: {
             ...run,
             status: "queued",
-            queueHeld: true,
+            queueHeld: !resumeAnswer,
             ...(retryableRuns.length === 0 ? {} : { queuePosition: index + 1 }),
           },
         });

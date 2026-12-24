@@ -429,6 +429,7 @@ export function layerWithRegistry<Error>(
   );
   const layerReplayRuntime = Layer.mergeAll(
     RuntimeLayer.layerCore,
+    RuntimeLayer.layerProviderEventIngestorProvided,
     options.runContinuationWorker
       ? RuntimeLayer.layerProviderContinuationWorkerProvided
       : Layer.empty,

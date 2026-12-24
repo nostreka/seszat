@@ -345,6 +345,9 @@ export const OrchestratorMcpDelegateTaskResult = Schema.Struct({
     description:
       "Current child-thread progress, including native children and background work. Independent of the selected run's status and result: later work does not replace a terminal result.",
   }),
+  waitingFor: Schema.optional(Schema.Literal("person")).annotate({
+    description: "The child needs the person to proceed. Another agent cannot answer for them.",
+  }),
   hasPendingChildRuns: Schema.Boolean,
   latestTerminalRunId: Schema.NullOr(RunId),
   latestTerminalStatus: Schema.NullOr(OrchestratorMcpTerminalDelegatedTaskStatus),

@@ -343,6 +343,7 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
   );
   const pullRequests = yield* Effect.serviceOption(PullRequestService.PullRequestService);
   const projections = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
+  const threads = yield* Effect.serviceOption(ThreadManagementService.ThreadManagementService);
   const sessions = yield* Effect.serviceOption(SessionStore.SessionStore);
   const applications = yield* Effect.serviceOption(ApplicationAgents.ApplicationAgents);
   // Auth runs once per request, so a response that streams on ends when the outside client's
@@ -474,6 +475,23 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     const origin = Option.getOrUndefined(Option.map(requestUrl(request), (url) => url.origin));
     const forge =
       limited.thread === undefined ? undefined : yield* lookupForge(limited.thread.threadId);
+    // Providers can cache this list before the first turn. Pairing and the live
+    // Browser connection can both change during a session, so check them at call time.
+    const ownerBrowser =
+      limited.thread !== undefined &&
+      limited.client === undefined &&
+      limited.capabilities.has("preview") &&
+      Option.isSome(threads) &&
+      (yield* threads.value.getThreadShell(limited.thread.threadId).pipe(
+        Effect.map(
+          (shell) =>
+            shell !== null &&
+            shell.ownerSubject == null &&
+            shell.linkOrigin === undefined &&
+            shell.delegatedFrom == null,
+        ),
+        Effect.orElseSucceed(() => false),
+      ));
     const toolExposure = parseMcpToolExposureMode(request.headers[MCP_TOOL_EXPOSURE_HEADER]);
     return {
       ...limited,
@@ -482,6 +500,7 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
           ? request.headers[McpInvocationContext.QUESTION_CURSOR_HEADER]
           : undefined,
       linkedEnvironments: linksDisabled === undefined,
+      ownerBrowser,
       workflows,
       threadGroups,
       origin,

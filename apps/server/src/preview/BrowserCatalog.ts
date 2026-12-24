@@ -25,8 +25,12 @@ const recordSchema = Schema.Struct({
   private: Schema.Boolean,
   origin: Schema.NullOr(Schema.String),
   title: Schema.NullOr(Schema.String),
+  /** The last request the owner explicitly returned with this tab. */
+  returned: Schema.optional(Schema.String),
   /** The tab whose page opened this one. */
   opener: Schema.optional(Schema.NullOr(Schema.String)),
+  /** A page the owner opened again after its tab expired. */
+  replaces: Schema.optional(descriptor.fields.tab),
 });
 type Record = typeof recordSchema.Type;
 const isRecord = Schema.is(recordSchema);
@@ -51,11 +55,11 @@ export const controls = (t: Tab) =>
   t.record?.controller === "executor" &&
   t.record.owner === null &&
   !t.record.private;
-export const origin = (t: Tab) => {
-  if (!t.record || t.record.private || !t.record.origin) return null;
-  const url = URL.parse(t.record.origin);
+export const browserOrigin = (value: string | null | undefined) => {
+  const url = typeof value === "string" ? URL.parse(value) : null;
   return url?.protocol === "https:" && url.origin.length <= 2048 ? url.origin : null;
 };
+export const origin = (t: Tab) => (t.record?.private ? null : browserOrigin(t.record?.origin));
 export const navStatus = (t: Tab): PreviewSessionSnapshot["navStatus"] => {
   const url = origin(t);
   return url

@@ -7,7 +7,10 @@ import { expect, it } from "@effect/vitest";
 import {
   EnvironmentId,
   RunId,
+  RuntimeRequestId,
+  TurnItemId,
   ThreadId,
+  type OrchestrationV2ServerCommand,
   type PreviewAutomationOperation,
   type PreviewAutomationStatus,
   type PreviewAutomationSnapshot,
@@ -17,8 +20,13 @@ import { Context, Effect, Fiber, Layer, Queue, Stream } from "effect";
 import * as TestClock from "effect/testing/TestClock";
 import { layerTest } from "../config.ts";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
-import { liveThreadsLayer, liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
+import {
+  idleThreadProjection,
+  liveThreadsLayer,
+  liveThreadShell,
+} from "../mcp/McpToolAccess.testkit.ts";
 import * as Broker from "../mcp/PreviewAutomationBroker.ts";
+import { OrchestratorProjectionError } from "../orchestration-v2/Orchestrator.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
 import * as Manager from "./Manager.ts";
 import { makeBrowserService } from "./BrowserService.ts";
@@ -61,6 +69,8 @@ const fixture = Effect.gen(function* () {
     owner: null as string | null,
     private: false,
     opener: null as string | null,
+    replaces: undefined as typeof tabId | undefined,
+    returned: undefined as string | undefined,
     generation: 2,
     state: "live",
     origin: "https://example.test" as string | null,
@@ -70,6 +80,7 @@ const fixture = Effect.gen(function* () {
     closes: false,
     online: true,
     closed: [] as string[],
+    otherTabs: [] as (typeof record)[],
     live: false,
     lose: false,
     refuse: false,
@@ -79,9 +90,15 @@ const fixture = Effect.gen(function* () {
     moved: false,
     size: [1280, 800, 2],
     shape: 3,
+    omitShape: false,
     rev: 4,
     y: 0,
     protocol: 1,
+    keptFields: undefined as boolean | undefined,
+    kept: "kept-id" as string | null,
+    keepRefusal: undefined as string | undefined,
+    shellReads: 0,
+    failPage: undefined as "move" | "lookup" | "dismiss" | "return" | undefined,
     run: firstRun,
     owner: null as string | null,
     // What happened to a thread. A deleted one is null.
@@ -115,7 +132,7 @@ const fixture = Effect.gen(function* () {
           socket.write(header.subarray(0, 2));
           socket.write(Buffer.concat([header.subarray(2), meta, image]));
         };
-        if (q.op === "hello") reply({ protocol: state.protocol });
+        if (q.op === "hello") reply({ protocol: state.protocol, keptFields: state.keptFields });
         else if (q.op === "run") {
           reply({});
           if (q.run === null) cancelled.resolve();
@@ -123,7 +140,7 @@ const fixture = Effect.gen(function* () {
           reply({
             online: state.online ? ["browser"] : [],
             closed: state.closed,
-            tabs: state.live && state.online ? [record] : [],
+            tabs: state.live && state.online ? [record, ...state.otherTabs] : [],
           });
         else if (q.op === "close") {
           state.live = false;
@@ -132,6 +149,10 @@ const fixture = Effect.gen(function* () {
         else if (q.op === "open" || q.op === "command") {
           if (state.refuse) {
             reply({ refused: "revoked" });
+            continue;
+          }
+          if (q.command?.op === "keep" && state.keepRefusal) {
+            reply({ refused: state.keepRefusal });
             continue;
           }
           if (state.closes && q.command?.op === "point") {
@@ -149,9 +170,13 @@ const fixture = Effect.gen(function* () {
           const respond = () =>
             reply({
               record,
+              ...(q.command?.op === "keep" && {
+                kept: state.kept,
+                origin: "https://login.example.test/account#secret",
+              }),
               canvasInput: true,
               clickModifiers: true,
-              shape: state.shape,
+              shape: state.omitShape ? undefined : state.shape,
               size: state.size,
               hit: q.command?.op === "hover" ? state.hit : undefined,
               refused: q.command?.op === "mouseDrag" ? state.dragRefusal : undefined,
@@ -205,20 +230,69 @@ const fixture = Effect.gen(function* () {
         : {}),
     };
   };
+  // Like the server's pending question, this record survives a Browser service restart.
+  let pendingAsk:
+    | Extract<OrchestrationV2ServerCommand, { type: "page_request.record" }>
+    | undefined;
   const startWith = Effect.fnUntraced(function* <E, R>(
     build: Effect.Effect<ServerBrowser["Service"], E, R>,
   ) {
     const broker = yield* Broker.make;
     const manager = yield* Manager.make;
+    const dispatched: OrchestrationV2ServerCommand[] = [];
     const browser = yield* build.pipe(
       Effect.provideService(Broker.PreviewAutomationBroker, broker),
       Effect.provideService(Manager.PreviewManager, manager),
       Effect.provideService(ThreadManagementService, {
         ...threads,
+        dispatch: (command) =>
+          (state.failPage === "return" && command.type === "page_request.return") ||
+          (state.failPage === "move" && command.type === "page_request.move") ||
+          (state.failPage === "dismiss" && command.type === "thread.user-input.dismiss")
+            ? Effect.fail(new OrchestratorProjectionError({ threadId: child }))
+            : Effect.sync(() => {
+                dispatched.push(command);
+                if (command.type === "page_request.record") pendingAsk = command;
+                if (command.type === "page_request.return")
+                  state.threads[command.threadId] = { pendingRuntimeRequest: null };
+                return { sequence: dispatched.length, storedEvents: [] };
+              }),
+        getThreadRecords: (id) => {
+          if (state.failPage === "lookup")
+            return Effect.fail(new OrchestratorProjectionError({ threadId: id }));
+          const projection = idleThreadProjection(shell(id));
+          const ask = pendingAsk;
+          if (!ask) return Effect.succeed(projection);
+          const move = dispatched.findLast((command) => command.type === "page_request.move");
+          const item = {
+            type: "user_input_request" as const,
+            id: TurnItemId.make("question"),
+            threadId: id,
+            requestId: RuntimeRequestId.make("request"),
+            questions: [],
+            page: move
+              ? { ...ask.page, tabId: move.remoteBrowser.tab, remoteBrowser: move.remoteBrowser }
+              : ask.page,
+            runId: ask.runId,
+            nodeId: null,
+            providerTurnId: null,
+            providerThreadId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            title: null,
+            status: "waiting" as const,
+            startedAt: null,
+            completedAt: null,
+            updatedAt: projection.updatedAt,
+          };
+          return Effect.succeed({ ...projection, turnItems: [item] });
+        },
         getThreadShell: (id) =>
-          Effect.sync(() =>
-            state.threads[id] === null ? null : { ...shell(id), ...state.threads[id] },
-          ),
+          Effect.sync(() => {
+            state.shellReads++;
+            return state.threads[id] === null ? null : { ...shell(id), ...state.threads[id] };
+          }),
         streamDomainEvents: Stream.fromQueue(events),
       }),
     );
@@ -251,7 +325,7 @@ const fixture = Effect.gen(function* () {
         loopbackInput,
         ...(tab ? { tabId: tab } : {}),
       });
-    return { call, browser, manager, broker };
+    return { call, browser, manager, broker, dispatched };
   });
   const start = startWith(makeBrowserService(environmentId, path, dir));
   return { start, startWith, state, record, commands, events, held, release, cancelled, dir };
@@ -478,6 +552,376 @@ it.effect("uses Firefox viewport points and refuses blocked, stale and unsupport
     Effect.provide(NodeServices.layer),
     Effect.provide(NodeCrypto.layer),
   ),
+);
+
+it.effect("a child cannot ask for its parent's Browser tab even in the same conversation", () =>
+  Effect.gen(function* () {
+    const { start, state, record, commands } = yield* fixture;
+    state.keptFields = true;
+    record.thread = parent;
+    const { call, dispatched } = yield* start;
+    yield* call("open", { url }, undefined, parent);
+    yield* Effect.flip(call("requestTakeover", { instruction: "Sign in", kind: "code" }, tabId));
+    expect(commands.some((q) => q.command?.op === "keep")).toBe(false);
+    expect(dispatched).toEqual([]);
+  }).pipe(Effect.provide(liveThreadsLayer), Effect.provide(NodeCrypto.layer)),
+);
+
+it.effect.each(["close", "closed", "expired"] as const)(
+  "ends a page request only on deliberate closure (%s)",
+  (outcome) =>
+    Effect.gen(function* () {
+      const { start, state } = yield* fixture;
+      const { call, dispatched, manager } = yield* start;
+      yield* call("open", { url });
+      yield* call("requestTakeover", { instruction: "Sign in" });
+      state.threads[child] = {
+        pendingRuntimeRequest: { id: "request", kind: "user_input", userOnly: true },
+      };
+      if (outcome === "close") yield* call("close", {}, tabId);
+      else {
+        state.live = false;
+        if (outcome === "closed") state.closed = [tabId];
+        yield* manager.beforeList(parent);
+      }
+      const dismissals = dispatched.filter(
+        (command) => command.type === "thread.user-input.dismiss",
+      );
+      if (outcome === "expired") expect(dismissals).toEqual([]);
+      else expect(dismissals).toMatchObject([{ threadId: child, requestId: "request" }]);
+    }).pipe(Effect.provide(liveThreadsLayer), Effect.provide(NodeCrypto.layer)),
+);
+
+it.effect.each(["reopened", "old worker", "forgotten", "chain"] as const)(
+  "refreshes a page request before removing an expired row (%s)",
+  (outcome) =>
+    Effect.gen(function* () {
+      const { start, state, record } = yield* fixture;
+      const { call, dispatched, manager } = yield* start;
+      yield* call("open", { url });
+      yield* call("requestTakeover", { instruction: "Sign in", kind: "code" });
+      state.threads[child] = {
+        pendingRuntimeRequest: { id: "request", kind: "user_input", userOnly: true },
+      };
+      state.live = false;
+      yield* manager.beforeList(parent);
+      expect(dispatched).toHaveLength(1);
+      state.live = outcome !== "forgotten";
+      record.tab = crypto.randomUUID();
+      record.worker = "new-worker";
+      record.controller = "owner";
+      record.private = true;
+      if (outcome === "reopened") record.replaces = tabId;
+      if (outcome === "chain") {
+        // The newest tab precedes its predecessor in the catalog.
+        record.replaces = crypto.randomUUID();
+        state.otherTabs = [{ ...record, tab: record.replaces, replaces: tabId }];
+      }
+      yield* manager.close({ threadId: parent, tabId });
+      if (outcome === "reopened" || outcome === "chain") {
+        expect(dispatched.slice(1)).toMatchObject([
+          {
+            type: "page_request.move",
+            threadId: child,
+            requestId: "request",
+            fromTabId: tabId,
+            remoteBrowser: { tab: record.tab, worker: record.worker, thread: child },
+          },
+        ]);
+        yield* manager.beforeList(parent);
+        expect(dispatched).toHaveLength(2);
+        // The intermediate tab has gone by the next refresh.
+        record.replaces = record.tab;
+        record.tab = crypto.randomUUID();
+        state.otherTabs = [];
+        yield* manager.beforeList(parent);
+        expect(dispatched.slice(2)).toMatchObject([
+          {
+            type: "page_request.move",
+            requestId: "request",
+            fromTabId: record.replaces,
+            remoteBrowser: { tab: record.tab },
+          },
+        ]);
+      } else {
+        expect(dispatched).toHaveLength(1);
+      }
+    }).pipe(Effect.provide(liveThreadsLayer), Effect.provide(NodeCrypto.layer)),
+);
+
+it.effect(
+  "answers only a matching Browser return after moving a reopened page and retries on failure",
+  () =>
+    Effect.gen(function* () {
+      const { start, state, record } = yield* fixture;
+      const { call, dispatched, manager } = yield* start;
+      yield* call("open", { url });
+      yield* call("requestTakeover", { instruction: "Sign in" });
+      state.threads[child] = {
+        pendingRuntimeRequest: { id: "request", kind: "user_input", userOnly: true },
+      };
+      record.returned = "previous-request";
+      state.otherTabs = [{ ...record, tab: crypto.randomUUID(), returned: "request" }];
+      yield* manager.beforeList(parent);
+      expect(dispatched).toHaveLength(1);
+      state.otherTabs = [];
+      record.controller = "owner";
+      record.returned = "request";
+      yield* manager.beforeList(parent);
+      expect(dispatched).toHaveLength(1);
+      record.controller = "executor";
+      record.private = true;
+      yield* manager.beforeList(parent);
+      record.private = false;
+      record.owner = "someone";
+      yield* manager.beforeList(parent);
+      expect(dispatched).toHaveLength(1);
+      record.owner = null;
+      record.replaces = tabId;
+      record.tab = crypto.randomUUID();
+      state.failPage = "return";
+      yield* manager.beforeList(parent);
+      expect(dispatched.slice(1)).toMatchObject([
+        { type: "page_request.move", remoteBrowser: { tab: record.tab } },
+      ]);
+      state.failPage = undefined;
+      yield* manager.beforeList(parent);
+      yield* manager.beforeList(parent);
+      expect(dispatched.slice(2)).toMatchObject([
+        { type: "page_request.return", threadId: child, requestId: "request", tabId: record.tab },
+      ]);
+    }).pipe(Effect.provide(liveThreadsLayer), Effect.provide(NodeCrypto.layer)),
+);
+
+it.effect(
+  "finds a Browser return recorded before restart on the first refresh of the saved tab",
+  () =>
+    Effect.gen(function* () {
+      const { start, state, record } = yield* fixture;
+      yield* Effect.gen(function* () {
+        const { call, dispatched } = yield* start;
+        yield* call("open", { url });
+        yield* call("requestTakeover", { instruction: "Sign in" });
+        state.threads[child] = {
+          pendingRuntimeRequest: { id: "request", kind: "user_input", userOnly: true },
+        };
+        record.returned = "request";
+        expect(dispatched).toHaveLength(1);
+      }).pipe(Effect.scoped);
+      const { manager, dispatched } = yield* start;
+      yield* manager.beforeList(parent);
+      yield* manager.beforeList(parent);
+      expect(dispatched).toMatchObject([
+        { type: "page_request.return", threadId: child, requestId: "request", tabId },
+      ]);
+    }).pipe(Effect.provide(liveThreadsLayer), Effect.provide(NodeCrypto.layer)),
+);
+
+it.effect(
+  "checks an owner-held waiting page every five seconds and leaves ordinary tabs at fifteen",
+  () =>
+    Effect.gen(function* () {
+      const { start, state, record, commands } = yield* fixture;
+      const { call, dispatched, manager } = yield* start;
+      yield* call("open", { url });
+      yield* call("requestTakeover", { instruction: "Sign in" });
+      state.threads[child] = {
+        pendingRuntimeRequest: { id: "request", kind: "user_input", userOnly: true },
+      };
+      const catalogs = () => commands.filter((q) => q.op === "catalog").length;
+      const before = catalogs();
+      yield* TestClock.adjust("5 seconds");
+      expect(catalogs()).toBe(before);
+      record.controller = "owner";
+      yield* manager.beforeList(parent);
+      record.controller = "executor";
+      record.returned = "request";
+      yield* TestClock.adjust("5 seconds");
+      for (let i = 0; i < 100 && dispatched.length === 1; i++)
+        yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 5)));
+      expect(dispatched.slice(1)).toMatchObject([
+        { type: "page_request.return", threadId: child, requestId: "request", tabId },
+      ]);
+      yield* manager.beforeList(parent);
+      yield* TestClock.adjust("5 seconds");
+      yield* manager.beforeList(parent);
+      const settled = catalogs();
+      yield* TestClock.adjust("5 seconds");
+      expect(catalogs()).toBe(settled);
+      expect(dispatched).toHaveLength(2);
+    }).pipe(Effect.provide(liveThreadsLayer), Effect.provide(NodeCrypto.layer)),
+);
+
+it.effect("does not poll expired rows when no question waits", () =>
+  Effect.gen(function* () {
+    const { start, state } = yield* fixture;
+    const { call, manager } = yield* start;
+    yield* call("open", { url });
+    state.live = false;
+    yield* manager.beforeList(parent);
+    const reads = state.shellReads;
+    yield* TestClock.adjust("30 seconds");
+    expect(state.shellReads).toBe(reads);
+  }).pipe(Effect.provide(liveThreadsLayer), Effect.provide(NodeCrypto.layer)),
+);
+
+it.effect.each(["move", "lookup", "periodic"] as const)(
+  "a replacement stays usable and moves on the next look (%s)",
+  (failure) =>
+    Effect.gen(function* () {
+      const { start, state, record } = yield* fixture;
+      const { call, dispatched, manager } = yield* start;
+      yield* call("open", { url });
+      yield* call("requestTakeover", { instruction: "Sign in" });
+      state.threads[child] = {
+        pendingRuntimeRequest: { id: "request", kind: "user_input", userOnly: true },
+      };
+      state.live = false;
+      yield* manager.beforeList(parent);
+      state.live = true;
+      record.tab = crypto.randomUUID();
+      record.replaces = tabId;
+      if (failure === "periodic") {
+        yield* TestClock.adjust("15 seconds");
+        for (let i = 0; i < 100 && dispatched.length === 1; i++)
+          yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 5)));
+      } else {
+        state.failPage = failure;
+        yield* manager.beforeList(parent);
+        expect((yield* manager.list({})).sessions.some((s) => s.tabId === record.tab)).toBe(true);
+        expect((yield* call("status")).tabId).toBe(record.tab);
+        expect(dispatched).toHaveLength(1);
+        state.failPage = undefined;
+        yield* manager.beforeList(parent);
+      }
+      expect(dispatched.slice(1)).toMatchObject([
+        { type: "page_request.move", remoteBrowser: { tab: record.tab } },
+      ]);
+    }).pipe(Effect.provide(liveThreadsLayer), Effect.provide(NodeCrypto.layer)),
+);
+
+it.effect.each(["close", "catalog", "dismiss"] as const)(
+  "a failed question lookup or dismissal does not leave a closed tab behind (%s)",
+  (mode) =>
+    Effect.gen(function* () {
+      const { start, state } = yield* fixture;
+      const { call, manager } = yield* start;
+      yield* call("open", { url });
+      yield* call("requestTakeover", { instruction: "Sign in" });
+      state.threads[child] = {
+        pendingRuntimeRequest: { id: "request", kind: "user_input", userOnly: true },
+      };
+      state.failPage = mode === "dismiss" ? "dismiss" : "lookup";
+      if (mode === "close") yield* call("close", {}, tabId);
+      else {
+        state.live = false;
+        state.closed = [tabId];
+        yield* manager.beforeList(parent);
+      }
+      state.failPage = undefined;
+      yield* manager.beforeList(parent);
+      expect((yield* manager.list({})).sessions).toEqual([]);
+    }).pipe(Effect.provide(liveThreadsLayer), Effect.provide(NodeCrypto.layer)),
+);
+
+it.effect("trims a kept ID", () =>
+  Effect.gen(function* () {
+    const { start, state } = yield* fixture;
+    const { call, dispatched } = yield* start;
+    yield* call("open", { url });
+    const ask = call("requestTakeover", { kind: "code", instruction: "Sign in" });
+    state.kept = "   opaque   ";
+    yield* ask;
+    expect(dispatched.at(-1)).toMatchObject({ page: { field: "opaque" } });
+  }).pipe(Effect.provide(liveThreadsLayer), Effect.provide(NodeCrypto.layer)),
+);
+
+it.effect("never reports a changed target for a kind", () =>
+  Effect.gen(function* () {
+    const { start, state } = yield* fixture;
+    const { call } = yield* start;
+    yield* call("open", { url });
+    const ask = call("requestTakeover", { kind: "code", instruction: "Sign in" });
+    for (const reason of ["changed", "moved"]) {
+      state.keepRefusal = reason;
+      const error = yield* Effect.flip(ask);
+      expect(error).not.toMatchObject({ reason: "targetChanged" });
+      expect(error.message).not.toContain("fresh snapshot");
+    }
+  }).pipe(Effect.provide(liveThreadsLayer), Effect.provide(NodeCrypto.layer)),
+);
+
+it.effect.each(["advertised", "unadvertised", "unsupported"] as const)(
+  "asks on a child-owned Browser tab with keeping %s and never reports a match",
+  (support) =>
+    Effect.gen(function* () {
+      const { start, state, commands, record } = yield* fixture;
+      state.keptFields = support === "advertised" ? true : undefined;
+      const supported = support !== "unsupported";
+      if (!supported) state.keepRefusal = "request";
+      state.omitShape = !supported;
+      const { call, dispatched } = yield* start;
+      yield* call("open", { url });
+      const instruction = "Finish signing in";
+      const ask = (input: object) => call("requestTakeover", { instruction, ...input });
+      const snapshot = () =>
+        call<PreviewAutomationSnapshot>("snapshot").pipe(
+          Effect.map(
+            ({ accessibilityTree }) =>
+              "aria-ref=" + String(accessibilityTree).match(/ref=([^\]]+)/)![1],
+          ),
+        );
+      const locator = yield* snapshot();
+      expect(yield* ask({ locator, private: true })).toEqual({});
+      const keeps = () => commands.flatMap((q) => (q.command?.op === "keep" ? [q.command] : []));
+      expect(keeps()).toEqual([{ op: "keep", id: 7, rev: 4, y: 0 }]);
+      const descriptor = {
+        thread: child,
+        tab: tabId,
+        browser: "browser",
+        worker: "worker",
+        peer: "operator",
+      };
+      const base = { tabId, remoteBrowser: descriptor, origin: "https://example.test" };
+      const field = supported ? { origin: "https://login.example.test", field: "kept-id" } : {};
+      expect(dispatched.at(-1)).toMatchObject({
+        type: "page_request.record",
+        threadId: child,
+        runId: firstRun,
+        instruction,
+        page: { ...base, ...field, step: "field", private: true },
+      });
+      const result = yield* ask({ kind: "code" });
+      expect(dispatched.at(-1)).toMatchObject({
+        page: { ...base, ...field, step: "code", private: true },
+      });
+      expect(keeps().at(-1)).toEqual({ op: "keep", kind: "code" });
+      state.kept = null;
+      expect(yield* ask({ kind: "code" })).toEqual(result);
+      expect(dispatched.at(-1)).not.toHaveProperty("page.field");
+      yield* ask({ kind: "password", private: false });
+      expect(dispatched.at(-1)).toMatchObject({ page: { private: false } });
+      yield* ask({});
+      expect(dispatched.at(-1)).toMatchObject({ page: { ...base, step: "page", private: false } });
+      expect(JSON.stringify(commands)).not.toContain(instruction);
+      const count = keeps().length;
+      yield* snapshot();
+      expect((yield* Effect.flip(ask({ locator }))).message).toContain("fresh snapshot");
+      expect(keeps()).toHaveLength(count);
+      for (const reason of ["moved", "changed"]) {
+        state.keepRefusal = reason;
+        const fresh = yield* snapshot();
+        const error = yield* Effect.flip(ask({ locator: fresh }));
+        expect(error.message).toContain("fresh snapshot");
+      }
+      yield* Effect.flip(call("requestTakeover", { instruction }, tabId, parent));
+      yield* Effect.flip(call("requestTakeover", { instruction }, crypto.randomUUID()));
+      record.controller = "owner";
+      record.private = true;
+      yield* Effect.flip(ask({ kind: "card" }));
+      expect(keeps()).toHaveLength(count + 2);
+      expect(dispatched).toHaveLength(5);
+    }).pipe(Effect.provide(liveThreadsLayer), Effect.provide(NodeCrypto.layer)),
 );
 
 // Catches an agent losing a page's question, or answering one it has not read.

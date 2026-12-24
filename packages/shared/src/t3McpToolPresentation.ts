@@ -271,6 +271,11 @@ const UNPREFIXED_TOOLS = {
     "browser",
     "browser",
   ),
+  preview_request_takeover: tool(
+    ["Ask", "Asking", "Asked", "for help on a page"],
+    "browser",
+    "browser",
+  ),
   preview_dialog: tool(
     ["Respond", "Responding", "Responded", "to a preview browser dialog"],
     "browser",

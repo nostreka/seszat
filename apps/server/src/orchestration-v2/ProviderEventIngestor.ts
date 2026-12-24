@@ -33,6 +33,7 @@ import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import { UsageLimitResetFallback } from "../usage/UsageLimitSources.ts";
 import * as EventSink from "./EventSink.ts";
+import { cancelMessageQuestions } from "./MessageQuestions.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as IdAllocator from "@seszat/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@seszat/provider-core/server/ProviderAdapter";
@@ -555,6 +556,11 @@ export const layer: Layer.Layer<
         });
       const runIds = new Set(runs.map((run) => run.id));
       const events: Array<OrchestrationV2DomainEvent> = [];
+      for (const event of yield* cancelMessageQuestions(projections, rewind.threadId, now, {
+        runs: runIds,
+      })) {
+        events.push(yield* decodeDomainEvent({ ...event, id: yield* eventId() }));
+      }
       for (const checkpoint of projection.checkpoints) {
         if (checkpoint.status !== "ready" || checkpoint.runId === null) continue;
         if (!runIds.has(checkpoint.runId)) continue;
@@ -1069,10 +1075,16 @@ export const layer: Layer.Layer<
                   ? threadCommands.withLock(input.event.appThread.id, effect)
                   : input.event.type === "thread_model_selection.updated"
                     ? threadCommands.withLock(input.event.threadId, effect)
-                    : opensLiveTurnQuestion(input.event)
-                      ? // An agent's steer checks for this question under the same lock.
-                        threadCommands.withLock(input.event.threadId ?? input.threadId, effect)
-                      : effect,
+                    : input.event.type === "provider_thread.updated" &&
+                        input.event.retainedNativeTurnIds !== undefined
+                      ? threadCommands.withLock(
+                          input.event.providerThread.appThreadId ?? input.threadId,
+                          effect,
+                        )
+                      : opensLiveTurnQuestion(input.event)
+                        ? // An agent's steer checks for this question under the same lock.
+                          threadCommands.withLock(input.event.threadId ?? input.threadId, effect)
+                        : effect,
             ),
         ),
     });

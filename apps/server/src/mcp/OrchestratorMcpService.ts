@@ -130,6 +130,7 @@ import {
   delegatedTaskAwaitsWork,
   runOutcome,
 } from "../orchestration-v2/RestartBackgroundNote.ts";
+import { continuationSource } from "../orchestration-v2/RunOutputChain.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import { placeholderThreadTitle } from "../orchestration-v2/placeholderThreadTitle.ts";
 import { firstLineTitle } from "./firstLineTitle.ts";
@@ -938,15 +939,15 @@ function latestTerminalResultRun(
   awaitingContinuationRun: OrchestrationV2Run | undefined,
 ): OrchestrationV2Run | undefined {
   const monitors = monitorRunIds(projection);
-  // A restart-cut run, and each cut run before it in the chain, has no outcome while a
-  // continuation is pending, live, or ran to a result.
+  // A run followed by a restart or a page hand-back is an intermediate turn.
+  // Only the last turn in that chain can supply the task's result.
   const runsById = new Map(projection.runs.map((run) => [run.id, run]));
   const supersededRunIds = new Set<RunId>();
   const supersede = (runId: RunId | undefined) => {
     let id = runId;
     while (id !== undefined && !supersededRunIds.has(id)) {
       supersededRunIds.add(id);
-      id = runsById.get(id)?.restartContinuationOfRunId;
+      id = continuationSource(runsById.get(id));
     }
   };
   supersede(awaitingContinuationRun?.id);
@@ -955,7 +956,7 @@ function latestTerminalResultRun(
       !ThreadManagementService.isTerminalRunStatus(run.status) ||
       (run.status !== "rolled_back" && run.startedAt !== null)
     )
-      supersede(run.restartContinuationOfRunId);
+      supersede(continuationSource(run));
   }
   return projection.runs
     .filter(
@@ -964,7 +965,7 @@ function latestTerminalResultRun(
         !monitors.has(run.id) &&
         !supersededRunIds.has(run.id) &&
         run.status !== "rolled_back" &&
-        ((run.id === delegatedRun?.id && run.restartContinuationOfRunId === undefined) ||
+        ((run.id === delegatedRun?.id && continuationSource(run) === undefined) ||
           run.startedAt !== null),
     )
     .reduce<OrchestrationV2Run | undefined>(
@@ -2450,6 +2451,18 @@ const make = Effect.gen(function* () {
           : delegatedTaskAwaitsWork(followupRuns, childControls)
             ? "waiting_for_children"
             : "result_available";
+    const waitingForPerson =
+      task.result === null &&
+      task.status !== "cancelled" &&
+      childControls.runtimeRequests.some(
+        (request) =>
+          request.userOnly &&
+          request.status === "pending" &&
+          childControls.nodes.some(
+            (node) =>
+              node.id === request.nodeId && taskControls.runs.some((run) => run.id === node.runId),
+          ),
+      );
     const heldForRestart =
       task.result === null &&
       taskWorkState === "result_available" &&
@@ -2461,11 +2474,16 @@ const make = Effect.gen(function* () {
       childRun,
       heldForRestart ? taskResultRun : undefined,
     );
+    const cancelled = task.status === "cancelled" && task.cancelledRunId !== undefined;
     const workState =
-      task.result !== null ? "result_available" : heldForRestart ? "working" : taskWorkState;
+      task.result !== null || cancelled
+        ? "result_available"
+        : heldForRestart
+          ? "working"
+          : taskWorkState;
     const runStatus = taskStatusForRun(taskResultRun ?? childRun);
     const status =
-      task.result !== null
+      task.result !== null || cancelled
         ? taskStatusForRun(
             task.status === "completed" ||
               task.status === "failed" ||
@@ -2562,6 +2580,7 @@ const make = Effect.gen(function* () {
       childNodeId: task.id,
       status,
       workState,
+      ...(waitingForPerson ? { waitingFor: "person" as const } : {}),
       hasPendingChildRuns: hasPendingChildRuns(childControls, childRun),
       providerInstanceId: modelSelection.instanceId,
       model: modelSelection.model,
@@ -2594,7 +2613,13 @@ const make = Effect.gen(function* () {
     const response: OrchestratorMcpDelegateTaskResult =
       endsTaskWait(result) || closed || task.completionDelivery?.state === "disposed"
         ? result
-        : { ...result, next: ORCHESTRATOR_MCP_RUNNING_TASK_NEXT };
+        : {
+            ...result,
+            next: waitingForPerson
+              ? "The child is waiting for the person. Leave the task open. " +
+                ORCHESTRATOR_MCP_RUNNING_TASK_NEXT
+              : ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
+          };
     if (
       acknowledgeTerminal &&
       childRun !== undefined &&
@@ -4033,12 +4058,12 @@ const make = Effect.gen(function* () {
             parentThreadId: scope.thread.threadId,
             taskId: input.taskId,
             command,
-            stopDescendants: (remoteDispatch) =>
+            stopDescendants: (dispatchUnderParentLock) =>
               threadManagement.stopDelegatedTasks({
                 threadId: childThreadId,
                 commandId,
                 reason,
-                remoteDispatch,
+                dispatchUnderParentLock,
               }),
           })
           .pipe(
@@ -4119,6 +4144,7 @@ const make = Effect.gen(function* () {
       }
       const child = yield* loadThreadRecords(childThreadId, ["runs"]);
       if (
+        current.waitingFor !== "person" &&
         current.workState !== "waiting_for_children" &&
         ThreadManagementService.latestActiveRun(child) === undefined &&
         !child.runs.some(
@@ -4142,9 +4168,10 @@ const make = Effect.gen(function* () {
           }),
         ),
       );
+      const [stopped] = yield* loadTasks(scope.thread.threadId, [input.taskId]);
       return {
         taskId: input.taskId,
-        status: "cancel_requested",
+        status: stopped?.status === "cancelled" ? "cancelled" : "cancel_requested",
       };
     }),
     createThreads: Effect.fn("OrchestratorMcpService.createThreads")(

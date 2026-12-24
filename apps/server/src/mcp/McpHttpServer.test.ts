@@ -191,6 +191,8 @@ const decodeJsonText = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Unk
 const invocation = {
   environmentId,
   requestNamespace: "provider-session-mcp-test",
+  // Exercise invocation checks even when Browser disconnected after discovery.
+  ownerBrowser: true,
   thread: {
     threadId,
     providerSessionId: "provider-session-mcp-test",
@@ -247,7 +249,12 @@ const serveSnapshots = (clientId: string, result: unknown, personalBrowser = fal
         clientId,
         environmentId,
         ...(clientId === SERVER_BROWSER_AUTOMATION_CLIENT_ID
-          ? { supportedOperations: PREVIEW_AUTOMATION_SERVER_OPERATIONS }
+          ? {
+              supportedOperations: [
+                ...PREVIEW_AUTOMATION_SERVER_OPERATIONS,
+                "requestTakeover" as const,
+              ],
+            }
           : {}),
       },
       { personalBrowser },
@@ -299,6 +306,36 @@ const callTool = (name: string, args: Record<string, unknown>) =>
   });
 
 const callSnapshot = (args: Record<string, unknown>) => callTool("preview_snapshot", args);
+
+it.effect("only sends page requests to the owner's Browser and returns a fixed handoff", () =>
+  Effect.gen(function* () {
+    const ask = (args: object) =>
+      callTool("preview_request_takeover", { instruction: "Sign in", ...args });
+    const chromium = yield* serveSnapshots(SERVER_BROWSER_AUTOMATION_CLIENT_ID, {});
+    const refused = yield* ask({ kind: "code" });
+    expect(refused.isError).toBe(true);
+    expect(JSON.stringify(refused.content)).toContain("remote Firefox");
+    expect(chromium).toEqual([]);
+    const inputs = yield* serveSnapshots(
+      SERVER_BROWSER_AUTOMATION_CLIENT_ID,
+      { kept: "private" },
+      true,
+    );
+    for (const invalid of [
+      { locator: "#field" },
+      { kind: "code", locator: "aria-ref=x" },
+      { kind: "other" },
+      { instruction: "" },
+    ]) {
+      expect((yield* Effect.flip(ask(invalid))).code).toBe(-32602);
+    }
+    const asked = yield* ask({ kind: "card" });
+    expect(asked.structuredContent).toEqual({
+      message: expect.stringMatching(/End your turn.*preview_snapshot/),
+    });
+    expect(inputs).toEqual([{ instruction: "Sign in", kind: "card" }]);
+  }).pipe(Effect.provide(layerTest)),
+);
 
 // Catches development ports or personal shares accidentally reaching Browser via preview_open.
 it.effect("keeps development tunnels and explicit desktop opens off the Browser service", () =>
@@ -436,6 +473,102 @@ it.effect("an application's credential opens only the tools of its running turn"
     Effect.provide(Layer.mergeAll(layerSessionRegistry, PreviewAutomationBroker.layer)),
     Effect.provide(Layer.mergeAll(NodeHttpServer.layerTest, NodeServices.layer, NodeCrypto.layer)),
   ),
+);
+
+it.effect(
+  "keeps takeover discoverable between turns and explains a disconnected Browser on call",
+  () =>
+    Effect.gen(function* () {
+      const registry = yield* McpSessionRegistry.McpSessionRegistry;
+      const runtimeSessionId = ProviderSessionId.make("executor");
+      const { config } = yield* registry.issue({
+        threadId,
+        runtimeSessionId,
+        subagent: true,
+        providerInstanceId: invocation.thread.providerInstanceId,
+        capabilities: new Set(["preview"]),
+      });
+      let activeRunId: RunId | null = null;
+      let ownerSubject: string | null = null;
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const transport = McpHttpServer.layerMcpTransport(McpHttpServer.layerPreviewToolkit).pipe(
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(McpProviderSessions.layer),
+        Layer.provide(
+          Layer.succeed(ThreadManagementService.ThreadManagementService, {
+            ...threads,
+            getThreadShell: (id) =>
+              Effect.succeed({
+                ...McpToolAccessTestkit.liveThreadShell(id, { activeRunId }),
+                ownerSubject,
+              }),
+          }),
+        ),
+        Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "mcp-browser-list-" })),
+      );
+      yield* HttpRouter.serve(transport, { disableListenLog: true, disableLogger: true }).pipe(
+        Layer.build,
+      );
+      const http = yield* HttpClient.HttpClient;
+      const name = "preview_request_takeover";
+      const rpc = (method: "tools/list" | "tools/call") =>
+        Effect.gen(function* () {
+          const response = yield* http.post("/mcp", {
+            headers: {
+              authorization: config.authorizationHeader,
+              accept: "application/json, text/event-stream",
+              "mcp-method": method,
+              ...(method === "tools/call" && { "mcp-name": name }),
+              "mcp-protocol-version": "2026-07-28",
+            },
+            body: HttpBody.text(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: 1,
+                method,
+                params: {
+                  ...(method === "tools/call" && { name, arguments: { instruction: "Sign in" } }),
+                  _meta: {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                    "io.modelcontextprotocol/clientInfo": { name: "test", version: "1" },
+                  },
+                },
+              }),
+              "application/json",
+            ),
+          });
+          return (yield* response.json) as {
+            result: { tools?: { name: string }[]; isError?: boolean; content?: unknown };
+          };
+        });
+      const listed = rpc("tools/list").pipe(
+        Effect.map(({ result }) => result.tools?.map((tool) => tool.name)),
+      );
+      expect(yield* listed).toContain(name);
+      activeRunId = RunId.make("run:mcp-test");
+      yield* registry.touch(threadId, runtimeSessionId, activeRunId);
+      yield* serveSnapshots(SERVER_BROWSER_AUTOMATION_CLIENT_ID, {}, true);
+      expect(yield* listed).toContain(name);
+      yield* serveSnapshots(SERVER_BROWSER_AUTOMATION_CLIENT_ID, {});
+      const { result } = yield* rpc("tools/call");
+      expect(result.isError).toBe(true);
+      expect(JSON.stringify(result.content)).toContain("remote Firefox");
+      expect(yield* listed).toContain(name);
+      ownerSubject = "guest";
+      expect(yield* listed).not.toContain(name);
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          layerSessionRegistry,
+          PreviewAutomationBroker.layer,
+          McpToolAccessTestkit.liveThreadsLayer,
+        ),
+      ),
+      Effect.provide(
+        Layer.mergeAll(NodeHttpServer.layerTest, NodeServices.layer, NodeCrypto.layer),
+      ),
+    ),
 );
 
 it.effect("refreshes native tabs alongside server tabs across authenticated turns", () =>
