@@ -3874,11 +3874,7 @@ export const layerWsRpc = (
           ),
         [WS_METHODS.serverAcceptAcpRegistryUrlAuth]: (input) =>
           Effect.annotateCurrentSpan({ "provider.instance_id": input.instanceId }).pipe(
-            Effect.andThen(
-              acpRegistryRuntimeCoordinator
-                .acceptUrlAuthentication(input)
-                .pipe(Effect.map((accepted) => ({ accepted }))),
-            ),
+            Effect.andThen(acpRegistryRuntimeCoordinator.acceptUrlAuthentication(input)),
           ),
         [WS_METHODS.serverListAcpRegistrySessions]: (input) =>
           Effect.annotateCurrentSpan({

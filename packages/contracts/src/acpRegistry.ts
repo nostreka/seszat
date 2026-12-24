@@ -143,6 +143,7 @@ export type AcpRegistryAcceptUrlAuthInput = typeof AcpRegistryAcceptUrlAuthInput
 
 export const AcpRegistryAcceptUrlAuthResult = Schema.Struct({
   accepted: Schema.Boolean,
+  openUntil: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(128))),
 });
 export type AcpRegistryAcceptUrlAuthResult = typeof AcpRegistryAcceptUrlAuthResult.Type;
 
