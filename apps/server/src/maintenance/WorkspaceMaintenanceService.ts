@@ -216,7 +216,7 @@ interface CheckpointRefRow {
   readonly checkpoint_ref: string | null;
 }
 
-interface ProcessCwdSnapshot {
+export interface ProcessCwdSnapshot {
   readonly available: boolean;
   readonly cwds: ReadonlyArray<string>;
   readonly reason: string | null;
@@ -298,7 +298,7 @@ function latestTimestamp(values: ReadonlyArray<string | null>): string | null {
   return latest?.value ?? null;
 }
 
-function processUsesWorkspace(
+export function processUsesWorkspace(
   pathService: Path.Path,
   processPaths: ReadonlyArray<string>,
   workspacePath: string,
@@ -546,8 +546,51 @@ export const readHostProcessCwds = Effect.fn("WorkspaceMaintenance.readHostProce
   platform: NodeJS.Platform,
   runner: ProcessRunner.ProcessRunner["Service"],
 ) {
-  if (platform === "linux") return yield* readLinuxProcessCwds(runner);
-  if (platform === "darwin") return yield* readMacProcessCwds(runner);
+  if (platform === "linux" || platform === "darwin") {
+    const snapshot = yield* platform === "linux"
+      ? readLinuxProcessCwds(runner)
+      : readMacProcessCwds(runner);
+    if (!snapshot.available) return snapshot;
+    // A nested mount protects its containing workspace just like an open file.
+    // Device numbers alone miss Linux bind mounts.
+    const unavailable = {
+      available: false,
+      cwds: [],
+      reason: "Mount paths could not be verified.",
+    };
+    const mounts: string[] = [];
+    if (platform === "linux") {
+      const info = yield* Effect.tryPromise(() =>
+        NodeFSP.readFile("/proc/self/mountinfo", "utf8"),
+      ).pipe(Effect.option);
+      if (Option.isNone(info)) return unavailable;
+      for (const line of info.value.trimEnd().split("\n")) {
+        const field = line.split(" ")[4];
+        if (!field?.startsWith("/")) return unavailable;
+        mounts.push(
+          field.replace(/\\([0-7]{3})/g, (_, octal: string) =>
+            String.fromCharCode(Number.parseInt(octal, 8)),
+          ),
+        );
+      }
+    } else {
+      const result = yield* runner
+        .run({
+          command: "/sbin/mount",
+          args: [],
+          timeout: PROCESS_SCAN_TIMEOUT,
+          maxOutputBytes: MAX_GIT_OUTPUT_BYTES,
+        })
+        .pipe(Effect.option);
+      if (Option.isNone(result) || !isCompleteScan(result.value)) return unavailable;
+      for (const line of result.value.stdout.trimEnd().split("\n")) {
+        const point = /^.+? on (\/.*) \([^()]+\)$/.exec(line)?.[1];
+        if (!point) return unavailable;
+        mounts.push(point);
+      }
+    }
+    return { ...snapshot, cwds: [...snapshot.cwds, ...mounts] };
+  }
   return {
     available: false,
     cwds: [],
@@ -799,6 +842,35 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
     }
     return owners;
   });
+
+  const ownersWithin = (
+    owners: ReadonlyMap<string, ReadonlyArray<WorkspaceOwnerRecord>>,
+    folder: string,
+  ) => [...owners].flatMap(([cwd, entries]) => (isWithinPath(path, cwd, folder) ? entries : []));
+
+  // A thread can resume or pin the checkout while Git or the process scan runs.
+  const ownershipChanged = (folder: string, initial: ReadonlyArray<WorkspaceOwnerRecord>) =>
+    readOwners().pipe(
+      Effect.map((owners) => {
+        const current = ownersWithin(owners, folder);
+        return (
+          current.length !== initial.length ||
+          current.some(
+            (owner) =>
+              owner.active ||
+              !initial.some(
+                (prior) =>
+                  prior.kind === owner.kind &&
+                  prior.id === owner.id &&
+                  prior.state === owner.state &&
+                  prior.updatedAt === owner.updatedAt &&
+                  prior.source === owner.source,
+              ),
+          )
+        );
+      }),
+      Effect.orElseSucceed(() => true),
+    );
 
   const findRetainedOwnerForWorkspace = Effect.fn(
     "WorkspaceMaintenance.findRetainedOwnerForWorkspace",
@@ -1159,7 +1231,11 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
           try: () => NodeFSP.lstat(absolute),
           catch: (cause) => fail("generated-scan", "Could not inspect generated data.", cause),
         }).pipe(Effect.option);
-        if (Option.isNone(info) || !info.value.isDirectory() || info.value.mtimeMs > Math.max(before, buildBefore))
+        if (
+          Option.isNone(info) ||
+          !info.value.isDirectory() ||
+          info.value.mtimeMs > Math.max(before, buildBefore)
+        )
           continue;
         if (yield* pathExists(path.join(absolute, ".git"))) continue;
         const venv = yield* pathExists(path.join(absolute, "pyvenv.cfg"));
@@ -1188,9 +1264,14 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
     apply: boolean,
     before: number,
     buildBefore: number,
+    owners: ReadonlyArray<WorkspaceOwnerRecord>,
   ) {
     if (!(yield* pathExists(workspacePath))) return null;
-    const { directories, ignored } = yield* listGeneratedDirectories(workspacePath, before, buildBefore);
+    const { directories, ignored } = yield* listGeneratedDirectories(
+      workspacePath,
+      before,
+      buildBefore,
+    );
     if (directories.length === 0) return null;
     const names = directories.map((directory) => directory.path).join(", ");
     const markers: string[] = [];
@@ -1236,6 +1317,12 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
       return {
         status: "protected" as const,
         reason: "A running process references a path inside this workspace.",
+      };
+    }
+    if (yield* ownershipChanged(workspacePath, owners)) {
+      return {
+        status: "protected" as const,
+        reason: "Workspace ownership or activity changed during cleanup.",
       };
     }
     if (markers.length > 0) {
@@ -1314,6 +1401,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
       readonly repositoryRoot: string;
       readonly branch: string | null;
       readonly threadIds: ReadonlyArray<ThreadId>;
+      readonly owners?: ReadonlyArray<WorkspaceOwnerRecord>;
       readonly managedOnly?: boolean;
     }) {
       const workspacePath = path.resolve(input.workspacePath);
@@ -1382,6 +1470,13 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
       if (registration !== undefined) {
         // Remove only this registration, including when its directory is already
         // missing. Repository-wide pruning could drop a protected detached HEAD.
+        if (input.owners && (yield* ownershipChanged(workspacePath, input.owners))) {
+          return {
+            status: "protected",
+            workspacePath,
+            reason: "Workspace ownership or activity changed during cleanup.",
+          } satisfies WorkspaceCleanupResult;
+        }
         yield* sources.beforeRemove({ path: workspacePath });
         yield* git.removeWorktree({ cwd: repositoryRoot, path: workspacePath, force: false });
       }
@@ -1555,7 +1650,11 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
             });
             continue;
           }
-          if (processUsesWorkspace(path, busy.cwds, folder)) continue;
+          if (
+            processUsesWorkspace(path, busy.cwds, folder) ||
+            (yield* ownershipChanged(folder, owners))
+          )
+            continue;
           // Recursive rm unlinks symlinks instead of following them.
           const removed = yield* Effect.tryPromise(() =>
             NodeFSP.rm(target, { recursive: true }),
@@ -1617,12 +1716,22 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
         inactiveMs: number;
         ids: ThreadId[];
       }> = [];
-      const { dependencyHours = 24, buildHours = 24, finishedHours = 24, inactiveHours = 168 } = input.retention ?? {};
+      const {
+        dependencyHours = 24,
+        buildHours = 24,
+        finishedHours = 24,
+        inactiveHours = 168,
+      } = input.retention ?? {};
       const hours = (value: number) => Duration.toMillis(Duration.hours(value));
       const finishedMs = hours(finishedHours);
       const inactiveLimitMs = hours(inactiveHours);
-      const trim = (workspacePath: string, dependencyBefore: number, buildBefore: number) =>
-        expireGeneratedData(workspacePath, input.apply, dependencyBefore, buildBefore).pipe(
+      const trim = (
+        workspacePath: string,
+        dependencyBefore: number,
+        buildBefore: number,
+        owners: ReadonlyArray<WorkspaceOwnerRecord>,
+      ) =>
+        expireGeneratedData(workspacePath, input.apply, dependencyBefore, buildBefore, owners).pipe(
           Effect.catch((cause) =>
             Effect.succeed({
               status: "failed" as const,
@@ -1634,9 +1743,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
       for (const workspace of discovery.workspaces.toSorted((left, right) =>
         left.path.localeCompare(right.path),
       )) {
-        const owners = [...ownersByPath].flatMap(([cwd, entries]) =>
-          isWithinPath(path, cwd, workspace.path) ? entries : [],
-        );
+        const owners = ownersWithin(ownersByPath, workspace.path);
         const activeOwner = owners.find((owner) => owner.active);
         const representativeOwner: WorkspaceMaintenanceOwner = activeOwner ??
           owners[0] ?? {
@@ -1653,6 +1760,19 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
           processes.available && processUsesWorkspace(path, processes.cwds, workspace.path);
 
         const managed = isWithinPath(path, workspace.path, config.worktreesDir);
+        if (
+          input.managedOnly &&
+          (owners.length === 0 || owners.some((owner) => owner.kind !== "thread"))
+        ) {
+          entries.push({
+            ...workspace,
+            owner: representativeOwner,
+            status: "protected",
+            reason: "Managed thread ownership could not be established.",
+            inactiveSince: null,
+          });
+          continue;
+        }
         if (activeOwner !== undefined || inUseByProcess) {
           const observation: WorkspaceObservation =
             previous === undefined
@@ -1666,8 +1786,9 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
             ...workspace,
             owner: representativeOwner,
             status: "protected",
-            reason:
-              activeOwner?.pinned ? "An owning Seszat thread is pinned." : activeOwner !== undefined
+            reason: activeOwner?.pinned
+              ? "An owning Seszat thread is pinned."
+              : activeOwner !== undefined
                 ? "An owning Seszat thread is active."
                 : "A running process references a path inside this workspace.",
             inactiveSince,
@@ -1743,16 +1864,25 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
         const protection = yield* sourceProtection(workspace);
         // A shorter build grace period applies only to positively settled managed owners.
         // Neither disk pressure nor an old directory timestamp shortens an owner's grace.
-        const dependencyBefore = currentMs - hours(dependencyHours);
-        const buildBefore = currentMs - hours(managed && allFinished ? buildHours : Math.max(24, buildHours));
-        const lastActivity = timestampMs(inactiveSince) ?? currentMs;
-        const canTrim = managed ? owners.length > 0 : protection !== null && (allDeleted || inactiveMs >= inactiveLimitMs);
+        const cutoff = (retentionHours: number) =>
+          inactiveMs >= hours(retentionHours) ? currentMs - hours(retentionHours) : -Infinity;
+        const dependencyBefore = cutoff(dependencyHours);
+        const buildBefore = cutoff(managed && allFinished ? buildHours : Math.max(24, buildHours));
+        const canTrim = managed
+          ? owners.length > 0
+          : protection !== null && (allDeleted || inactiveMs >= inactiveLimitMs);
         const generated =
-          processes.available && canTrim && protection?.verified !== false && lastActivity <= Math.max(dependencyBefore, buildBefore)
-            ? yield* trim(workspace.path, lastActivity <= dependencyBefore ? dependencyBefore : -Infinity, lastActivity <= buildBefore ? buildBefore : -Infinity)
+          processes.available &&
+          canTrim &&
+          protection?.verified !== false &&
+          Number.isFinite(Math.max(dependencyBefore, buildBefore))
+            ? yield* trim(workspace.path, dependencyBefore, buildBefore, owners)
             : null;
-        const reason = protection?.reason ??
-            (!processes.available ? (processes.reason ?? "Process path protection is unavailable.") : null);
+        const reason =
+          protection?.reason ??
+          (!processes.available
+            ? (processes.reason ?? "Process path protection is unavailable.")
+            : null);
         const entry = { ...workspace, owner: representativeOwner, inactiveSince };
         if (reason || generated?.status === "failed") {
           entries.push({
@@ -1802,6 +1932,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
           repositoryRoot: workspace.repositoryRoot,
           branch: workspace.branch,
           threadIds: ids,
+          owners,
           managedOnly: input.managedOnly ?? false,
         });
         if (result.status === "removed" || result.status === "missing") {
@@ -1830,6 +1961,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
           repositoryRoot: workspace.repositoryRoot,
           branch: workspace.branch,
           threadIds: ids,
+          owners: ownersWithin(ownersByPath, workspace.path),
           managedOnly: true,
         });
         if (result.status === "removed" || result.status === "missing")
@@ -1837,7 +1969,13 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
         entries[index] = { ...entry, status: result.status, reason: result.reason };
       }
       entries.push(
-        ...(yield* expireScratchDependencies(ownersByPath, processes, currentMs, input.apply, hours(dependencyHours))),
+        ...(yield* expireScratchDependencies(
+          ownersByPath,
+          processes,
+          currentMs,
+          input.apply,
+          hours(dependencyHours),
+        )),
       );
 
       if (input.apply) {
@@ -1877,10 +2015,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
         entries,
         warnings: processes.available
           ? discovery.warnings
-          : [
-              ...discovery.warnings,
-              processes.reason ?? "Process path protection is unavailable.",
-            ],
+          : [...discovery.warnings, processes.reason ?? "Process path protection is unavailable."],
       } satisfies WorkspaceMaintenanceReport;
     },
   );

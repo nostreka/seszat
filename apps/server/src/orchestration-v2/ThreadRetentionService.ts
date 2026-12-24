@@ -12,6 +12,13 @@ import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import * as HostProcess from "@seszat/shared/HostProcess";
+import * as Clock from "effect/Clock";
+import { TerminalManager } from "../terminal/Manager.ts";
+import * as ProcessRunner from "../processRunner.ts";
+import * as ThreadTempRetention from "../maintenance/ThreadTempRetention.ts";
+import { readHostProcessCwds } from "../maintenance/WorkspaceMaintenanceService.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
 import { ServerConfig } from "../config.ts";
 import { CheckpointServiceV2 } from "./CheckpointService.ts";
 import { ProjectionStoreV2 } from "./ProjectionStore.ts";
@@ -373,24 +380,69 @@ export const layer = Layer.effect(
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const config = yield* ServerConfig;
+    const settings = yield* Effect.serviceOption(ServerSettingsService);
+    const policy = Option.isSome(settings)
+      ? settings.value.getSettings.pipe(
+          Effect.map((value) => value.storageCleanup.managedRetention),
+        )
+      : Effect.succeed(undefined);
+    const terminals = yield* Effect.serviceOption(TerminalManager);
+    const processes = readHostProcessCwds(
+      yield* HostProcess.Platform,
+      yield* ProcessRunner.ProcessRunner,
+    );
+    const temp = yield* ThreadTempRetention.make({
+      processes: Option.isSome(terminals)
+        ? processes
+        : Effect.succeed({ available: false, cwds: [], reason: "Terminal state unavailable" }),
+      terminalThreads: Option.isSome(terminals)
+        ? terminals.value.listMetadata.pipe(
+            Effect.map(
+              (sessions) =>
+                new Set(
+                  sessions
+                    .filter((s) => s.status === "running" || s.status === "starting")
+                    .map((s) => s.threadId),
+                ),
+            ),
+          )
+        : Effect.succeed(new Set<string>()),
+    });
+    const sweepTemp = (threadId?: string) =>
+      Effect.gen(function* () {
+        return yield* temp({
+          now: yield* Clock.currentTimeMillis,
+          retention: yield* policy,
+          apply: true,
+          ...(threadId && { threadId }),
+        });
+      });
     const maintenance = Effect.gen(function* () {
-      yield* workspaces.run({ apply: true, managedOnly: true }).pipe(
-        Effect.tap((report) =>
-          report.status === "failed"
-            ? Effect.logWarning("Some workspace cleanups failed")
-            : Effect.void,
-        ),
-        Effect.tap((report) =>
-          report.warnings.length > 0
-            ? Effect.logWarning("Workspace maintenance was incomplete", {
-                warnings: report.warnings,
-              })
-            : Effect.void,
-        ),
-        Effect.catch((error) =>
-          Effect.logWarning("Workspace maintenance failed", { operation: error.operation }),
-        ),
-      );
+      const current = yield* policy.pipe(Effect.option);
+      if (Option.isNone(current))
+        return yield* Effect.logWarning(
+          "Skipping maintenance because retention settings are unavailable",
+        );
+      const retention = current.value;
+      yield* workspaces
+        .run({ apply: true, managedOnly: true, ...(retention && { retention }) })
+        .pipe(
+          Effect.tap((report) =>
+            report.status === "failed"
+              ? Effect.logWarning("Some workspace cleanups failed")
+              : Effect.void,
+          ),
+          Effect.tap((report) =>
+            report.warnings.length > 0
+              ? Effect.logWarning("Workspace maintenance was incomplete", {
+                  warnings: report.warnings,
+                })
+              : Effect.void,
+          ),
+          Effect.catch((error) =>
+            Effect.logWarning("Workspace maintenance failed", { operation: error.operation }),
+          ),
+        );
       const result = yield* history.sweepInactive({
         apply: true,
         baseDir: config.baseDir,
@@ -519,6 +571,19 @@ export const layer = Layer.effect(
             }
           }
         }
+        // Keep the ownership row for retries, including a restart during recursive removal.
+        if (
+          yield* fs.exists(path.join(config.baseDir, "tmp", ThreadTempRetention.tempKey(threadId)))
+        ) {
+          const outcome = yield* sweepTemp(threadId);
+          if (!outcome.removed.includes(threadId)) {
+            return yield* new ThreadRetentionError({
+              operation: "purge",
+              threadId,
+              cause: "Temporary files still in use or protected.",
+            });
+          }
+        }
         // Native history deletion is irreversible, so it waits for owned checkpoint and workspace cleanup.
         const nativeRows = yield* sql<{
           readonly native_id: string;
@@ -566,6 +631,18 @@ export const layer = Layer.effect(
           });
         }
       });
-    return yield* make(beforePurge, maintenance);
+    const service = yield* make(beforePurge, maintenance);
+    const tempDaemon = sweepTemp().pipe(
+      Effect.catch(() => Effect.logWarning("Unable to clean temporary agent files. Will retry.")),
+      Effect.repeat(Schedule.spaced("15 minutes")),
+      Effect.asVoid,
+    );
+    return ThreadRetentionService.of({
+      ...service,
+      runDaemon: Effect.all([service.runDaemon, tempDaemon], {
+        concurrency: "unbounded",
+        discard: true,
+      }),
+    });
   }),
-);
+).pipe(Layer.provide(ProcessRunner.layer));

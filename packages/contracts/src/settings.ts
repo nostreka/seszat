@@ -1469,7 +1469,9 @@ export type StorageCleanupPreview = typeof StorageCleanupPreview.Type;
 
 const RetentionHours = Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 8760 }));
 export const ManagedRetention = Schema.Struct({
-  childTempMinutes: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 525600 }))),
+  childTempMinutes: Schema.optionalKey(
+    Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 525600 })),
+  ),
   tempHours: Schema.optionalKey(RetentionHours),
   buildHours: Schema.optionalKey(RetentionHours),
   dependencyHours: Schema.optionalKey(RetentionHours),

@@ -16,6 +16,7 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { SourceRecordingService } from "../sourceRecording/SourceRecordingService.ts";
 import { GitVcsDriver, layer as GitVcsDriverLayer } from "../vcs/GitVcsDriver.ts";
+import * as ThreadTempRetention from "./ThreadTempRetention.ts";
 import * as WorkspaceMaintenanceService from "./WorkspaceMaintenanceService.ts";
 
 it.effect(
@@ -228,7 +229,11 @@ it.effect("managed sweep keeps personal files, unreachable commits and retained 
           (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, deleted_at, payload_json)
           VALUES (${id}, NULL, ${id}, 'codex', 'full-access', 'default', ${at}, ${at}, ${deletedAt}, ${JSON.stringify(payload)})`;
       yield* thread("t-settled", { workspaceRoot: wt("settled"), settledAt: ago(3) }, ago(3));
-      yield* thread("t-pinned", { workspaceRoot: wt("pinned"), settledAt: ago(80), pinnedAt: ago(80) }, ago(80));
+      yield* thread(
+        "t-pinned",
+        { workspaceRoot: wt("pinned"), settledAt: ago(80), pinnedAt: ago(80) },
+        ago(80),
+      );
       yield* thread("t-env", { workspaceRoot: wt("env"), branch: "feat/env" }, ago(200), ago(120));
       yield* thread("t-det", { workspaceRoot: wt("detached") }, ago(200), ago(120));
       yield* thread("t-old", { workspaceRoot: wt("old"), branch: "feat/old" }, ago(72));
@@ -288,7 +293,8 @@ it.effect("managed sweep keeps personal files, unreachable commits and retained 
         "worktrees/repo/detached": "protected: A detached HEAD must be preserved before cleanup.",
         "worktrees/repo/env": "protected: The workspace still contains ignored files.",
         "worktrees/repo/pinned": "protected: An owning Seszat thread is pinned.",
-        "worktrees/repo/settled": "retained: The workspace has not reached its inactivity threshold.",
+        "worktrees/repo/settled":
+          "retained: The workspace has not reached its inactivity threshold.",
         "worktrees/repo/idle": "protected: An owning Seszat thread is active.",
         "worktrees/repo/new":
           "retained: Generated dependencies are retained because the setup marker cannot be safely invalidated.",
@@ -371,7 +377,13 @@ it.effect("managed sweep cleans idle worktrees when the macOS process scan excee
                   args:
                     input.command === "lsof"
                       ? ["-e", emit, String(scan.bytes), `n${wt("live")}/file`, scan.stderr]
-                      : ["-e", emit, "0", "0 launchd", ""],
+                      : [
+                          "-e",
+                          emit,
+                          "0",
+                          input.command === "/sbin/mount" ? "dev on / (apfs, local)" : "0 launchd",
+                          "",
+                        ],
                 }),
             }),
           ).pipe(Layer.provideMerge(ServerConfig.ServerConfig.layerTest(root, root))),
@@ -406,6 +418,81 @@ it.effect("managed sweep cleans idle worktrees when the macOS process scan excee
         NodeCrypto.layer,
         SqlitePersistence.layerMemory,
       ),
+    ),
+  ),
+);
+it.effect("only expires a known private temp directory after a fresh owner and process check", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const sql = yield* SqlClient.SqlClient;
+      const root = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "ws-maint-temp-" }),
+      );
+      const folder = (id: string) => path.join(root, "tmp", ThreadTempRetention.tempKey(id));
+      const now = Date.now() + 3_600_000;
+      const at = new Date(now - 45 * 60_000).toISOString();
+      const ids = [
+        "child",
+        "parent",
+        "pinned",
+        "terminal",
+        "busy",
+        "git",
+        "link",
+        "resuming",
+        "unknown",
+      ];
+      for (const id of ids) {
+        yield* fs.makeDirectory(folder(id), { recursive: true, mode: 0o700 });
+        yield* fs.writeFileString(path.join(folder(id), "data"), "temp");
+        if (id === "unknown") continue;
+        const payload = {
+          settledAt: at,
+          ...(id === "pinned" && { pinnedAt: at }),
+          ...(id !== "parent" && { lineage: { parentThreadId: "parent" } }),
+        };
+        yield* sql`INSERT INTO orchestration_v2_projection_threads
+          (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+          VALUES (${id}, NULL, ${id}, 'codex', 'full-access', 'default', ${at}, ${at}, ${JSON.stringify(payload)})`;
+      }
+      yield* fs.makeDirectory(path.join(folder("git"), ".git"));
+      yield* fs.symlink(folder("parent"), path.join(folder("link"), "symlink"));
+      let available = false;
+      let scans = 0;
+      const make = ThreadTempRetention.make({
+        processes: Effect.gen(function* () {
+          if (available && ++scans === 2) {
+            yield* sql`INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+            VALUES ('r-resumed', 'resuming', 1, 'codex', 'running', ${at}, '{}')`.pipe(
+              Effect.orDie,
+            );
+          }
+          return { available, cwds: [path.join(folder("busy"), "data")], reason: null };
+        }),
+        terminalThreads: Effect.succeed(new Set(["terminal"])),
+      }).pipe(Effect.provide(ServerConfig.ServerConfig.layerTest(root, root)));
+      const sweep = yield* make;
+      const apply = { now, apply: true };
+      expect((yield* sweep(apply)).removed).toEqual([]);
+      available = true;
+      expect((yield* sweep({ ...apply, threadId: "resuming" })).removed).toEqual([]);
+      expect(scans).toBe(2);
+      expect((yield* sweep({ ...apply, apply: false })).removed).toEqual([]);
+      expect(yield* fs.exists(folder("child"))).toBe(true);
+      // Rebuild the service to simulate restarting after a failed scan.
+      const restarted = yield* make;
+      expect((yield* restarted(apply)).removed).toEqual(["child"]);
+      for (const id of ids)
+        expect(yield* fs.exists(path.join(folder(id), "data"))).toBe(id !== "child");
+      expect(
+        (yield* restarted({ ...apply, now: now + 2 * 3_600_000, threadId: "parent" })).removed,
+      ).toEqual(["parent"]);
+    }),
+  ).pipe(
+    Effect.provide(
+      Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, SqlitePersistence.layerMemory),
     ),
   ),
 );
