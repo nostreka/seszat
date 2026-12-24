@@ -380,6 +380,13 @@ export const layer = Layer.effect(
             ? Effect.logWarning("Some workspace cleanups failed")
             : Effect.void,
         ),
+        Effect.tap((report) =>
+          report.warnings.length > 0
+            ? Effect.logWarning("Workspace maintenance was incomplete", {
+                warnings: report.warnings,
+              })
+            : Effect.void,
+        ),
         Effect.catch((error) =>
           Effect.logWarning("Workspace maintenance failed", { operation: error.operation }),
         ),

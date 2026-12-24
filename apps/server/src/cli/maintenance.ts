@@ -59,6 +59,7 @@ const formatReport = (report: {
     `Seszat maintenance ${report.apply ? "apply" : "dry-run"} (${report.mode})`,
     `Threads: ${report.threads.summary}`,
     `Workspaces: ${report.workspaces.entries.length} inspected; ${report.workspaces.entries.filter((entry) => entry.status === "eligible").length} eligible; ${report.workspaces.entries.filter((entry) => entry.status === "removed").length} removed.`,
+    ...report.workspaces.warnings.map((warning) => `Workspace warning: ${warning}`),
     `Native history: ${report.history.planned.length} planned; ${report.history.deleted.length} deleted; ${report.history.preserved.length} preserved; ${report.history.failures.length} failed; ${report.history.reportErrors.length} report errors.`,
     `SQLite: ${report.sqlite.summary}`,
   ].join("\n");
