@@ -91,6 +91,7 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.mcpGatewayServers]: AuthOrchestrationReadScope,
   [WS_METHODS.mcpServerIcons]: AuthOrchestrationReadScope,
   [WS_METHODS.providerMcpSignInComplete]: AuthProvidersManageScope,
+  [WS_METHODS.providerMcpStartupMessage]: AuthProvidersManageScope,
   [WS_METHODS.chatGptReconnectProfile]: AuthProvidersManageScope,
   [WS_METHODS.chatGptImportProfile]: AuthProvidersManageScope,
   [WS_METHODS.chatGptHandoffSubscribe]: AuthProvidersManageScope,

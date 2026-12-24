@@ -1,5 +1,6 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import * as Struct from "effect/Struct";
 import { AcpRegistryUrlAuthAction } from "./acpRegistry.ts";
 import { type EnvironmentMachineKind, ExecutionEnvironmentDescriptor } from "./environment.ts";
 import { ServerAuthDescriptor } from "./auth.ts";
@@ -267,6 +268,30 @@ export const ServerProviderUpdateState = Schema.Struct({
 });
 export type ServerProviderUpdateState = typeof ServerProviderUpdateState.Type;
 
+/**
+ * A recognized cause. `code` is one of `McpStartupReasonCode`, but stays open so that an older client
+ * reads a newer code as unknown instead of losing the provider.
+ */
+export const McpStartupReason = Schema.Struct({
+  code: Schema.String,
+  /** The HTTP status, the error number, the seconds waited or the variable's name. */
+  value: Schema.optionalKey(Schema.String),
+});
+export type McpStartupReason = typeof McpStartupReason.Type;
+
+export type McpStartupReasonCode =
+  | "not-found"
+  | "permission-denied"
+  | "not-executable"
+  | "variable-not-set"
+  | "timeout"
+  | "connection-refused"
+  | "address-not-found"
+  | "unreachable"
+  | "connection-closed"
+  | "http-status"
+  | "server-error";
+
 export const McpStartupFailure = Schema.Struct({
   name: Schema.String,
   canDisable: Schema.Boolean,
@@ -276,8 +301,29 @@ export const McpStartupFailure = Schema.Struct({
   signIn: Schema.optionalKey(
     Schema.Struct({ threadId: ThreadId, providerThreadId: ProviderThreadId }),
   ),
+  /** Whether an earlier sign-in expired, or none was made; absent when nobody can tell. */
+  signInExpired: Schema.optionalKey(Schema.Boolean),
+  /**
+   * Why a server that needs no sign-in didn't start; null when the agent said nothing at all, absent
+   * when its message was not recognized. Only `hasMessage` tells that a message exists.
+   */
+  reason: Schema.optionalKey(Schema.NullOr(McpStartupReason)),
+  /** The owner can read the agent's whole message, which can contain private data. */
+  hasMessage: Schema.optionalKey(Schema.Boolean),
 });
 export type McpStartupFailure = typeof McpStartupFailure.Type;
+
+export const McpStartupMessageInput = Schema.Struct({
+  instanceId: ProviderInstanceId,
+  ...Struct.pick(McpStartupFailure.fields, ["name", "definedBy", "projectId"]),
+});
+export type McpStartupMessageInput = typeof McpStartupMessageInput.Type;
+
+export const McpStartupMessageResult = Schema.Struct({
+  /** Untrusted plain text; null once the failure is gone. */
+  message: Schema.NullOr(Schema.String),
+});
+export type McpStartupMessageResult = typeof McpStartupMessageResult.Type;
 
 export const ServerProvider = Schema.Struct({
   mcpStartupFailures: Schema.optionalKey(Schema.Array(McpStartupFailure)),

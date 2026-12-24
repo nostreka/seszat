@@ -22,8 +22,58 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { ServerConfig } from "../../config.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import { linkApplicationCodexHome } from "../../provider/Drivers/CodexHomeLayout.ts";
-import { codexApplicationThreadParams, makeCodexAdapter } from "./CodexAdapter.ts";
+import {
+  codexApplicationThreadParams,
+  codexMcpStartupFailure,
+  makeCodexAppServerProtocolLogger,
+  makeCodexAdapter,
+} from "./CodexAdapter.ts";
 import type { CodexAppServerClientFactoryShape } from "./CodexAdapterSupport.ts";
+
+// Recorded from Codex 0.180.0. Telling someone who never signed in that their sign-in expired is wrong.
+it("tells an expired MCP sign-in from one that was never made", () => {
+  assert.deepEqual(
+    codexMcpStartupFailure({
+      error: "The x MCP server requires OAuth reauthentication. Run `codex mcp login x`.",
+      failureReason: "reauthenticationRequired",
+    }).signIn,
+    { signInExpired: true },
+  );
+  assert.deepEqual(
+    codexMcpStartupFailure({
+      error: "The x MCP server is not logged in. Run `codex mcp login x`.",
+      failureReason: null,
+    }).signIn,
+    { signInExpired: false },
+  );
+  assert.isUndefined(codexMcpStartupFailure({ error: "connection closed" }).signIn);
+});
+
+// regression: the protocol log kept what an MCP server had answered, secrets included, on disk.
+it.effect("keeps an MCP server's own words out of the protocol log", () =>
+  Effect.gen(function* () {
+    const written: Array<unknown> = [];
+    const log = makeCodexAppServerProtocolLogger({
+      nativeEventLogger: {
+        filePath: "",
+        write: (event) => Effect.sync(() => void written.push(event)),
+        close: () => Effect.void,
+      },
+      providerSessionId: ProviderSessionId.make("session"),
+    })!;
+    yield* log({
+      direction: "incoming",
+      stage: "decoded",
+      payload: {
+        method: "mcpServer/startupStatus/updated",
+        params: { threadId: "t", name: "x", status: "failed", error: "HTTP 500: password hunter2" },
+      },
+    });
+    const text = JSON.stringify(written);
+    assert.include(text, '"status":"failed"');
+    assert.notInclude(text, "hunter2");
+  }),
+);
 
 // Opting into interactive tools must not grant execution or widen other applications' access.
 it("keeps web lookups and default-mode questions opt-in for isolated applications", () => {

@@ -456,6 +456,8 @@ import {
   ServerProviderUpdateInput,
   ServerLifecycleStreamEvent,
   ServerRemoveKeybindingInput,
+  McpStartupMessageInput,
+  McpStartupMessageResult,
   ServerRemoveKeybindingResult,
   ServerProviderUpdatedPayload,
   ProviderRuntimeModeLimitsInput,
@@ -624,6 +626,7 @@ export const WS_METHODS = {
   mcpAppsUpdateModelContext: "mcpApps.updateModelContext",
 
   providerMcpSignInStart: "provider.mcpSignIn.start",
+  providerMcpStartupMessage: "provider.mcpStartupMessage",
   mcpGatewayServers: "mcpGateway.servers",
   mcpServerIcons: "mcpGateway.serverIcons",
   mcpGatewaySignInStart: "mcpGateway.signIn.start",
@@ -2109,6 +2112,12 @@ const WsProviderMcpSignInStartRpc = Rpc.make(WS_METHODS.providerMcpSignInStart, 
   error: Schema.Union([ProviderMcpSignInError, EnvironmentAuthorizationError]),
 });
 
+const WsProviderMcpStartupMessageRpc = Rpc.make(WS_METHODS.providerMcpStartupMessage, {
+  payload: McpStartupMessageInput,
+  success: McpStartupMessageResult,
+  error: EnvironmentAuthorizationError,
+});
+
 const WsProviderMcpSignInCompleteRpc = Rpc.make(WS_METHODS.providerMcpSignInComplete, {
   payload: ProviderMcpSignInCompleteInput,
   success: ProviderMcpSignInCompleteResult,
@@ -3218,6 +3227,7 @@ export const WsWorkspaceRpcGroup = RpcGroup.make(
   WsMcpAppsUpdateModelContextRpc,
   WsProviderMcpSignInStartRpc,
   WsProviderMcpSignInCompleteRpc,
+  WsProviderMcpStartupMessageRpc,
   WsMcpGatewayServersRpc,
   WsMcpServerIconsRpc,
   WsMcpGatewaySignInStartRpc,
