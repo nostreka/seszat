@@ -569,6 +569,7 @@ export const make = Effect.gen(function* () {
       name,
       threadId,
       env,
+      tempDir,
       survivesRestart,
       shared,
     }) {
@@ -591,7 +592,7 @@ export const make = Effect.gen(function* () {
             ],
           };
         }
-        launch = runAsCommand({ sudo: anchor(sudo), user, command, args, env: env ?? {} });
+        launch = runAsCommand({ sudo: anchor(sudo), user, command, args, env: env ?? {}, tempDir });
       }
       const scope = yield* systemd;
       if (scope === undefined) return agentScopeCommand({ ...launch, shell });

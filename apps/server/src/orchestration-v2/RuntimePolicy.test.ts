@@ -16,6 +16,7 @@ import {
 import type { ProviderInstance } from "@seszat/provider-core/server/driver";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Redacted from "effect/Redacted";
 import * as ProviderAdapter from "@seszat/provider-core/server/ProviderAdapter";
 import * as Layer from "effect/Layer";
@@ -27,6 +28,7 @@ import { ServerEnvironmentIdentity } from "../environment/ServerEnvironment.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as OwnerInstructions from "./OwnerInstructions.ts";
+import * as OwnerUsers from "./OwnerUsers.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
@@ -165,6 +167,11 @@ function seededProjectStoreLayer(
   ).pipe(Layer.provide(store), Layer.provideMerge(database), Layer.orDie);
 }
 
+const layerServerConfig = ServerConfig.layerTest(process.cwd(), { prefix: "runtime-policy-" }).pipe(
+  Layer.provideMerge(NodeServices.layer),
+  Layer.orDie,
+);
+
 const layerWithPolicy = (
   policy?: ManagedPolicySummary,
   options?: {
@@ -173,6 +180,7 @@ const layerWithPolicy = (
     readonly pnpmStore?: Layer.Layer<ManagedPnpmStore.ManagedPnpmStore>;
     readonly settings?: Parameters<typeof ServerSettings.layerTest>[0];
     readonly trackedFolders?: ReadonlyArray<{ readonly name: string; readonly path: string }>;
+    readonly ownerUsers?: Layer.Layer<OwnerUsers.OwnerUsers>;
   },
 ) =>
   RuntimePolicy.layer.pipe(
@@ -196,6 +204,8 @@ const layerWithPolicy = (
       }),
     ),
     Layer.provide(seededProjectStoreLayer(options?.trackedFolders)),
+    Layer.provide(options?.ownerUsers ?? Layer.empty),
+    Layer.provide(layerServerConfig),
   );
 
 const layerTest = layerWithPolicy();
@@ -264,7 +274,7 @@ it.effect(
       const turn = yield* policy.resolve({ thread, modelSelection });
       assert.deepEqual(checkouts, ["/recorded-root"]);
       assert.notInclude(JSON.stringify(turn), "work-token");
-      assert.deepEqual(ProviderAdapter.runtimePolicyEnvironment(turn), { GH_TOKEN: "work-token" });
+      assert.equal(ProviderAdapter.runtimePolicyEnvironment(turn).GH_TOKEN, "work-token");
     }).pipe(Effect.provide(layerWithPolicy(undefined, { agentEnvironment })));
   },
 );
@@ -308,12 +318,12 @@ it.effect("gives agents the managed pnpm store unless their provider instance se
     const thread = makeThread({ now: yield* DateTime.now, worktreePath: "/worktree" });
     return ProviderAdapter.runtimePolicyEnvironment(
       yield* policy.resolve({ thread, modelSelection }),
-    );
+    ).pnpm_config_store_dir;
   });
   return Effect.gen(function* () {
-    assert.deepEqual(
+    assert.equal(
       yield* environment.pipe(Effect.provide(layerWithPolicy(undefined, { pnpmStore }))),
-      { pnpm_config_store_dir: "/worktree/store" },
+      "/worktree/store",
     );
     const settings = {
       providerInstances: {
@@ -323,12 +333,109 @@ it.effect("gives agents the managed pnpm store unless their provider instance se
         },
       },
     };
-    assert.deepEqual(
+    assert.isUndefined(
       yield* environment.pipe(Effect.provide(layerWithPolicy(undefined, { pnpmStore, settings }))),
-      {},
     );
   });
 });
+
+const tempVariables = (policy: ProviderAdapter.ProviderAdapterRuntimePolicy) => {
+  const { TMPDIR, TMP, TEMP } = ProviderAdapter.runtimePolicyEnvironment(policy);
+  return [TMPDIR, TMP, TEMP];
+};
+
+it.effect("gives each thread a private temporary directory that stays the same", () =>
+  Effect.gen(function* () {
+    const policy = yield* RuntimePolicy.RuntimePolicyV2;
+    const { baseDir } = yield* ServerConfig.ServerConfig;
+    const fs = yield* FileSystem.FileSystem;
+    const thread = makeThread({ now: yield* DateTime.now, worktreePath: null });
+    const child = { ...thread, id: ThreadId.make("thread:runtime-policy:child") };
+    const read = yield* policy.resolve({ thread, modelSelection, includeTempDir: false });
+    assert.isUndefined(read.tempDir);
+    assert.isFalse(yield* fs.exists(`${baseDir}/tmp`));
+
+    const [first, second] = yield* Effect.all(
+      [
+        policy.resolve({ thread, modelSelection }),
+        policy.resolve({ thread: child, modelSelection }),
+      ],
+      { concurrency: "unbounded" },
+    );
+    const directory = first.tempDir ?? "";
+    assert.match(directory.slice(baseDir.length), /^\/tmp\/[0-9a-f]{12}$/);
+    assert.notEqual(second.tempDir, directory);
+    assert.deepEqual(tempVariables(first), [directory, directory, directory]);
+    // The provider session's reuse key must not split threads that share a process.
+    assert.equal(
+      ProviderAdapter.runtimePolicyEnvironmentKey(first),
+      ProviderAdapter.runtimePolicyEnvironmentKey(second),
+    );
+    if (process.platform !== "win32") {
+      assert.equal((yield* fs.stat(directory)).mode & 0o777, 0o700);
+    }
+
+    yield* fs.remove(directory, { recursive: true });
+    assert.equal((yield* policy.resolve({ thread, modelSelection })).tempDir, directory);
+    assert.isTrue(yield* fs.exists(directory));
+
+    if (process.platform !== "win32") {
+      yield* fs.remove(directory, { recursive: true });
+      yield* fs.symlink(second.tempDir!, directory);
+      assert.isUndefined((yield* policy.resolve({ thread, modelSelection })).tempDir);
+    }
+    yield* fs.remove(`${baseDir}/tmp`, { recursive: true });
+    yield* fs.writeFileString(`${baseDir}/tmp`, "in the way");
+    const unavailable = yield* policy.resolve({ thread, modelSelection });
+    assert.deepEqual(tempVariables(unavailable), [undefined, undefined, undefined]);
+  }).pipe(Effect.provide(layerWithPolicy().pipe(Layer.provideMerge(layerServerConfig)))),
+);
+
+it.effect("puts the temporary directory of an owner with their own user in their home", () => {
+  const created: Array<string> = [];
+  return Effect.gen(function* () {
+    const policy = yield* RuntimePolicy.RuntimePolicyV2;
+    const thread = {
+      ...makeThread({ now: yield* DateTime.now, worktreePath: null }),
+      ownerSubject: "anna",
+    };
+    const { tempDir } = yield* policy.resolve({ thread, modelSelection });
+    assert.match(tempDir ?? "", /^\/home\/anna\/\.local\/share\/seszat\/tmp\/[0-9a-f]{12}$/);
+    assert.deepEqual(created, [`anna ${tempDir}`]);
+  }).pipe(
+    Effect.provide(
+      layerWithPolicy(undefined, {
+        ownerUsers: Layer.mock(OwnerUsers.OwnerUsers)({
+          configured: true,
+          forOwner: () => Effect.succeed({ user: "anna", home: "/home/anna" }),
+          ensurePrivateFolder: (owner, _root, folder) =>
+            Effect.sync(() => void created.push(`${owner.user} ${folder}`)),
+        }),
+      }),
+    ),
+  );
+});
+
+it.effect("leaves a provider instance's own temporary directory alone", () =>
+  Effect.gen(function* () {
+    const policy = yield* RuntimePolicy.RuntimePolicyV2;
+    const thread = makeThread({ now: yield* DateTime.now, worktreePath: null });
+    assert.isUndefined((yield* policy.resolve({ thread, modelSelection })).tempDir);
+  }).pipe(
+    Effect.provide(
+      layerWithPolicy(undefined, {
+        settings: {
+          providerInstances: {
+            [modelSelection.instanceId]: {
+              driver: "codex",
+              environment: [{ name: "TMPDIR", value: "/big-disk/tmp", sensitive: false }],
+            },
+          },
+        },
+      }),
+    ),
+  ),
+);
 
 it.layer(layerTest)("RuntimePolicyV2", (it) => {
   it.effect("keeps the recorded directory when the catalogue points somewhere else", () =>
@@ -492,6 +599,7 @@ const layerOwnerLibrary = RuntimePolicy.layer.pipe(
       ServerSettings.layerTest(),
     ),
   ),
+  Layer.provide(layerServerConfig),
   Layer.provideMerge(ApplicationAgents.layer),
   Layer.provideMerge(SqlitePersistence.layerMemory),
 );

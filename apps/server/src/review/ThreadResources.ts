@@ -74,6 +74,7 @@ export const makeThreadReader = Effect.gen(function* () {
     const policy = yield* policies.resolve({
       suppressOwnerInstructions: true,
       allowLegacyLocalGuidance: false,
+      includeTempDir: false,
       thread: started
         ? {
             ...thread,

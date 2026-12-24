@@ -47,6 +47,7 @@ import {
   TurnItemId,
   type GuidanceForRoles,
 } from "@seszat/contracts";
+import { tempDirectoryEnvironment } from "@seszat/shared/AgentScope";
 import * as Context from "effect/Context";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
@@ -139,16 +140,24 @@ export const ProviderAdapterRuntimePolicy = Schema.Struct({
    * login Settings chose for its repository. Secret until the adapter hands them to a process.
    */
   environment: Schema.optional(Schema.Record(Schema.String, Schema.Redacted(Schema.String))),
+  /** The thread's own temporary directory on this host, already created for its agent's user. */
+  tempDir: Schema.optional(Schema.String),
 });
 export type ProviderAdapterRuntimePolicy = typeof ProviderAdapterRuntimePolicy.Type;
 
-/** The policy's workspace variables as plain values, for a process's environment. */
+/** The policy's variables as plain values, for the environment of one thread's processes. */
 export function runtimePolicyEnvironment(
-  policy: Pick<ProviderAdapterRuntimePolicy, "environment"> | null | undefined,
+  policy: Pick<ProviderAdapterRuntimePolicy, "environment" | "tempDir"> | null | undefined,
 ): Record<string, string> {
-  return Object.fromEntries(
-    Object.entries(policy?.environment ?? {}).map(([name, value]) => [name, Redacted.value(value)]),
-  );
+  return {
+    ...(policy?.tempDir === undefined ? {} : tempDirectoryEnvironment(policy.tempDir)),
+    ...Object.fromEntries(
+      Object.entries(policy?.environment ?? {}).map(([name, value]) => [
+        name,
+        Redacted.value(value),
+      ]),
+    ),
+  };
 }
 
 /** Tells processes started with different workspace variables apart, without holding a secret. */

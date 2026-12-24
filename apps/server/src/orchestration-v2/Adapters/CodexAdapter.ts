@@ -71,7 +71,12 @@ import {
 } from "@seszat/contracts";
 import { imageMimeTypeFromBytes } from "@seszat/shared/image";
 import { SKILL_MENTION_PATTERN } from "@seszat/shared/composerInlineTokens";
-import { trackAgentProcess, AgentScope } from "@seszat/shared/AgentScope";
+import {
+  trackAgentProcess,
+  AgentScope,
+  TEMP_DIRECTORY_VARIABLES,
+  tempDirectoryEnvironment,
+} from "@seszat/shared/AgentScope";
 import * as HostProcess from "@seszat/shared/HostProcess";
 import {
   COMPUTER_USE_TOOL_SOURCE,
@@ -924,7 +929,11 @@ export const codexTurnPermissions = Effect.fnUntraced(function* (
     runtimePolicy.sandboxPolicy === undefined
       ? runtimeModeDefaults.sandboxPolicy
       : yield* decodeTurnSandboxPolicy(runtimePolicy.sandboxPolicy);
-  const extraRoots = runtimePolicy.workspace?.extraRoots ?? [];
+  // Codex adds its own process's TMPDIR to the sandbox, but this process serves many threads.
+  const extraRoots = [
+    ...(runtimePolicy.workspace?.extraRoots ?? []),
+    ...(runtimePolicy.tempDir === undefined ? [] : [runtimePolicy.tempDir]),
+  ];
   const sandboxPolicy =
     baseSandboxPolicy?.type === "workspaceWrite" && extraRoots.length > 0
       ? {
@@ -1926,6 +1935,8 @@ const CODEX_DIRECT_ONLY_T3_TOOLS = [...McpProviderSession.CODEX_DIRECT_ONLY_T3_T
 interface CodexMcpServerNames {
   /** The stdio servers, the ones Codex starts per thread. */
   readonly stdio: ReadonlyArray<string>;
+  /** Those of `stdio` whose config sets a temporary directory, which a thread's own must not replace. */
+  readonly ownTempDir: ReadonlyArray<string>;
   /** Every server, the ones a per-name override can reach. */
   readonly all: ReadonlyArray<string>;
   readonly plugins?: ReadonlyArray<{
@@ -1941,6 +1952,7 @@ interface CodexMcpServerNames {
 
 const NO_CODEX_MCP_SERVER_NAMES: CodexMcpServerNames = {
   stdio: [],
+  ownTempDir: [],
   all: [],
   defaultCompactLimit: false,
 };
@@ -1958,10 +1970,20 @@ function codexMcpServerNames(config: {
   const entries = Object.entries(mcpServers).filter(
     ([, server]) => server !== null && typeof server === "object",
   );
+  const stdio = entries
+    .filter(([name]) => !name.includes("."))
+    .filter(([, server]) => typeof Reflect.get(server, "command") === "string");
   return {
-    stdio: entries
-      .filter(([name]) => !name.includes("."))
-      .filter(([, server]) => typeof Reflect.get(server, "command") === "string")
+    stdio: stdio.map(([name]) => name),
+    ownTempDir: stdio
+      .filter(([, server]) => {
+        const env: unknown = Reflect.get(server, "env");
+        return (
+          env !== null &&
+          typeof env === "object" &&
+          TEMP_DIRECTORY_VARIABLES.some((name) => Object.hasOwn(env, name))
+        );
+      })
       .map(([name]) => name),
     all: entries.map(([name]) => name),
     defaultCompactLimit,
@@ -1992,13 +2014,15 @@ function codexThreadRuntimeParams(input: {
           http_headers: { Authorization: mcpSession.authorizationHeader },
         };
   const tools = mcpSession?.tools ?? McpProviderSession.EMPTY_MCP_PROVIDER_SESSION_TOOLS;
+  const tempDir = input.runtimePolicy?.tempDir;
+  const tempEnvironment = tempDir === undefined ? {} : tempDirectoryEnvironment(tempDir);
   const mcpServerConfig: Record<string, Schema.Json> =
     t3Server === undefined
       ? {}
       : {
           // Override only Seszat's servers so launch-argument MCP servers survive;
           // the user's servers go in the same way, one key each.
-          ...codexUserMcpServers(tools.servers, input.threadId),
+          ...codexUserMcpServers(tools.servers, input.threadId, tempEnvironment),
           [`mcp_servers.${CODEX_T3_MCP_SERVER}`]: {
             ...t3Server,
             disabled_tools: CODEX_DIRECT_ONLY_T3_TOOLS,
@@ -2055,6 +2079,9 @@ function codexThreadRuntimeParams(input: {
                   [`mcp_servers.${name}.env.${PortScanner.AGENT_THREAD_ENV}`, input.threadId],
                   // Codex gives each one a process group of its own; this tells its ports apart.
                   [`mcp_servers.${name}.env.${PortScanner.AGENT_MCP_SERVER_ENV}`, "1"],
+                  ...(names.ownTempDir.includes(name) ? [] : Object.entries(tempEnvironment)).map(
+                    ([variable, value]) => [`mcp_servers.${name}.env.${variable}`, value],
+                  ),
                 ]),
             ),
           }),
@@ -2093,6 +2120,7 @@ function codexThreadRuntimeParams(input: {
 function codexUserMcpServers(
   servers: ReadonlyArray<ResolvedMcpServer>,
   threadId: ThreadId | null,
+  tempEnvironment: Readonly<Record<string, string>>,
 ): Record<string, Schema.Json> {
   return Object.fromEntries(
     servers.map((server) => [
@@ -2102,6 +2130,7 @@ function codexUserMcpServers(
             command: server.transport.command,
             args: [...server.transport.args],
             env: {
+              ...tempEnvironment,
               ...mcpServerVariableRecord(server.transport.env),
               ...(threadId === null
                 ? {}
@@ -3027,7 +3056,12 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         // fails every turn once one names a stdio MCP server the config no longer defines.
         const loadedConfig = new Map<
           string,
-          { servers: ReadonlySet<string>; backgroundCompaction: boolean; hasT3Mcp: boolean }
+          {
+            servers: ReadonlySet<string>;
+            backgroundCompaction: boolean;
+            hasT3Mcp: boolean;
+            hasTempDir: boolean;
+          }
         >();
         // Codex answers thread/archive for an archived thread with "no rollout found".
         const archivedThreads = new Set<string>();
@@ -3036,6 +3070,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           names: CodexMcpServerNames,
           backgroundCompaction: boolean,
           hasT3Mcp: boolean,
+          hasTempDir: boolean,
         ) => {
           const previous = loadedConfig.get(id);
           loadedConfig.set(id, {
@@ -3043,6 +3078,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             // An in-place resume cannot change async compaction.
             backgroundCompaction: previous?.backgroundCompaction ?? backgroundCompaction,
             hasT3Mcp: previous?.hasT3Mcp ?? hasT3Mcp,
+            hasTempDir: previous?.hasTempDir ?? hasTempDir,
           });
         };
         /** Codex acceptForSession covers only the exact command or patch, not future commands. */
@@ -9419,6 +9455,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                   mcpServerNames,
                   Object.hasOwn(params.config, "features.async_compaction"),
                   Object.hasOwn(params.config, `mcp_servers.${CODEX_T3_MCP_SERVER}`),
+                  Object.hasOwn(params.config, "shell_environment_policy.set.TMPDIR"),
                 );
               }),
             ),
@@ -9724,6 +9761,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               pinned !== undefined &&
               configServers !== undefined &&
               (pinned.backgroundCompaction !== asyncCompaction ||
+                // An MCP lookup or a rollback loads a thread without its turn's variables.
+                (!pinned.hasTempDir && turnInput.runtimePolicy.tempDir !== undefined) ||
                 (mcpSession?.tools?.exclusive &&
                   configServers.all.some((name) => !pinned.servers.has(name))) ||
                 [...pinned.servers].some((name) => !configServers.all.includes(name)))
@@ -9741,6 +9780,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                   threadId: turnInput.threadId,
                   mcpSession,
                   mcpServerNames,
+                  runtimePolicy: { ...turnInput.runtimePolicy, cwd: null },
                   reasoningEffort: codexReasoningEffort(models, turnInput.modelSelection),
                 }),
               }).pipe(withAppServerDeadline("thread/resume"));
@@ -10418,6 +10458,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                               mcpServerNames,
                               backgroundCompaction,
                               mcpSession !== undefined,
+                              threadInput.runtimePolicy.tempDir !== undefined,
                             );
                           }),
                         ),
@@ -11992,6 +12033,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 mcpServerNames,
                 forkBackgroundCompaction,
                 mcpSession !== undefined,
+                threadInput.runtimePolicy?.tempDir !== undefined,
               );
               let forkedThread = response.thread;
               if (boundary.rollbackTurnCount > 0) {

@@ -1867,6 +1867,7 @@ export const makeClaudeQueryRunner = (
               name: "claude",
               threadId: input.untracked ? undefined : input.threadId,
               env: queryOptions.env,
+              tempDir: input.tempDir,
             });
       const options =
         launch === undefined || launch.args.length === 0
@@ -15908,6 +15909,11 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               {
                 ...adapterOptions.environment,
                 ...ProviderAdapter.runtimePolicyEnvironment(turnInput.runtimePolicy),
+                // Claude Code's macOS build ignores TMPDIR for its own files, such as task output.
+                ...(turnInput.runtimePolicy.tempDir === undefined ||
+                adapterOptions.environment.CLAUDE_CODE_TMPDIR?.trim()
+                  ? {}
+                  : { CLAUDE_CODE_TMPDIR: turnInput.runtimePolicy.tempDir }),
               },
               turnInput.appThread,
               turnInput.appThread.lineage.relationshipToParent === "subagent"
@@ -15981,6 +15987,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                   threadId: turnInput.threadId,
                   providerSessionId: input.providerSessionId,
                   options: queryOptions,
+                  tempDir: turnInput.runtimePolicy.tempDir,
                   ...(turnInput.resume ? { resume: true } : {}),
                   onStartupPhase: (phase) => reportStartupPhase(phase ?? openPhase),
                 })
@@ -16066,7 +16073,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             ),
             modelLedger: shouldResume ? modelLedgers.get(nativeThreadId) : new Map(),
             taskOutputRoot: claudeTaskOutputRoot(
-              adapterOptions.environment,
+              queryOptions.env ?? adapterOptions.environment,
               path,
               resolvedTurnCwd,
               hostPlatform,
