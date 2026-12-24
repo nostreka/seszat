@@ -21,6 +21,7 @@ import {
   ProjectId,
   ProviderDriverKind,
   type RemoteBrowserDescriptor,
+  type RunId,
   RuntimeRequestId,
   ThreadId,
 } from "@seszat/contracts";
@@ -41,6 +42,7 @@ import * as EffectWorker from "./EffectWorker.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
 import * as ProviderRuntimeRecoveryService from "./ProviderRuntimeRecoveryService.ts";
 
 const threadId = ThreadId.make("thread:cut");
@@ -54,10 +56,15 @@ const restartedServer = Effect.fn(function* (
   const release = yield* Deferred.make<void>();
   const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
   let held = 0;
+  let holdNext = false;
   const adapter = makeCapturingCodexAdapter(turns, {
     response: "Done",
     modelSelection,
     holdTurn: Effect.suspend(() => {
+      if (holdNext) {
+        holdNext = false;
+        return Effect.never;
+      }
       if (held === heldTurns) return Effect.void;
       held += 1;
       return Deferred.await(release);
@@ -201,6 +208,9 @@ const restartedServer = Effect.fn(function* (
   });
   return {
     layer,
+    holdNext: Effect.sync(() => {
+      holdNext = true;
+    }),
     release: Deferred.succeed(release, undefined),
     duringRecovery,
     turns: Ref.get(turns),
@@ -385,6 +395,42 @@ const delegate = Effect.fn(function* (server: Effect.Success<ReturnType<typeof r
   return { parentRun, childThreadId, childRun };
 });
 
+const askForPage = Effect.fn(function* (id: ThreadId, runId: RunId) {
+  const engine = yield* Orchestrator.OrchestratorV2;
+  const ask = {
+    type: "page_request.record",
+    commandId: CommandId.make("page"),
+    threadId: id,
+    runId,
+    instruction: "Sign in",
+    page: {
+      tabId: "tab",
+      remoteBrowser: {
+        tab: "tab",
+        thread: id,
+        browser: "firefox",
+        worker: "worker",
+        peer: "owner",
+      },
+      origin: "https://example.test",
+      step: "page",
+      private: false,
+    },
+  } as const;
+  yield* engine.dispatch(ask);
+  const requestId = (yield* engine.getThreadShell(id))!.pendingRuntimeRequest!.id;
+  const answer = {
+    type: "runtime-request.respond",
+    commandId: CommandId.make("answer-page"),
+    threadId: id,
+    requestId,
+    createdBy: "user",
+    creationSource: "web",
+    answers: { takeover: "Finished signing in" },
+  } as const;
+  return { ask, requestId, answer };
+});
+
 const withPageRequest = <E, R>(
   test: (input: {
     server: Effect.Success<ReturnType<typeof restartedServer>>;
@@ -399,56 +445,200 @@ const withPageRequest = <E, R>(
     yield* Effect.gen(function* () {
       const engine = yield* Orchestrator.OrchestratorV2;
       const { runs } = yield* server.cutFirstTurn;
-      const ask = {
-        type: "page_request.record",
-        commandId: CommandId.make("page"),
-        threadId,
-        runId: runs[0]!.id,
-        instruction: "Sign in",
-        page: {
-          tabId: "tab",
-          remoteBrowser: {
-            tab: "tab",
-            thread: threadId,
-            browser: "firefox",
-            worker: "worker",
-            peer: "owner",
-          },
-          origin: "https://example.test",
-          step: "page",
-          private: false,
-        },
-      } as const;
-      yield* engine.dispatch(ask);
-      const requestId = (yield* engine.getThreadShell(threadId))!.pendingRuntimeRequest!.id;
-      const answer = {
-        type: "runtime-request.respond",
-        commandId: CommandId.make("answer-page"),
-        threadId,
-        requestId,
-        createdBy: "user",
-        creationSource: "web",
-        answers: { takeover: "Finished signing in" },
-      } as const;
+      const { ask, requestId, answer } = yield* askForPage(threadId, runs[0]!.id);
       yield* test({ server, engine, ask, requestId, answer });
     }).pipe(Effect.provide(server.layer));
   }).pipe(Effect.scoped);
 
+const pageStates = [
+  { state: "waiting", before: undefined, deliveries: 0, continuations: 0 },
+  { state: "queued", before: "queued", deliveries: 1, continuations: 0 },
+  { state: "starting", before: "starting", deliveries: 1, continuations: 0 },
+  { state: "running", before: "running", deliveries: 1, continuations: 1 },
+  { state: "answered", before: "completed", deliveries: 1, continuations: 0 },
+  { state: "stopped", before: "queued", deliveries: 0, continuations: 0 },
+] as const;
+it.live.each(pageStates.flatMap((row) => [false, true].map((extra) => ({ ...row, extra }))))(
+  "recovers a $state page request with another queued message = $extra",
+  ({ state, extra, before: status, deliveries, continuations }) =>
+    withPageRequest(({ server, engine, answer, requestId }) =>
+      Effect.gen(function* () {
+        const read = engine.getThreadProjection(threadId);
+        const accepted = state === "running" || state === "answered";
+        if (state === "starting" || accepted) yield* finishAskingTurn(server);
+        if (state !== "waiting") yield* engine.dispatch(answer);
+        if (extra) yield* server.send(threadId, "another message", "user");
+        if (state === "stopped") {
+          yield* engine.dispatch({
+            type: "thread.stop",
+            threadId,
+            commandId: CommandId.make("stop"),
+          });
+        }
+        if (accepted) {
+          if (state === "running") yield* server.holdNext;
+          if (state === "answered" && extra) {
+            // Keep the other message queued when the hand-back completes before restart.
+            const queued = (yield* read).runs[2]!;
+            const sink = yield* EventSink.EventSinkV2;
+            yield* sink.write({
+              events: [
+                {
+                  type: "run.updated",
+                  id: EventId.make("hold-extra"),
+                  threadId,
+                  runId: queued.id,
+                  occurredAt: yield* DateTime.now,
+                  payload: { ...queued, queueHeld: true },
+                },
+              ],
+            });
+          }
+          yield* Effect.gen(function* () {
+            yield* EffectWorker.runDaemon.pipe(Effect.forkScoped);
+            yield* server.received(threadId, "Finished signing in");
+            yield* server.eventually(read, (p) =>
+              state === "running"
+                ? p.providerTurns[1]?.status === "running"
+                : p.runs[1]?.checkpointId != null,
+            );
+          }).pipe(Effect.scoped);
+        }
+        const before = yield* read;
+        if (extra) assert.equal(before.runs.at(-1)?.status, "queued");
+        if (state !== "waiting") {
+          assert.equal(before.runs[1]?.status, status);
+          assert.equal(before.runs[1]?.queueHeld === true, state === "stopped");
+        }
+        yield* server.restart;
+        const expected =
+          state === "running"
+            ? "Continue where you left off"
+            : state === "queued" || state === "starting"
+              ? "Finished signing in"
+              : undefined;
+        if (expected) {
+          yield* server.received(threadId, expected);
+          yield* server.eventually(read, (p) =>
+            p.runs.some(
+              (run) =>
+                run.checkpointId != null &&
+                (state === "running"
+                  ? run.restartContinuationOfRunId === before.runs[1]?.id
+                  : run.id === before.runs[1]?.id),
+            ),
+          );
+        }
+        const after = yield* read;
+        assert.equal(
+          after.runtimeRequests.find((r) => r.id === requestId)?.status,
+          state === "waiting" ? "pending" : "resolved",
+        );
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        if (state !== "stopped")
+          assert.isTrue(
+            Option.isNone(yield* outbox.get(`effect:restart-continuation:${before.runs[0]!.id}`)),
+          );
+        const texts = (yield* server.turns)
+          .filter((t) => t.threadId === threadId)
+          .map((t) => t.text);
+        assert.lengthOf(
+          texts.filter((text) => text.includes("Finished signing in")),
+          deliveries,
+        );
+        assert.lengthOf(
+          texts.filter((text) => text.includes("Continue where you left off")),
+          continuations,
+        );
+        assert.lengthOf(after.runs, before.runs.length + continuations);
+        if (state === "stopped")
+          assert.include(after.runs[1], { status: "queued", queueHeld: true });
+        if (extra)
+          assert.include(
+            after.runs.find((run) => run.userMessageId === "message:another message"),
+            { status: "queued", queueHeld: true },
+          );
+      }),
+    ),
+  30_000,
+);
+
+const finishAskingTurn = Effect.fn(function* (
+  server: Effect.Success<ReturnType<typeof restartedServer>>,
+) {
+  const engine = yield* Orchestrator.OrchestratorV2;
+  yield* EffectWorker.runDaemon.pipe(Effect.forkScoped);
+  yield* server.release;
+  return yield* server.eventually(
+    engine.getThreadProjection(threadId),
+    (p) => p.runs[0]?.checkpointId != null,
+  );
+}, Effect.scoped);
+
 it.live(
-  "delivers a queued hand-back as the only continuation after restart",
+  "continues an unrelated cut turn before delivering an earlier page's answer once",
   () =>
     withPageRequest(({ server, engine, answer }) =>
       Effect.gen(function* () {
+        yield* finishAskingTurn(server);
+        yield* server.holdNext;
+        yield* server.send(threadId, "ordinary turn", "user");
+        const read = engine.getThreadProjection(threadId);
+        yield* Effect.gen(function* () {
+          yield* EffectWorker.runDaemon.pipe(Effect.forkScoped);
+          yield* server.eventually(read, (p) => p.providerTurns[1]?.status === "running");
+        }).pipe(Effect.scoped);
         yield* engine.dispatch(answer);
+        const [, cut, queued] = (yield* read).runs;
+        assert.equal(queued?.status, "queued");
         yield* server.restart;
-        const texts = yield* server.received(threadId, "Finished signing in");
-        assert.isFalse(texts.some((text) => text.includes("Continue where you left off")));
-        const { runs } = yield* server.eventually(
-          engine.getThreadProjection(threadId),
-          (p) => p.runs[1]?.checkpointId != null,
+        yield* server.received(threadId, "Finished signing in");
+        const { runs } = yield* server.eventually(read, (p) =>
+          p.runs.some((run) => run.id === queued!.id && run.checkpointId != null),
         );
-        assert.lengthOf(runs, 2);
-        assert.isNotTrue(runs[1]?.queueHeld);
+        const turns = (yield* server.turns).filter((t) => t.threadId === threadId);
+        assert.lengthOf(turns, 4);
+        assert.include(turns[2]?.text, "Continue where you left off");
+        assert.include(turns[3]?.text, "Finished signing in");
+        assert.lengthOf(
+          runs.filter((run) => run.restartContinuationOfRunId === cut!.id),
+          1,
+        );
+      }),
+    ),
+  30_000,
+);
+
+it.live(
+  "cancels the page request, node and card when the provider rewinds the asking turn",
+  () =>
+    withPageRequest(({ server, engine, answer, requestId }) =>
+      Effect.gen(function* () {
+        const { providerThreads } = yield* finishAskingTurn(server);
+        const providerThread = providerThreads[0]!;
+        const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+        yield* ingestor.ingestNormalized({
+          threadId,
+          providerSessionId: providerThread.providerSessionId!,
+          providerInstanceId: providerThread.providerInstanceId,
+          event: {
+            type: "provider_thread.updated",
+            driver: providerThread.driver,
+            providerThread,
+            retainedNativeTurnIds: [],
+          },
+        });
+        const after = yield* engine.getThreadProjection(threadId);
+        assert.equal(after.runs[0]?.status, "rolled_back");
+        const request = after.runtimeRequests.find((r) => r.id === requestId)!;
+        assert.equal(request.status, "cancelled");
+        assert.equal(after.nodes.find((node) => node.id === request.nodeId)?.status, "cancelled");
+        assert.equal(
+          after.turnItems.find((item) => item.nodeId === request.nodeId)?.status,
+          "cancelled",
+        );
+        assert.isNull((yield* engine.getThreadShell(threadId))?.pendingRuntimeRequest);
+        yield* Effect.flip(engine.dispatch(answer));
       }),
     ),
   30_000,
@@ -902,9 +1092,13 @@ it.live(
 );
 
 // A Stop of the parent that had not reached its subagent when the server died must still hold.
-it.live.each(["had not begun", "waits for a retry", "gave up"] as const)(
-  "does not continue a subagent when passing on its parent's Stop %s",
-  (state) =>
+it.live.each(
+  (["had not begun", "waits for a retry", "gave up"] as const).flatMap((state) =>
+    [false, true].map((handback) => ({ state, handback })),
+  ),
+)(
+  "does not continue a subagent when passing on its parent's Stop $state (queued hand-back = $handback)",
+  ({ state, handback }) =>
     Effect.gen(function* () {
       const server = yield* restartedServer(2);
       yield* Effect.gen(function* () {
@@ -914,6 +1108,14 @@ it.live.each(["had not begun", "waits for a retry", "gave up"] as const)(
           yield* EffectWorker.runDaemon.pipe(Effect.forkScoped);
           return yield* delegate(server);
         }).pipe(Effect.scoped);
+        if (handback) {
+          const { answer } = yield* askForPage(childThreadId, childRun.id);
+          yield* orchestrator.dispatch(answer);
+          assert.equal(
+            (yield* orchestrator.getThreadProjection(childThreadId)).runs[1]?.status,
+            "queued",
+          );
+        }
         yield* orchestrator.dispatch({
           type: "thread.stop",
           commandId: CommandId.make("stop-parent"),
@@ -947,15 +1149,17 @@ it.live.each(["had not begun", "waits for a retry", "gave up"] as const)(
           );
         }
         yield* server.restart;
-        yield* server.eventually(
-          outbox.get(`effect:restart-continuation:${childRun.id}`),
-          Option.exists((effect) => effect.status === "succeeded"),
-        );
+        if (!handback)
+          yield* server.eventually(
+            outbox.get(`effect:restart-continuation:${childRun.id}`),
+            Option.exists((effect) => effect.status === "succeeded"),
+          );
         const { runs } = yield* orchestrator.getThreadProjection(childThreadId);
         assert.deepEqual(
           runs.map((run) => run.status),
-          ["cancelled"],
+          handback ? ["cancelled", "queued"] : ["cancelled"],
         );
+        if (handback) assert.isTrue(runs[1]?.queueHeld);
       }).pipe(Effect.provide(server.layer));
     }).pipe(Effect.scoped),
   30_000,

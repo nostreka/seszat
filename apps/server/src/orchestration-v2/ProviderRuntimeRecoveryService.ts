@@ -5,6 +5,7 @@ import {
   type OrchestrationV2DomainEvent,
   type ProviderThreadId,
   type RunAttemptId,
+  RuntimeRequestId,
   type OrchestrationV2RestartCancelledBackgroundWork,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
@@ -260,6 +261,41 @@ export const make = Effect.gen(function* () {
     },
   );
 
+  // The recovery projection only carries open cards. A queued answer already
+  // closed its card, but we need its run id to tell which turn it continues.
+  const recoveryProjection = Effect.fn("ProviderRuntimeRecoveryService.recoveryProjection")(
+    function* (stored: ProjectionStore.ProjectionRuntimeRecoveryState) {
+      const projection = yield* rewindUnacceptedRuns(stored);
+      const turnItemNodeIds = projection.runs.flatMap((run) =>
+        run.status === "queued" && !run.queueHeld && isPageAnswer(run)
+          ? [
+              ids.derive.approvalNode({
+                requestId: RuntimeRequestId.make(run.userMessageId.slice("async-answer:".length)),
+              }),
+            ]
+          : [],
+      );
+      if (turnItemNodeIds.length === 0) return projection;
+      const { turnItems } = yield* projections
+        .getThreadRecords(projection.thread.id, ["turnItems"], {
+          turnItemTypes: ["user_input_request"],
+          turnItemNodeIds,
+          turnItemStatuses: ["completed"],
+        })
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new ProviderRuntimeRecoveryError({
+                operation: "read-projections",
+                threadId: projection.thread.id,
+                cause,
+              }),
+          ),
+        );
+      return { ...projection, turnItems: [...projection.turnItems, ...turnItems] };
+    },
+  );
+
   const reconcileProjection = Effect.fn("ProviderRuntimeRecoveryService.reconcileProjection")(
     function* (
       stored: ProjectionStore.ProjectionRuntimeRecoveryState,
@@ -269,7 +305,7 @@ export const make = Effect.gen(function* () {
       passStartedAt: DateTime.Utc,
     ) {
       const now = yield* DateTime.now;
-      const projection = yield* rewindUnacceptedRuns(stored);
+      const projection = yield* recoveryProjection(stored);
       // A delegated task still waiting for its model has no child thread or process;
       // the outbox replays its `model-routing.allocate` effect after a restart, so
       // keep it while that effect is replayable (as the waiting-run checkpoint does).
@@ -661,8 +697,11 @@ export const make = Effect.gen(function* () {
           runs.push(run);
           continue;
         }
-        // A queued hand-back already authorizes the next turn. Preserve any explicit Stop.
-        if (run.status === "queued" && isPageAnswer(run)) continue;
+        // A hand-back authorizes its own turn, including a start the provider
+        // never accepted. Respect a Stop even if it is still on its way from a parent.
+        const resumeAnswer =
+          isPageAnswer(run) && !run.queueHeld && !(yield* stopRequested(cutRun ?? run));
+        if (resumeAnswer && run.status === "queued") continue;
         if (run.queueHeld === true && retryableRuns.length === 0) continue;
         if (startsUnattendedQueue && !retryableMessageIds.has(run.userMessageId)) continue;
         events.push({
@@ -675,7 +714,7 @@ export const make = Effect.gen(function* () {
           payload: {
             ...run,
             status: "queued",
-            queueHeld: true,
+            queueHeld: !resumeAnswer,
             ...(retryableRuns.length === 0 ? {} : { queuePosition: index + 1 }),
           },
         });
@@ -1367,7 +1406,7 @@ export const make = Effect.gen(function* () {
           )
             return;
           const run = restartContinuationRun(
-            yield* rewindUnacceptedRuns(projection),
+            yield* recoveryProjection(projection),
             yield* DateTime.now,
           );
           if (!run) return;

@@ -92,7 +92,6 @@ import * as ThreadHandlers from "./toolkits/thread/handlers.ts";
 import * as ThreadMetadataMcpService from "./ThreadMetadataMcpService.ts";
 import * as ApplicationToolsMcp from "./ApplicationToolsMcp.ts";
 import * as McpSessionRegistry from "./McpSessionRegistry.ts";
-import { authorizeOwnerBrowser } from "./BrowserTabs.ts";
 import * as PreviewAutomationBroker from "./PreviewAutomationBroker.ts";
 import * as OrchestratorHandlers from "./toolkits/orchestrator/handlers.ts";
 import { OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
@@ -344,7 +343,6 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
   );
   const pullRequests = yield* Effect.serviceOption(PullRequestService.PullRequestService);
   const projections = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
-  const preview = yield* Effect.serviceOption(PreviewAutomationBroker.PreviewAutomationBroker);
   const threads = yield* Effect.serviceOption(ThreadManagementService.ThreadManagementService);
   const sessions = yield* Effect.serviceOption(SessionStore.SessionStore);
   const applications = yield* Effect.serviceOption(ApplicationAgents.ApplicationAgents);
@@ -477,18 +475,23 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     const origin = Option.getOrUndefined(Option.map(requestUrl(request), (url) => url.origin));
     const forge =
       limited.thread === undefined ? undefined : yield* lookupForge(limited.thread.threadId);
-    // A provider can discover tools before the first turn gets its executor. Check
-    // ownership here, and keep the live executor and tab checks on every invocation.
+    // Providers can cache this list before the first turn. Pairing and the live
+    // Browser connection can both change during a session, so check them at call time.
     const ownerBrowser =
       limited.thread !== undefined &&
+      limited.client === undefined &&
       limited.capabilities.has("preview") &&
-      Option.isSome(preview) &&
       Option.isSome(threads) &&
-      (yield* preview.value.usesBrowserService) &&
-      (yield* authorizeOwnerBrowser(threads.value.getThreadShell)({
-        ...limited,
-        thread: limited.thread,
-      }));
+      (yield* threads.value.getThreadShell(limited.thread.threadId).pipe(
+        Effect.map(
+          (shell) =>
+            shell !== null &&
+            shell.ownerSubject == null &&
+            shell.linkOrigin === undefined &&
+            shell.delegatedFrom == null,
+        ),
+        Effect.orElseSucceed(() => false),
+      ));
     const toolExposure = parseMcpToolExposureMode(request.headers[MCP_TOOL_EXPOSURE_HEADER]);
     return {
       ...limited,

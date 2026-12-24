@@ -18,7 +18,6 @@ import type {
 } from "./ProjectionStore.ts";
 
 import * as ServerSettings from "../serverSettings.ts";
-import { isPageAnswer } from "./QueuedRunOrder.ts";
 import { isNativeMaintenanceCommand } from "./CommandPolicy.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
@@ -86,13 +85,18 @@ function restartContinuationBlockReason(
   // A page request asks the agent to end its turn. If that turn was cut short,
   // the person's answer is already its continuation.
   if (
-    projection.runs.some((run) => run.status === "queued" && !run.queueHeld && isPageAnswer(run)) ||
     projection.turnItems.some(
       (item) =>
         item.runId === source.id &&
         item.type === "user_input_request" &&
         item.page !== undefined &&
-        item.status === "waiting",
+        (item.status === "waiting" ||
+          projection.runs.some(
+            (run) =>
+              run.status === "queued" &&
+              !run.queueHeld &&
+              run.userMessageId === `async-answer:${item.requestId}`,
+          )),
     )
   )
     return "runtime-request";

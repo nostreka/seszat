@@ -195,7 +195,7 @@ export interface McpInvocationScope {
   readonly origin?: string | undefined;
   /** False when the calling thread's project is on no forge Seszat reads; `/mcp` reads it per request. */
   readonly forge?: boolean;
-  /** True when this thread can use the owner's remote Firefox service. */
+  /** This thread belongs to the owner and can discover remote Firefox tools even while offline. */
   readonly ownerBrowser?: boolean;
   /** Set from `seszat-tool-exposure` when an ACP client defers optional Seszat MCP tools. */
   readonly toolExposure?: McpToolExposureMode | undefined;

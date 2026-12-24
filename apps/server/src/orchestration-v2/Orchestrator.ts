@@ -3753,6 +3753,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       // Failed worktree creation would run queued work in the project checkout; wait for the user.
       const failedRun = latestExecutedRun(projection.runs);
       const endedRunId = options?.latestRunEnded === true ? failedRun?.id : options?.endedRunId;
+      // A hand-back for an earlier turn must wait for the cut turn's continuation.
+      // If the continuation declines to start, its cleanup drains the queue with endedRunId.
+      if (
+        isPageAnswer(queuedRun) &&
+        failedRun !== null &&
+        failedRun.id !== endedRunId &&
+        (yield* awaitsRestartContinuation(failedRun))
+      )
+        return;
       const failedRunId =
         options?.latestRunEnded === true && failedRun?.status === "failed"
           ? failedRun.id
