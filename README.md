@@ -202,7 +202,7 @@ An agent can use `delegate_task`, `task_status`, `task_cancel` and `task_close`.
 
 To link another host, generate a fresh pairing code there. Run `seszat environment link --from -` here and supply one line with the remote base URL, a space and the code, then end input. Check `seszat environment list`. Passing the linked `environmentId` to `delegate_task` lets that host select the model within the link's access limits. `seszat environment unlink <environment-id>` removes the link.
 
-An optional shared service can supply preferences and coordinate allocations. It must implement `/v1/preferences` and the `/v1/model-routing` protocol from `@seszat/contracts`. Configure it with `seszat settings-sync connect --url <https-url> --token-file <private-file>`, then restart the server. `seszat settings-sync status` checks the connection. `seszat settings-sync disconnect` restores local operation after restart.
+An optional shared service can supply preferences and coordinate allocations. It must implement `/v1/preferences` and the `/v1/model-routing` protocol from `@seszat/contracts`. Configure it with `seszat settings-sync connect --url <https-url> --token-file <private-file>`, then restart the server. Add `--preferences-only` to share preferences while this server keeps its own model policy and allocations. `seszat settings-sync status` checks the connection. `seszat settings-sync disconnect` restores local operation after restart.
 
 ## Personal Work for an assistant
 

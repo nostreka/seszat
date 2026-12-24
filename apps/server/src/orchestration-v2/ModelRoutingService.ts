@@ -428,7 +428,14 @@ const make = Effect.gen(function* () {
 
   // Keep the coordinator fixed for the lifetime of the service, including when a
   // configured endpoint or its credentials become unavailable.
-  const local = (yield* fs.exists(connectionPath).pipe(Effect.orDie))
+  const shared =
+    (yield* fs.exists(connectionPath).pipe(Effect.orDie)) &&
+    (yield* fs.readFileString(connectionPath).pipe(
+      Effect.flatMap(decodeConnection),
+      Effect.map((connection) => connection.modelRouting !== false),
+      Effect.orElseSucceed(() => true),
+    ));
+  const local = shared
     ? null
     : yield* Effect.acquireRelease(
         Effect.promise(() =>
