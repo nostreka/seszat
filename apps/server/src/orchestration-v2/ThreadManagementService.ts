@@ -92,8 +92,8 @@ import { contextBoundaryOrdinal } from "./contextBoundary.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { ModelRoutingService } from "./ModelRoutingService.ts";
 import { ThreadWorktreeRestore } from "../workspace/restoreMissingWorktree.ts";
-import { isPageReturn } from "./MessageQuestions.ts";
-import { isPageAnswer } from "./QueuedRunOrder.ts";
+import { isWaitingPage } from "./MessageQuestions.ts";
+import { continuationSource, runOutputChain } from "./RunOutputChain.ts";
 import { checkOutput, outputRequestProblem } from "./runOutput.ts";
 
 export type ThreadManagementSendMode = "auto" | "queue" | "steer" | "restart";
@@ -1302,7 +1302,10 @@ const make = Effect.gen(function* () {
       getScopedThreadRecords(
         input,
         ["runs"],
-        runIds === undefined ? undefined : { runIds, includeRestartContinuations: true },
+        // Output can arrive on a sibling hand-back, outside the linear restart chain.
+        runIds === undefined || input.untilOutput
+          ? undefined
+          : { runIds, includeRestartContinuations: true },
       ).pipe(Effect.map(({ runs }) => runs));
     // Send now cancels a queued run and moves its message into the running turn, which then
     // answers for it.
@@ -1342,7 +1345,6 @@ const make = Effect.gen(function* () {
     let targetRunId = selectedRun.id;
     // Work counts from the run that answers, so sends queued after it are left out.
     let anchorRun = selectedRun;
-    const followedReturns = new Set<RunId>();
     const outcome = Effect.fnUntraced(function* (runs: ReadonlyArray<OrchestrationV2Run>) {
       const found = runs.find((candidate) => candidate.id === targetRunId);
       if (found === undefined) {
@@ -1361,51 +1363,44 @@ const make = Effect.gen(function* () {
       if (current.id === steeredIntoRunId) anchorRun = current;
       targetRunId = current.id;
       let run = latestRestartContinuation(runs, current);
-      // A caller waiting for the original result follows only explicit page returns.
-      // The question and its answer message already form a durable link across restarts.
-      followedReturns.clear();
       let waitingForPage = false;
-      while (
-        input.untilOutput &&
-        isTerminalRunStatus(run.status) &&
-        run.outputSchema &&
-        !run.output
-      ) {
-        const { turnItems } = yield* getScopedThreadRecords(input, ["turnItems"], {
-          turnItemRunIds: [run.id],
-          turnItemTypes: ["user_input_request"],
-        });
-        let next: OrchestrationV2Run | undefined;
-        for (const item of turnItems) {
-          if (item.type !== "user_input_request" || !item.page) continue;
-          if (item.status === "waiting") waitingForPage = true;
-          if (!isPageReturn(item.questionAnswer?.answers.takeover)) continue;
-          const {
-            runs: [answer],
-          } = yield* getScopedThreadRecords(input, ["runs"], {
-            runForMessageId: MessageId.make(`async-answer:${item.requestId}`),
+      let forgotten = false;
+      if (input.untilOutput && current.outputSchema) {
+        // The cut turn may already have delivered its report. Its restart then has no schema.
+        const chain = runOutputChain(runs, current);
+        run = chain.report ?? chain.runs.find(isActiveRun) ?? chain.runs.at(-1)!;
+        if (!chain.report && isTerminalRunStatus(run.status)) {
+          const fresh = runs.filter(
+            (candidate) => candidate.freshContext && candidate.ordinal > chain.root.ordinal,
+          );
+          const { turnItems } = yield* getScopedThreadRecords(input, ["turnItems"], {
+            turnItemRunIds: [...chain.runs, ...fresh].map((candidate) => candidate.id),
+            turnItemTypes: fresh.length
+              ? ["user_input_request", "user_message"]
+              : ["user_input_request"],
           });
-          if (answer?.outputSchema && answer.ordinal > run.ordinal) {
-            next = answer;
-            break;
-          }
+          forgotten = contextBoundaryOrdinal({ runs: fresh, turnItems }) > chain.root.ordinal;
+          waitingForPage = turnItems.some(
+            (item) =>
+              isWaitingPage(item) && chain.runs.some((candidate) => candidate.id === item.runId),
+          );
         }
-        if (!next) break;
-        waitingForPage = false;
-        followedReturns.add(next.id);
-        run = latestRestartContinuation(yield* readRunsWith([next.id]), next);
       }
+      const held = run.status === "queued" && run.queueHeld === true;
       const pending =
         isTerminalRunStatus(run.status) && (yield* orchestrator.restartContinuationPending(run));
       const owesOutput =
         input.untilOutput === true &&
+        !forgotten &&
         (run.status === "completed" || waitingForPage) &&
         run.outputSchema !== undefined &&
         run.output === undefined;
       return {
         run,
         pending,
+        held,
         settled:
+          held ||
           (isTerminalRunStatus(run.status) && !pending && !owesOutput) ||
           (input.untilStarted === true && run.status !== "queued"),
       };
@@ -1440,9 +1435,9 @@ const make = Effect.gen(function* () {
         const runsById = new Map(all.runs.map((run) => [run.id, run]));
         const continued = new Set<RunId>();
         for (
-          let ancestor = anchorRun.restartContinuationOfRunId;
+          let ancestor = continuationSource(anchorRun);
           ancestor !== undefined && !continued.has(ancestor);
-          ancestor = runsById.get(ancestor)?.restartContinuationOfRunId
+          ancestor = continuationSource(runsById.get(ancestor))
         ) {
           continued.add(ancestor);
         }
@@ -1451,9 +1446,9 @@ const make = Effect.gen(function* () {
         }
       }
       for (const run of laterRuns) {
-        if (followedReturns.has(run.id)) continue;
-        if (run.restartContinuationOfRunId !== undefined) {
-          if (dropped.has(run.restartContinuationOfRunId)) dropped.add(run.id);
+        const source = continuationSource(run);
+        if (source !== undefined) {
+          if (dropped.has(source)) dropped.add(run.id);
           continue;
         }
         const own = messagesByRun.get(run.id) ?? [];
@@ -1542,7 +1537,7 @@ const make = Effect.gen(function* () {
       const current = yield* outcome(runs);
       // Only the runs whose work holds this wait open can ask its caller a question.
       const delegated =
-        current.settled && untilDelegatedWorkSettled
+        current.settled && !current.held && untilDelegatedWorkSettled
           ? yield* delegatedWorkResult(current.run)
           : undefined;
       if (input.questionCursor !== undefined) {
@@ -1580,7 +1575,9 @@ const make = Effect.gen(function* () {
           [
             "run.updated",
             "thread.deleted",
-            ...(input.questionCursor === undefined && !input.untilOutput
+            ...(input.questionCursor === undefined &&
+            !input.untilOutput &&
+            !untilDelegatedWorkSettled
               ? []
               : (["runtime-request.updated"] as const)),
             ...(input.untilOutput === true ? (["run.output-submitted"] as const) : []),
@@ -1605,7 +1602,9 @@ const make = Effect.gen(function* () {
             untilDelegatedWorkSettled ||
             stored.event.type !== "run.updated" ||
             stored.event.payload.id === targetRunId ||
-            (input.untilOutput && isPageAnswer(stored.event.payload)) ||
+            (input.untilOutput &&
+              (stored.event.payload.pageContinuationOfRunId !== undefined ||
+                stored.event.payload.freshContext)) ||
             (input.runId === undefined && stored.event.payload.ordinal < selectedRun.ordinal) ||
             stored.event.payload.restartContinuationOfRunId !== undefined,
         ),

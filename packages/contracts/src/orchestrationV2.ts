@@ -1224,6 +1224,8 @@ export const OrchestrationV2Run = Schema.Struct({
   checkpointId: Schema.NullOr(CheckpointId),
   contextHandoffId: Schema.NullOr(ContextHandoffId),
   restartContinuationOfRunId: Schema.optional(RunId),
+  /** The run whose page request the person answered to start this turn. */
+  pageContinuationOfRunId: Schema.optional(RunId),
   manualContinuationOfRunId: Schema.optional(RunId),
   /** Links an automatic usage-limit resume to the limited run dispatch validated it continues. */
   usageLimitContinuationOfRunId: Schema.optional(RunId),

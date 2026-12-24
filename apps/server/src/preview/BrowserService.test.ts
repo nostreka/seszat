@@ -230,6 +230,10 @@ const fixture = Effect.gen(function* () {
         : {}),
     };
   };
+  // Like the server's pending question, this record survives a Browser service restart.
+  let pendingAsk:
+    | Extract<OrchestrationV2ServerCommand, { type: "page_request.record" }>
+    | undefined;
   const startWith = Effect.fnUntraced(function* <E, R>(
     build: Effect.Effect<ServerBrowser["Service"], E, R>,
   ) {
@@ -248,6 +252,7 @@ const fixture = Effect.gen(function* () {
             ? Effect.fail(new OrchestratorProjectionError({ threadId: child }))
             : Effect.sync(() => {
                 dispatched.push(command);
+                if (command.type === "page_request.record") pendingAsk = command;
                 if (command.type === "page_request.return")
                   state.threads[command.threadId] = { pendingRuntimeRequest: null };
                 return { sequence: dispatched.length, storedEvents: [] };
@@ -256,7 +261,7 @@ const fixture = Effect.gen(function* () {
           if (state.failPage === "lookup")
             return Effect.fail(new OrchestratorProjectionError({ threadId: id }));
           const projection = idleThreadProjection(shell(id));
-          const ask = dispatched.findLast((command) => command.type === "page_request.record");
+          const ask = pendingAsk;
           if (!ask) return Effect.succeed(projection);
           const move = dispatched.findLast((command) => command.type === "page_request.move");
           const item = {
@@ -665,6 +670,13 @@ it.effect(
       yield* manager.beforeList(parent);
       expect(dispatched).toHaveLength(1);
       record.controller = "executor";
+      record.private = true;
+      yield* manager.beforeList(parent);
+      record.private = false;
+      record.owner = "someone";
+      yield* manager.beforeList(parent);
+      expect(dispatched).toHaveLength(1);
+      record.owner = null;
       record.replaces = tabId;
       record.tab = crypto.randomUUID();
       state.failPage = "return";
@@ -677,6 +689,30 @@ it.effect(
       yield* manager.beforeList(parent);
       expect(dispatched.slice(2)).toMatchObject([
         { type: "page_request.return", threadId: child, requestId: "request", tabId: record.tab },
+      ]);
+    }).pipe(Effect.provide(liveThreadsLayer), Effect.provide(NodeCrypto.layer)),
+);
+
+it.effect(
+  "finds a Browser return recorded before restart on the first refresh of the saved tab",
+  () =>
+    Effect.gen(function* () {
+      const { start, state, record } = yield* fixture;
+      yield* Effect.gen(function* () {
+        const { call, dispatched } = yield* start;
+        yield* call("open", { url });
+        yield* call("requestTakeover", { instruction: "Sign in" });
+        state.threads[child] = {
+          pendingRuntimeRequest: { id: "request", kind: "user_input", userOnly: true },
+        };
+        record.returned = "request";
+        expect(dispatched).toHaveLength(1);
+      }).pipe(Effect.scoped);
+      const { manager, dispatched } = yield* start;
+      yield* manager.beforeList(parent);
+      yield* manager.beforeList(parent);
+      expect(dispatched).toMatchObject([
+        { type: "page_request.return", threadId: child, requestId: "request", tabId },
       ]);
     }).pipe(Effect.provide(liveThreadsLayer), Effect.provide(NodeCrypto.layer)),
 );

@@ -201,7 +201,7 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
         ownerHoldingPage.add(thread);
         continue;
       }
-      if (tab.record.returned !== requestId) continue;
+      if (!controls(tab) || tab.record.returned !== requestId) continue;
       // Browser authenticates this hand-back and keeps the receipt across reconnects.
       // Retry with a fresh command id: dispatch also remembers rejected commands.
       await run(
@@ -679,7 +679,12 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
   // The host currently has no push events. Refresh owner rows without capturing a frame.
   async function refresh(thread: ThreadId) {
     const shell = await run(threads.getThreadShell(thread));
-    if (!shell || shell.ownerSubject != null || shell.linkOrigin !== undefined) {
+    if (
+      !shell ||
+      shell.ownerSubject != null ||
+      shell.linkOrigin !== undefined ||
+      shell.delegatedFrom != null
+    ) {
       ownerHoldingPage.delete(thread);
       if (shell) return;
     }

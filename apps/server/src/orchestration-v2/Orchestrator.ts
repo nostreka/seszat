@@ -1,6 +1,12 @@
 import * as KeyedLock from "@seszat/shared/KeyedLock";
 import { waitsForBackgroundWork } from "./BackgroundWorkWait.ts";
-import { cancelMessageQuestions, isPageReturn, pageReturned } from "./MessageQuestions.ts";
+import {
+  cancelMessageQuestions,
+  isPageReturn,
+  isWaitingPage,
+  pageReturned,
+} from "./MessageQuestions.ts";
+import { outstandingOutputSchema, runOutputChain } from "./RunOutputChain.ts";
 import { updateRunLifecycle } from "./RunUpdates.ts";
 import { SourceLocationRegistry } from "../sourceRecording/SourceLocationRegistry.ts";
 import { SourceLocationStore } from "../sourceRecording/SourceLocationStore.ts";
@@ -280,12 +286,7 @@ import {
   ProviderSwitchServiceV2,
 } from "./ProviderSwitchService.ts";
 import { ServerEnvironmentIdentity } from "../environment/ServerEnvironment.ts";
-import {
-  isAutomaticCompletionRun,
-  isPageAnswer,
-  pageAnswerRequestId,
-  queuedRunsInDeliveryOrder,
-} from "./QueuedRunOrder.ts";
+import { isAutomaticCompletionRun, queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 import { isRuntimePolicyAboveCeilingError, RuntimePolicyV2 } from "./RuntimePolicy.ts";
 import {
   eligibleSenderThread,
@@ -3758,7 +3759,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       // A hand-back for an earlier turn must wait for the cut turn's continuation.
       // If the continuation declines to start, its cleanup drains the queue with endedRunId.
       if (
-        isPageAnswer(queuedRun) &&
+        queuedRun.pageContinuationOfRunId !== undefined &&
         failedRun !== null &&
         failedRun.id !== endedRunId &&
         (yield* awaitsRestartContinuation(failedRun))
@@ -4303,17 +4304,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           : "automatic-queue";
       // The asking turn or an intervening turn may have submitted the result
       // since hand-back. Recheck under the thread lock before sending the prompt.
-      const pageRequestId = queuedRun.outputSchema && pageAnswerRequestId(queuedRun);
-      if (pageRequestId !== undefined) {
-        const { item } = yield* projectionStore
-          .getRuntimeResponseContext(threadId, pageRequestId)
+      if (queuedRun.outputSchema && queuedRun.pageContinuationOfRunId !== undefined) {
+        // The queue projection elides old completed runs, including earlier hand-backs.
+        const { runs } = yield* projectionStore
+          .getThreadRecords(threadId, ["runs"])
           .pipe(mapQueuedStartError);
-        if (item?.type === "user_input_request" && item.page && item.runId !== null) {
-          const { runs } = yield* projectionStore
-            .getThreadRecords(threadId, ["runs"], { runIds: [item.runId] })
-            .pipe(mapQueuedStartError);
-          if (runs[0]?.output !== undefined) delete queuedRun.outputSchema;
-        }
+        const source = runs.find((run) => run.id === queuedRun.pageContinuationOfRunId);
+        if (!outstandingOutputSchema(runs, source, contextBoundary)) delete queuedRun.outputSchema;
       }
       const startingRun = updateRunLifecycle(queuedRun, {
         providerThreadId: queuedProviderThread.id,
@@ -9940,11 +9937,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     rawCommand: Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
-    pageReturnRunId?: RunId,
+    pageAnswer?: { readonly runId: RunId; readonly returned: boolean },
   ) {
     yield* ensureWithinTurnInputLimit(rawCommand, rawCommand.text);
     const keepRunIds = [
-      pageReturnRunId,
+      pageAnswer?.runId,
       rawCommand.manualContinuationOfRunId,
       rawCommand.restartContinuationOfRunId,
       rawCommand.usageLimitContinuationOfRunId,
@@ -9982,7 +9979,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             (m) => m.id === rawCommand.messageId && m.runId === rawCommand.steerFollowUpOfRunId,
           );
     const continuesRunId =
-      pageReturnRunId ??
+      pageAnswer?.runId ??
       rawCommand.manualContinuationOfRunId ??
       rawCommand.usageLimitContinuationOfRunId ??
       rawCommand.restartContinuationOfRunId;
@@ -10612,9 +10609,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         : projection.runs.find((run) => run.id === continuesRunId);
     const outputSchema =
       command.outputSchema ??
-      (pageReturnRunId !== undefined && continuedRun?.output !== undefined
+      (pageAnswer !== undefined && (!pageAnswer.returned || freshContext)
         ? undefined
-        : continuedRun?.outputSchema);
+        : pageAnswer !== undefined || command.restartContinuationOfRunId !== undefined
+          ? outstandingOutputSchema(
+              projection.runs,
+              continuedRun,
+              contextBoundaryOrdinal(projection),
+            )
+          : continuedRun?.outputSchema);
     const schemaProblem =
       command.outputSchema === undefined
         ? null
@@ -10626,7 +10629,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: schemaProblem,
       });
     }
-    const output = outputSchema === undefined ? {} : { outputSchema };
+    const continuation = {
+      ...(pageAnswer === undefined ? {} : { pageContinuationOfRunId: pageAnswer.runId }),
+      ...(outputSchema === undefined ? {} : { outputSchema }),
+    };
     // An explicit steer still joins the running turn, which keeps its own schema. Its schema
     // is for the new run it starts when it arrives too late to steer.
     const steersWithoutSchema =
@@ -11351,7 +11357,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           : { usageLimitContinuationOfRunId: command.usageLimitContinuationOfRunId }),
         ...(continuedTaskId === undefined ? {} : { delegatedTaskId: continuedTaskId }),
         ...(freshContext ? { freshContext: true } : {}),
-        ...output,
+        ...continuation,
         ...(runEvent === undefined ? {} : { applicationEvent: runEvent }),
       };
       const attempt: OrchestrationV2RunAttempt = {
@@ -11782,7 +11788,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(continuedTaskId === undefined ? {} : { delegatedTaskId: continuedTaskId }),
         ...wakeWorkStartedAt(projection, command),
         ...(freshContext ? { freshContext: true } : {}),
-        ...output,
+        ...continuation,
         ...(runEvent === undefined ? {} : { applicationEvent: runEvent }),
       };
       const attempt: OrchestrationV2RunAttempt = {
@@ -12661,7 +12667,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         : { usageLimitContinuationOfRunId: command.usageLimitContinuationOfRunId }),
       ...(continuedTaskId === undefined ? {} : { delegatedTaskId: continuedTaskId }),
       ...wakeWorkStartedAt(projection, command),
-      ...output,
+      ...continuation,
       ...(runEvent === undefined ? {} : { applicationEvent: runEvent }),
     };
     const attempt: OrchestrationV2RunAttempt = {
@@ -15661,13 +15667,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         };
         // The fixed option also works from clients that predate Browser receipts.
         // A written reply starts its own turn, as for any other question.
-        const pageReturnRunId =
+        const pageAnswer =
           approvalTurnItem?.type === "user_input_request" &&
           approvalTurnItem.page &&
-          isPageReturn(answers?.takeover)
-            ? (approvalTurnItem.runId ?? undefined)
+          approvalTurnItem.runId !== null
+            ? { runId: approvalTurnItem.runId, returned: isPageReturn(answers?.takeover) }
             : undefined;
-        yield* dispatchMessage(answer, events, effects, pageReturnRunId);
+        yield* dispatchMessage(answer, events, effects, pageAnswer);
         return yield* recordSubagentFollowup(answer, events).pipe(mapDispatchError(answer));
       }
       if (providerSessionId === null) return;
@@ -16014,7 +16020,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Queued run ${command.queuedRunId} is not queued.`,
       });
     }
-    if (isPageAnswer(queuedRun)) {
+    if (queuedRun.pageContinuationOfRunId !== undefined) {
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
         commandType: command.type,
@@ -16492,7 +16498,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
   ) {
     const projection = yield* projectionStore
-      .getThreadRecords(command.threadId, ["runs"], { runIds: [command.runId] })
+      .getThreadRecords(command.threadId, ["runs"])
       .pipe(mapDispatchError(command));
     if (projection.thread.deletedAt !== null || projection.thread.archivedAt !== null) {
       return yield* new OrchestratorDispatchError({
@@ -16504,12 +16510,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             : `Thread ${command.threadId} is archived.`,
       });
     }
-    const run = projection.runs[0];
+    const run = projection.runs.find((candidate) => candidate.id === command.runId);
     if (run?.outputSchema === undefined) {
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
         commandType: command.type,
         cause: `Run ${command.runId} was not asked for a result.`,
+      });
+    }
+    if (runOutputChain(projection.runs, run).report !== undefined) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "This result was already submitted.",
       });
     }
     // The service picks the active run, but the run can end before this command is its turn. A
@@ -19433,9 +19446,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     resultRun: OrchestrationV2Run,
     settledContinuationOf?: RunId,
   ) => {
-    // A background task can settle before the terminal reaction has queued an unread steer.
-    // The same snapshot must show either the pending steer or its follow-up run.
-    if (child.turnItems.some((item) => item.runId === resultRun.id && isUnreadSteer(item))) {
+    // The same snapshot must show either the open page or its answer run, and
+    // either an unread steer or its follow-up. The original task owns all untagged
+    // runs, including those older than the child control window.
+    if (
+      child.turnItems.some(
+        (item) =>
+          (isWaitingPage(item) &&
+            (resultRun.delegatedTaskId === undefined ||
+              runs.some((run) => run.id === item.runId))) ||
+          (item.runId === resultRun.id && isUnreadSteer(item)),
+      )
+    ) {
       return Effect.succeed(true);
     }
     return Effect.forEach(
@@ -19643,6 +19665,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           // timer keeps their process pinned.
           if (
             progress.state !== "result_available" ||
+            child.turnItems.some(isWaitingPage) ||
             child.providerThreads.some((thread) => (thread.pendingBackgroundTasks ?? []).length > 0)
           )
             return;
@@ -19693,8 +19716,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       {
         messageRoles: ["user"],
         delegatedTaskMessagesOnly: true,
-        turnItemTypes: ["user_message"],
-        turnItemStatuses: ["pending"],
+        turnItemTypes: ["user_message", "user_input_request"],
+        turnItemStatuses: ["pending", "waiting"],
       },
     );
 
@@ -22556,7 +22579,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         (stored.event.type === "turn-item.updated" &&
           stored.event.payload.type === "user_input_request"),
     ),
-    Stream.runForEach(handleDelegatedInputRequest),
+    Stream.runForEach((stored) => {
+      const { event } = stored;
+      // A dismissal or cancellation can finish the child's work without another run update.
+      if (
+        event.type === "turn-item.updated" &&
+        event.payload.type === "user_input_request" &&
+        event.payload.page !== undefined &&
+        event.payload.status !== "waiting"
+      ) {
+        return threadReactions.run(
+          event.threadId,
+          parentUpdates.run(event.threadId, updateDelegatedParentTask(event.threadId)),
+        );
+      }
+      return handleDelegatedInputRequest(stored);
+    }),
     Effect.forkScoped,
   );
 
@@ -22709,7 +22747,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const child = yield* projectionStore.getThreadRecords(
         childThreadId,
         ["runs", "messages", "subagents", "providerThreads", "turnItems"],
-        { messageRoles: ["user"], turnItemTypes: ["user_message"], turnItemStatuses: ["pending"] },
+        {
+          messageRoles: ["user"],
+          turnItemTypes: ["user_message", "user_input_request"],
+          turnItemStatuses: ["pending", "waiting"],
+        },
       );
       if (taskId !== undefined) {
         const runs = delegatedTaskRuns(child, taskId);

@@ -472,6 +472,7 @@ const browserReturn = (requestId: RuntimeRequestId, id = "return-page") =>
   }) as const;
 
 const pageStates = [
+  { state: "returned before restart", before: undefined, deliveries: 1, continuations: 0 },
   { state: "returned after restart", before: undefined, deliveries: 1, continuations: 0 },
   { state: "waiting", before: undefined, deliveries: 0, continuations: 0 },
   { state: "queued", before: "queued", deliveries: 1, continuations: 0 },
@@ -480,16 +481,24 @@ const pageStates = [
   { state: "answered", before: "completed", deliveries: 1, continuations: 0 },
   { state: "stopped", before: "queued", deliveries: 0, continuations: 0 },
 ] as const;
-it.live.each(pageStates.flatMap((row) => [false, true].map((extra) => ({ ...row, extra }))))(
-  "recovers a $state page request with another queued message = $extra",
+it.live.each(
+  pageStates.flatMap((row) =>
+    (row.before === "queued" ? ["none", "before", "after"] : ["none", "after"]).map((extra) => ({
+      ...row,
+      extra,
+    })),
+  ),
+)(
+  "recovers a $state page request with another queued message ($extra)",
   ({ state, extra, before: status, deliveries, continuations }) =>
     withPageRequest(({ server, engine, answer, requestId }) =>
       Effect.gen(function* () {
         const read = engine.getThreadProjection(threadId);
         const accepted = state === "running" || state === "answered";
         if (state === "starting" || accepted) yield* finishAskingTurn(server);
+        if (extra === "before") yield* server.send(threadId, "another message", "user");
         if (status !== undefined) yield* engine.dispatch(answer);
-        if (extra) yield* server.send(threadId, "another message", "user");
+        if (extra === "after") yield* server.send(threadId, "another message", "user");
         if (state === "stopped") {
           yield* engine.dispatch({
             type: "thread.stop",
@@ -499,7 +508,7 @@ it.live.each(pageStates.flatMap((row) => [false, true].map((extra) => ({ ...row,
         }
         if (accepted) {
           if (state === "running") yield* server.holdNext;
-          if (state === "answered" && extra) {
+          if (state === "answered" && extra !== "none") {
             // Keep the other message queued when the hand-back completes before restart.
             const queued = (yield* read).runs[2]!;
             const sink = yield* EventSink.EventSinkV2;
@@ -531,13 +540,23 @@ it.live.each(pageStates.flatMap((row) => [false, true].map((extra) => ({ ...row,
           }).pipe(Effect.scoped);
         }
         const before = yield* read;
-        if (extra) assert.equal(before.runs.at(-1)?.status, "queued");
+        if (extra !== "none")
+          assert.equal(
+            before.runs.find((run) => run.userMessageId === "message:another message")?.status,
+            "queued",
+          );
         if (status !== undefined) {
-          assert.equal(before.runs[1]?.status, status);
-          assert.equal(before.runs[1]?.queueHeld === true, state === "stopped");
+          const handBack = before.runs.find(
+            (run) => run.pageContinuationOfRunId === before.runs[0]?.id,
+          );
+          assert.equal(handBack?.status, status);
+          assert.equal(handBack?.queueHeld === true, state === "stopped");
         }
+        // Browser persists the receipt independently. Its first refresh can find a
+        // return made before the server died, or a new one after startup.
+        const receipt = state === "returned before restart" ? browserReturn(requestId) : undefined;
         yield* server.restart;
-        const reported = state === "returned after restart";
+        const reported = receipt !== undefined || state === "returned after restart";
         if (reported) {
           const stale = yield* engine.dispatch({
             ...browserReturn(requestId, "wrong-tab"),
@@ -546,7 +565,7 @@ it.live.each(pageStates.flatMap((row) => [false, true].map((extra) => ({ ...row,
           assert.isEmpty(stale.storedEvents);
           yield* Effect.all(
             [
-              engine.dispatch(browserReturn(requestId)),
+              engine.dispatch(receipt ?? browserReturn(requestId)),
               engine.dispatch(browserReturn(requestId, "again")),
             ],
             { concurrency: 2 },
@@ -568,20 +587,20 @@ it.live.each(pageStates.flatMap((row) => [false, true].map((extra) => ({ ...row,
                 run.checkpointId != null &&
                 (state === "running"
                   ? run.restartContinuationOfRunId === before.runs[1]?.id
-                  : run.userMessageId === `async-answer:${requestId}`),
+                  : run.pageContinuationOfRunId === before.runs[0]?.id),
             ),
           );
         }
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const restartId = `effect:restart-continuation:${before.runs[0]!.id}`;
+        if (state === "stopped")
+          assert.equal((yield* outbox.awaitSettled(restartId)).status, "succeeded");
+        else assert.isTrue(Option.isNone(yield* outbox.get(restartId)));
         const after = yield* read;
         assert.equal(
           after.runtimeRequests.find((r) => r.id === requestId)?.status,
           state === "waiting" ? "pending" : "resolved",
         );
-        const outbox = yield* EffectOutbox.EffectOutboxV2;
-        if (state !== "stopped")
-          assert.isTrue(
-            Option.isNone(yield* outbox.get(`effect:restart-continuation:${before.runs[0]!.id}`)),
-          );
         const texts = (yield* server.turns)
           .filter((t) => t.threadId === threadId)
           .map((t) => t.text);
@@ -597,8 +616,11 @@ it.live.each(pageStates.flatMap((row) => [false, true].map((extra) => ({ ...row,
         );
         assert.lengthOf(after.runs, before.runs.length + continuations + Number(reported));
         if (state === "stopped")
-          assert.include(after.runs[1], { status: "queued", queueHeld: true });
-        if (extra)
+          assert.include(
+            after.runs.find((run) => run.pageContinuationOfRunId !== undefined),
+            { status: "queued", queueHeld: true },
+          );
+        if (extra !== "none")
           assert.include(
             after.runs.find((run) => run.userMessageId === "message:another message"),
             { status: "queued", queueHeld: true },
@@ -610,12 +632,13 @@ it.live.each(pageStates.flatMap((row) => [false, true].map((extra) => ({ ...row,
 
 const finishAskingTurn = Effect.fn(function* (
   server: Effect.Success<ReturnType<typeof restartedServer>>,
+  id = threadId,
 ) {
   const engine = yield* Orchestrator.OrchestratorV2;
   yield* EffectWorker.runDaemon.pipe(Effect.forkScoped);
   yield* server.release;
   const projection = yield* server.eventually(
-    engine.getThreadProjection(threadId),
+    engine.getThreadProjection(id),
     (p) => p.runs[0]?.checkpointId != null,
   );
   // The checkpoint is visible before the worker releases its claim. Stopping it
@@ -736,6 +759,188 @@ it.live.each(
           assert.deepEqual(result.run?.output?.value, { done: true });
         }),
       { type: "object", properties: { done: { type: "boolean" } } },
+    ),
+  30_000,
+);
+
+it.live.each(["first", "first while second queued", "second after interruption"] as const)(
+  "two returned pages share one report, delivered by the %s",
+  (order) =>
+    withPageRequest(
+      ({ server, engine, ask, requestId }) =>
+        Effect.gen(function* () {
+          const threads = yield* ThreadManagementService;
+          const read = engine.getThreadProjection(threadId);
+          yield* engine.dispatch({
+            ...ask,
+            commandId: CommandId.make("second-page"),
+            page: {
+              ...ask.page,
+              tabId: "second",
+              remoteBrowser: { ...ask.page.remoteBrowser, tab: "second" },
+            },
+          });
+          const second = {
+            ...browserReturn(RuntimeRequestId.make("page:second-page"), "return-second"),
+            tabId: "second",
+          };
+          const wait = threads.waitForThread({
+            scope: { person: null, purpose: "read" },
+            threadId,
+            runId: ask.runId,
+            untilOutput: true,
+            timeoutMs: 5000,
+          });
+          yield* finishAskingTurn(server);
+          yield* EffectWorker.runDaemon.pipe(Effect.forkScoped);
+          const waiter = yield* wait.pipe(Effect.forkScoped);
+          yield* server.holdNext;
+          yield* engine.dispatch(browserReturn(requestId));
+          const first = (yield* server.eventually(
+            read,
+            (p) => p.providerTurns[1]?.status === "running",
+          )).runs[1]!;
+          assert.equal(first.pageContinuationOfRunId, ask.runId);
+          assert.deepEqual(first.outputSchema, { type: "object" });
+          const submit = (id: string) =>
+            threads.submitRunOutput({
+              threadId,
+              commandId: CommandId.make(id),
+              json: '{"done":true}',
+            });
+          if (order === "first while second queued") yield* engine.dispatch(second);
+          if (order === "second after interruption") {
+            yield* engine.dispatch({
+              type: "run.interrupt",
+              commandId: CommandId.make("interrupt-first"),
+              threadId,
+              runId: first.id,
+            });
+            yield* server.holdNext;
+          } else {
+            assert.equal((yield* submit("first-report")).runId, first.id);
+            yield* Effect.flip(submit("duplicate-report"));
+            yield* server.releaseNext;
+          }
+          yield* server.eventually(read, (p) => p.runs[1]?.checkpointId != null);
+          if (order !== "first while second queued") yield* engine.dispatch(second);
+          if (order === "second after interruption") {
+            yield* server.eventually(read, (p) => p.providerTurns[2]?.status === "running");
+            yield* submit("second-report");
+            yield* server.releaseNext;
+          }
+          const { runs } = yield* server.eventually(read, (p) => p.runs[2]?.checkpointId != null);
+          const delivered = order === "second after interruption" ? runs[2]! : first;
+          assert.equal(runs[2]?.pageContinuationOfRunId, ask.runId);
+          assert.equal(runs[2]?.outputSchema !== undefined, order === "second after interruption");
+          assert.lengthOf(
+            runs.filter((run) => run.output !== undefined),
+            1,
+          );
+          for (const result of [yield* Fiber.join(waiter), yield* wait]) {
+            assert.isFalse(result.timedOut);
+            assert.equal(result.run?.id, delivered.id);
+            assert.deepEqual(result.run?.output?.value, { done: true });
+          }
+        }),
+      { type: "object" },
+    ),
+  30_000,
+);
+
+it.live(
+  "keeps the report submitted just before a restart cut the page hand-back",
+  () =>
+    withPageRequest(
+      ({ server, engine, ask, requestId }) =>
+        Effect.gen(function* () {
+          const threads = yield* ThreadManagementService;
+          const read = engine.getThreadProjection(threadId);
+          yield* finishAskingTurn(server);
+          yield* server.holdNext;
+          const submitted = yield* Effect.gen(function* () {
+            yield* EffectWorker.runDaemon.pipe(Effect.forkScoped);
+            yield* engine.dispatch(browserReturn(requestId));
+            yield* server.eventually(read, (p) => p.providerTurns[1]?.status === "running");
+            return yield* threads.submitRunOutput({
+              threadId,
+              commandId: CommandId.make("report-before-restart"),
+              json: '{"done":true}',
+            });
+          }).pipe(Effect.scoped);
+          yield* server.restart;
+          const { runs } = yield* server.eventually(read, (p) => p.runs[2]?.checkpointId != null);
+          assert.equal(runs[2]?.restartContinuationOfRunId, submitted.runId);
+          assert.isUndefined(runs[2]?.outputSchema);
+          for (const runId of [ask.runId, submitted.runId]) {
+            const result = yield* threads.waitForThread({
+              scope: { person: null, purpose: "read" },
+              threadId,
+              runId,
+              untilOutput: true,
+              timeoutMs: 1000,
+            });
+            assert.isFalse(result.timedOut);
+            assert.equal(result.run?.id, submitted.runId);
+            assert.deepEqual(result.run?.output?.value, { done: true });
+          }
+        }),
+      { type: "object" },
+    ),
+  30_000,
+);
+
+it.live.each(["fresh context", "Stop"] as const)(
+  "thread_wait stops following a page report at %s",
+  (boundary) =>
+    withPageRequest(
+      ({ server, engine, ask, requestId }) =>
+        Effect.gen(function* () {
+          const threads = yield* ThreadManagementService;
+          const read = engine.getThreadProjection(threadId);
+          if (boundary === "fresh context") {
+            yield* finishAskingTurn(server);
+            yield* EffectWorker.runDaemon.pipe(Effect.forkScoped);
+            yield* engine.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make("clear"),
+              threadId,
+              messageId: MessageId.make("clear"),
+              text: "Start over",
+              attachments: [],
+              dispatchMode: { type: "queue_after_active" },
+              createdBy: "user",
+              creationSource: "web",
+              freshContext: true,
+            });
+            yield* server.eventually(read, (p) => p.runs[1]?.checkpointId != null);
+          }
+          yield* engine.dispatch(browserReturn(requestId));
+          if (boundary === "Stop") {
+            yield* engine.dispatch({
+              type: "thread.stop",
+              threadId,
+              commandId: CommandId.make("stop"),
+            });
+            yield* EffectWorker.runDaemon.pipe(Effect.forkScoped);
+            yield* server.eventually(read, (p) => p.runs[0]?.status === "interrupted");
+          } else {
+            const { runs } = yield* server.eventually(read, (p) => p.runs[2]?.checkpointId != null);
+            assert.isUndefined(runs[2]?.outputSchema);
+          }
+          const result = yield* threads.waitForThread({
+            scope: { person: null, purpose: "read" },
+            threadId,
+            runId: ask.runId,
+            untilOutput: true,
+            untilDelegatedWorkSettled: true,
+            timeoutMs: 1000,
+          });
+          assert.isFalse(result.timedOut);
+          if (boundary === "Stop") assert.isTrue(result.run?.queueHeld);
+          else assert.equal(result.run?.id, ask.runId);
+        }),
+      { type: "object" },
     ),
   30_000,
 );
@@ -913,37 +1118,40 @@ it.live(
   30_000,
 );
 
+const makeOrdinaryQuestion = Effect.fn(function* (threadId: ThreadId, requestId: RuntimeRequestId) {
+  const engine = yield* Orchestrator.OrchestratorV2;
+  // Keep the same message-mode question, without the Browser extension.
+  const sink = yield* EventSink.EventSinkV2;
+  const { turnItems, runtimeRequests } = yield* engine.getThreadProjection(threadId);
+  const item = turnItems.find((i) => i.type === "user_input_request")!;
+  const request = runtimeRequests.find((r) => r.id === requestId)!;
+  const occurredAt = yield* DateTime.now;
+  yield* sink.write({
+    events: [
+      {
+        id: EventId.make("ordinary-request"),
+        threadId,
+        occurredAt,
+        type: "runtime-request.updated",
+        payload: { ...request, userOnly: undefined },
+      },
+      {
+        id: EventId.make("ordinary-question"),
+        threadId,
+        occurredAt,
+        type: "turn-item.updated",
+        payload: { ...item, page: undefined },
+      },
+    ],
+  });
+});
+
 it.live.each(["page", "ordinary"] as const)(
   "rolling back cancels a %s question, node and runtime request",
   (kind) =>
     withPageRequest(({ server, engine, requestId, answer }) =>
       Effect.gen(function* () {
-        if (kind === "ordinary") {
-          // Keep the same message-mode question, without the Browser extension.
-          const sink = yield* EventSink.EventSinkV2;
-          const { turnItems, runtimeRequests } = yield* engine.getThreadProjection(threadId);
-          const item = turnItems.find((i) => i.type === "user_input_request")!;
-          const request = runtimeRequests.find((r) => r.id === requestId)!;
-          const occurredAt = yield* DateTime.now;
-          yield* sink.write({
-            events: [
-              {
-                id: EventId.make("ordinary-request"),
-                threadId,
-                occurredAt,
-                type: "runtime-request.updated",
-                payload: { ...request, userOnly: undefined },
-              },
-              {
-                id: EventId.make("ordinary-question"),
-                threadId,
-                occurredAt,
-                type: "turn-item.updated",
-                payload: { ...item, page: undefined },
-              },
-            ],
-          });
-        }
+        if (kind === "ordinary") yield* makeOrdinaryQuestion(threadId, requestId);
         yield* EffectWorker.runDaemon.pipe(Effect.forkScoped);
         yield* server.release;
         const done = yield* server.eventually(
@@ -1012,6 +1220,53 @@ it.live(
   30_000,
 );
 
+it.live.each(["dismiss", "archive", "ordinary question"] as const)(
+  "settles the original delegated task once when no page is waiting (%s)",
+  (action) =>
+    Effect.gen(function* () {
+      const server = yield* restartedServer(2);
+      yield* Effect.gen(function* () {
+        const engine = yield* Orchestrator.OrchestratorV2;
+        yield* EffectWorker.runDaemon.pipe(Effect.forkScoped);
+        const { childThreadId, childRun } = yield* delegate(server);
+        const { requestId } = yield* askForPage(childThreadId, childRun.id);
+        yield* server.release;
+        yield* server.eventually(
+          engine.getThreadProjection(childThreadId),
+          (p) => p.runs[0]?.checkpointId != null,
+        );
+        yield* engine.recoverDelegatedTasks;
+        const parent = engine.getThreadProjection(threadId);
+        const task = (yield* parent).subagents[0]!;
+        assert.isNull(task.result);
+        if (action === "ordinary question") {
+          // A pending message-mode question without a page does not keep a finished child open.
+          yield* makeOrdinaryQuestion(childThreadId, requestId);
+          assert.isFalse(yield* engine.delegatedTaskResultPending(childThreadId));
+          yield* engine.recoverDelegatedTasks;
+        } else {
+          const close = { threadId: childThreadId, commandId: CommandId.make(action) };
+          yield* engine.dispatch(
+            action === "dismiss"
+              ? { ...close, type: "thread.user-input.dismiss", requestId }
+              : { ...close, type: "thread.archive" },
+          );
+        }
+        const done = yield* server.eventually(
+          parent,
+          (p) =>
+            p.subagents[0]?.completionDelivery?.state === "delivered" &&
+            p.runs[1]?.checkpointId != null,
+        );
+        assert.lengthOf(done.runs, 2);
+        assert.lengthOf(done.subagents, 1);
+        assert.include(done.subagents[0], { id: task.id, status: "completed", result: "Done" });
+        assert.lengthOf((yield* engine.getThreadProjection(childThreadId)).runs, 1);
+      }).pipe(Effect.provide(server.layer));
+    }).pipe(Effect.scoped),
+  30_000,
+);
+
 it.live.each(["written answer", "Browser return"] as const)(
   "a delegated page request resumes the child once after reopening SQLite (%s)",
   (source) =>
@@ -1023,7 +1278,7 @@ it.live.each(["written answer", "Browser return"] as const)(
         Layer.provide(NodeServices.layer),
       );
       const before = yield* restartedServer(2, database);
-      const { requestId, childThreadId, page } = yield* Effect.gen(function* () {
+      const { requestId, childThreadId, page, taskId } = yield* Effect.gen(function* () {
         const engine = yield* Orchestrator.OrchestratorV2;
         const reactor = yield* DelegatedTaskQuestionReactor.DelegatedTaskQuestionReactor;
         yield* EffectWorker.runDaemon.pipe(Effect.forkScoped);
@@ -1128,7 +1383,14 @@ it.live.each(["written answer", "Browser return"] as const)(
         yield* before.eventually(engine.getThreadProjection(childThreadId), (p) =>
           p.runs.some((run) => run.status === "completed" && run.checkpointId !== null),
         );
-        const [task] = (yield* engine.getThreadProjection(threadId)).subagents;
+        yield* engine.recoverDelegatedTasks;
+        assert.isTrue(yield* engine.delegatedTaskResultPending(childThreadId));
+        const parent = yield* engine.getThreadProjection(threadId);
+        assert.lengthOf(parent.runs, 1);
+        const [task] = parent.subagents;
+        assert.isNull(task!.result);
+        const child = yield* engine.getThreadProjection(childThreadId);
+        assert.isFalse(child.providerSessions.some((session) => session.status === "stopped"));
         const close = engine.dispatch({
           type: "delegated_task.close",
           commandId: CommandId.make("agent-close"),
@@ -1143,7 +1405,7 @@ it.live.each(["written answer", "Browser return"] as const)(
           Effect.flip,
         );
         assert.equal(error._tag, "OrchestratorCommandRejectedError");
-        return { requestId, childThreadId, page: item.page! };
+        return { requestId, childThreadId, page: item.page!, taskId: task!.id };
       }).pipe(
         Effect.scoped,
         Effect.provide(DelegatedTaskQuestionReactor.layer.pipe(Layer.provideMerge(before.layer))),
@@ -1190,6 +1452,7 @@ it.live.each(["written answer", "Browser return"] as const)(
           tabId: current.tab,
         };
         const response = source === "Browser return" ? returned : answer;
+        yield* after.holdNext;
         yield* engine.dispatch(response);
         assert.isTrue((yield* engine.dispatch(response)).replayed);
         assert.isEmpty(
@@ -1210,6 +1473,9 @@ it.live.each(["written answer", "Browser return"] as const)(
           childThreadId,
           source === "Browser return" ? "The page is yours again" : "I could not find the code",
         );
+        yield* engine.recoverDelegatedTasks;
+        assert.isNull((yield* engine.getThreadProjection(threadId)).subagents[0]?.result);
+        yield* after.releaseNext;
         const resumed = yield* after.eventually(
           engine.getThreadProjection(childThreadId),
           (p) => p.runs[1]?.checkpointId != null,
@@ -1221,6 +1487,16 @@ it.live.each(["written answer", "Browser return"] as const)(
           1,
         );
         assert.lengthOf(resumed.runs, 2);
+        assert.equal(resumed.runs[1]?.pageContinuationOfRunId, resumed.runs[0]?.id);
+        const parent = yield* after.eventually(
+          engine.getThreadProjection(threadId),
+          (p) =>
+            p.subagents[0]?.completionDelivery?.state === "delivered" &&
+            p.runs[1]?.checkpointId != null,
+        );
+        assert.lengthOf(parent.runs, 2);
+        assert.lengthOf(parent.subagents, 1);
+        assert.include(parent.subagents[0], { id: taskId, status: "completed", result: "Done" });
         const prompts = (yield* after.turns).filter((turn) => turn.threadId === childThreadId);
         assert.lengthOf(prompts, 1);
         assert.include(prompts[0]!.text, "Page request for tab current-tab");
@@ -1274,10 +1550,10 @@ it.live(
 // A Stop of the parent that had not reached its subagent when the server died must still hold.
 it.live.each(
   (["had not begun", "waits for a retry", "gave up"] as const).flatMap((state) =>
-    [false, true].map((handback) => ({ state, handback })),
+    (["none", "queued", "starting"] as const).map((handback) => ({ state, handback })),
   ),
 )(
-  "does not continue a subagent when passing on its parent's Stop $state (queued hand-back = $handback)",
+  "does not continue a subagent when passing on its parent's Stop $state (hand-back = $handback)",
   ({ state, handback }) =>
     Effect.gen(function* () {
       const server = yield* restartedServer(2);
@@ -1288,12 +1564,13 @@ it.live.each(
           yield* EffectWorker.runDaemon.pipe(Effect.forkScoped);
           return yield* delegate(server);
         }).pipe(Effect.scoped);
-        if (handback) {
+        if (handback !== "none") {
           const { answer } = yield* askForPage(childThreadId, childRun.id);
+          if (handback === "starting") yield* finishAskingTurn(server, childThreadId);
           yield* orchestrator.dispatch(answer);
           assert.equal(
             (yield* orchestrator.getThreadProjection(childThreadId)).runs[1]?.status,
-            "queued",
+            handback,
           );
         }
         yield* orchestrator.dispatch({
@@ -1329,7 +1606,7 @@ it.live.each(
           );
         }
         yield* server.restart;
-        if (!handback)
+        if (handback === "none")
           yield* server.eventually(
             outbox.get(`effect:restart-continuation:${childRun.id}`),
             Option.exists((effect) => effect.status === "succeeded"),
@@ -1337,9 +1614,13 @@ it.live.each(
         const { runs } = yield* orchestrator.getThreadProjection(childThreadId);
         assert.deepEqual(
           runs.map((run) => run.status),
-          handback ? ["cancelled", "queued"] : ["cancelled"],
+          handback === "starting"
+            ? ["completed", "queued"]
+            : handback === "queued"
+              ? ["cancelled", "queued"]
+              : ["cancelled"],
         );
-        if (handback) assert.isTrue(runs[1]?.queueHeld);
+        if (handback !== "none") assert.isTrue(runs[1]?.queueHeld);
       }).pipe(Effect.provide(server.layer));
     }).pipe(Effect.scoped),
   30_000,

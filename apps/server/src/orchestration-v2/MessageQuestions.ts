@@ -1,7 +1,15 @@
-import type { OrchestrationV2DomainEvent, RunId, ThreadId } from "@seszat/contracts";
+import type {
+  OrchestrationV2DomainEvent,
+  OrchestrationV2TurnItem,
+  RunId,
+  ThreadId,
+} from "@seszat/contracts";
 import type * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import type { ProjectionStoreV2Shape } from "./ProjectionStore.ts";
+
+export const isWaitingPage = (item: OrchestrationV2TurnItem) =>
+  item.type === "user_input_request" && item.page !== undefined && item.status === "waiting";
 
 export const pageReturned = "The page is yours again";
 export const isPageReturn = (answer: unknown) =>

@@ -9009,8 +9009,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               {
                 messageRoles: ["user"],
                 delegatedTaskMessagesOnly: true,
-                turnItemTypes: ["user_message"],
-                turnItemStatuses: ["pending"],
+                turnItemTypes: ["user_message", "user_input_request"],
+                turnItemStatuses: ["pending", "waiting"],
               },
             );
             // Spells migration 84's order and predicate so the window walks that index.
