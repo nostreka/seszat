@@ -240,11 +240,11 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
 
   // The parent of a deleted subagent can no longer be looked up, so find the row by its tab.
   async function dropRow(descriptor: RemoteBrowserDescriptor) {
-    const { tab: tabId } = descriptor;
+    const { tab: tabId, thread } = descriptor;
     await dismissPage(descriptor);
     await downloads.discard(tabId);
     const { sessions } = await run(manager.list({}));
-    const row = sessions.find((s) => s.remoteBrowser?.tab === tabId);
+    const row = sessions.find(({ remoteBrowser: r }) => r?.tab === tabId && r.thread === thread);
     if (row) await run(manager.close({ threadId: ThreadId.make(row.threadId), tabId }));
   }
   const projected = new Set<ThreadId>();
@@ -260,6 +260,8 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
     for (const tab of tabs) {
       // Late work must not bring back tabs that a switch to Chromium has removed.
       if (stopped) return threadId;
+      // The page left this thread while an earlier row was written.
+      if (catalog.tabs.get(tab.descriptor.tab) !== tab) continue;
       await run(
         manager.projectRemote({
           threadId,
@@ -408,11 +410,17 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
     const url = typeof requestedUrl === "string" ? normalizePreviewUrl(requestedUrl) : undefined;
     if (url && URL.parse(url)?.protocol !== "https:") throw publicOnly();
     const submitted = channel;
+    // Opening an address must not navigate the person's own page unless the agent names it.
+    const reusable = (t: Tab) => !open || !t.personal || req.tabIdExplicit === true;
+    const requested = (tabs: Tab[]) =>
+      tabs.some((t) => t.descriptor.tab === req.tabId && !reusable(t)) ? undefined : req.tabId;
     const previouslyAvailable = catalog.owned(thread).filter((t) => t.state !== "expired");
-    const prior = req.tabId
-      ? previouslyAvailable.find((t) => t.descriptor.tab === req.tabId)
-      : previouslyAvailable.length === 1 && !(open && input.reuseExistingTab === false)
-        ? previouslyAvailable[0]
+    const priorId = requested(previouslyAvailable);
+    const candidates = previouslyAvailable.filter(reusable);
+    const prior = priorId
+      ? candidates.find((t) => t.descriptor.tab === priorId)
+      : candidates.length === 1 && !(open && input.reuseExistingTab === false)
+        ? candidates[0]
         : undefined;
     const generation = prior?.record?.generation;
     return enqueue(thread, async () => {
@@ -438,10 +446,11 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
         const group = await project(thread);
         await catalog.flush();
         const all = catalog.owned(thread);
-        const available = all.filter((t) => t.state !== "expired");
-        let tab = req.tabId ? all.find((t) => t.descriptor.tab === req.tabId) : undefined;
-        if (req.tabId && (!tab || tab.state === "expired")) throw missing();
-        if (!req.tabId && (!open || input.reuseExistingTab !== false)) {
+        const available = all.filter((t) => t.state !== "expired" && reusable(t));
+        const wanted = requested(all);
+        let tab = wanted ? all.find((t) => t.descriptor.tab === wanted) : undefined;
+        if (wanted && (!tab || tab.state === "expired")) throw missing();
+        if (!wanted && (!open || input.reuseExistingTab !== false)) {
           if (available.length > 1 && operation !== "status")
             throw new BrowserControlInterrupted({ reason: "tabRequired" });
           tab = available.find(controls) ?? available.find((t) => t.record) ?? available[0];
@@ -472,6 +481,8 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
           const identity = { browser, worker, tab: tabId, generation: t.record!.generation };
           if (operation === "close") {
             if (req.pageGuard) throw unsupported();
+            if (t.personal)
+              throw unsupported("This is the owner's own page. Leave it open for them.");
             const { meta } = await send({ op: "close", ...identity });
             if (meta.closed !== true || meta.tab !== tabId)
               throw new Error("Browser did not confirm closure.");
@@ -593,8 +604,10 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
       } catch (error) {
         if (prior) prior.automation = undefined;
         // Only this tab is gone. The others stay as they are.
-        if (error instanceof TabClosed) await refresh(thread);
-        if (error instanceof BrowserRefused) {
+        // The person can also end an invitation during an action.
+        const refused = error instanceof BrowserRefused;
+        if (error instanceof TabClosed || (refused && prior?.personal)) await refresh(thread);
+        else if (refused) {
           catalog.offline(thread);
           await project(thread);
         }
@@ -654,9 +667,10 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
     }
     return false;
   }
-  // Browser closes a tab only for a current run, and never one the owner took over.
+  // Browser closes a tab only for a current run, and never one the owner took over
+  // or one of their own pages.
   async function closeTabs(thread: ThreadId, socket: Channel) {
-    const tabs = catalog.owned(thread).filter(controls);
+    const tabs = catalog.owned(thread).filter((t) => controls(t) && !t.personal);
     if (!tabs.length) return;
     const runId = RunId.make(`close:${crypto.randomUUID()}`);
     await socket.send({ op: "run", thread, run: runId });
@@ -689,6 +703,8 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
       if (shell) return;
     }
     const closing = !shell?.activeRunId && (await abandoned(shell));
+    const known = catalog.owned(thread).length > 0;
+    if (closing && !known) return;
     let binding = active.get(thread);
     if (
       binding &&
@@ -709,6 +725,7 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
     } catch {
       catalog.offline(thread);
     }
+    if (!known && !catalog.owned(thread).length) return;
     if (shell) await project(thread, !!shell.pendingRuntimeRequest);
     else for (const descriptor of catalog.takeClosed(thread)) await dropRow(descriptor);
   }
@@ -724,9 +741,10 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
         await enqueue(thread, () => refresh(thread)).catch(() => {});
   }).pipe(Effect.andThen(Effect.sleep("5 seconds")), Effect.forever, Effect.forkScoped);
   // A client asks right after a page opened a tab, so the person need not wait for the next look.
+  // Look for the asked thread even without a tab. The person can have invited it to a page.
   yield* manager.registerBeforeList((threadId) =>
     Effect.promise(async () => {
-      for (const thread of knownThreads()) {
+      for (const thread of new Set([ThreadId.make(threadId), ...knownThreads()])) {
         const shared = await run(resolveSharedPreviewThreadId(thread, threads.getThreadShell));
         if (shared === threadId) await enqueue(thread, () => refresh(thread)).catch(() => {});
       }
@@ -738,7 +756,8 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
     Effect.promise(async () => {
       for (const { remoteBrowser } of snapshots) {
         const tab = remoteBrowser && catalog.tabs.get(remoteBrowser.tab);
-        if (!tab) continue;
+        // An invited page can already belong to the thread that is dropping this row.
+        if (!tab || tab.descriptor.thread !== remoteBrowser.thread) continue;
         await enqueue(tab.descriptor.thread, async () => {
           await refresh(tab.descriptor.thread);
           if (tab.state !== "expired") return;
