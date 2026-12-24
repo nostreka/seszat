@@ -11,6 +11,12 @@ import {
 } from "@seszat/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import { WorkspaceMaintenanceService } from "../../../maintenance/WorkspaceMaintenanceService.ts";
+import {
+  WorkspaceStorageReservations,
+  managedStoragePreview,
+  DEFAULT_WORKSPACE_SETUP_BYTES,
+} from "../../../maintenance/WorkspaceStorageReservations.ts";
 import * as Environment from "../../../environment/ServerEnvironment.ts";
 import * as HostResources from "../../../resourceTelemetry/HostResources.ts";
 import * as ThreadCommandExecutor from "../../../orchestration-v2/ThreadCommandExecutor.ts";
@@ -52,6 +58,14 @@ export function preferences(settings: ServerSettings) {
   } = settings;
   const instructions = cutInstructions(sourceControlWritingStyle.customInstructions, 4000);
   return {
+    storageCleanup: {
+      ...(settings.storageCleanup.managedRetention && {
+        managedRetention: settings.storageCleanup.managedRetention,
+      }),
+      managedBudgetGiB: settings.storageCleanup.managedBudgetGiB ?? null,
+      setupReserveGiB:
+        settings.storageCleanup.setupReserveGiB ?? DEFAULT_WORKSPACE_SETUP_BYTES / 1024 ** 3,
+    },
     defaultThreadEnvMode,
     newWorktreesStartFromOrigin,
     enableProviderUpdateChecks,
@@ -303,14 +317,26 @@ const access = Effect.gen(function* () {
   return { ...context, descriptor, settings: yield* Settings.ServerSettingsService };
 });
 export const layer = McpToolAccess.toLayer(EnvironmentToolkit, {
-  t3_environment_read: McpToolAccess.reads(() =>
+  t3_environment_read: McpToolAccess.reads(({ includeManagedStorage }) =>
     Effect.gen(function* () {
       const { scope, descriptor, settings } = yield* access;
       const { environmentId, label, serverVersion, platform } = descriptor;
       const identity = { environmentId, label, serverVersion, platform };
       if (scope.capabilities.has("own-user")) return identity;
       const current = yield* settings.getSettings.pipe(Effect.mapError(unavailable));
-      return { ...identity, preferences: preferences(current), machine: yield* machine };
+      const managedStorage = includeManagedStorage
+        ? yield* managedStoragePreview(
+            yield* WorkspaceMaintenanceService,
+            yield* WorkspaceStorageReservations,
+            current.storageCleanup,
+          )
+        : undefined;
+      return {
+        ...identity,
+        preferences: preferences(current),
+        machine: yield* machine,
+        ...(managedStorage && { managedStorage }),
+      };
     }),
   ),
   t3_environment_preferences_update: McpToolAccess.writesEnvironment((patch, check) =>

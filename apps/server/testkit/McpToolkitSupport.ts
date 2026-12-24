@@ -120,7 +120,7 @@ const layerFoundation = Layer.mergeAll(
   sourceRecordingTestLayer,
   conversationContextTestLayer,
   Layer.succeed(AutomaticWorkAdmission, { blockedReason: Effect.succeed(null) }),
-  Layer.succeed(WorkspaceStorageReservations, { reserve: () => Effect.void }),
+  Layer.mock(WorkspaceStorageReservations)({ reserve: () => Effect.void }),
   // Model-routed launches are outside these toolkit tests; a test that routes provides its own.
   Layer.mock(ModelRoutingService)({}),
 );

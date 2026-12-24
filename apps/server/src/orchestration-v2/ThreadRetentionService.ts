@@ -383,9 +383,7 @@ export const layer = Layer.effect(
     const config = yield* ServerConfig;
     const settings = yield* Effect.serviceOption(ServerSettingsService);
     const policy = Option.isSome(settings)
-      ? settings.value.getSettings.pipe(
-          Effect.map((value) => value.storageCleanup.managedRetention),
-        )
+      ? settings.value.getSettings.pipe(Effect.map((value) => value.storageCleanup))
       : Effect.succeed(undefined);
     const terminals = yield* Effect.serviceOption(TerminalManager);
     const processes = readHostProcessCwds(
@@ -413,7 +411,7 @@ export const layer = Layer.effect(
       Effect.gen(function* () {
         return yield* temp({
           now: yield* Clock.currentTimeMillis,
-          retention: yield* policy,
+          retention: (yield* policy)?.managedRetention,
           apply: true,
           ...(threadId && { threadId }),
         });
@@ -424,9 +422,14 @@ export const layer = Layer.effect(
         return yield* Effect.logWarning(
           "Skipping maintenance because retention settings are unavailable",
         );
-      const retention = current.value;
+      const retention = current.value?.managedRetention;
       yield* workspaces
-        .run({ apply: true, managedOnly: true, ...(retention && { retention }) })
+        .run({
+          apply: true,
+          managedOnly: true,
+          budgetGiB: current.value?.managedBudgetGiB,
+          ...(retention && { retention }),
+        })
         .pipe(
           Effect.tap((report) =>
             report.status === "failed"

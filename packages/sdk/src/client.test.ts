@@ -222,6 +222,7 @@ describe("Seszat SDK high-level client", () => {
           );
 
           yield* client.connect;
+          expect(yield* client.previewManagedStorage()).toBeNull();
 
           // 1. Create a projectless thread with an initial message (asking the host for its default model).
           const created = yield* client.threads.create({

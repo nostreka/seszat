@@ -1,5 +1,10 @@
 // oxlint-disable effecttsgo/node-builtin-import -- readdir withFileTypes returns Dirents, which Effect's readDirectory does not
 import * as NodeFSP from "node:fs/promises";
+import { WorkspaceMaintenanceService } from "./maintenance/WorkspaceMaintenanceService.ts";
+import {
+  WorkspaceStorageReservations,
+  managedStoragePreview,
+} from "./maintenance/WorkspaceStorageReservations.ts";
 import {
   CheckpointScopeId,
   GitCommandError,
@@ -414,6 +419,8 @@ export class StorageCleanup extends Context.Service<
 const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const settingsService = yield* Settings.ServerSettingsService;
+  const maintenance = yield* Effect.serviceOption(WorkspaceMaintenanceService);
+  const reservations = yield* Effect.serviceOption(WorkspaceStorageReservations);
   const projectStore = yield* ProjectStore.ProjectStoreV2;
   const engine = yield* Orchestrator.OrchestratorV2;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
@@ -3277,7 +3284,8 @@ const make = Effect.gen(function* () {
     input: StorageCleanupPreviewInput,
   ) {
     const now = yield* Clock.currentTimeMillis;
-    const serverSettings = applyServerSettingsPatch(yield* settingsService.getSettings, input);
+    const { includeManagedStorage, ...patch } = input;
+    const serverSettings = applyServerSettingsPatch(yield* settingsService.getSettings, patch);
     const run: PreviewRun = {
       deadline: now + PREVIEW_WORKTREES_MS,
       folders: new Map(),
@@ -3454,7 +3462,16 @@ const make = Effect.gen(function* () {
       removable,
       counts,
     });
+    const managedStorage =
+      includeManagedStorage && Option.isSome(maintenance) && Option.isSome(reservations)
+        ? yield* managedStoragePreview(
+            maintenance.value,
+            reservations.value,
+            serverSettings.storageCleanup,
+          )
+        : undefined;
     return {
+      ...(managedStorage && { managedStorage }),
       startedAt: DateTime.formatIso(DateTime.makeUnsafe(now)),
       finishedAt: DateTime.formatIso(yield* DateTime.now),
       categories,

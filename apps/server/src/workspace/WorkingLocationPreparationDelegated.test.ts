@@ -70,7 +70,7 @@ const makeTestLayer = (
     WorkspaceStorageReservations,
     never,
     ServerConfig | Path.Path
-  > = Layer.succeed(WorkspaceStorageReservations, { reserve: () => Effect.void }),
+  > = Layer.mock(WorkspaceStorageReservations)({ reserve: () => Effect.void }),
 ) => {
   const git = GitVcsDriver.layer;
   const workflow = Layer.effect(

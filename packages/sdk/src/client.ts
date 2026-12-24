@@ -33,6 +33,8 @@ import {
   type RuntimeMode,
   type RuntimeRequestId,
   type ServerConfig,
+  type StorageCleanupPreviewInput,
+  type ManagedStoragePreview,
   ThreadId,
   type TurnItemId,
   type UserInputAttachments,
@@ -690,6 +692,15 @@ export const makeSeszatEffectClient = Effect.fn("SeszatSdk.makeSeszatEffectClien
     close: connection.close,
     probe: connection.probe,
     getConfig,
+    previewManagedStorage: (input: StorageCleanupPreviewInput = {}) =>
+      Effect.gen(function* () {
+        if (!(yield* getConfig).environment.capabilities.managedStorage) return null;
+        const preview = yield* connection.request(WS_METHODS.serverPreviewStorageCleanup, {
+          ...input,
+          includeManagedStorage: true,
+        });
+        return preview.managedStorage ?? null;
+      }),
     subscribeConfig,
     getDescriptor: (timeoutMs?: number) =>
       withHttp(
@@ -1315,6 +1326,9 @@ export interface SeszatClient {
   readonly getState: () => Promise<ConnectionState>;
   readonly subscribeState: (signal?: AbortSignal) => AsyncIterable<ConnectionState>;
   readonly getConfig: () => Promise<ServerConfig>;
+  readonly previewManagedStorage: (
+    input?: StorageCleanupPreviewInput,
+  ) => Promise<ManagedStoragePreview | null>;
   readonly subscribeConfig: (
     signal?: AbortSignal,
   ) => AsyncIterable<SdkRpcStreamValue<typeof WS_METHODS.subscribeServerConfig>>;
@@ -1842,6 +1856,7 @@ export function createSeszatClient(options: SeszatClientOptions): SeszatClient {
     subscribeState: (signal) =>
       lazyStream((client) => SubscriptionRef.changes(client.state), signal),
     getConfig: () => run((client) => client.getConfig),
+    previewManagedStorage: (input) => run((client) => client.previewManagedStorage(input)),
     subscribeConfig: (signal) => lazyStream((client) => client.subscribeConfig(), signal),
     getDescriptor: (timeoutMs) => run((client) => client.getDescriptor(timeoutMs)),
     getSessionState: (timeoutMs) => run((client) => client.getSessionState(timeoutMs)),

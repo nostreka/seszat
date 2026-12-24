@@ -144,7 +144,7 @@ const runAllocation = (input: {
           Layer.succeed(AutomaticWorkAdmission, {
             blockedReason: Effect.succeed(input.storageReason ?? null),
           }),
-          Layer.succeed(WorkspaceStorageReservations, {
+          Layer.mock(WorkspaceStorageReservations)({
             reserve: input.reserve ?? (() => Effect.void),
           }),
           Layer.mock(ConversationLocationService)(input.locations ?? {}),

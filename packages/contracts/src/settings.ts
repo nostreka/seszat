@@ -1447,7 +1447,32 @@ export const StorageCleanupPreviewEntry = Schema.Struct({
   ...StorageCleanupPreviewSize,
 });
 export type StorageCleanupPreviewEntry = typeof StorageCleanupPreviewEntry.Type;
+export const ManagedStoragePreview = Schema.Struct({
+  volumes: Schema.Array(
+    Schema.Struct({
+      volume: Schema.String,
+      active: Schema.Number,
+      reservedBytes: Schema.Number,
+    }),
+  ),
+  idleLogicalBytes: Schema.Number,
+  expiredBuildBytes: Schema.Number,
+  expiredDependencyBytes: Schema.Number,
+  protectedCount: Schema.Number,
+  complete: Schema.Boolean,
+  largest: Schema.Array(
+    Schema.Struct({
+      threadId: Schema.String,
+      logicalBytes: Schema.Number,
+      reclaimableBytes: Schema.NullOr(Schema.Number),
+      reason: Schema.String,
+    }),
+  ),
+});
+export type ManagedStoragePreview = typeof ManagedStoragePreview.Type;
+
 export const StorageCleanupPreview = Schema.Struct({
+  managedStorage: Schema.optionalKey(ManagedStoragePreview),
   startedAt: Schema.String,
   finishedAt: Schema.String,
   /** One per kind, over every entry, including those `omittedCount` leaves out. */
@@ -1480,8 +1505,17 @@ export const ManagedRetention = Schema.Struct({
 });
 export type ManagedRetention = typeof ManagedRetention.Type;
 
-export const StorageCleanupSettings = Schema.Struct({
+export const ManagedStorageSettings = Schema.Struct({
+  managedBudgetGiB: Schema.optionalKey(
+    Schema.NullOr(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 1048576 }))),
+  ),
+  setupReserveGiB: Schema.optionalKey(
+    Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 1048576 })),
+  ),
   managedRetention: Schema.optionalKey(ManagedRetention),
+});
+export const StorageCleanupSettings = Schema.Struct({
+  ...ManagedStorageSettings.fields,
   worktreeKeepWhen: WorktreeKeepWhen.pipe(
     Schema.withDecodingDefault(Effect.succeed("uncommitted-changes")),
   ),
@@ -2387,7 +2421,7 @@ export const ServerSettingsPatch = Schema.Struct({
   ),
   storageCleanup: Schema.optionalKey(
     Schema.Struct({
-      managedRetention: Schema.optionalKey(ManagedRetention),
+      ...ManagedStorageSettings.fields,
       worktreeKeepWhen: Schema.optionalKey(WorktreeKeepWhen),
       worktreeAfterDays: Schema.optionalKey(StorageRetentionDays),
       worktreeSettledAfterDays: Schema.optionalKey(SettledWorktreeRetentionDays),
@@ -2570,6 +2604,7 @@ export type ServerSettingsPatch = typeof ServerSettingsPatch.Type;
 
 /** The cleanup settings a client is about to save, as it would patch them. Empty: the saved ones. */
 export const StorageCleanupPreviewInput = Schema.Struct({
+  includeManagedStorage: Schema.optionalKey(Schema.Boolean),
   storageCleanup: ServerSettingsPatch.fields.storageCleanup,
   worktreeCleanup: ServerSettingsPatch.fields.worktreeCleanup,
 });
