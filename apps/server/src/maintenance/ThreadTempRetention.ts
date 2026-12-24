@@ -1,5 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off
-import { createHash } from "node:crypto";
+import { threadTempKey, threadTempRoot } from "../workspace/threadTempDir.ts";
 import * as fs from "node:fs/promises";
 import type { ManagedRetention } from "@seszat/contracts";
 import * as Effect from "effect/Effect";
@@ -7,10 +7,6 @@ import * as Path from "effect/Path";
 import * as SqlClient from "effect/sql/SqlClient";
 import { ServerConfig } from "../config.ts";
 import { processUsesWorkspace, type ProcessCwdSnapshot } from "./WorkspaceMaintenanceService.ts";
-
-export function tempKey(id: string) {
-  return createHash("sha256").update(id).digest("hex").slice(0, 12);
-}
 
 type Owner = {
   thread_id: string;
@@ -27,7 +23,7 @@ export const make = Effect.fn("ThreadTempRetention.make")(function* (input: {
   const sql = yield* SqlClient.SqlClient;
   const path = yield* Path.Path;
   const config = yield* ServerConfig;
-  const root = path.join(config.baseDir, "tmp");
+  const root = threadTempRoot(config.baseDir, path);
   const ownerOf = (id: string) => sql<Owner>`
     SELECT t.thread_id,
       COALESCE(t.deleted_at, json_extract(t.payload_json, '$.settledAt')) AS finished,
@@ -74,7 +70,7 @@ export const make = Effect.fn("ThreadTempRetention.make")(function* (input: {
     }>`SELECT thread_id FROM orchestration_v2_projection_threads`;
     const owners = new Map<string, string | null>();
     for (const { thread_id } of threads) {
-      const key = tempKey(thread_id);
+      const key = threadTempKey(thread_id);
       if (keys.has(key)) owners.set(key, owners.has(key) ? null : thread_id);
     }
     for (const [key, id] of owners) {

@@ -16,6 +16,7 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { SourceRecordingService } from "../sourceRecording/SourceRecordingService.ts";
 import { GitVcsDriver, layer as GitVcsDriverLayer } from "../vcs/GitVcsDriver.ts";
+import { threadTempKey, threadTempRoot } from "../workspace/threadTempDir.ts";
 import * as ThreadTempRetention from "./ThreadTempRetention.ts";
 import * as WorkspaceMaintenanceService from "./WorkspaceMaintenanceService.ts";
 
@@ -430,7 +431,7 @@ it.effect("only expires a known private temp directory after a fresh owner and p
       const root = yield* fs.realPath(
         yield* fs.makeTempDirectoryScoped({ prefix: "ws-maint-temp-" }),
       );
-      const folder = (id: string) => path.join(root, "tmp", ThreadTempRetention.tempKey(id));
+      const folder = (id: string) => path.join(threadTempRoot(root, path), threadTempKey(id));
       const now = Date.now() + 3_600_000;
       const at = new Date(now - 45 * 60_000).toISOString();
       const ids = [

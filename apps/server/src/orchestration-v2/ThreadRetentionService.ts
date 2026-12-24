@@ -16,6 +16,7 @@ import * as HostProcess from "@seszat/shared/HostProcess";
 import * as Clock from "effect/Clock";
 import { TerminalManager } from "../terminal/Manager.ts";
 import * as ProcessRunner from "../processRunner.ts";
+import { threadTempKey, threadTempRoot } from "../workspace/threadTempDir.ts";
 import * as ThreadTempRetention from "../maintenance/ThreadTempRetention.ts";
 import { readHostProcessCwds } from "../maintenance/WorkspaceMaintenanceService.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
@@ -573,7 +574,7 @@ export const layer = Layer.effect(
         }
         // Keep the ownership row for retries, including a restart during recursive removal.
         if (
-          yield* fs.exists(path.join(config.baseDir, "tmp", ThreadTempRetention.tempKey(threadId)))
+          yield* fs.exists(path.join(threadTempRoot(config.baseDir, path), threadTempKey(threadId)))
         ) {
           const outcome = yield* sweepTemp(threadId);
           if (!outcome.removed.includes(threadId)) {
