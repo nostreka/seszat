@@ -130,6 +130,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Function from "effect/Function";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
 import * as FeatureFlags from "@seszat/shared/FeatureFlags";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
@@ -2314,17 +2315,27 @@ function redactCodexProtocolValue(value: unknown): unknown {
       return value;
     }
   }
+  // Codex repeats what the MCP server answered, which can hold a secret under no telling key.
+  const failure = isMcpStartupStatus(value);
   return Object.fromEntries(
     Object.entries(value).map(([key, nested]) => [
       key,
-      isSensitiveCodexProtocolKey(key)
-        ? "[REDACTED]"
-        : isVariableMap(key, nested)
-          ? Object.fromEntries(Object.keys(nested).map((name) => [name, "[REDACTED]"]))
-          : redactCodexProtocolValue(nested),
+      failure && key === "params"
+        ? { ...nested, ...(nested.error == null ? {} : { error: "[REDACTED]" }) }
+        : isSensitiveCodexProtocolKey(key)
+          ? "[REDACTED]"
+          : isVariableMap(key, nested)
+            ? Object.fromEntries(Object.keys(nested).map((name) => [name, "[REDACTED]"]))
+            : redactCodexProtocolValue(nested),
     ]),
   );
 }
+
+const isMcpStartupStatus = (value: object) =>
+  "method" in value &&
+  value.method === "mcpServer/startupStatus/updated" &&
+  "params" in value &&
+  Predicate.isObject(value.params);
 
 // Any value in an MCP server's env or headers may be a secret, whatever its name.
 function isVariableMap(key: string, value: unknown): value is Record<string, unknown> {
