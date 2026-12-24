@@ -506,6 +506,8 @@ export const delegated = Effect.fn(function* ({
   yield* askParent("Delegate this");
   const call = (name: string, args: Record<string, unknown>) =>
     Effect.suspend(() => engines.laptop!.call(name, args, parentScope));
+  // Set before the task exists: its child can start before the call returns.
+  boxHost.provider.refuses = refuseFirstStart;
   const task = yield* call("delegate_task", {
     ...(sameComputer ? {} : { environmentId: box.environmentId }),
     task: "Run the suite",
@@ -517,7 +519,6 @@ export const delegated = Effect.fn(function* ({
     ),
     Effect.flatMap((result) => decodeTask(result.structuredContent)),
   );
-  boxHost.provider.refuses = refuseFirstStart;
   const parent = Effect.suspend(() =>
     engines.laptop!.orchestrator.getThreadProjection(parentThreadId),
   );
