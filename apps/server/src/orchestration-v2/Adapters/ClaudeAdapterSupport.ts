@@ -181,6 +181,8 @@ export interface ClaudeAgentSdkQueryOpenInput {
   readonly resume?: true;
   /** A helper process beside the thread's agent: Force stop and OOM reports keep the agent's. */
   readonly untracked?: true;
+  /** Set in `options.env` too, which a launch as another Linux user cannot carry. */
+  readonly tempDir?: string | undefined;
   readonly options: ClaudeAgentSdkQueryOptions;
   readonly threadId: ThreadId;
   readonly providerSessionId: OrchestrationV2ProviderSession["id"];

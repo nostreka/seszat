@@ -4,6 +4,7 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeChildProcess from "node:child_process";
 
 import { isForgeMirrorReadOnlyError, makeForgePathAccess } from "../workspace/ForgePathAccess.ts";
+import { ensureThreadTempDir } from "../workspace/threadTempDir.ts";
 import { withTerminalLease } from "../workspace/workspaceLease.ts";
 import {
   DEFAULT_TERMINAL_ID,
@@ -47,7 +48,11 @@ import {
 } from "@seszat/contracts";
 import { makeKeyedCoalescingWorker } from "@seszat/shared/KeyedCoalescingWorker";
 import * as KeyedLock from "@seszat/shared/KeyedLock";
-import { AgentScope } from "@seszat/shared/AgentScope";
+import {
+  AgentScope,
+  TEMP_DIRECTORY_VARIABLES,
+  tempDirectoryEnvironment,
+} from "@seszat/shared/AgentScope";
 import { stripAppImageRuntimeEnv } from "@seszat/shared/appImageRuntimeEnv";
 import * as HostProcess from "@seszat/shared/HostProcess";
 import { SpawnExecutableResolution, mergePathEntries } from "@seszat/shared/shell";
@@ -1983,6 +1988,7 @@ function createTerminalSpawnEnv(
   home: string,
   threadId: string,
   browserCommand: string | undefined,
+  tempDir: string | undefined,
 ): NodeJS.ProcessEnv {
   const envName = (key: string) => (platform === "win32" ? key.toUpperCase() : key);
   const unset = new Set(runtimeUnsetEnv.map(envName));
@@ -2001,6 +2007,13 @@ function createTerminalSpawnEnv(
   // and tools inside the integrated terminal should see Seszat instead.
   spawnEnv.TERM_PROGRAM = "seszat";
   spawnEnv.TERM_PROGRAM_VERSION = packageJson.version;
+  // A temporary directory the user or provider set, or removed, wins over the thread's.
+  if (
+    tempDir !== undefined &&
+    !TEMP_DIRECTORY_VARIABLES.some((name) => unset.has(name) || runtimeEnv?.[name] !== undefined)
+  ) {
+    Object.assign(spawnEnv, tempDirectoryEnvironment(tempDir));
+  }
   if (runtimeEnv) {
     for (const [key, value] of Object.entries(runtimeEnv)) {
       const existingKey =
@@ -2072,6 +2085,8 @@ interface TerminalManagerOptions {
   managedBinaryToolsDir?: string;
   /** What integrated terminals get as BROWSER unless they already have one. */
   browserCommand?: string;
+  /** The temporary directory a thread's terminals share with its agent. */
+  threadTempDir?: (threadId: string) => Effect.Effect<string | undefined>;
   subprocessInspector?: TerminalSubprocessInspector;
   processTable?: Effect.Effect<
     ReadonlyArray<ResourceMonitorProcessTableEntry>,
@@ -2187,6 +2202,7 @@ export const make = Effect.fn("TerminalManager.make")(function* (
   const pnpmStore = yield* ManagedPnpmStore.ManagedPnpmStore;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const path = yield* Path.Path;
+  const fileSystem = yield* FileSystem.FileSystem;
   const resolveProviderInstanceEnvironment = Effect.fn(
     "terminal.resolveProviderInstanceEnvironment",
   )((rawProviderInstanceId: string, env: Record<string, string> | undefined) =>
@@ -2216,6 +2232,11 @@ export const make = Effect.fn("TerminalManager.make")(function* (
     managedBinaryCacheDir: providerStatusCacheDir,
     managedBinaryToolsDir: path.join(baseDir, "tools"),
     ...(browserCommand === undefined ? {} : { browserCommand }),
+    threadTempDir: (threadId) =>
+      ensureThreadTempDir(baseDir, threadId).pipe(
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
+      ),
     registerTerminalProcesses: portDiscovery.registerTerminalProcesses,
     unregisterTerminal: portDiscovery.unregisterTerminal,
     installedPnpmStore: pnpmStore.forInstalled,
@@ -3609,6 +3630,10 @@ if (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }`,
               yield* HostProcess.HomeDirectory,
               session.threadId,
               options.browserCommand,
+              yield* (options.threadTempDir?.(session.threadId) ?? Effect.undefined).pipe(
+                withShellPreparationTimeout,
+                Effect.catchTags({ TimeoutError: () => Effect.undefined }),
+              ),
             );
             // Append managed install directories so agent commands resolve without shadowing user/system tools.
             if (

@@ -20,6 +20,8 @@ export interface AgentScopeShape {
     readonly name: string;
     readonly threadId?: string | undefined;
     readonly env?: NodeJS.ProcessEnv | undefined;
+    /** The thread's temporary directory, for a command that `runAs` starts as another user. */
+    readonly tempDir?: string | undefined;
     /** Terminals may survive restarts; agents must remain eligible for orphan cleanup. */
     readonly survivesRestart?: boolean | undefined;
     /**
@@ -209,6 +211,12 @@ export const RUN_AS_LAUNCHER = "/usr/local/libexec/seszat-run-as";
 const RUN_AS_ENVIRONMENT = /^(SESZAT$|SESZAT_|CLAUDE_CODE_|CLAUDE_AGENT_SDK_|MCP_)/;
 const RUN_AS_SECRET = /TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL/;
 
+export const TEMP_DIRECTORY_VARIABLES = ["TMPDIR", "TMP", "TEMP"] as const;
+
+/** Every name tools look up their temporary directory by, set to `directory`. */
+export const tempDirectoryEnvironment = (directory: string): Record<string, string> =>
+  Object.fromEntries(TEMP_DIRECTORY_VARIABLES.map((name) => [name, directory]));
+
 /** The same command, started as `user` with only Seszat's session variables carried over. */
 export function runAsCommand(input: {
   readonly sudo: string;
@@ -216,6 +224,7 @@ export function runAsCommand(input: {
   readonly command: string;
   readonly args: ReadonlyArray<string>;
   readonly env: NodeJS.ProcessEnv;
+  readonly tempDir?: string | undefined;
 }): { readonly command: string; readonly args: ReadonlyArray<string> } {
   const kept = Object.keys(input.env)
     .filter(
@@ -231,6 +240,15 @@ export function runAsCommand(input: {
       `--user=${input.user}`,
       "--",
       RUN_AS_LAUNCHER,
+      // glibc drops TMPDIR when it loads a setuid program such as sudo, so set it afterwards.
+      ...(input.tempDir === undefined
+        ? []
+        : [
+            "env",
+            ...Object.entries(tempDirectoryEnvironment(input.tempDir)).map(
+              ([name, value]) => `${name}=${value}`,
+            ),
+          ]),
       input.command,
       ...input.args,
     ],
