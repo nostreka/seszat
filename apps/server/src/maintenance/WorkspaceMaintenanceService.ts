@@ -748,6 +748,9 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
   });
 
   const readOwners = Effect.fn("WorkspaceMaintenance.readOwners")(function* () {
+    const pinned = sql`(json_extract(thread.payload_json, '$.pinnedAt') IS NOT NULL
+      OR EXISTS (SELECT 1 FROM json_each(thread.payload_json, '$.personalStates') AS person
+        WHERE json_extract(person.value, '$.pinnedAt') IS NOT NULL))`;
     const [threadRows, externalRows] = yield* Effect.all([
       sql<ThreadOwnerRow>`
         SELECT
@@ -767,7 +770,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
           ) AS activity_at,
           json_extract(thread.payload_json, '$.settledAt') AS settled_at,
           thread.deleted_at,
-          json_extract(thread.payload_json, '$.pinnedAt') IS NOT NULL AS pinned,
+          ${pinned} AS pinned,
           EXISTS (
             SELECT 1
             FROM orchestration_v2_projection_runs AS run
@@ -793,7 +796,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
             THEN NULL ELSE json_extract(thread.payload_json, '$.settledAt') END AS settled_at,
           CASE WHEN json_extract(attachment.payload_json, '$.role') = 'reference'
             THEN NULL ELSE thread.deleted_at END AS deleted_at,
-          json_extract(thread.payload_json, '$.pinnedAt') IS NOT NULL AS pinned,
+          ${pinned} AS pinned,
           (thread.thread_id IS NULL OR json_extract(attachment.payload_json, '$.role') IS NOT 'working' OR EXISTS (SELECT 1 FROM orchestration_v2_projection_runs AS run
             WHERE run.thread_id = attachment.thread_id
               AND run.status IN ('queued', 'preparing', 'starting', 'running', 'waiting'))) AS has_active_run,
