@@ -2,6 +2,7 @@
 import * as NodeCrypto from "node:crypto";
 import type {
   McpStartupFailure,
+  McpStartupMessageInput,
   ProviderApprovalPushHooks,
   ProviderInstanceId,
   ThreadId,
@@ -19,7 +20,7 @@ import type * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
 import type { McpProviderSessionConfig } from "./mcpSession.ts";
-import { mcpStartupReason } from "./mcpStartupReason.ts";
+import { mcpStartupMessage, mcpStartupReason } from "./mcpStartupReason.ts";
 import { randomUuidV4 } from "./randomUuid.ts";
 
 // Other providers may never consume these references.
@@ -80,6 +81,12 @@ export const hashToolInput = (input: unknown): string => {
 
 type StartupFailure = McpStartupFailure & { readonly instanceId: ProviderInstanceId };
 
+const sameServer = (a: McpStartupMessageInput, b: McpStartupMessageInput) =>
+  a.instanceId === b.instanceId &&
+  a.name === b.name &&
+  a.definedBy === b.definedBy &&
+  a.projectId === b.projectId;
+
 export class McpProviderSessions extends Context.Service<
   McpProviderSessions,
   {
@@ -91,11 +98,16 @@ export class McpProviderSessions extends Context.Service<
       name: string,
       failure:
         | (Pick<McpStartupFailure, "canDisable" | "signIn" | "signInExpired"> & {
-            /** The agent's own message, untrusted; only a recognized reason is kept. */
+            /** The agent's own message, untrusted. Clients get a recognized reason; the owner can ask for the rest. */
             readonly error?: string | null | undefined;
           })
         | null,
     ) => Effect.Effect<void>;
+    /**
+     * The agent's whole message about a current failure, for the owner only. It lives in this process
+     * alone: `startupFailures` says that it exists and never carries it.
+     */
+    readonly startupMessage: (input: McpStartupMessageInput) => Effect.Effect<string | null>;
     readonly clearStartupFailures: (
       matches: (failure: StartupFailure) => boolean,
     ) => Effect.Effect<void>;
@@ -297,6 +309,10 @@ interface ThreadStoreState {
 
 const make = Effect.gen(function* () {
   const failures = yield* SubscriptionRef.make<ReadonlyArray<StartupFailure>>([]);
+  /** Kept apart from `failures`, which is streamed to clients. */
+  const startupMessages = yield* Ref.make<
+    ReadonlyArray<{ readonly server: McpStartupMessageInput; readonly message: string }>
+  >([]);
   const store = yield* Ref.make<ThreadStoreState>({
     sessions: new Map(),
     htmlRenders: new Map(),
@@ -337,43 +353,55 @@ const make = Effect.gen(function* () {
             ? "project"
             : "settings";
         const projectId = definedBy === "settings" ? null : (session?.mcpProject?.id ?? null);
+        const server = { instanceId, name, definedBy, projectId } as const;
+        const message = status?.signIn === undefined ? mcpStartupMessage(status?.error) : undefined;
+        yield* Ref.update(startupMessages, (current) => {
+          const others = current.filter((entry) => !sameServer(entry.server, server));
+          return message === undefined ? others : [...others, { server, message }];
+        });
         yield* SubscriptionRef.updateSome(failures, (current) => {
-          const index = current.findIndex(
-            (entry) =>
-              entry.instanceId === instanceId &&
-              entry.name === name &&
-              entry.definedBy === definedBy &&
-              entry.projectId === projectId,
-          );
+          const index = current.findIndex((entry) => sameServer(entry, server));
           if (status === null)
             return index < 0 ? Option.none() : Option.some(current.toSpliced(index, 1));
-          const { error, ...known } = status;
+          const { error: _private, ...known } = status;
+          const reason = message === undefined ? null : mcpStartupReason(message);
           const failure: StartupFailure = {
-            instanceId,
-            name,
-            definedBy,
-            projectId,
+            ...server,
             ...known,
-            ...(status.signIn === undefined ? { reason: mcpStartupReason(error) } : {}),
+            // Without a recognized reason the key stays out: null would say the agent gave none.
+            ...(status.signIn !== undefined || reason === undefined ? {} : { reason }),
+            ...(message === undefined ? {} : { hasMessage: true }),
           };
           if (index < 0) return Option.some([...current, failure]);
           const previous = current[index]!;
           return previous.canDisable === failure.canDisable &&
             previous.signIn?.providerThreadId === failure.signIn?.providerThreadId &&
             previous.signInExpired === failure.signInExpired &&
-            previous.reason === failure.reason
+            previous.hasMessage === failure.hasMessage &&
+            previous.reason?.code === failure.reason?.code &&
+            previous.reason?.value === failure.reason?.value
             ? Option.none()
             : Option.some(current.with(index, failure));
         });
       },
     ),
-    clearStartupFailures: Effect.fn("McpProviderSessions.clearStartupFailures")(function (matches) {
-      return SubscriptionRef.updateSome(failures, (current) =>
-        current.some(matches)
-          ? Option.some(current.filter((entry) => !matches(entry)))
-          : Option.none(),
-      );
+    startupMessage: Effect.fn("McpProviderSessions.startupMessage")(function* (input) {
+      const kept = yield* Ref.get(startupMessages);
+      return kept.find((entry) => sameServer(entry.server, input))?.message ?? null;
     }),
+    clearStartupFailures: Effect.fn("McpProviderSessions.clearStartupFailures")(
+      function* (matches) {
+        yield* SubscriptionRef.updateSome(failures, (current) =>
+          current.some(matches)
+            ? Option.some(current.filter((entry) => !matches(entry)))
+            : Option.none(),
+        );
+        const left = yield* SubscriptionRef.get(failures);
+        yield* Ref.update(startupMessages, (current) =>
+          current.filter(({ server }) => left.some((entry) => sameServer(entry, server))),
+        );
+      },
+    ),
     set: Effect.fn("McpProviderSessions.set")(function (config) {
       return Ref.update(store, (current) => {
         const replaced =

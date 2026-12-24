@@ -2733,18 +2733,25 @@ it.live("provider accounts and hubs stay with the owner across config snapshots 
       },
       providerInstances: { [instanceId]: { driver, displayName: "private-instance" } },
     });
-    const scopes = [AuthOrchestrationReadScope, AuthProvidersManageScope];
-    const failures = [
-      {
-        instanceId,
-        name: "private-server",
-        canDisable: true,
-        definedBy: "agent" as const,
-        projectId: null,
-        reason: "private-reason",
-      },
-    ];
-    for (const subject of ["owner", "guest"]) {
+    const mcp = yield* McpProviderSessions.McpProviderSessions.pipe(
+      Effect.provide(McpProviderSessions.layer),
+    );
+    yield* mcp.reportStartup(ThreadId.make("private-thread"), instanceId, "private-server", {
+      canDisable: true,
+      error: "Password hunter2 is wrong",
+    });
+    const failure = {
+      instanceId,
+      name: "private-server",
+      definedBy: "agent" as const,
+      projectId: null,
+    };
+    for (const [subject, manages] of [
+      ["owner", true],
+      ["guest", true],
+      ["owner", false],
+    ] as const) {
+      const scopes = [AuthOrchestrationReadScope, ...(manages ? [AuthProvidersManageScope] : [])];
       const session = {
         sessionId: AuthSessionId.make(subject),
         subject: "oidc:" + subject,
@@ -2757,10 +2764,7 @@ it.live("provider accounts and hubs stay with the owner across config snapshots 
       const services = Layer.mergeAll(
         layerConfigRpcServices,
         Layer.succeed(ThreadPeople.ThreadPeople, people),
-        Layer.mock(McpProviderSessions.McpProviderSessions)({
-          startupFailures: Effect.succeed(failures),
-          startupFailureChanges: Stream.make(failures),
-        }),
+        Layer.succeed(McpProviderSessions.McpProviderSessions, mcp),
         Layer.mock(SettingsSync.SettingsSync)({
           get: Effect.succeed({
             enabled: true,
@@ -2830,6 +2834,12 @@ it.live("provider accounts and hubs stay with the owner across config snapshots 
       yield* settings.updateSettings({ promptSuggestionsEnabled: person !== null });
       frames.push(yield* read);
       const wire = JSON.stringify([initial, current, shared, frames]);
+      // The agent's own words can hold a secret: only the owner's explicit read returns them.
+      assert.notInclude(wire, "hunter2");
+      const readMessage = client[WS_METHODS.providerMcpStartupMessage](failure);
+      if (person === null && manages)
+        assert.deepEqual(yield* readMessage, { message: "Password hunter2 is wrong" });
+      else assert.equal((yield* Effect.flip(readMessage))._tag, "EnvironmentAuthorizationError");
       assert.include(wire, "usageLimitSourcesUpdated");
       assert.include(wire, "checkStampsUpdated");
       assert.include(wire, "providerStatusDeltas");
@@ -2846,9 +2856,9 @@ it.live("provider accounts and hubs stay with the owner across config snapshots 
           "private-fixture-only",
           "private-theme",
           "private-project",
-          "private-reason",
         ])
           assert.include(wire, value);
+        assert.equal(wire.includes("private-server"), manages);
       } else {
         assert.notInclude(wire, "private-");
         assert.isFalse(shared.enabled);

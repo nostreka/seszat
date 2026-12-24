@@ -2361,9 +2361,9 @@ export const layerWsRpc = (
           return ServerSettings.conversationSettings(settings);
         const root = yield* managedFolders.scratchRoot;
         if (Option.isNone(root)) return ServerSettings.conversationSettings(settings);
-        const project = yield* projectService.getByWorkspaceRoot(root.value).pipe(
-          Effect.orElseSucceed(() => Option.none()),
-        );
+        const project = yield* projectService
+          .getByWorkspaceRoot(root.value)
+          .pipe(Effect.orElseSucceed(() => Option.none()));
         return ServerSettings.conversationSettings(settings, Option.getOrUndefined(project)?.id);
       });
       const withMcpFailures = (
@@ -3542,29 +3542,33 @@ export const layerWsRpc = (
               )
             : previewManager.open(input),
         [WS_METHODS.previewResize]: (input) =>
-          previewManager.resize(input).pipe(
-            Effect.catchTag("PreviewSessionLookupError", (error) =>
-              resolveSharedPreviewThreadId(input.threadId, threadManagement.getThreadShell).pipe(
-                Effect.flatMap((threadId) =>
-                  threadId === input.threadId
-                    ? Effect.fail(error)
-                    : previewManager.resize({ ...input, threadId }),
+          previewManager
+            .resize(input)
+            .pipe(
+              Effect.catchTag("PreviewSessionLookupError", (error) =>
+                resolveSharedPreviewThreadId(input.threadId, threadManagement.getThreadShell).pipe(
+                  Effect.flatMap((threadId) =>
+                    threadId === input.threadId
+                      ? Effect.fail(error)
+                      : previewManager.resize({ ...input, threadId }),
+                  ),
                 ),
               ),
             ),
-          ),
         [WS_METHODS.previewAdjust]: (input) =>
-          previewManager.adjust(input).pipe(
-            Effect.catchTag("PreviewSessionLookupError", (error) =>
-              resolveSharedPreviewThreadId(input.threadId, threadManagement.getThreadShell).pipe(
-                Effect.flatMap((threadId) =>
-                  threadId === input.threadId
-                    ? Effect.fail(error)
-                    : previewManager.adjust({ ...input, threadId }),
+          previewManager
+            .adjust(input)
+            .pipe(
+              Effect.catchTag("PreviewSessionLookupError", (error) =>
+                resolveSharedPreviewThreadId(input.threadId, threadManagement.getThreadShell).pipe(
+                  Effect.flatMap((threadId) =>
+                    threadId === input.threadId
+                      ? Effect.fail(error)
+                      : previewManager.adjust({ ...input, threadId }),
+                  ),
                 ),
               ),
             ),
-          ),
         [WS_METHODS.previewClose]: (input) =>
           Effect.gen(function* () {
             // Bulk close stays on the exact thread so closing a child never wipes root tabs.
@@ -3608,22 +3612,25 @@ export const layerWsRpc = (
         [WS_METHODS.previewClearProfile]: (input) => serverBrowser.clearProfile(input.profileId),
         [WS_METHODS.previewReportProfiles]: (input) => reportProfiles(input),
         [WS_METHODS.previewReportStatus]: (input) =>
-          previewManager.reportStatus(input).pipe(
-            Effect.catchTag("PreviewSessionLookupError", (error) =>
-              resolveSharedPreviewThreadId(input.threadId, threadManagement.getThreadShell).pipe(
-                Effect.flatMap((threadId) =>
-                  threadId === input.threadId
-                    ? Effect.fail(error)
-                    : previewManager.reportStatus({ ...input, threadId }),
+          previewManager
+            .reportStatus(input)
+            .pipe(
+              Effect.catchTag("PreviewSessionLookupError", (error) =>
+                resolveSharedPreviewThreadId(input.threadId, threadManagement.getThreadShell).pipe(
+                  Effect.flatMap((threadId) =>
+                    threadId === input.threadId
+                      ? Effect.fail(error)
+                      : previewManager.reportStatus({ ...input, threadId }),
+                  ),
                 ),
               ),
             ),
-          ),
         [WS_METHODS.subscribeBrowserTabs]: ({ proof, scope, operations }) =>
           Stream.unwrap(
             Effect.gen(function* () {
               if (scope) {
-                if (browserSession) return devServers.track(browserSession.subscribe(proof, scope, operations));
+                if (browserSession)
+                  return devServers.track(browserSession.subscribe(proof, scope, operations));
                 return yield* rpcAuthorizationError(AuthOrchestrationOperateScope);
               }
               const broker = yield* browserFor(proof);
@@ -4727,6 +4734,11 @@ export const layerWsRpc = (
         [WS_METHODS.mcpAppsUpdateModelContext]: (input) => mcpAppRequests.updateModelContext(input),
         [WS_METHODS.mcpAppsReadResource]: (input) => mcpAppRequests.readResource(input),
         [WS_METHODS.providerMcpSignInStart]: (input) => mcpSignIn.start(input),
+        [WS_METHODS.providerMcpStartupMessage]: (input) =>
+          // As for the failures themselves: a guest is refused whatever scopes the session has.
+          canManageProviders
+            ? mcpSessions.startupMessage(input).pipe(Effect.map((message) => ({ message })))
+            : Effect.fail(rpcAuthorizationError(AuthProvidersManageScope)),
         [WS_METHODS.providerMcpSignInComplete]: (input) => mcpSignIn.complete(input),
         [WS_METHODS.mcpGatewayServers]: (input) => mcpSignIn.gatewayServers(input),
         [WS_METHODS.mcpServerIcons]: () => mcpSignIn.serverIcons,
@@ -5319,7 +5331,13 @@ export const layerWsRpc = (
         [WS_METHODS.serverGetSharedSettings]: () =>
           person === null
             ? settingsSync.get
-            : Effect.succeed({ enabled: false, revision: 0, values: {}, pending: false, error: null }),
+            : Effect.succeed({
+                enabled: false,
+                revision: 0,
+                values: {},
+                pending: false,
+                error: null,
+              }),
         [WS_METHODS.serverUpdateSharedSettings]: (write) => settingsSync.update(write),
         [WS_METHODS.editorOpenFile]: (input) =>
           // A named location is authoritative and must belong to this
