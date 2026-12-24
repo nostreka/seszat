@@ -12,7 +12,10 @@ import {
 
 import * as OneDevCli from "./OneDevCli.ts";
 import { parseDiffFileRevisions } from "@seszat/source-control-core/server/diffFileRevisions";
-import { dedupeChecks } from "@seszat/source-control-core/server/pullRequestChecks";
+import {
+  dedupeChecks,
+  rollupCheckStatuses,
+} from "@seszat/source-control-core/server/pullRequestChecks";
 import {
   PullRequestProviderError,
   type ProviderChangeRequest,
@@ -102,22 +105,21 @@ function remark(
   };
 }
 
-const toChecks = (builds: ReadonlyArray<OneDevCli.OneDevBuild>) =>
-  dedupeChecks(
-    builds.map((build) => ({
-      workflowName: null,
-      at: Option.match(build.submittedAt, {
-        onNone: () => null,
-        onSome: DateTime.formatIso,
-      }),
-      check: {
-        name: build.jobName,
-        status: checkStatus(build.status),
-        description: `Build #${build.number}`,
-        url: build.url,
-      },
-    })),
-  );
+const checkEntries = (builds: ReadonlyArray<OneDevCli.OneDevBuild>, workflowName: string | null) =>
+  builds.map((build) => ({
+    workflowName,
+    sequence: build.number,
+    at: Option.match(build.submittedAt, {
+      onNone: () => null,
+      onSome: DateTime.formatIso,
+    }),
+    check: {
+      name: build.jobName,
+      status: checkStatus(build.status),
+      description: `Build #${build.number}`,
+      url: build.url,
+    },
+  }));
 
 export const make = Effect.gen(function* () {
   const cli = yield* OneDevCli.OneDevCli;
@@ -197,6 +199,16 @@ export const make = Effect.gen(function* () {
           ],
           { concurrency: 2 },
         );
+        // The same build can appear in both reads. Distinct builds with the same job name
+        // on the head and merge preview must both pass.
+        const previewUrls = new Set(mergeBuilds.map((build) => build.url));
+        const checks = dedupeChecks([
+          ...checkEntries(
+            headBuilds.filter((build) => !previewUrls.has(build.url)),
+            "Head",
+          ),
+          ...checkEntries(mergeBuilds, "Merge preview"),
+        ]);
         const closedAt = pullRequest.state === "open" ? null : timestamp(pullRequest.updatedAt);
         return {
           ...toChangeRequest(pullRequest),
@@ -206,7 +218,8 @@ export const make = Effect.gen(function* () {
           mergedAt: pullRequest.state === "merged" ? closedAt : null,
           closedAt: pullRequest.state === "closed" ? closedAt : null,
           reviewers: [],
-          checks: toChecks([...headBuilds, ...mergeBuilds]),
+          checks,
+          checksState: rollupCheckStatuses(checks.map((check) => check.status)),
           mergeCapabilities: { merge: false, squash: false, rebase: false },
           viewerPermissions: VIEWER_PERMISSIONS,
         } satisfies ProviderChangeRequestDetail;
@@ -222,7 +235,7 @@ export const make = Effect.gen(function* () {
           repository: input.repository,
           commit: commitSha,
         });
-        return { commitSha, checks: toChecks(builds) };
+        return { commitSha, checks: dedupeChecks(checkEntries(builds, null)) };
       },
       Effect.mapError(fail("getMergeCommitChecks")),
     ),
