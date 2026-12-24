@@ -8,7 +8,7 @@ import {
 } from "../sourceRecording/SourceRecordingService.ts";
 import { SourceLocationStoreError } from "../sourceRecording/SourceLocationStore.ts";
 
-import { type CheckpointRef, ThreadId } from "@seszat/contracts";
+import { type CheckpointRef, type ManagedRetention, ThreadId } from "@seszat/contracts";
 import * as HostProcess from "@seszat/shared/HostProcess";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -31,9 +31,6 @@ import { GitVcsDriver } from "../vcs/GitVcsDriver.ts";
 import { hasWorktreeSubmodules } from "../vcs/worktreeRemoval.ts";
 import { worktreeDisk } from "../workspace/worktreeDisk.ts";
 
-const DEFAULT_INACTIVITY_MS = Duration.toMillis(Duration.days(7));
-const FINISHED_INACTIVITY_MS = Duration.toMillis(Duration.hours(24));
-const GENERATED_IDLE_MS = Duration.toMillis(Duration.hours(24));
 const SUBAGENT_IDLE_MS = Duration.toMillis(Duration.hours(48));
 const SOFT_PRESSURE = 0.75;
 const HARD_PRESSURE = 0.85;
@@ -161,6 +158,7 @@ export interface WorkspaceMaintenanceServiceShape {
     readonly apply: boolean;
     /** Background maintenance only owns checkouts inside this Seszat home. */
     readonly managedOnly?: boolean;
+    readonly retention?: ManagedRetention;
   }) => Effect.Effect<WorkspaceMaintenanceReport, WorkspaceMaintenanceError>;
   readonly cleanupOwnedWorkspace: (
     input: CleanupOwnedWorkspaceInput,
@@ -198,6 +196,7 @@ interface ThreadOwnerRow {
   readonly settled_at: string | null;
   readonly deleted_at: string | null;
   readonly has_active_run: number;
+  readonly pinned: number;
   readonly source: "thread" | "child" | "working" | "reference";
 }
 
@@ -232,6 +231,7 @@ interface WorkspaceOwnerRecord extends WorkspaceMaintenanceOwner {
   readonly branch: string | null;
   readonly threadId: ThreadId | null;
   readonly active: boolean;
+  readonly pinned?: boolean;
   readonly source?: ThreadOwnerRow["source"];
 }
 
@@ -710,6 +710,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
           ) AS activity_at,
           json_extract(thread.payload_json, '$.settledAt') AS settled_at,
           thread.deleted_at,
+          json_extract(thread.payload_json, '$.pinnedAt') IS NOT NULL AS pinned,
           EXISTS (
             SELECT 1
             FROM orchestration_v2_projection_runs AS run
@@ -735,6 +736,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
             THEN NULL ELSE json_extract(thread.payload_json, '$.settledAt') END AS settled_at,
           CASE WHEN json_extract(attachment.payload_json, '$.role') = 'reference'
             THEN NULL ELSE thread.deleted_at END AS deleted_at,
+          json_extract(thread.payload_json, '$.pinnedAt') IS NOT NULL AS pinned,
           (thread.thread_id IS NULL OR json_extract(attachment.payload_json, '$.role') IS NOT 'working' OR EXISTS (SELECT 1 FROM orchestration_v2_projection_runs AS run
             WHERE run.thread_id = attachment.thread_id
               AND run.status IN ('queued', 'preparing', 'starting', 'running', 'waiting'))) AS has_active_run,
@@ -778,7 +780,8 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
         updatedAt: row.activity_at,
         branch: row.branch,
         threadId: ThreadId.make(row.thread_id),
-        active: row.has_active_run === 1,
+        active: row.has_active_run === 1 || row.pinned === 1,
+        pinned: row.pinned === 1,
         source: row.source,
       });
     }
@@ -1136,7 +1139,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
   // Only whole ignored directories (Git never collapses one holding tracked files)
   // of recognized reconstructible classes; arbitrary ignored data stays.
   const listGeneratedDirectories = Effect.fn("WorkspaceMaintenance.listGeneratedDirectories")(
-    function* (workspacePath: string, before: number) {
+    function* (workspacePath: string, before: number, buildBefore: number) {
       const status = yield* executeGit(
         workspacePath,
         ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"],
@@ -1156,7 +1159,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
           try: () => NodeFSP.lstat(absolute),
           catch: (cause) => fail("generated-scan", "Could not inspect generated data.", cause),
         }).pipe(Effect.option);
-        if (Option.isNone(info) || !info.value.isDirectory() || info.value.mtimeMs > before)
+        if (Option.isNone(info) || !info.value.isDirectory() || info.value.mtimeMs > Math.max(before, buildBefore))
           continue;
         if (yield* pathExists(path.join(absolute, ".git"))) continue;
         const venv = yield* pathExists(path.join(absolute, "pyvenv.cfg"));
@@ -1172,7 +1175,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
             Effect.map((tag) => tag.startsWith(CACHE_TAG_SIGNATURE)),
             Effect.orElseSucceed(() => false),
           ));
-        if (generated) {
+        if (generated && info.value.mtimeMs <= (dependency ? before : buildBefore)) {
           directories.push({ path: relative, dependency });
         }
       }
@@ -1184,9 +1187,10 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
     workspacePath: string,
     apply: boolean,
     before: number,
+    buildBefore: number,
   ) {
     if (!(yield* pathExists(workspacePath))) return null;
-    const { directories, ignored } = yield* listGeneratedDirectories(workspacePath, before);
+    const { directories, ignored } = yield* listGeneratedDirectories(workspacePath, before, buildBefore);
     if (directories.length === 0) return null;
     const names = directories.map((directory) => directory.path).join(", ");
     const markers: string[] = [];
@@ -1277,7 +1281,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
             if (!busy.available || processUsesWorkspace(path, busy.cwds, workspacePath))
               return yield* cause;
             // Only clear ACLs inside still-ignored build outputs. Never touch the checkout itself.
-            const remaining = yield* listGeneratedDirectories(workspacePath, before);
+            const remaining = yield* listGeneratedDirectories(workspacePath, before, buildBefore);
             for (const dir of remaining.directories) {
               if (!directories.some((d) => d.path === dir.path)) continue;
               yield* processRunner
@@ -1459,6 +1463,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
       processes: ProcessCwdSnapshot,
       currentMs: number,
       apply: boolean,
+      dependencyMs: number,
     ) {
       const entries: Array<WorkspaceMaintenanceEntry> = [];
       const lstat = (target: string) =>
@@ -1491,8 +1496,8 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
         const before =
           currentMs -
           (owners.every((owner) => owner.source === "thread")
-            ? GENERATED_IDLE_MS
-            : SUBAGENT_IDLE_MS);
+            ? dependencyMs
+            : Math.max(dependencyMs, SUBAGENT_IDLE_MS));
         if (owners.some((owner) => (timestampMs(owner.updatedAt) ?? currentMs) > before)) continue;
         const children = yield* readdir(folder);
         const stats = [info];
@@ -1612,9 +1617,12 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
         inactiveMs: number;
         ids: ThreadId[];
       }> = [];
-      const generatedBefore = currentMs - GENERATED_IDLE_MS;
-      const trim = (workspacePath: string) =>
-        expireGeneratedData(workspacePath, input.apply, generatedBefore).pipe(
+      const { dependencyHours = 24, buildHours = 24, finishedHours = 24, inactiveHours = 168 } = input.retention ?? {};
+      const hours = (value: number) => Duration.toMillis(Duration.hours(value));
+      const finishedMs = hours(finishedHours);
+      const inactiveLimitMs = hours(inactiveHours);
+      const trim = (workspacePath: string, dependencyBefore: number, buildBefore: number) =>
+        expireGeneratedData(workspacePath, input.apply, dependencyBefore, buildBefore).pipe(
           Effect.catch((cause) =>
             Effect.succeed({
               status: "failed" as const,
@@ -1645,15 +1653,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
           processes.available && processUsesWorkspace(path, processes.cwds, workspace.path);
 
         const managed = isWithinPath(path, workspace.path, config.worktreesDir);
-        // Long conversations retain historical attachments while working elsewhere.
-        // A live root, a reference or a process still protects the whole directory.
-        const idleAttachment =
-          managed &&
-          activeOwner !== undefined &&
-          owners.every((owner) => owner.source === "working") &&
-          processes.available &&
-          !inUseByProcess;
-        if ((activeOwner !== undefined && !idleAttachment) || inUseByProcess) {
+        if (activeOwner !== undefined || inUseByProcess) {
           const observation: WorkspaceObservation =
             previous === undefined
               ? { firstSeenAt: currentIso, lastActivityAt: currentIso, fingerprint: "" }
@@ -1667,7 +1667,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
             owner: representativeOwner,
             status: "protected",
             reason:
-              activeOwner !== undefined
+              activeOwner?.pinned ? "An owning Seszat thread is pinned." : activeOwner !== undefined
                 ? "An owning Seszat thread is active."
                 : "A running process references a path inside this workspace.",
             inactiveSince,
@@ -1730,38 +1730,29 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
           owners.length === 0 ||
           allDeleted ||
           allFinished ||
-          inactiveMs < FINISHED_INACTIVITY_MS ||
-          inactiveMs >= DEFAULT_INACTIVITY_MS
+          inactiveMs < finishedMs ||
+          inactiveMs >= inactiveLimitMs
             ? false
             : yield* isConfirmedMerged(workspace, defaultBranchCache);
         const expiryMs = allDeleted
           ? 0
           : allFinished || confirmedMerged
-            ? FINISHED_INACTIVITY_MS
-            : DEFAULT_INACTIVITY_MS;
+            ? finishedMs
+            : inactiveLimitMs;
         const eligible = inactiveMs >= expiryMs && (previous !== undefined || owners.length > 0);
         const protection = yield* sourceProtection(workspace);
-        const staleFiles =
-          (latestFileActivityMs ?? timestampMs(observation.lastActivityAt) ?? currentMs) <=
-          generatedBefore;
-        const canTrim = managed
-          ? staleFiles &&
-            (idleAttachment ||
-              allDeleted ||
-              inactiveMs >= GENERATED_IDLE_MS ||
-              pressure >= SOFT_PRESSURE ||
-              eligible)
-          : protection !== null && (allDeleted || inactiveMs >= DEFAULT_INACTIVITY_MS);
+        // A shorter build grace period applies only to positively settled managed owners.
+        // Neither disk pressure nor an old directory timestamp shortens an owner's grace.
+        const dependencyBefore = currentMs - hours(dependencyHours);
+        const buildBefore = currentMs - hours(managed && allFinished ? buildHours : Math.max(24, buildHours));
+        const lastActivity = timestampMs(inactiveSince) ?? currentMs;
+        const canTrim = managed ? owners.length > 0 : protection !== null && (allDeleted || inactiveMs >= inactiveLimitMs);
         const generated =
-          processes.available && canTrim && protection?.verified !== false
-            ? yield* trim(workspace.path)
+          processes.available && canTrim && protection?.verified !== false && lastActivity <= Math.max(dependencyBefore, buildBefore)
+            ? yield* trim(workspace.path, lastActivity <= dependencyBefore ? dependencyBefore : -Infinity, lastActivity <= buildBefore ? buildBefore : -Infinity)
             : null;
-        const reason = activeOwner
-          ? "An owning Seszat thread is active."
-          : (protection?.reason ??
-            (!processes.available
-              ? (processes.reason ?? "Process path protection is unavailable.")
-              : null));
+        const reason = protection?.reason ??
+            (!processes.available ? (processes.reason ?? "Process path protection is unavailable.") : null);
         const entry = { ...workspace, owner: representativeOwner, inactiveSince };
         if (reason || generated?.status === "failed") {
           entries.push({
@@ -1783,7 +1774,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
             managed &&
             pressure >= HARD_PRESSURE &&
             previous !== undefined &&
-            inactiveMs >= FINISHED_INACTIVITY_MS
+            inactiveMs >= finishedMs
           ) {
             candidates.push({ workspace, index: entries.length, inactiveMs, ids });
           }
@@ -1846,7 +1837,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
         entries[index] = { ...entry, status: result.status, reason: result.reason };
       }
       entries.push(
-        ...(yield* expireScratchDependencies(ownersByPath, processes, currentMs, input.apply)),
+        ...(yield* expireScratchDependencies(ownersByPath, processes, currentMs, input.apply, hours(dependencyHours))),
       );
 
       if (input.apply) {

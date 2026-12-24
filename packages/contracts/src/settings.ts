@@ -1467,7 +1467,19 @@ export const StorageCleanupPreview = Schema.Struct({
 });
 export type StorageCleanupPreview = typeof StorageCleanupPreview.Type;
 
+const RetentionHours = Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 8760 }));
+export const ManagedRetention = Schema.Struct({
+  childTempMinutes: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 525600 }))),
+  tempHours: Schema.optionalKey(RetentionHours),
+  buildHours: Schema.optionalKey(RetentionHours),
+  dependencyHours: Schema.optionalKey(RetentionHours),
+  finishedHours: Schema.optionalKey(RetentionHours),
+  inactiveHours: Schema.optionalKey(RetentionHours),
+});
+export type ManagedRetention = typeof ManagedRetention.Type;
+
 export const StorageCleanupSettings = Schema.Struct({
+  managedRetention: Schema.optionalKey(ManagedRetention),
   worktreeKeepWhen: WorktreeKeepWhen.pipe(
     Schema.withDecodingDefault(Effect.succeed("uncommitted-changes")),
   ),
@@ -2373,6 +2385,7 @@ export const ServerSettingsPatch = Schema.Struct({
   ),
   storageCleanup: Schema.optionalKey(
     Schema.Struct({
+      managedRetention: Schema.optionalKey(ManagedRetention),
       worktreeKeepWhen: Schema.optionalKey(WorktreeKeepWhen),
       worktreeAfterDays: Schema.optionalKey(StorageRetentionDays),
       worktreeSettledAfterDays: Schema.optionalKey(SettledWorktreeRetentionDays),

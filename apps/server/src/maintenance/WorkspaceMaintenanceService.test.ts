@@ -171,7 +171,7 @@ it.effect("managed sweep keeps personal files, unreachable commits and retained 
       git(repo, "init", "-q", "-b", "main");
       yield* fs.writeFileString(
         path.join(repo, ".gitignore"),
-        ".env\nnode_modules/\n/upstream/\n/.t3/\n/.seszat/\n",
+        ".env\nnode_modules/\n/dist/\n/upstream/\n/.t3/\n/.seszat/\n",
       );
       git(repo, "add", ".");
       git(repo, "commit", "-qm", "init");
@@ -213,6 +213,13 @@ it.effect("managed sweep keeps personal files, unreachable commits and retained 
         yield* fs.writeFileString(path.join(scratch(name), "notes.txt"), "personal\n");
       }
 
+      for (const name of ["settled", "pinned", "idle"]) {
+        if (name !== "idle") git(repo, "worktree", "add", "-q", "-b", `feat/${name}`, wt(name));
+        for (const dir of ["node_modules", "dist"]) {
+          yield* fs.makeDirectory(path.join(wt(name), dir));
+          yield* fs.writeFileString(path.join(wt(name), dir, "output"), "data");
+        }
+      }
       // Every file on disk is four days old from the sweep's point of view.
       const nowMs = Date.now() + 4 * 86_400_000;
       const ago = (hours: number) => new Date(nowMs - hours * 3_600_000).toISOString();
@@ -220,6 +227,8 @@ it.effect("managed sweep keeps personal files, unreachable commits and retained 
         sql`INSERT INTO orchestration_v2_projection_threads
           (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, deleted_at, payload_json)
           VALUES (${id}, NULL, ${id}, 'codex', 'full-access', 'default', ${at}, ${at}, ${deletedAt}, ${JSON.stringify(payload)})`;
+      yield* thread("t-settled", { workspaceRoot: wt("settled"), settledAt: ago(3) }, ago(3));
+      yield* thread("t-pinned", { workspaceRoot: wt("pinned"), settledAt: ago(80), pinnedAt: ago(80) }, ago(80));
       yield* thread("t-env", { workspaceRoot: wt("env"), branch: "feat/env" }, ago(200), ago(120));
       yield* thread("t-det", { workspaceRoot: wt("detached") }, ago(200), ago(120));
       yield* thread("t-old", { workspaceRoot: wt("old"), branch: "feat/old" }, ago(72));
@@ -262,8 +271,13 @@ it.effect("managed sweep keeps personal files, unreachable commits and retained 
         ),
       );
 
-      yield* service.run({ apply: true, managedOnly: true });
-      const report = yield* service.run({ apply: true, managedOnly: true });
+      const sweep = { apply: true, managedOnly: true, retention: { buildHours: 2 } };
+      yield* service.run(sweep);
+      const report = yield* service.run(sweep);
+      for (const name of ["pinned", "idle", "settled"]) {
+        expect(yield* fs.exists(path.join(wt(name), "node_modules", "output"))).toBe(true);
+        expect(yield* fs.exists(path.join(wt(name), "dist", "output"))).toBe(name !== "settled");
+      }
       const status = Object.fromEntries(
         report.entries.map((entry) => [
           path.relative(root, entry.path),
@@ -273,6 +287,8 @@ it.effect("managed sweep keeps personal files, unreachable commits and retained 
       expect(status).toEqual({
         "worktrees/repo/detached": "protected: A detached HEAD must be preserved before cleanup.",
         "worktrees/repo/env": "protected: The workspace still contains ignored files.",
+        "worktrees/repo/pinned": "protected: An owning Seszat thread is pinned.",
+        "worktrees/repo/settled": "retained: The workspace has not reached its inactivity threshold.",
         "worktrees/repo/idle": "protected: An owning Seszat thread is active.",
         "worktrees/repo/new":
           "retained: Generated dependencies are retained because the setup marker cannot be safely invalidated.",
