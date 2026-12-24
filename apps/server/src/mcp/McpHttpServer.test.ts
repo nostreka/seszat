@@ -191,6 +191,8 @@ const decodeJsonText = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Unk
 const invocation = {
   environmentId,
   requestNamespace: "provider-session-mcp-test",
+  // Exercise invocation checks even when Browser disconnected after discovery.
+  ownerBrowser: true,
   thread: {
     threadId,
     providerSessionId: "provider-session-mcp-test",
@@ -469,6 +471,78 @@ it.effect("an application's credential opens only the tools of its running turn"
     });
   }).pipe(
     Effect.provide(Layer.mergeAll(layerSessionRegistry, PreviewAutomationBroker.layer)),
+    Effect.provide(Layer.mergeAll(NodeHttpServer.layerTest, NodeServices.layer, NodeCrypto.layer)),
+  ),
+);
+
+it.effect("advertises takeover only to eligible threads on the owner's Browser", () =>
+  Effect.gen(function* () {
+    const registry = yield* McpSessionRegistry.McpSessionRegistry;
+    const { config } = yield* registry.issue({
+      threadId,
+      subagent: true,
+      providerInstanceId: invocation.thread.providerInstanceId,
+      capabilities: new Set(["preview"]),
+    });
+    let ownerSubject: string | null = null;
+    const threads = yield* ThreadManagementService.ThreadManagementService;
+    const transport = McpHttpServer.layerMcpTransport(McpHttpServer.layerPreviewToolkit).pipe(
+      Layer.provide(ServerSettings.layerTest()),
+      Layer.provide(McpProviderSessions.layer),
+      Layer.provide(
+        Layer.succeed(ThreadManagementService.ThreadManagementService, {
+          ...threads,
+          getThreadShell: (id) =>
+            Effect.succeed({ ...McpToolAccessTestkit.liveThreadShell(id), ownerSubject }),
+        }),
+      ),
+      Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "mcp-browser-list-" })),
+    );
+    yield* HttpRouter.serve(transport, { disableListenLog: true, disableLogger: true }).pipe(
+      Layer.build,
+    );
+    const http = yield* HttpClient.HttpClient;
+    const listed = Effect.gen(function* () {
+      const response = yield* http.post("/mcp", {
+        headers: {
+          authorization: config.authorizationHeader,
+          accept: "application/json, text/event-stream",
+          "mcp-method": "tools/list",
+          "mcp-protocol-version": "2026-07-28",
+        },
+        body: HttpBody.text(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/list",
+            params: {
+              _meta: {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {},
+                "io.modelcontextprotocol/clientInfo": { name: "test", version: "1" },
+              },
+            },
+          }),
+          "application/json",
+        ),
+      });
+      const { result } = (yield* response.json) as { result: { tools: { name: string }[] } };
+      return result.tools.map((tool) => tool.name);
+    });
+    yield* serveSnapshots(SERVER_BROWSER_AUTOMATION_CLIENT_ID, {});
+    expect(yield* listed).not.toContain("preview_request_takeover");
+    yield* serveSnapshots(SERVER_BROWSER_AUTOMATION_CLIENT_ID, {}, true);
+    expect(yield* listed).toContain("preview_request_takeover");
+    ownerSubject = "guest";
+    expect(yield* listed).not.toContain("preview_request_takeover");
+  }).pipe(
+    Effect.provide(
+      Layer.mergeAll(
+        layerSessionRegistry,
+        PreviewAutomationBroker.layer,
+        McpToolAccessTestkit.liveThreadsLayer,
+      ),
+    ),
     Effect.provide(Layer.mergeAll(NodeHttpServer.layerTest, NodeServices.layer, NodeCrypto.layer)),
   ),
 );

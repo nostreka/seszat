@@ -100,7 +100,7 @@ const PreviewRequestTakeoverTool = safeBrowserTool(
     failure: PreviewToolFailure,
     dependencies,
   }).annotate(Tool.Title, "Ask for help on a page"),
-);
+).annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenWithoutOwnerBrowser);
 
 const PreviewDialogTool = browserTool(
   Tool.make("preview_dialog", {

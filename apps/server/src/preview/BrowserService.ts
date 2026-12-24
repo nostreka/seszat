@@ -118,7 +118,8 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
 
   // A tab can outlive a provider run and even the server. Look up its question on the
   // owning thread, never the parent where the tab happens to be displayed.
-  async function waitingPages(thread: ThreadId) {
+  const refreshExpired = new Set<ThreadId>();
+  async function readWaitingPages(thread: ThreadId) {
     const shell = await run(threads.getThreadShell(thread));
     if (!shell?.pendingRuntimeRequest) return [];
     const { turnItems } = await run(
@@ -134,14 +135,33 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
     );
   }
 
+  // A transient store failure must not stop Browser actions or keep a closed row around.
+  // Never log the exception, which can include the question.
+  async function waitingPages(thread: ThreadId) {
+    try {
+      return await readWaitingPages(thread);
+    } catch {
+      await run(Effect.logWarning("Could not read waiting Browser questions", { thread }));
+      return undefined;
+    }
+  }
+
   async function moveReopenedPages(thread: ThreadId, tabs: Tab[]) {
+    // Once only expired rows remain, remember which threads still need polling. On
+    // restart the first refresh of the saved descriptors rebuilds this set.
+    if (tabs.length && tabs.every((tab) => tab.state === "expired")) {
+      if ((await waitingPages(thread))?.length !== 0) refreshExpired.add(thread);
+      else refreshExpired.delete(thread);
+      return;
+    }
+    refreshExpired.delete(thread);
     const replacements = new Map<string, RemoteBrowserDescriptor>();
     for (const tab of tabs) {
       if (tab.state === "live" && tab.record?.replaces)
         replacements.set(tab.record.replaces, tab.descriptor);
     }
     if (!replacements.size) return;
-    for (const { requestId, tabId } of await waitingPages(thread)) {
+    for (const { requestId, tabId } of (await waitingPages(thread)) ?? []) {
       // A single catalog can contain several generations in any order.
       const seen = new Set([tabId]);
       let target = replacements.get(tabId);
@@ -153,34 +173,34 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
       await run(
         threads.dispatch({
           type: "page_request.move",
-          commandId: CommandId.make(`move:${requestId}:${target.tab}`),
+          commandId: CommandId.make(crypto.randomUUID()),
           threadId: thread,
           requestId,
           fromTabId: tabId,
           remoteBrowser: target,
         }),
+      ).catch(() =>
+        run(Effect.logWarning("Could not move a reopened tab’s page request", { requestId })),
       );
     }
   }
 
   async function dismissPage({ thread, tab }: RemoteBrowserDescriptor) {
-    for (const item of await waitingPages(thread)) {
+    for (const item of (await waitingPages(thread)) ?? []) {
       if (item.tabId !== tab) continue;
       await run(
-        threads
-          .dispatch({
-            type: "thread.user-input.dismiss",
-            commandId: CommandId.make(`close:${item.requestId}`),
-            threadId: thread,
+        threads.dispatch({
+          type: "thread.user-input.dismiss",
+          commandId: CommandId.make(`close:${item.requestId}`),
+          threadId: thread,
+          requestId: item.requestId,
+        }),
+      ).catch(() =>
+        run(
+          Effect.logWarning("Could not dismiss a closed tab’s page request", {
             requestId: item.requestId,
-          })
-          .pipe(
-            Effect.catch(() =>
-              Effect.logWarning("Could not dismiss a closed tab’s page request", {
-                requestId: item.requestId,
-              }),
-            ),
-          ),
+          }),
+        ),
       );
     }
   }
@@ -195,12 +215,13 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
     if (row) await run(manager.close({ threadId: ThreadId.make(row.threadId), tabId }));
   }
   const projected = new Set<ThreadId>();
-  async function project(thread: ThreadId) {
+  async function project(thread: ThreadId, hasPendingRequest?: boolean) {
     const tabs = catalog.owned(thread);
     if (tabs.length) projected.add(thread);
     else projected.delete(thread);
     const threadId = await run(resolveSharedPreviewThreadId(thread, threads.getThreadShell));
-    await moveReopenedPages(thread, tabs);
+    if (hasPendingRequest === false) refreshExpired.delete(thread);
+    else await moveReopenedPages(thread, tabs);
     for (const descriptor of catalog.takeClosed(thread)) await dropRow(descriptor);
     for (const tab of tabs) {
       // Late work must not bring back tabs that a switch to Chromium has removed.
@@ -458,10 +479,13 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
                     target ? { op: "keep", ...target } : { op: "keep", kind },
                   );
                   site = browserOrigin(meta.origin);
-                  if (typeof meta.kept === "string" && meta.kept.trim()) field = meta.kept;
+                  if (typeof meta.kept === "string") field = meta.kept.trim() || undefined;
                 } catch (error) {
                   if (!(error instanceof BrowserRefused)) throw error;
-                  if (error.code === "moved" || error.code === "changed") throw changed();
+                  if (error.code === "moved" || error.code === "changed") {
+                    if (target) throw changed();
+                    throw unsupported("Browser could not prepare the page request.");
+                  }
                   if (error.code !== "request") throw error;
                 }
               }
@@ -643,12 +667,15 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
     } catch {
       catalog.offline(thread);
     }
-    if (shell) await project(thread);
+    if (shell) await project(thread, !!shell.pendingRuntimeRequest);
     else for (const descriptor of catalog.takeClosed(thread)) await dropRow(descriptor);
   }
   yield* Effect.promise(async () => {
     for (const thread of knownThreads())
-      if (!queue.has(thread) && catalog.owned(thread).some((t) => t.state !== "expired"))
+      if (
+        !queue.has(thread) &&
+        (refreshExpired.has(thread) || catalog.owned(thread).some((t) => t.state !== "expired"))
+      )
         await enqueue(thread, () => refresh(thread)).catch(() => {});
   }).pipe(Effect.andThen(Effect.sleep("15 seconds")), Effect.forever, Effect.forkScoped);
   // A client asks right after a page opened a tab, so the person need not wait for the next look.
@@ -671,6 +698,8 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
           await refresh(tab.descriptor.thread);
           if (tab.state !== "expired") return;
           catalog.discard(tab);
+          if (!catalog.owned(tab.descriptor.thread).length)
+            refreshExpired.delete(tab.descriptor.thread);
           await catalog.flush();
         }).catch(() => {});
       }

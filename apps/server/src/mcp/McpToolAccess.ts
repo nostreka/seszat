@@ -528,6 +528,7 @@ const refuseServerUserTool = (name: string) =>
 const THREAD_ONLY = new Set<unknown>([
   McpInvocationContext.hiddenFromOutsideClients,
   McpInvocationContext.hiddenWithoutBackgroundWait,
+  McpInvocationContext.hiddenWithoutOwnerBrowser,
 ]);
 
 /** Further restrict a thread-only tool without exposing it to clients that have no thread. */

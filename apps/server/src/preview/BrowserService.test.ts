@@ -26,6 +26,7 @@ import {
   liveThreadShell,
 } from "../mcp/McpToolAccess.testkit.ts";
 import * as Broker from "../mcp/PreviewAutomationBroker.ts";
+import { OrchestratorProjectionError } from "../orchestration-v2/Orchestrator.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
 import * as Manager from "./Manager.ts";
 import { makeBrowserService } from "./BrowserService.ts";
@@ -95,6 +96,8 @@ const fixture = Effect.gen(function* () {
     keptFields: undefined as boolean | undefined,
     kept: "kept-id" as string | null,
     keepRefusal: undefined as string | undefined,
+    shellReads: 0,
+    failPage: undefined as "move" | "lookup" | "dismiss" | undefined,
     run: firstRun,
     owner: null as string | null,
     // What happened to a thread. A deleted one is null.
@@ -238,11 +241,16 @@ const fixture = Effect.gen(function* () {
       Effect.provideService(ThreadManagementService, {
         ...threads,
         dispatch: (command) =>
-          Effect.sync(() => {
-            dispatched.push(command);
-            return { sequence: dispatched.length, storedEvents: [] };
-          }),
+          (state.failPage === "move" && command.type === "page_request.move") ||
+          (state.failPage === "dismiss" && command.type === "thread.user-input.dismiss")
+            ? Effect.fail(new OrchestratorProjectionError({ threadId: child }))
+            : Effect.sync(() => {
+                dispatched.push(command);
+                return { sequence: dispatched.length, storedEvents: [] };
+              }),
         getThreadRecords: (id) => {
+          if (state.failPage === "lookup")
+            return Effect.fail(new OrchestratorProjectionError({ threadId: id }));
           const projection = idleThreadProjection(shell(id));
           const ask = dispatched.findLast((command) => command.type === "page_request.record");
           if (!ask) return Effect.succeed(projection);
@@ -272,9 +280,10 @@ const fixture = Effect.gen(function* () {
           return Effect.succeed({ ...projection, turnItems: [item] });
         },
         getThreadShell: (id) =>
-          Effect.sync(() =>
-            state.threads[id] === null ? null : { ...shell(id), ...state.threads[id] },
-          ),
+          Effect.sync(() => {
+            state.shellReads++;
+            return state.threads[id] === null ? null : { ...shell(id), ...state.threads[id] };
+          }),
         streamDomainEvents: Stream.fromQueue(events),
       }),
     );
@@ -629,6 +638,105 @@ it.effect.each(["reopened", "old worker", "forgotten", "chain"] as const)(
         expect(dispatched).toHaveLength(1);
       }
     }).pipe(Effect.provide(liveThreadsLayer), Effect.provide(NodeCrypto.layer)),
+);
+
+it.effect("does not poll expired rows when no question waits", () =>
+  Effect.gen(function* () {
+    const { start, state } = yield* fixture;
+    const { call, manager } = yield* start;
+    yield* call("open", { url });
+    state.live = false;
+    yield* manager.beforeList(parent);
+    const reads = state.shellReads;
+    yield* TestClock.adjust("30 seconds");
+    expect(state.shellReads).toBe(reads);
+  }).pipe(Effect.provide(liveThreadsLayer), Effect.provide(NodeCrypto.layer)),
+);
+
+it.effect.each(["move", "lookup", "periodic"] as const)(
+  "a replacement stays usable and moves on the next look (%s)",
+  (failure) =>
+    Effect.gen(function* () {
+      const { start, state, record } = yield* fixture;
+      const { call, dispatched, manager } = yield* start;
+      yield* call("open", { url });
+      yield* call("requestTakeover", { instruction: "Sign in" });
+      state.threads[child] = {
+        pendingRuntimeRequest: { id: "request", kind: "user_input", userOnly: true },
+      };
+      state.live = false;
+      yield* manager.beforeList(parent);
+      state.live = true;
+      record.tab = crypto.randomUUID();
+      record.replaces = tabId;
+      if (failure === "periodic") {
+        yield* TestClock.adjust("15 seconds");
+        for (let i = 0; i < 100 && dispatched.length === 1; i++)
+          yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 5)));
+      } else {
+        state.failPage = failure;
+        yield* manager.beforeList(parent);
+        expect((yield* manager.list({})).sessions.some((s) => s.tabId === record.tab)).toBe(true);
+        expect((yield* call("status")).tabId).toBe(record.tab);
+        expect(dispatched).toHaveLength(1);
+        state.failPage = undefined;
+        yield* manager.beforeList(parent);
+      }
+      expect(dispatched.slice(1)).toMatchObject([
+        { type: "page_request.move", remoteBrowser: { tab: record.tab } },
+      ]);
+    }).pipe(Effect.provide(liveThreadsLayer), Effect.provide(NodeCrypto.layer)),
+);
+
+it.effect.each(["close", "catalog", "dismiss"] as const)(
+  "a failed question lookup or dismissal does not leave a closed tab behind (%s)",
+  (mode) =>
+    Effect.gen(function* () {
+      const { start, state } = yield* fixture;
+      const { call, manager } = yield* start;
+      yield* call("open", { url });
+      yield* call("requestTakeover", { instruction: "Sign in" });
+      state.threads[child] = {
+        pendingRuntimeRequest: { id: "request", kind: "user_input", userOnly: true },
+      };
+      state.failPage = mode === "dismiss" ? "dismiss" : "lookup";
+      if (mode === "close") yield* call("close", {}, tabId);
+      else {
+        state.live = false;
+        state.closed = [tabId];
+        yield* manager.beforeList(parent);
+      }
+      state.failPage = undefined;
+      yield* manager.beforeList(parent);
+      expect((yield* manager.list({})).sessions).toEqual([]);
+    }).pipe(Effect.provide(liveThreadsLayer), Effect.provide(NodeCrypto.layer)),
+);
+
+it.effect("trims a kept ID", () =>
+  Effect.gen(function* () {
+    const { start, state } = yield* fixture;
+    const { call, dispatched } = yield* start;
+    yield* call("open", { url });
+    const ask = call("requestTakeover", { kind: "code", instruction: "Sign in" });
+    state.kept = "   opaque   ";
+    yield* ask;
+    expect(dispatched.at(-1)).toMatchObject({ page: { field: "opaque" } });
+  }).pipe(Effect.provide(liveThreadsLayer), Effect.provide(NodeCrypto.layer)),
+);
+
+it.effect("never reports a changed target for a kind", () =>
+  Effect.gen(function* () {
+    const { start, state } = yield* fixture;
+    const { call } = yield* start;
+    yield* call("open", { url });
+    const ask = call("requestTakeover", { kind: "code", instruction: "Sign in" });
+    for (const reason of ["changed", "moved"]) {
+      state.keepRefusal = reason;
+      const error = yield* Effect.flip(ask);
+      expect(error).not.toMatchObject({ reason: "targetChanged" });
+      expect(error.message).not.toContain("fresh snapshot");
+    }
+  }).pipe(Effect.provide(liveThreadsLayer), Effect.provide(NodeCrypto.layer)),
 );
 
 it.effect.each(["advertised", "unadvertised", "unsupported"] as const)(
