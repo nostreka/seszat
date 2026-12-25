@@ -303,6 +303,11 @@ const managedSweep = (trigger: "pressure" | "budget") =>
         expect(
           preview.largest.find((entry) => entry.threadId === "t-settled")?.reclaimableBytes,
         ).toBeNull();
+        expect(
+          preview.removals?.find((entry) => entry.threads[0]?.threadId === "t-settled"),
+        ).toMatchObject({ kind: "generated", path: wt("settled"), bytesComplete: true });
+        // Its .env stays ignored after the trim, so the applied sweep below keeps the checkout.
+        expect(preview.removals?.find((entry) => entry.path === wt("env"))?.kind).toBe("generated");
         expect(yield* fs.exists(source)).toBe(true);
       }
       yield* service.run(sweep);
@@ -558,6 +563,205 @@ it.effect("only expires a known private temp directory after a fresh owner and p
   ).pipe(
     Effect.provide(
       Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, SqlitePersistence.layerMemory),
+    ),
+  ),
+);
+
+it.effect("deletes idle worktrees and scratch folders whole only when the settings say so", () =>
+  // Catches: a setting that is off deleting personal files, a live, pinned, shared or busy owner
+  // losing its folder, and a dry run promising anything but what the next applied run deletes.
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const sql = yield* SqlClient.SqlClient;
+      const root = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "ws-maint-discard-" }),
+      );
+      const git = (cwd: string, ...args: Array<string>) =>
+        execFileSync(
+          "git",
+          ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...args],
+          { cwd, encoding: "utf8" },
+        );
+      const repo = path.join(root, "repo");
+      const wt = (name: string) => path.join(root, "worktrees", "repo", name);
+      const scratch = (name: string) => path.join(root, "scratch", name);
+      yield* fs.makeDirectory(repo);
+      git(repo, "init", "-q", "-b", "main");
+      yield* fs.writeFileString(path.join(repo, ".gitignore"), ".env\n");
+      git(repo, "add", ".");
+      git(repo, "commit", "-qm", "init");
+
+      const nowMs = Date.now() + 4 * 86_400_000;
+      const ago = (hours: number) => new Date(nowMs - hours * 3_600_000).toISOString();
+      const thread = (id: string, workspaceRoot: string, hours: number, payload: object = {}) =>
+        sql`INSERT INTO orchestration_v2_projection_threads
+          (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+          VALUES (${id}, NULL, ${`Title ${id}`}, 'codex', 'full-access', 'default', ${ago(hours)}, ${ago(hours)}, ${JSON.stringify({ workspaceRoot, ...payload })})`;
+      const running = (id: string) =>
+        sql`INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+          VALUES (${`run-${id}`}, ${id}, 1, 'codex', 'running', ${ago(72)}, '{}')`;
+      const project = (id: string, workspaceRoot: string) =>
+        sql`INSERT INTO projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at)
+          VALUES (${id}, ${id}, ${workspaceRoot}, '[]', ${ago(72)}, ${ago(72)})`;
+
+      const kept = ["pinned", "running", "queued", "busy", "shared", "recent", "project"];
+      for (const place of ["w", "s"] as const) {
+        const folder = place === "w" ? wt : scratch;
+        for (const name of ["idle", ...kept]) {
+          const id = `${place}-${name}`;
+          if (place === "w") git(repo, "worktree", "add", "-q", "-b", name, wt(name));
+          else {
+            yield* fs.makeDirectory(scratch(name), { recursive: true });
+            git(scratch(name), "clone", "-q", repo, "clone");
+          }
+          const checkout = place === "w" ? wt(name) : path.join(scratch(name), "clone");
+          yield* fs.writeFileString(path.join(checkout, ".gitignore"), ".env\nchanged\n");
+          yield* fs.writeFileString(path.join(checkout, "untracked"), "x".repeat(5000));
+          yield* fs.writeFileString(path.join(checkout, ".env"), "KEEP=personal\n");
+          yield* thread(id, folder(name), name === "recent" ? 47 : 72, {
+            ...(name === "pinned" && { pinnedAt: ago(72) }),
+            ...(name === "idle" && { ownerSubject: "someone-else" }),
+          });
+          if (name === "shared") yield* thread(`${id}-2`, path.join(folder(name), "sub"), 2);
+          if (name === "running") yield* running(id);
+          if (name === "queued") {
+            yield* running(id);
+            yield* sql`UPDATE orchestration_v2_projection_runs SET status = 'queued' WHERE thread_id = ${id}`;
+          }
+          if (name === "project") yield* project(id, path.join(folder(name), "inner"));
+        }
+      }
+      git(repo, "worktree", "add", "-q", "--detach", wt("detached"));
+      git(wt("detached"), "commit", "-q", "--allow-empty", "-m", "only here");
+      yield* thread("w-detached", wt("detached"), 72);
+      git(repo, "worktree", "add", "-q", "--detach", wt("locked"));
+      git(repo, "worktree", "lock", wt("locked"));
+      yield* thread("w-locked", wt("locked"), 72);
+      // Outside the managed folder nothing is disposable, whatever its owner looks like.
+      git(repo, "worktree", "add", "-q", "-b", "outside", path.join(root, "outside"));
+      yield* fs.writeFileString(path.join(root, "outside", "untracked"), "personal");
+      yield* thread("w-outside", path.join(root, "outside"), 72);
+      yield* fs.makeDirectory(scratch("unowned"));
+      yield* fs.symlink(repo, scratch("link"));
+      yield* thread("s-link", scratch("link"), 72);
+      // A read-only tree, as Go's module cache writes it.
+      const readOnly = path.join(scratch("idle"), "module");
+      yield* fs.makeDirectory(readOnly);
+      yield* fs.writeFileString(path.join(readOnly, "file"), "data");
+      yield* fs.chmod(readOnly, 0o555);
+      // The clone behind another thread's live worktree outlives its own idle thread.
+      yield* fs.makeDirectory(scratch("source"));
+      git(scratch("source"), "clone", "-q", repo, "clone");
+      yield* thread("s-source", scratch("source"), 72);
+      yield* thread("t-user", path.join(root, "elsewhere"), 2);
+      yield* sql`INSERT INTO source_locations (location_id, environment_id, cwd, payload_json, health_json)
+        VALUES ('l-linked', 'local', ${wt("linked")}, ${JSON.stringify({ gitCommonDirectory: path.join(scratch("source"), "clone", ".git") })}, '{}')`;
+      yield* sql`INSERT INTO conversation_location_attachments (attachment_id, thread_id, location_id, payload_json)
+        VALUES ('a-linked', 't-user', 'l-linked', ${JSON.stringify({ role: "working", attachedAt: ago(2) })})`;
+
+      const snapshots: Array<readonly [string, boolean | undefined]> = [];
+      let available = true;
+      const service = yield* WorkspaceMaintenanceService.make({
+        homeDir: root,
+        nowMs: Effect.succeed(nowMs),
+        processCwds: Effect.sync(() => ({
+          available,
+          cwds: [path.join(wt("busy"), "file"), path.join(scratch("busy"), "file")],
+          reason: available ? null : "Process scan unavailable",
+        })),
+        disk: Effect.succeed({ freeBytes: 1, totalBytes: 2, used: 0.5 }),
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            GitVcsDriverLayer,
+            Layer.mock(SourceRecordingService)({
+              beforeRemove: ({ path: removed, snapshot }) =>
+                Effect.sync(() => void snapshots.push([path.relative(root, removed), snapshot])),
+            }),
+            ProcessRunner.layer,
+          ).pipe(Layer.provideMerge(ServerConfig.ServerConfig.layerTest(root, root))),
+        ),
+      );
+      const folders = [
+        ...["idle", "detached", "locked", ...kept].map(wt),
+        ...["idle", "unowned", "link", "source", ...kept].map(scratch),
+        path.join(root, "outside"),
+      ];
+      const present = Effect.filter(folders, (folder) => fs.exists(folder));
+      const off = { managedOnly: true, retention: { inactiveHours: 48 } };
+      const on = {
+        managedOnly: true,
+        retention: { inactiveHours: 48, discardLocalChanges: true, scratchHours: 48 },
+      };
+
+      expect(
+        (yield* service.run({ ...off, apply: false })).entries.filter((entry) => entry.removal),
+      ).toEqual([]);
+      yield* service.run({ ...off, apply: true });
+      expect(yield* present).toEqual(folders);
+
+      available = false;
+      yield* service.run({ ...on, apply: true });
+      expect(yield* present).toEqual(folders);
+      available = true;
+
+      const observations = path.join(root, "userdata", "workspace-maintenance.json");
+      const before = yield* fs.readFileString(observations).pipe(Effect.option);
+      const dry = yield* service.run({ ...on, apply: false, measureMs: 60_000 });
+      expect(yield* present).toEqual(folders);
+      expect(yield* fs.readFileString(observations).pipe(Effect.option)).toEqual(before);
+      const promised = dry.entries.filter((entry) => entry.removal);
+      expect(
+        promised.map((entry) => [path.relative(root, entry.path), entry.removal?.kind]).toSorted(),
+      ).toEqual([
+        ["scratch/idle", "scratch"],
+        ["worktrees/repo/detached", "worktree"],
+        ["worktrees/repo/idle", "worktree"],
+      ]);
+      for (const entry of promised) {
+        expect(entry.removal?.bytesComplete).toBe(true);
+        if (path.basename(entry.path) !== "idle") continue;
+        expect(entry.removal?.bytes).toBeGreaterThanOrEqual(5000);
+        expect(entry.removal?.threads).toEqual([
+          expect.objectContaining({
+            title: expect.stringMatching(/^Title [ws]-idle$/),
+            ownerSubject: "someone-else",
+          }),
+        ]);
+      }
+
+      const applied = yield* service.run({ ...on, apply: true });
+      expect(
+        applied.entries
+          .filter((entry) => entry.status === "removed")
+          .map((entry) => entry.path)
+          .toSorted(),
+      ).toEqual(promised.map((entry) => entry.path).toSorted());
+      expect(applied.status).toBe("completed");
+      const gone = new Set(promised.map((entry) => entry.path));
+      expect(yield* present).toEqual(folders.filter((folder) => !gone.has(folder)));
+      expect(yield* fs.readDirectory(path.join(root, "scratch"))).not.toContainEqual(
+        expect.stringContaining(".removing-"),
+      );
+      for (const name of kept)
+        for (const checkout of [wt(name), path.join(scratch(name), "clone")])
+          expect(yield* fs.exists(path.join(checkout, ".env"))).toBe(true);
+      expect(git(repo, "rev-parse", "--verify", "-q", "refs/heads/idle").trim()).not.toBe("");
+      expect(snapshots.toSorted()).toEqual([
+        ["scratch/idle", false],
+        ["worktrees/repo/detached", false],
+        ["worktrees/repo/idle", false],
+      ]);
+    }),
+  ).pipe(
+    Effect.provide(
+      Layer.mergeAll(
+        ProcessRunner.layer.pipe(Layer.provideMerge(NodeServices.layer)),
+        NodeCrypto.layer,
+        SqlitePersistence.layerMemory,
+      ),
     ),
   ),
 );

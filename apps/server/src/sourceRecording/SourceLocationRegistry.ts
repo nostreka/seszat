@@ -586,13 +586,20 @@ export const layer = Layer.effect(
           location.cwd,
           Effect.gen(function* () {
             const stored = yield* store.get(location.id);
+            if (
+              stored === null ||
+              stored.releasePending ||
+              !sameLocation(stored.location, location) ||
+              stored.health.state !== "retained"
+            )
+              return false;
+            // Resuming recreates a thread's own folder, which is then another directory.
             return (
-              location.kind === "git-worktree" &&
-              stored !== null &&
-              !stored.releasePending &&
-              sameLocation(stored.location, location) &&
-              stored.health.state === "retained" &&
-              !(yield* fs.exists(location.cwd))
+              !(yield* fs.exists(location.cwd)) ||
+              !sameDirectoryIdentity(
+                location.directoryIdentity,
+                yield* directoryIdentity(location.cwd),
+              )
             );
           }),
         ),

@@ -152,6 +152,10 @@ export const make = Effect.fn("WorkspaceStorageReservations.make")(function* (op
   });
 });
 
+/** Bounds a broken host only: hundreds of worktrees take minutes when their files are not cached. */
+const PREVIEW_TIMEOUT = "10 minutes";
+const PREVIEW_MEASURE_MS = 60_000;
+
 export const managedStoragePreview = Effect.fn("managedStoragePreview")(function* (
   maintenance: WorkspaceMaintenanceService["Service"],
   reservations: WorkspaceStorageReservations["Service"],
@@ -162,11 +166,12 @@ export const managedStoragePreview = Effect.fn("managedStoragePreview")(function
       apply: false,
       managedOnly: true,
       measureGenerated: true,
+      measureMs: PREVIEW_MEASURE_MS,
       ...(settings.managedRetention && { retention: settings.managedRetention }),
       budgetGiB: settings.managedBudgetGiB,
     })
     .pipe(
-      Effect.timeout("15 seconds"),
+      Effect.timeout(PREVIEW_TIMEOUT),
       Effect.orElseSucceed(() => null),
     );
   const largest = (report?.entries ?? [])
@@ -202,5 +207,12 @@ export const managedStoragePreview = Effect.fn("managedStoragePreview")(function
       report.warnings.length === 0 &&
       report.entries.every((e) => e.generated?.complete !== false),
     largest,
+    ...(report && {
+      removals: report.entries
+        .flatMap(({ path, reason, inactiveSince, removal }) =>
+          removal ? [{ ...removal, path, reason, inactiveSince }] : [],
+        )
+        .sort((a, b) => (b.bytes ?? 0) - (a.bytes ?? 0)),
+    }),
   } satisfies ManagedStoragePreview;
 });

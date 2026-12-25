@@ -1468,6 +1468,32 @@ export const ManagedStoragePreview = Schema.Struct({
       reason: Schema.String,
     }),
   ),
+  /**
+   * Everything a sweep would delete under these settings, largest first. Absent from older
+   * servers, and when the check did not finish.
+   */
+  removals: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        /** `generated` is dependencies and build output only; the rest of the folder stays. */
+        kind: Schema.Literals(["worktree", "scratch", "generated"]),
+        path: Schema.String,
+        reason: Schema.String,
+        inactiveSince: Schema.NullOr(Schema.String),
+        threads: Schema.Array(
+          Schema.Struct({
+            threadId: Schema.String,
+            title: Schema.NullOr(Schema.String),
+            /** The person the thread belongs to; null is the environment owner. */
+            ownerSubject: Schema.NullOr(Schema.String),
+          }),
+        ),
+        /** Disk space this frees, or as much as was measured in time. Null: not measured. */
+        bytes: Schema.NullOr(Schema.Number),
+        bytesComplete: Schema.Boolean,
+      }),
+    ),
+  ),
 });
 export type ManagedStoragePreview = typeof ManagedStoragePreview.Type;
 
@@ -1502,6 +1528,10 @@ export const ManagedRetention = Schema.Struct({
   dependencyHours: Schema.optionalKey(RetentionHours),
   finishedHours: Schema.optionalKey(RetentionHours),
   inactiveHours: Schema.optionalKey(RetentionHours),
+  /** Uncommitted, untracked and ignored files no longer keep a managed worktree past its limit. */
+  discardLocalChanges: Schema.optionalKey(Schema.Boolean),
+  /** Deletes a whole scratch folder once its threads are idle this long. Null or absent: never. */
+  scratchHours: Schema.optionalKey(Schema.NullOr(RetentionHours)),
 });
 export type ManagedRetention = typeof ManagedRetention.Type;
 
