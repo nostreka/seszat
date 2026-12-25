@@ -1579,7 +1579,16 @@ function failureResetAt(
   );
 }
 
+interface CodexLocationContextTracking {
+  promptDropped?: true;
+  update?: {
+    readonly previous: ConversationContextSnapshot | undefined;
+    readonly applied: ConversationContextSnapshot;
+  };
+}
+
 interface ActiveCodexTurnContext extends CodexSteerState {
+  locationContextTracking?: CodexLocationContextTracking;
   privateResourceItems?: Set<string>;
   promptPending?: boolean;
   modelOutputSinceLateInterrupt?: true;
@@ -2977,10 +2986,11 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 ),
               )
             : Effect.void;
+        // Unloading an idle thread (thread/closed) keeps its rollout history intact; applied
+        // location contexts stay valid across thread/resume until compaction, rollback, or restart.
         const appliedLocationContexts = new Map<string, ConversationContextSnapshot>();
         yield* client.handleServerNotification("thread/closed", ({ threadId }) =>
           Effect.sync(() => {
-            appliedLocationContexts.delete(threadId);
             applicationThreads.delete(threadId);
           }),
         );
@@ -3022,6 +3032,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               readonly turnInput: ProviderAdapter.ProviderAdapterTurnInput;
               readonly hasPrompt?: boolean;
               readonly startSent?: boolean;
+              readonly locationContextTracking?: CodexLocationContextTracking;
             }
           >(),
         );
@@ -3542,6 +3553,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         const registerRootTurn = Effect.fn("CodexAdapter.registerRootTurn")(function* (input: {
           readonly turnInput: ProviderAdapter.ProviderAdapterTurnInput;
           readonly hasPrompt?: boolean;
+          readonly locationContextTracking?: CodexLocationContextTracking;
           readonly nativeTurnId: string;
           readonly startedAt: DateTime.Utc;
           readonly waitForNativeStart?: boolean;
@@ -3561,6 +3573,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           const context: ActiveCodexTurnContext = {
             ...(input.waitForNativeStart ? { nativeStartReady: yield* Deferred.make<void>() } : {}),
             ...(input.hasPrompt ? { promptPending: true } : {}),
+            ...(input.locationContextTracking === undefined
+              ? {}
+              : { locationContextTracking: input.locationContextTracking }),
             input: input.turnInput,
             projectionAppThread: input.turnInput.appThread,
             projectionThreadId: input.turnInput.threadId,
@@ -9214,10 +9229,28 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 ? "interrupted"
                 : nativeStatus;
             // Codex can acknowledge turn/start before recording the user message.
-            const promptDropped =
-              nativeStatus === "interrupted" &&
+            const promptNotRecorded =
               context.promptPending === true &&
               !payload.turn.items.some((item) => item.type === "userMessage");
+            const promptDropped = nativeStatus === "interrupted" && promptNotRecorded;
+            if (
+              (nativeStatus === "interrupted" || nativeStatus === "failed") &&
+              promptNotRecorded &&
+              context.locationContextTracking !== undefined
+            ) {
+              context.locationContextTracking.promptDropped = true;
+              const update = context.locationContextTracking.update;
+              if (
+                update !== undefined &&
+                appliedLocationContexts.get(payload.threadId) === update.applied
+              ) {
+                if (update.previous === undefined) {
+                  appliedLocationContexts.delete(payload.threadId);
+                } else {
+                  appliedLocationContexts.set(payload.threadId, update.previous);
+                }
+              }
+            }
             const terminal = {
               context,
               nativeTurnId: payload.turn.id,
@@ -9524,7 +9557,12 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           codexInput: ReadonlyArray<CodexSchema.V2TurnStartParams__UserInput>,
           turnStartParams: CodexTurnStartParams,
         ) {
-          const pendingTurn = { turnInput, hasPrompt: codexInput.length > 0, startSent: false };
+          const pendingTurn = {
+            turnInput,
+            hasPrompt: codexInput.length > 0,
+            startSent: false,
+            locationContextTracking: {} as CodexLocationContextTracking,
+          };
           yield* Ref.update(pendingRootTurns, (current) => {
             const updated = new Map(current);
             updated.set(threadId, pendingTurn);
@@ -9719,6 +9757,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 turnStartParams,
                 previousTurns,
                 configuredMessage: turnInput.message,
+                locationContextSent: false,
               };
             }
             const locationContext = turnInput.runtimePolicy.locationContext;
@@ -9809,7 +9848,13 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               codexInput,
               turnStartParams,
             );
-            return { pendingTurn, turnStartParams, previousTurns, configuredMessage };
+            return {
+              pendingTurn,
+              turnStartParams,
+              previousTurns,
+              configuredMessage,
+              locationContextSent: locationContextText !== "",
+            };
           },
           (effect, threadId) => withRetryDeadline(effect, threadId),
         );
@@ -9822,8 +9867,13 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             continuesRestartGoal = false,
           ) {
             const threadId = yield* getNativeThreadId(turnInput.providerThread);
-            const { pendingTurn, turnStartParams, previousTurns, configuredMessage } =
-              yield* prepareNativeTurn(threadId, turnInput, codexInput);
+            const {
+              pendingTurn,
+              turnStartParams,
+              previousTurns,
+              configuredMessage,
+              locationContextSent,
+            } = yield* prepareNativeTurn(threadId, turnInput, codexInput);
             const continuation = turnContinuations.get(threadId);
             // An orphan turn can start, and the goal can end or change, at any point before the
             // request. So this reads both again after each wait and marks the request sent in the
@@ -9898,8 +9948,18 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               });
             }
             const locationContext = turnInput.runtimePolicy.locationContext;
-            if (locationContext !== undefined)
+            if (
+              locationContext !== undefined &&
+              pendingTurn.locationContextTracking.promptDropped !== true
+            ) {
+              if (locationContextSent) {
+                pendingTurn.locationContextTracking.update = {
+                  previous: appliedLocationContexts.get(threadId),
+                  applied: locationContext,
+                };
+              }
               appliedLocationContexts.set(threadId, locationContext);
+            }
             // A turn/started notification may have registered and completed this turn already.
             if ((yield* Ref.get(pendingRootTurns)).get(threadId) !== pendingTurn) return;
             yield* registerRootTurn({
@@ -10619,6 +10679,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                   }),
                 ),
               );
+              appliedLocationContexts.delete(threadId);
             },
             (effect, turnInput) =>
               effect.pipe(
