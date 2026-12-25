@@ -2324,7 +2324,7 @@ it.effect(
           createWorktree: (input) =>
             Effect.sync(() => {
               assert.equal(input.refName, pinned);
-              assert.equal(input.baseRefName, baseRef);
+              assert.equal(input.baseRefName, `refs/remotes/${remoteName}/${baseRef}`);
               assert.match(input.newRefName!, /^t3\//);
               order.push("checkout");
               return {

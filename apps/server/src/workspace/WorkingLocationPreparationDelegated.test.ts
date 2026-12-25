@@ -647,3 +647,86 @@ it.effect(
     ).pipe(Effect.provide(layer));
   },
 );
+
+// Catches a worktree prepared from a non-primary remote (explicit remoteName or Forge mirror)
+// dropping its recorded merge base when origin lacks that branch.
+it.effect(
+  "records the remote branch base when preparing from a non-primary remote or Forge mirror",
+  () => {
+    const layer = makeTestLayer(() => Effect.succeed({ status: "no-script" as const }));
+    return Effect.scoped(
+      Effect.gen(function* () {
+        const preparation = yield* WorkingLocationPreparation;
+        const git = yield* GitVcsDriver.GitVcsDriver;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const threadId = ThreadId.make("thread:two-remotes");
+        const { repo } = yield* setupSourceRepoAndAttachment(threadId, "two-remotes");
+        const upstreamBare = path.join(path.dirname(repo), "upstream.git");
+        yield* fs.makeDirectory(upstreamBare, { recursive: true });
+        const run = (cwd: string, ...args: string[]) =>
+          git
+            .execute({ cwd, operation: "test.git", args })
+            .pipe(Effect.map((r) => r.stdout.trim()));
+
+        yield* run(upstreamBare, "init", "--bare", "-b", "release");
+        yield* run(repo, "remote", "add", "upstream", upstreamBare);
+        yield* run(repo, "checkout", "-b", "stable");
+        yield* run(repo, "commit", "--allow-empty", "-m", "upstream release");
+        const releaseCommit = yield* run(repo, "rev-parse", "HEAD");
+        yield* run(repo, "push", "-u", "upstream", "stable:release");
+        yield* run(repo, "checkout", "main");
+
+        // 1. Explicit remoteName on a repository with both origin and upstream (origin lacks release).
+        const fromExplicitRemote = yield* preparation.prepare({
+          operationId: "two-remotes:explicit",
+          threadId,
+          source: {
+            type: "worktree",
+            repositoryRoot: repo,
+            baseRef: "release",
+            remoteName: "upstream",
+          },
+          runSetup: false,
+        });
+        assert.equal(fromExplicitRemote.baseCommit, releaseCommit);
+        assert.equal(
+          yield* git.readBranchBase(fromExplicitRemote.cwd, fromExplicitRemote.branch!),
+          "release",
+        );
+        assert.equal(
+          yield* git.readConfigValue(
+            fromExplicitRemote.cwd,
+            `branch.${fromExplicitRemote.branch!}.t3-merge-base-ref`,
+          ),
+          "refs/remotes/upstream/release",
+        );
+
+        // 2. Forge mirror where local branch `stable` tracks `upstream/release` (origin lacks release).
+        yield* fs.writeFileString(path.join(repo, ".git", "seszat-forge.json"), "{}\n");
+        const fromForgeMirror = yield* preparation.prepare({
+          operationId: "two-remotes:forge",
+          threadId,
+          source: {
+            type: "worktree",
+            repositoryRoot: repo,
+            baseRef: "stable",
+          },
+          runSetup: false,
+        });
+        assert.equal(fromForgeMirror.baseCommit, releaseCommit);
+        assert.equal(
+          yield* git.readBranchBase(fromForgeMirror.cwd, fromForgeMirror.branch!),
+          "release",
+        );
+        assert.equal(
+          yield* git.readConfigValue(
+            fromForgeMirror.cwd,
+            `branch.${fromForgeMirror.branch!}.t3-merge-base-ref`,
+          ),
+          "refs/remotes/upstream/release",
+        );
+      }),
+    ).pipe(Effect.provide(layer));
+  },
+);
