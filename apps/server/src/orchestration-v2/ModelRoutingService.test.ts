@@ -1166,6 +1166,29 @@ it.effect("ranks proxied providers by the budgets their proxy publishes", () =>
         "https://proxy.test/v0/usage/pools",
       ]);
 
+      // A credit-backed pool reports state "known" at 0% remaining and zero headroom.
+      // It must stay available and selectable rather than turning into an exhaustion block.
+      openai = { state: "known", headroom: 0, remaining_percent: 0 };
+      yield* TestClock.adjust("2 minutes");
+      expect((yield* preview)["codex"]).toEqual(free(0));
+      const codexOnlySettings: ServerSettings = {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances: {
+          [ProviderInstanceId.make("codex")]: {
+            driver: ProviderDriverKind.make("codex"),
+            enabled: true,
+          },
+        },
+      };
+      const creditBacked = yield* routing
+        .independent({
+          settings: codexOnlySettings,
+          projectId: null,
+          complexity: "standard",
+        })
+        .pipe(Effect.scoped);
+      expect(creditBacked.selection.instanceId).toBe("codex");
+
       openai = { state: "exhausted", remaining_percent: 0 };
       yield* TestClock.adjust("2 minutes");
       expect((yield* preview)["codex"]).toEqual({
