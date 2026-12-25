@@ -45,11 +45,14 @@ import {
   spawnAndCollect,
   type ServerProviderDraft,
 } from "@seszat/provider-core/server/snapshotProbe";
+import { hasSavedClaudeOAuthAccount } from "./Drivers/ClaudeAccount.ts";
 import { resolveClaudeSdkExecutablePath } from "./Drivers/ClaudeExecutable.ts";
 import {
+  claudeCredentialsUnavailableMessage,
   claudeSignedOutMessage,
   hasClaudeManagedMcpConfig,
   makeClaudeEnvironment,
+  resolveClaudeHomePath,
 } from "./Drivers/ClaudeHome.ts";
 import {
   claudeLaunchArgParseOptions,
@@ -270,6 +273,7 @@ export function buildClaudeCapabilitiesProbeQueryOptions(input: {
   readonly managedMcpConfig: boolean;
   readonly spawnVia: LaunchedChild.Spawn | "launcher-thread" | undefined;
   readonly settingsFile?: string | undefined;
+  readonly onStderr?: (chunk: string) => void;
 }): ClaudeQueryOptions {
   const { spawnVia } = input;
   return {
@@ -298,7 +302,7 @@ export function buildClaudeCapabilitiesProbeQueryOptions(input: {
       CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL: "1",
     },
     ...(input.cwd ? { cwd: input.cwd } : {}),
-    stderr: () => {},
+    stderr: input.onStderr ?? (() => {}),
   };
 }
 
@@ -499,6 +503,46 @@ class ClaudeCapabilitiesProbeSdkError extends Schema.TaggedError<ClaudeCapabilit
   }
 }
 
+export class ClaudeCredentialsUnavailableError extends Schema.TaggedError<ClaudeCredentialsUnavailableError>()(
+  "ClaudeCredentialsUnavailableError",
+  {
+    reason: Schema.Literals(["keychainAccessDenied", "missingKeychainCredentials"]),
+    detail: Schema.optional(Schema.String),
+  },
+) {
+  override get message(): string {
+    return this.detail ?? "Claude Code could not read its local credentials.";
+  }
+}
+
+export function isClaudeCredentialsUnavailableError(
+  error: unknown,
+): error is ClaudeCredentialsUnavailableError {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "_tag" in error &&
+    error._tag === "ClaudeCredentialsUnavailableError"
+  );
+}
+
+const MAX_PROBE_STDERR_CHARS = 4_096;
+
+const CLAUDE_KEYCHAIN_ERROR_PATTERNS = [
+  /ACL partition mismatch/iu,
+  /SecKeychain/iu,
+  /errSec(?:AuthFailed|InteractionNotAllowed|UserCanceled|NotAvailable|NoSuchKeychain|Decode)/iu,
+  /User interaction is not allowed/iu,
+  /Claude Code-credentials[^\n]*(?:error|fail|denied|timeout|timed out|could not|unable|locked|cancel)/iu,
+  /(?:error|fail|denied|timeout|timed out|could not|unable|locked|cancel)[^\n]*Claude Code-credentials/iu,
+  /\bkeychain\b[^\n]*(?:error|fail|denied|timeout|timed out|could not|unable|locked|cancel|access)/iu,
+  /(?:error|fail|denied|timeout|timed out|could not|unable|locked|cancel|access)[^\n]*\bkeychain\b/iu,
+] as const;
+
+export function isClaudeKeychainAccessErrorText(text: string): boolean {
+  return CLAUDE_KEYCHAIN_ERROR_PATTERNS.some((pattern) => pattern.test(text));
+}
+
 const CLAUDE_LAUNCH_ARG_AUTH_ENV = [
   "ANTHROPIC_API_KEY",
   "ANTHROPIC_AUTH_TOKEN",
@@ -558,6 +602,11 @@ const probeClaudeCapabilities = (
   const abortProbe = Effect.sync(() => {
     if (!abort.signal.aborted) abort.abort();
   });
+  let stderrText = "";
+  const appendStderr = (chunk: string) => {
+    if (stderrText.length >= MAX_PROBE_STDERR_CHARS) return;
+    stderrText += chunk.slice(0, MAX_PROBE_STDERR_CHARS - stderrText.length);
+  };
   return Effect.gen(function* () {
     const claudeEnvironment = yield* makeClaudeEnvironment(claudeSettings, environment);
     const launchAuthEnv = yield* readClaudeLaunchArgAuthEnv(claudeSettings);
@@ -566,11 +615,14 @@ const probeClaudeCapabilities = (
       claudeEnvironment,
     );
     const managedMcpConfig = yield* hasClaudeManagedMcpConfig();
+    const settingsEnv = includeSettings
+      ? yield* readClaudeSettingsEnv(claudeSettings, cwd, claudeEnvironment)
+      : undefined;
     // Workspace and usage-only probes discard models; the machine probe refreshes the shared cache.
     const graceMs = includeSettings
       ? claudeGatewayDiscoveryGraceMs({
           ...claudeEnvironment,
-          ...(yield* readClaudeSettingsEnv(claudeSettings, cwd, claudeEnvironment)),
+          ...settingsEnv,
           ...launchAuthEnv,
         })
       : 0;
@@ -619,10 +671,20 @@ const probeClaudeCapabilities = (
             managedMcpConfig,
             spawnVia,
             settingsFile,
+            onStderr: appendStderr,
           }),
         });
         const init = await q.initializationResult();
-        return { q, init, graceMs, launchBaseUrl: launchAuthEnv.ANTHROPIC_BASE_URL };
+        return {
+          q,
+          init,
+          graceMs,
+          launchBaseUrl: launchAuthEnv.ANTHROPIC_BASE_URL,
+          platform,
+          claudeEnvironment,
+          launchAuthEnv,
+          settingsEnv,
+        };
       },
       catch: (cause) => new ClaudeCapabilitiesProbeSdkError({ operation: "initialize", cause }),
     });
@@ -630,76 +692,144 @@ const probeClaudeCapabilities = (
     Effect.timeout(
       resolveProviderProbeTimeoutMs("claude", CAPABILITIES_PROBE_TIMEOUT_MS, environment),
     ),
-    Effect.flatMap(({ q, init, graceMs, launchBaseUrl }) =>
-      Effect.gen(function* () {
-        // Usage has its own deadline so a slow optional request cannot discard initialization.
-        // Only the rate limits are read, so skip the local transcript scan that fills
-        // `behaviors`: with a few GB of transcripts it outlasts the deadline.
-        // The effort caps are read in parallel under the same deadline; workspace probes skip both.
-        const usageCheckedAt = DateTime.formatIso(yield* DateTime.now);
-        const { getSettings } = q as ClaudeSettingsQuery;
-        const [usageResult, settingsResult] = yield* Effect.all(
-          [
-            includeUsage
-              ? Effect.tryPromise({
-                  try: () =>
-                    q.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({
-                      skipBehaviors: true,
-                    }),
-                  catch: (cause) =>
-                    new ClaudeCapabilitiesProbeSdkError({ operation: "usage", cause }),
-                }).pipe(Effect.timeout(DEFAULT_TIMEOUT_MS), Effect.result)
-              : Effect.undefined,
-            includeSettings && getSettings
-              ? Effect.tryPromise({
-                  try: () => getSettings.call(q),
-                  catch: (cause) =>
-                    new ClaudeCapabilitiesProbeSdkError({ operation: "settings", cause }),
-                }).pipe(Effect.timeout(DEFAULT_TIMEOUT_MS), Effect.result)
-              : Effect.undefined,
-          ],
-          { concurrency: "unbounded" },
-        );
-        const usage =
-          usageResult && Result.isSuccess(usageResult)
-            ? {
-                rate_limits_available: usageResult.success.rate_limits_available,
-                rate_limits: usageResult.success.rate_limits,
+    Effect.mapError((error) =>
+      isClaudeKeychainAccessErrorText(stderrText)
+        ? new ClaudeCredentialsUnavailableError({ reason: "keychainAccessDenied" })
+        : error,
+    ),
+    Effect.flatMap(
+      ({
+        q,
+        init,
+        graceMs,
+        launchBaseUrl,
+        platform,
+        claudeEnvironment,
+        launchAuthEnv,
+        settingsEnv,
+      }) =>
+        Effect.gen(function* () {
+          const account = init.account as
+            | {
+                readonly email?: string;
+                readonly subscriptionType?: string;
+                readonly tokenSource?: string;
+                readonly apiKeySource?: string;
+                readonly apiProvider?: string;
               }
-            : undefined;
-        const settings =
-          settingsResult && Result.isSuccess(settingsResult) ? settingsResult.success : undefined;
-        const effortCapSources = parseClaudeEffortCapSources(settings);
-        // Without the CLI's merged settings, the launch endpoint still outranks user files and env.
-        const settingsBaseUrl = settings ? claudeEffectiveBaseUrl(settings) : launchBaseUrl;
-        const account = init.account as
-          | {
-              readonly email?: string;
-              readonly subscriptionType?: string;
-              readonly tokenSource?: string;
-              readonly apiKeySource?: string;
-              readonly apiProvider?: string;
+            | undefined;
+          const looksUnauthenticatedFirstParty =
+            (account?.apiProvider === undefined || account.apiProvider === "firstParty") &&
+            account?.tokenSource === "none" &&
+            !hasApiKey(account?.apiKeySource) &&
+            !account?.subscriptionType;
+          let missingLocalAuthToken = false;
+          if (looksUnauthenticatedFirstParty) {
+            const effectiveSettingsEnv =
+              settingsEnv ?? (yield* readClaudeSettingsEnv(claudeSettings, cwd, claudeEnvironment));
+            const effectiveAuthEnv: Record<string, unknown> = {
+              ...claudeEnvironment,
+              ...effectiveSettingsEnv,
+              ...launchAuthEnv,
+            };
+            const usesExplicitNonKeychainAuth =
+              customClaudeApiEndpointHost(
+                typeof effectiveAuthEnv.ANTHROPIC_BASE_URL === "string"
+                  ? effectiveAuthEnv.ANTHROPIC_BASE_URL
+                  : undefined,
+              ) !== undefined ||
+              (typeof effectiveAuthEnv.ANTHROPIC_API_KEY === "string" &&
+                effectiveAuthEnv.ANTHROPIC_API_KEY.trim().length > 0) ||
+              (typeof effectiveAuthEnv.ANTHROPIC_AUTH_TOKEN === "string" &&
+                effectiveAuthEnv.ANTHROPIC_AUTH_TOKEN.trim().length > 0) ||
+              (typeof effectiveAuthEnv.CLAUDE_CODE_OAUTH_TOKEN === "string" &&
+                effectiveAuthEnv.CLAUDE_CODE_OAUTH_TOKEN.trim().length > 0);
+            missingLocalAuthToken = !usesExplicitNonKeychainAuth;
+          }
+          if (missingLocalAuthToken) {
+            if (isClaudeKeychainAccessErrorText(stderrText)) {
+              return yield* Effect.fail(
+                new ClaudeCredentialsUnavailableError({ reason: "keychainAccessDenied" }),
+              );
             }
-          | undefined;
-        return {
-          email: account?.email,
-          subscriptionType: account?.subscriptionType,
-          tokenSource: account?.tokenSource,
-          apiKeySource: account?.apiKeySource,
-          apiProvider: account?.apiProvider,
-          slashCommands: parseClaudeInitializationCommands(init.commands),
-          ...(init.models?.length ? { models: init.models } : {}),
-          ...(usage ? { usage, usageCheckedAt } : {}),
-          ...(effortCapSources ? { effortCapSources } : {}),
-          ...(settingsBaseUrl === undefined ? {} : { settingsBaseUrl }),
-        } satisfies ClaudeCapabilitiesProbe;
-      }).pipe(
-        Effect.tap(() =>
-          graceMs > 0
-            ? Effect.sleep(graceMs).pipe(Effect.andThen(abortProbe), Effect.forkDetach)
-            : abortProbe,
+            // On macOS, Claude Code times out its `security` Keychain read after 2s and falls back
+            // to tokenSource: "none" even while `.claude.json` still records an OAuth account.
+            if (platform === "darwin") {
+              const configDir = yield* resolveClaudeHomePath(claudeSettings, claudeEnvironment);
+              if (yield* hasSavedClaudeOAuthAccount(claudeSettings, configDir, claudeEnvironment)) {
+                return yield* Effect.fail(
+                  new ClaudeCredentialsUnavailableError({ reason: "missingKeychainCredentials" }),
+                );
+              }
+            }
+          }
+          // Skip the usage IPC when initialization already proved there is no auth token, so a
+          // broken Keychain entry never triggers a second interactive prompt in the same probe.
+          const canQueryUsage = includeUsage && !missingLocalAuthToken;
+          // Usage has its own deadline so a slow optional request cannot discard initialization.
+          // Only the rate limits are read, so skip the local transcript scan that fills
+          // `behaviors`: with a few GB of transcripts it outlasts the deadline.
+          // The effort caps are read in parallel under the same deadline; workspace probes skip both.
+          const usageCheckedAt = DateTime.formatIso(yield* DateTime.now);
+          const { getSettings } = q as ClaudeSettingsQuery;
+          const [usageResult, settingsResult] = yield* Effect.all(
+            [
+              canQueryUsage
+                ? Effect.tryPromise({
+                    try: () =>
+                      q.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({
+                        skipBehaviors: true,
+                      }),
+                    catch: (cause) =>
+                      new ClaudeCapabilitiesProbeSdkError({ operation: "usage", cause }),
+                  }).pipe(Effect.timeout(DEFAULT_TIMEOUT_MS), Effect.result)
+                : Effect.undefined,
+              includeSettings && getSettings
+                ? Effect.tryPromise({
+                    try: () => getSettings.call(q),
+                    catch: (cause) =>
+                      new ClaudeCapabilitiesProbeSdkError({ operation: "settings", cause }),
+                  }).pipe(Effect.timeout(DEFAULT_TIMEOUT_MS), Effect.result)
+                : Effect.undefined,
+            ],
+            { concurrency: "unbounded" },
+          );
+          const usage =
+            usageResult && Result.isSuccess(usageResult)
+              ? {
+                  rate_limits_available: usageResult.success.rate_limits_available,
+                  rate_limits: usageResult.success.rate_limits,
+                }
+              : undefined;
+          if (canQueryUsage && !usage && isClaudeKeychainAccessErrorText(stderrText)) {
+            return yield* Effect.fail(
+              new ClaudeCredentialsUnavailableError({ reason: "keychainAccessDenied" }),
+            );
+          }
+          const settings =
+            settingsResult && Result.isSuccess(settingsResult) ? settingsResult.success : undefined;
+          const effortCapSources = parseClaudeEffortCapSources(settings);
+          // Without the CLI's merged settings, the launch endpoint still outranks user files and env.
+          const settingsBaseUrl = settings ? claudeEffectiveBaseUrl(settings) : launchBaseUrl;
+          return {
+            email: account?.email,
+            subscriptionType: account?.subscriptionType,
+            tokenSource: account?.tokenSource,
+            apiKeySource: account?.apiKeySource,
+            apiProvider: account?.apiProvider,
+            slashCommands: parseClaudeInitializationCommands(init.commands),
+            ...(init.models?.length ? { models: init.models } : {}),
+            ...(usage ? { usage, usageCheckedAt } : {}),
+            ...(effortCapSources ? { effortCapSources } : {}),
+            ...(settingsBaseUrl === undefined ? {} : { settingsBaseUrl }),
+          } satisfies ClaudeCapabilitiesProbe;
+        }).pipe(
+          Effect.tap(() =>
+            graceMs > 0
+              ? Effect.sleep(graceMs).pipe(Effect.andThen(abortProbe), Effect.forkDetach)
+              : abortProbe,
+          ),
         ),
-      ),
     ),
     Effect.onError(() => abortProbe),
     Effect.tapError((error) =>
@@ -734,6 +864,10 @@ export const probeClaudeWorkspaceSnapshot = Effect.fn("probeClaudeWorkspaceSnaps
   machineSnapshot: ServerProvider,
   cwd: string,
   environment?: NodeJS.ProcessEnv,
+  options?: {
+    readonly skipProbe?: boolean;
+    readonly onCredentialsUnavailable?: Effect.Effect<void>;
+  },
 ): Effect.fn.Return<
   ProviderWorkspaceSnapshot,
   never,
@@ -741,6 +875,14 @@ export const probeClaudeWorkspaceSnapshot = Effect.fn("probeClaudeWorkspaceSnaps
 > {
   if (!claudeSettings.enabled) return machineSnapshot;
   const skills = yield* discoverClaudeSkills(claudeSettings, cwd, environment);
+  if (options?.skipProbe) {
+    return {
+      ...machineSnapshot,
+      skills,
+      slashCommands: dedupeSlashCommands([COMPACT_SLASH_COMMAND, ...machineSnapshot.slashCommands]),
+      slashCommandsPending: false,
+    };
+  }
   const fileSystem = yield* FileSystem.FileSystem;
   // A deleted worktree can never answer the probe. Pending would make clients rescan it forever.
   const cwdExists = yield* fileSystem.exists(cwd).pipe(Effect.orElseSucceed(() => true));
@@ -749,6 +891,13 @@ export const probeClaudeWorkspaceSnapshot = Effect.fn("probeClaudeWorkspaceSnaps
     : undefined;
   const capabilities =
     probeResult && Result.isSuccess(probeResult) ? probeResult.success : undefined;
+  const credentialsUnavailable =
+    probeResult !== undefined &&
+    Result.isFailure(probeResult) &&
+    isClaudeCredentialsUnavailableError(probeResult.failure);
+  if (credentialsUnavailable && options?.onCredentialsUnavailable) {
+    yield* options.onCredentialsUnavailable;
+  }
   return {
     ...machineSnapshot,
     skills,
@@ -758,7 +907,7 @@ export const probeClaudeWorkspaceSnapshot = Effect.fn("probeClaudeWorkspaceSnaps
       COMPACT_SLASH_COMMAND,
       ...(capabilities?.slashCommands ?? machineSnapshot.slashCommands),
     ]),
-    slashCommandsPending: cwdExists && !capabilities,
+    slashCommandsPending: cwdExists && !capabilities && !credentialsUnavailable,
   };
 });
 
@@ -903,6 +1052,11 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
   const dedupedSlashCommands = dedupeSlashCommands(slashCommands);
 
   if (!capabilities) {
+    const credentialsUnavailable = isClaudeCredentialsUnavailableError(probeFailure);
+    const platform = yield* HostProcess.Platform;
+    const configDir = credentialsUnavailable
+      ? (yield* makeClaudeEnvironment(claudeSettings, resolvedEnvironment)).CLAUDE_CONFIG_DIR
+      : undefined;
     return buildServerProvider({
       presentation: CLAUDE_PRESENTATION,
       enabled: claudeSettings.enabled,
@@ -916,11 +1070,16 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
         version: parsedVersion,
         status: "warning",
         auth: { status: "unknown" },
-        message: probeFailure
-          ? Cause.isTimeoutError(probeFailure)
-            ? `Timed out after ${resolveProviderProbeTimeoutMs("claude", CAPABILITIES_PROBE_TIMEOUT_MS, resolvedEnvironment) / 1_000}s while checking Claude account status.`
-            : "Claude Agent CLI failed while checking account status."
-          : "Could not verify Claude authentication status from initialization result.",
+        ...(credentialsUnavailable
+          ? { usageLimits: makeUnavailableUsageLimits({ checkedAt, reason: "probeFailed" }) }
+          : {}),
+        message: credentialsUnavailable
+          ? claudeCredentialsUnavailableMessage({ platform, configDir })
+          : probeFailure
+            ? Cause.isTimeoutError(probeFailure)
+              ? `Timed out after ${resolveProviderProbeTimeoutMs("claude", CAPABILITIES_PROBE_TIMEOUT_MS, resolvedEnvironment) / 1_000}s while checking Claude account status.`
+              : "Claude Agent CLI failed while checking account status."
+            : "Could not verify Claude authentication status from initialization result.",
       },
     });
   }

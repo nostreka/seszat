@@ -36,3 +36,11 @@ export const readClaudeAccountIds = Effect.fn("readClaudeAccountIds")(function* 
     Effect.orElseSucceed(() => undefined),
   );
 });
+
+export const hasSavedClaudeOAuthAccount = Effect.fn("hasSavedClaudeOAuthAccount")(function* (
+  config: Pick<ClaudeSettings, "homePath">,
+  configDir: string,
+  environment: NodeJS.ProcessEnv,
+) {
+  return (yield* readClaudeAccountIds(config, configDir, environment)) !== undefined;
+});
