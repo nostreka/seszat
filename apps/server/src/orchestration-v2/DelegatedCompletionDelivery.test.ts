@@ -3,6 +3,7 @@ import {
   layer as conversationLocationStoreLayer,
 } from "../conversationLocations/ConversationLocationStore.ts";
 import { makeSubagentChildThread } from "@seszat/provider-core/server/subagentProjection";
+import type { NotificationRuns } from "@seszat/provider-core/server/notification";
 import { sourceRecordingTestLayer } from "../testkit/SourceRecording.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
@@ -983,6 +984,35 @@ it.live.each(["isolated", "shared", "linked", "restart", "mixed"] as const)(
           assert.equal(message.runId === run.id, kind !== "restart");
           if (kind === "isolated") assert.isTrue(message.context?.excludePersonalGuidance);
         }
+        // Either attempt may have started late work, with or without the run named.
+        if (kind === "restart")
+          for (const runs of [{ sourceRunId: run.id }, {}]) {
+            const messageId = MessageId.make(`late-${Object.keys(runs).length}`);
+            yield* o.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make(messageId),
+              threadId,
+              messageId,
+              text: "Command finished",
+              notification: {
+                source: { kind: "command" },
+                outcome: "completed",
+                summary: "Command finished",
+                ...runs,
+              },
+              attachments: [],
+              dispatchMode: { type: "queue_after_active" },
+              createdBy: "agent",
+              creationSource: "server",
+            });
+            const { messages } = yield* wait(threadId, (p) =>
+              p.messages.some((m) => m.id === messageId),
+            );
+            assert.equal(
+              messages.find((m) => m.id === messageId)?.context?.sourceSender,
+              "unknown",
+            );
+          }
       }).pipe(
         Effect.provide(
           ProviderReplayHarness.layerWithRegistry(
@@ -994,4 +1024,119 @@ it.live.each(["isolated", "shared", "linked", "restart", "mixed"] as const)(
       );
     }).pipe(Effect.scoped),
   20000,
+);
+
+it.live("a late notification acts for the sender of the run that started its work", () =>
+  Effect.gen(function* () {
+    const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+    const adapter = makeCapturingCodexAdapter(turns, { response: "Done", modelSelection });
+    yield* Effect.gen(function* () {
+      const o = yield* Orchestrator.OrchestratorV2;
+      const settled = (id: ThreadId, messageId: string) =>
+        o.getThreadProjection(id).pipe(
+          Effect.flatMap((p) => {
+            const run = p.runs.find((candidate) => candidate.userMessageId === messageId);
+            return run?.status === "completed"
+              ? Effect.succeed({ run, message: p.messages.find((m) => m.id === messageId)! })
+              : Effect.fail(`waiting for ${messageId} (${run?.status})`);
+          }),
+          Effect.retry({ times: 200, schedule: Schedule.spaced("25 millis") }),
+        );
+      const create = (id: string) =>
+        o
+          .dispatch({
+            type: "thread.create",
+            commandId: CommandId.make(`create-${id}`),
+            threadId: ThreadId.make(id),
+            createdBy: "user",
+            creationSource: "web",
+            projectId: null,
+            title: id,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            workspaceRoot: null,
+            worktreePath: null,
+          })
+          .pipe(Effect.as(ThreadId.make(id)));
+      const send = (threadId: ThreadId, id: string, from: "owner" | "link") =>
+        o
+          .dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(id),
+            threadId,
+            messageId: MessageId.make(id),
+            text: id,
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            ...(from === "owner"
+              ? { createdBy: "user", creationSource: "web" }
+              : {
+                  createdBy: "agent",
+                  creationSource: "mcp",
+                  context: { version: 1, records: [], senderLinkId: "peer" },
+                }),
+          })
+          .pipe(Effect.andThen(settled(threadId, id)));
+      const wake = (threadId: ThreadId, id: string, runs: NotificationRuns) =>
+        o
+          .dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(id),
+            threadId,
+            messageId: MessageId.make(id),
+            text: "Command finished",
+            notification: {
+              source: { kind: "command" },
+              outcome: "completed",
+              summary: "Command finished",
+              ...runs,
+            },
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "agent",
+            creationSource: "server",
+          })
+          .pipe(
+            Effect.andThen(settled(threadId, id)),
+            Effect.map(({ message }) => [
+              message.context?.sourceSender,
+              message.context?.excludePersonalGuidance === true,
+            ]),
+          );
+
+      const alone = yield* create("alone");
+      // A thread nobody has worked in yet, then one with a single sender.
+      assert.deepEqual(yield* wake(alone, "alone-first", {}), ["owner", false]);
+      yield* send(alone, "alone-message", "owner");
+      assert.deepEqual(yield* wake(alone, "alone-wake", {}), ["owner", false]);
+
+      const mixed = yield* create("mixed");
+      const linked = (yield* send(mixed, "from-link", "link")).run.id;
+      const owned = (yield* send(mixed, "from-owner", "owner")).run.id;
+      const [linkSender, linkExcluded] = yield* wake(mixed, "link-work", { sourceRunId: linked });
+      assert.match(String(linkSender), /^\["link","peer"/);
+      assert.isTrue(linkExcluded);
+      assert.deepEqual(yield* wake(mixed, "owner-work", { sourceRunId: owned }), ["owner", false]);
+      const unknown = ["unknown", true];
+      assert.deepEqual(yield* wake(mixed, "both-work", { sourceRunIds: [linked, owned] }), unknown);
+      assert.deepEqual(
+        yield* wake(mixed, "partly-known-work", {
+          sourceRunId: owned,
+          sourceRunsIncomplete: true,
+        }),
+        unknown,
+      );
+      assert.deepEqual(yield* wake(mixed, "unknown-work", {}), unknown);
+    }).pipe(
+      Effect.provide(
+        ProviderReplayHarness.layerWithRegistry(
+          { name: "late-notification-sender" },
+          ProviderAdapterRegistry.layerFromAdapters([adapter]),
+          { managedFolders: scratchFolders, runContinuationWorker: true },
+        ),
+      ),
+    );
+  }).pipe(Effect.scoped),
 );
