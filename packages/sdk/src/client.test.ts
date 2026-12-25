@@ -927,4 +927,32 @@ describe("Seszat SDK high-level client", () => {
       }),
     ),
   );
+
+  it.live("rejects client.connect() with lastError when reconnect is disabled", () =>
+    Effect.promise(async () => {
+      const client = createSeszatClient({
+        url: "http://127.0.0.1:3773",
+        auth: { type: "none" },
+        verifyDescriptor: true,
+        reconnect: { enabled: false },
+        fetch: async () => {
+          throw new TypeError("connect ECONNREFUSED 127.0.0.1:3773");
+        },
+      });
+      try {
+        let caught: unknown;
+        try {
+          await client.connect();
+        } catch (error) {
+          caught = error;
+        }
+        const state = await client.getState();
+        expect(state.phase).toBe("disconnected");
+        expect(state.lastError).not.toBeNull();
+        expect(caught).toBe(state.lastError);
+      } finally {
+        await client.close();
+      }
+    }),
+  );
 });

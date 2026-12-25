@@ -288,6 +288,12 @@ export const makeDirectConnection = Effect.fn("SeszatSdk.makeDirectConnection")(
   const setState = (patch: Partial<ConnectionState>) =>
     SubscriptionRef.update(state, (current) => ({ ...current, ...patch }));
 
+  const clearTerminalErrorForConnect = SubscriptionRef.update(state, (current): ConnectionState =>
+    current.phase === "disconnected" || current.phase === "blocked"
+      ? { ...current, phase: "disconnected", lastError: null, retryAtEpochMs: null }
+      : current,
+  );
+
   const clearSession = SubscriptionRef.set(sessionRef, Option.none());
 
   const openAttempt = Effect.fnUntraced(function* (attemptScope: Scope.Closeable) {
@@ -614,7 +620,11 @@ export const makeDirectConnection = Effect.fn("SeszatSdk.makeDirectConnection")(
             ),
           );
         }
-        if (current.phase === "blocked" || current.phase === "closed") {
+        if (
+          current.phase === "blocked" ||
+          current.phase === "closed" ||
+          (!reconnectEnabled && current.phase === "disconnected" && current.lastError !== null)
+        ) {
           return Effect.succeed<WaitEntry | null>({ _tag: "Terminal", state: current });
         }
         return Effect.succeed<WaitEntry | null>(null);
@@ -637,7 +647,12 @@ export const makeDirectConnection = Effect.fn("SeszatSdk.makeDirectConnection")(
             return Effect.fail(
               entry.state.lastError ??
                 new SeszatConnectionError({
-                  reason: entry.state.phase === "closed" ? "closed" : "authentication",
+                  reason:
+                    entry.state.phase === "closed"
+                      ? "closed"
+                      : entry.state.phase === "blocked"
+                        ? "authentication"
+                        : "transport",
                   detail: `Connection to ${label} entered ${entry.state.phase} state.`,
                 }),
             );
@@ -972,9 +987,9 @@ export const makeDirectConnection = Effect.fn("SeszatSdk.makeDirectConnection")(
     authState,
     state,
     session: sessionRef,
-    connect: sendSignal("connect"),
+    connect: clearTerminalErrorForConnect.pipe(Effect.andThen(sendSignal("connect"))),
     disconnect: sendSignal("disconnect"),
-    reconnect: sendSignal("reconnect"),
+    reconnect: clearTerminalErrorForConnect.pipe(Effect.andThen(sendSignal("reconnect"))),
     close: Ref.set(closedRef, true).pipe(Effect.andThen(sendSignal("close"))),
     probe,
     waitUntilConnected,

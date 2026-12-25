@@ -447,4 +447,70 @@ describe("DirectConnection transport, reconnect, and resync", () => {
       }),
     ),
   );
+
+  it.effect(
+    "fails waitUntilConnected with lastError when reconnect is disabled and allows a later retry",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          let fetchAttempts = 0;
+          let failFetch = true;
+          const host = yield* createSyntheticWsHost((socket, req) => {
+            if (req.tag === WS_METHODS.subscribeServerConfig) {
+              socket.serverMessage(
+                rpcChunkFrame(req.id, [encodeServerConfigEvent(makeServerConfigSnapshotEvent())]),
+              );
+            }
+          });
+
+          const fakeFetch: typeof globalThis.fetch = async (input, init) => {
+            const request = input instanceof Request ? input : new Request(input, init);
+            const url = new URL(request.url);
+            if (url.pathname === "/api/auth/websocket-ticket/rpc") {
+              fetchAttempts += 1;
+              if (failFetch) {
+                throw new TypeError("connect ECONNREFUSED 127.0.0.1:3773");
+              }
+              return jsonResponse({
+                ticket: `ticket-${fetchAttempts}`,
+                expiresAt: "2026-12-01T12:05:00.000Z",
+              });
+            }
+            return new Response("not found", { status: 404 });
+          };
+
+          const connection = yield* makeDirectConnection({
+            httpBaseUrl: "http://127.0.0.1:3773",
+            auth: { type: "bearer", token: "valid-token" },
+            verifyDescriptor: false,
+            reconnect: { enabled: false },
+          }).pipe(
+            Effect.provide(layerHttpClient(fakeFetch)),
+            Effect.provideService(Socket.WebSocketConstructor, host.constructor),
+          );
+
+          yield* connection.connect;
+          const error = yield* connection.waitUntilConnected().pipe(Effect.flip);
+          const afterFailure = yield* SubscriptionRef.get(connection.state);
+          expect(afterFailure.phase).toBe("disconnected");
+          expect(afterFailure.lastError).toBe(error);
+          expect(error.reason).toBe("network");
+          expect(fetchAttempts).toBe(1);
+
+          yield* TestClock.adjust("500 millis");
+          expect(fetchAttempts).toBe(1);
+
+          // A subsequent explicit connect() must clear the stale terminal error and succeed.
+          failFetch = false;
+          yield* connection.connect;
+          yield* connection.waitUntilConnected();
+          const afterRetry = yield* SubscriptionRef.get(connection.state);
+          expect(afterRetry.phase).toBe("connected");
+          expect(afterRetry.lastError).toBeNull();
+          expect(fetchAttempts).toBe(2);
+
+          yield* connection.close;
+        }),
+      ),
+  );
 });
