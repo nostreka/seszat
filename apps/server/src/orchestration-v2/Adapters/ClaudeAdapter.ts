@@ -297,6 +297,7 @@ import {
 import {
   type BackgroundWorkReport,
   backgroundWorkNotification,
+  notificationRuns,
 } from "@seszat/provider-core/server/notification";
 import * as ProviderContinuationRequests from "@seszat/provider-core/server/ProviderContinuationRequests";
 import {
@@ -7467,6 +7468,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         const listedBackgroundTaskIds = yield* Ref.make(new Set<string>());
         // Roster entries carry only Claude's task id; the timeline item is keyed by the tool call.
         const toolUseIdsByTaskId = yield* Ref.make(new Map<string, string>());
+        // The run that started each opaque task. Kept apart from the published roster, whose
+        // `runId` other parts of Seszat act on.
+        const runIdsByTaskId = new Map<string, RunId>();
         const claudeMonitors = yield* Ref.make<{
           readonly calls: ReadonlySet<string>;
           readonly tasks: ReadonlyMap<
@@ -7498,14 +7502,17 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         // out of pendingBackgroundTasksByNativeThread because a wakeup must not refuse a model or
         // mode change; replacing the process cancels it, and that clears this record too.
         const scheduleWakeupCalls = new Set<string>();
-        const scheduledWakeupsByNativeThread = new Map<string, number>();
+        const scheduledWakeupsByNativeThread = new Map<
+          string,
+          { readonly scheduledFor: number; readonly runId: RunId | null | undefined }
+        >();
         // CronCreate and /loop jobs live only in the Claude process; each turn's Stop hook reports
         // the full list, so the latest one replaces this record.
         const sessionCronNativeThreads = new Set<string>();
         // Native threads whose current turn Claude started by itself inside the early-fire margin.
         const possibleEarlyWakeNativeThreads = new Set<string>();
         // Turn starts a due or nearly due ScheduleWakeup may have caused.
-        const possibleScheduledWakeStarts = new WeakSet<SDKMessage>();
+        const possibleScheduledWakeStarts = new WeakMap<SDKMessage, RunId | null | undefined>();
         // A Monitor event wakes Claude with a bare turn and no task_notification frame, so the
         // only evidence is a turn start while a Monitor runs that no ScheduleWakeup explains.
         const monitorEventWakeStarts = new WeakSet<SDKMessage>();
@@ -7514,11 +7521,12 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           message: SDKMessage,
         ) {
           if (isClaudeTurnStartMessage(message)) {
-            const scheduledFor = scheduledWakeupsByNativeThread.get(nativeThreadId);
-            if (scheduledFor === undefined) return;
+            const wakeup = scheduledWakeupsByNativeThread.get(nativeThreadId);
+            if (wakeup === undefined) return;
+            const { scheduledFor } = wakeup;
             const now = DateTime.toEpochMillis(yield* DateTime.now);
             if (now >= scheduledFor - CLAUDE_SCHEDULED_WAKEUP_EARLY_FIRE_MARGIN_MS) {
-              possibleScheduledWakeStarts.add(message);
+              possibleScheduledWakeStarts.set(message, wakeup.runId);
             }
             if (now >= scheduledFor) {
               scheduledWakeupsByNativeThread.delete(nativeThreadId);
@@ -7558,7 +7566,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           // is recoverable, a hold that outlives its wakeup is not.
           possibleEarlyWakeNativeThreads.delete(nativeThreadId);
           if (typeof scheduledFor === "number" && scheduledFor > 0) {
-            scheduledWakeupsByNativeThread.set(nativeThreadId, scheduledFor);
+            scheduledWakeupsByNativeThread.set(nativeThreadId, {
+              scheduledFor,
+              runId: (yield* Ref.get(activeTurn))?.input.runId,
+            });
           } else {
             scheduledWakeupsByNativeThread.delete(nativeThreadId);
           }
@@ -7644,15 +7655,16 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           });
           const outcome = claudeTaskOutcome(message.status);
           const label = task?.description;
+          const runId = runIdsByTaskId.get(message.task_id);
           switch (task?.kind) {
             case "subagent":
-              return { kind: "subagent", label, outcome, childThreadId: task.childThreadId };
+              return { kind: "subagent", label, outcome, runId, childThreadId: task.childThreadId };
             case "monitor":
             case "background_task":
-              return { kind: task.kind, label, outcome };
+              return { kind: task.kind, label, outcome, runId };
             case "command":
             case undefined:
-              return { kind: "command", label, outcome };
+              return { kind: "command", label, outcome, runId };
           }
         });
         // `end` is the offered wake's last frame once known: its result, or the last frame a user turn absorbed.
@@ -12270,6 +12282,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                   : undefined),
               outcome: claudeTaskOutcome(message.status),
               childThreadId: registered?.childThreadId,
+              runId: registered?.task.runId,
             });
           }
           if (message.type === "result") {
@@ -12369,11 +12382,20 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             return;
           }
           const reports = yield* takeWakeReports(nativeThreadId);
-          const notification = backgroundWorkNotification(
-            monitorEvent
-              ? [{ kind: "monitor", outcome: "updated" }]
-              : [...(reports?.values() ?? [])].map((entry) => entry.report),
-          );
+          const notification = monitorEvent
+            ? {
+                ...backgroundWorkNotification([{ kind: "monitor", outcome: "updated" }]),
+                // The event does not name its Monitor, so it can come from any that runs.
+                ...notificationRuns(
+                  [...(yield* Ref.get(claudeMonitors)).tasks]
+                    .filter(([, task]) => task.nativeThreadId === nativeThreadId)
+                    .map(([taskId]) => runIdsByTaskId.get(taskId)),
+                ),
+              }
+            : backgroundWorkNotification(
+                [...(reports?.values() ?? [])].map((entry) => entry.report),
+              );
+          const start = buffered?.messages.find(isClaudeTurnStartMessage);
           yield* Effect.logInfo("orchestration-v2.claude-wake-turn-detected", {
             providerSessionId: input.providerSessionId,
             threadId: route.threadId,
@@ -12387,7 +12409,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             providerThreadId: route.providerThreadId,
             driver: CLAUDE_PROVIDER,
             detail: buffered?.detail ?? null,
-            ...(notification === null ? {} : { notification }),
+            ...(notification === null
+              ? notificationRuns([start && possibleScheduledWakeStarts.get(start)])
+              : { notification }),
             clearIfCurrent: retire,
             onRunEndedWithoutStarting: retire,
           });
@@ -12608,6 +12632,32 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           };
         };
 
+        const recordTaskRun = Effect.fnUntraced(function* (
+          activeContext: ActiveClaudeTurnContext | null,
+          message: Extract<SDKMessage, { readonly subtype: "task_started" }>,
+        ) {
+          if (runIdsByTaskId.has(message.task_id)) return;
+          const launch =
+            message.tool_use_id === undefined
+              ? undefined
+              : subagentToolCalls.get(message.tool_use_id);
+          const parentTaskId = Reflect.get(message, "parent_task_id");
+          let runId: RunId | null | undefined;
+          if (launch !== undefined || typeof parentTaskId === "string") {
+            // A subagent can outlive its run, so the turn running now may be another one.
+            const subagents = yield* Ref.get(sessionSubagentsByTaskId);
+            const owner =
+              (typeof parentTaskId === "string" ? subagents.get(parentTaskId) : undefined) ??
+              [...subagents.values()].find(
+                (subagent) => subagent.childThreadId === launch?.threadId,
+              );
+            runId = owner?.task.runId;
+          } else {
+            runId = activeContext?.input.runId;
+          }
+          if (runId != null) runIdsByTaskId.set(message.task_id, runId);
+        });
+
         const applyBackgroundTaskRosterMessage = Effect.fnUntraced(function* (input: {
           readonly nativeThreadId: string;
           readonly message: SDKMessage;
@@ -12662,6 +12712,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             if (!isClaudeNonSubagentTask(message)) {
               return false;
             }
+            yield* recordTaskRun(input.activeContext, message);
             const toolUseId = message.tool_use_id?.trim() || undefined;
             if (toolUseId !== undefined) {
               // A foreground command can move to the background later, so remember every one.
@@ -14004,6 +14055,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                   label: registered?.task.title ?? undefined,
                   outcome: claudeTaskOutcome(message.status),
                   childThreadId: registered?.childThreadId,
+                  runId: registered?.task.runId,
                 });
               }
             }

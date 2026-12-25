@@ -7224,6 +7224,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                         ...backgroundWorkNotification([
                           {
                             kind: "command",
+                            runId: context.projectionRunId,
                             label: item.command,
                             outcome:
                               item.exitCode === 0
@@ -8841,6 +8842,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                     notification: backgroundWorkNotification([
                       {
                         kind: "subagent",
+                        runId: parent.projectionRunId,
                         label: codexNativeSubagentLabel(task),
                         outcome: input.status,
                         childThreadId: input.context.subagent.childThreadId,

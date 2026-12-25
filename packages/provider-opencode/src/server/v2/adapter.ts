@@ -3480,6 +3480,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           text: payload.text,
           report: {
             kind: "command",
+            runId: shell?.turn?.input.runId,
             label: shell?.command ?? payload.description,
             outcome: reportOutcome(stringField(payload.metadata, "state")),
           },
@@ -3560,6 +3561,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         text: payload.text,
         report: {
           kind: "subagent",
+          runId: call?.turn.input.runId,
           label: call?.title ?? stringField(payload.metadata, "description"),
           childThreadId: call?.child?.subagent?.appThread.id,
           outcome,

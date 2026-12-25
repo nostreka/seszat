@@ -1460,8 +1460,8 @@ const make = Effect.gen(function* () {
                 : message.delegatedCompletion.snapshot.sourceRunId,
             ];
           }
-          const sourceRunId = message.notification?.sourceRunId;
-          return sourceRunId === undefined ? [] : [sourceRunId];
+          const { sourceRunId, sourceRunIds = [] } = message.notification ?? {};
+          return sourceRunId === undefined ? sourceRunIds : [sourceRunId];
         });
         if (wakes.some((parentRunId) => !dropped.has(parentRunId))) continue;
         if (wakes.length > 0 || own.some((message) => message.notification === undefined))

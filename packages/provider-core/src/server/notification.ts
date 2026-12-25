@@ -4,6 +4,7 @@ import type {
   OrchestrationV2NotificationSource,
   OrchestrationV2Subagent,
   OrchestrationV2TurnItem,
+  RunId,
   ThreadId,
 } from "@seszat/contracts";
 
@@ -18,7 +19,11 @@ export type BackgroundWork = {
   | { readonly kind: "background_task" }
 );
 
-export type BackgroundWorkReport = BackgroundWork & { readonly outcome: NotificationOutcome };
+export type BackgroundWorkReport = BackgroundWork & {
+  readonly outcome: NotificationOutcome;
+  /** The run that started the work, when the adapter knows it. */
+  readonly runId?: RunId | null | undefined;
+};
 
 const LABEL_MAX_LENGTH = 80;
 
@@ -150,6 +155,20 @@ function reportsSource(
   }
 }
 
+/** Names the runs behind a notification, or none when any of them is unknown. */
+export function notificationRuns(
+  runIds: Iterable<RunId | null | undefined>,
+): Pick<OrchestrationV2Notification, "sourceRunId" | "sourceRunIds"> {
+  const known: RunId[] = [];
+  for (const runId of new Set(runIds)) {
+    if (runId == null) return {};
+    known.push(runId);
+  }
+  const [first, ...rest] = known;
+  if (first === undefined) return {};
+  return rest.length === 0 ? { sourceRunId: first } : { sourceRunIds: known };
+}
+
 export function backgroundWorkNotification(
   reports: readonly [BackgroundWorkReport, ...ReadonlyArray<BackgroundWorkReport>],
 ): OrchestrationV2Notification;
@@ -165,6 +184,7 @@ export function backgroundWorkNotification(
   const command = rest.length === 0 && first.kind === "command" ? first.label?.trim() : undefined;
   return {
     source: reportsSource([first, ...rest]),
+    ...notificationRuns(reports.map((report) => report.runId)),
     outcome,
     summary: reportsSummary([first, ...rest]),
     ...(command && command !== reportLabel(command) ? { detail: command } : {}),

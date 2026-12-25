@@ -19,6 +19,8 @@ export interface ProviderContinuationRequest {
   readonly driver: ProviderDriverKind;
   readonly detail: string | null;
   readonly notification?: OrchestrationV2Notification;
+  /** The run that started the work, for a wake without its own notification. */
+  readonly sourceRunId?: RunId | undefined;
   readonly delegatedCompletion?: {
     readonly parentRunId: RunId;
     readonly generation: number;

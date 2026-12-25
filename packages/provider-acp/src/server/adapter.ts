@@ -9488,6 +9488,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           if (known !== undefined && acpSubagentStatusBlocksTurnSettlement(known.task.status)) {
             yield* recordWakeReport(notice.childSessionId, {
               kind: "subagent",
+              runId: known.task.runId,
               label: known.task.title ?? known.task.prompt,
               outcome: notice.status,
               childThreadId: known.childThreadId,
@@ -10428,6 +10429,12 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                     if (yield* Ref.get(stoppedRunQuarantine)) return;
                     if ((yield* Ref.get(activeSessionId)) !== incoming.sessionId) return;
                     const context = yield* backgroundCommandTurn(incoming.taskId);
+                    // Without its own record, this is only the turn running now.
+                    const launchedBy =
+                      context?.backgroundCommands.has(incoming.taskId) ||
+                      context?.toolCallIdsByBackgroundTaskId.has(incoming.taskId)
+                        ? context.input.runId
+                        : undefined;
                     let mutation = incoming;
                     if (
                       incoming.status !== "running" &&
@@ -10458,6 +10465,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                     ) {
                       yield* recordWakeReport(mutation.taskId, {
                         ...mutation.report,
+                        runId: launchedBy,
                         outcome: mutation.status,
                       });
                     }
