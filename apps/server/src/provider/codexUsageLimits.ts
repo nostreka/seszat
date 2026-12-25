@@ -23,16 +23,33 @@ interface CodexRateLimitWindow {
   readonly windowDurationMins?: number | null;
 }
 
+export interface CodexCreditsSnapshot {
+  readonly hasCredits: boolean;
+  readonly unlimited: boolean;
+  readonly balance?: string | null;
+}
+
 export interface CodexRateLimitSnapshot {
   readonly limitId?: string | null;
   readonly planType?: string | null;
   readonly rateLimitReachedType?: string | null;
   readonly primary?: CodexRateLimitWindow | null;
   readonly secondary?: CodexRateLimitWindow | null;
+  readonly credits?: CodexCreditsSnapshot | null;
   readonly individualLimit?: {
     readonly remainingPercent: number;
     readonly resetsAt: number;
   } | null;
+}
+
+/** Paid credits keep a Codex account serving after its subscription plan windows reach 100%. */
+export function codexHasPaidCredits(snapshot: CodexRateLimitSnapshot | undefined): boolean {
+  const credits = snapshot?.credits;
+  if (!credits) return false;
+  if (credits.unlimited) return true;
+  if (!credits.hasCredits) return false;
+  const balance = Number(credits.balance);
+  return Number.isFinite(balance) && balance > 0;
 }
 
 export interface CodexResetCreditsSummary {
@@ -70,6 +87,7 @@ function codexRateLimitsToWindows(
   // Keep model-specific limits out of main allowance rows; older CLIs omit limit IDs.
   if (snapshot.limitId && snapshot.limitId !== "codex") return [];
   const isMonthlyPlan = snapshot.planType === "free" || snapshot.planType === "go";
+  const creditBacked = codexHasPaidCredits(snapshot);
   const positions = [
     ["primary", snapshot.primary, isMonthlyPlan ? MONTH_MINS : SESSION_MINS],
     ["secondary", snapshot.secondary, WEEK_MINS],
@@ -86,6 +104,7 @@ function codexRateLimitsToWindows(
       kind,
       label: labelForKind(kind),
       usedPercent: clampPercent(window.usedPercent),
+      ...(creditBacked ? { exhausted: false } : {}),
       windowDurationMins,
       ...(resetsAt ? { resetsAt } : {}),
     });
@@ -185,14 +204,21 @@ export function codexRateLimitsToUpdate(
   snapshot: CodexRateLimitSnapshot,
   previous?: CodexRateLimitSnapshot,
 ): ProviderUsageLimitsUpdate | undefined {
+  const effective =
+    snapshot.credits === undefined &&
+    previous?.credits !== undefined &&
+    (!snapshot.limitId || snapshot.limitId === "codex")
+      ? { ...snapshot, credits: previous.credits }
+      : snapshot;
   const previousWindows = previous ? codexRateLimitsToWindows(previous) : [];
   // Token ticks repeat session-cached limits that may predate an account probe or reset.
-  const windows = codexRateLimitsToWindows(snapshot).filter((window) => {
+  const windows = codexRateLimitsToWindows(effective).filter((window) => {
     const existing = previousWindows.find((candidate) => candidate.id === window.id);
     return (
       !existing ||
       existing.kind !== window.kind ||
       existing.usedPercent !== window.usedPercent ||
+      existing.exhausted !== window.exhausted ||
       existing.resetsAt !== window.resetsAt ||
       existing.windowDurationMins !== window.windowDurationMins
     );
@@ -230,6 +256,7 @@ export function mergeCodexRateLimits(
       : {}),
     ...(update.primary !== undefined ? { primary: update.primary } : {}),
     ...(update.secondary !== undefined ? { secondary: update.secondary } : {}),
+    ...(update.credits !== undefined ? { credits: update.credits } : {}),
     ...(update.individualLimit !== undefined ? { individualLimit: update.individualLimit } : {}),
   };
 }
@@ -242,7 +269,7 @@ export function activeCodexUsageLimit(
   const nowMs = now === undefined ? undefined : DateTime.toEpochMillis(now);
   let resetAt: string | undefined;
   for (const window of planUsageWindows("codex", codexRateLimitsToWindows(snapshot))) {
-    if (window.usedPercent < 100) continue;
+    if (window.exhausted === false || window.usedPercent < 100) continue;
     // All exhausted windows must reset before a continuation can run.
     if (!window.resetsAt) return { resetAt: null };
     if (nowMs !== undefined && Date.parse(window.resetsAt) <= nowMs) continue;

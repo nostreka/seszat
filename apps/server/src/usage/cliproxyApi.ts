@@ -37,8 +37,14 @@ const CodexWindow = Schema.Struct({
   reset_at: Schema.optional(Schema.NullOr(Schema.Number)),
   limit_window_seconds: Schema.optional(Schema.Number),
 });
+const CodexCredits = Schema.Struct({
+  has_credits: Schema.optional(Schema.Boolean),
+  unlimited: Schema.optional(Schema.Boolean),
+  balance: Schema.optional(Schema.NullOr(Schema.Union([Schema.String, Schema.Number]))),
+});
 const CodexUsage = Schema.Struct({
   plan_type: Schema.optional(Schema.String),
+  credits: Schema.optional(Schema.NullOr(CodexCredits)),
   rate_limit: Schema.NullOr(
     Schema.Struct({
       primary_window: Schema.optional(Schema.NullOr(CodexWindow)),
@@ -496,6 +502,15 @@ export const makeCliproxyApi = Effect.gen(function* () {
               planType: planType ?? null,
               primary: toWindow(usage.rate_limit?.primary_window),
               secondary: toWindow(usage.rate_limit?.secondary_window),
+              ...(usage.credits
+                ? {
+                    credits: {
+                      hasCredits: usage.credits.has_credits === true,
+                      unlimited: usage.credits.unlimited === true,
+                      balance: usage.credits.balance == null ? null : String(usage.credits.balance),
+                    },
+                  }
+                : {}),
             },
           }),
           ...outdated,

@@ -226,7 +226,7 @@ function localBudgetForModel(
   if (exhausted) return { checkedAt: limits.checkedAt, windows: [exhausted] };
   const applicable = windows.filter(
     (window) =>
-      window.usedPercent < 100 &&
+      (window.exhausted === false || window.usedPercent < 100) &&
       (!window.modelIds || window.modelIds.includes(model)) &&
       (!window.providerIds || window.providerIds.includes(model.split("/")[0]!)),
   );
