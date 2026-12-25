@@ -12,6 +12,7 @@ import {
   type SourceBaseline,
   type ThreadId,
 } from "@seszat/contracts";
+import * as HostProcess from "@seszat/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -20,6 +21,7 @@ import * as Path from "effect/Path";
 import { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
 import { OneDevCli } from "@seszat/source-control-onedev/server/OneDevCli";
 import { SourceHistoryReader } from "../sourceRecording/SourceHistoryReader.ts";
+import { sameGitCommonDirectory } from "../sourceRecording/SourceLocationRegistry.ts";
 import { SourceRecordingService } from "../sourceRecording/SourceRecordingService.ts";
 import {
   SourceLocationStore,
@@ -109,6 +111,7 @@ export const layer = Layer.effect(
     const history = yield* SourceHistoryReader;
     const projections = yield* ProjectionStoreV2;
     const path = yield* Path.Path;
+    const platform = yield* HostProcess.Platform;
     const oneDev = yield* OneDevCli;
     const oneDevHost = yield* oneDev.environment.pipe(
       Effect.map((env) => {
@@ -340,14 +343,34 @@ export const layer = Layer.effect(
           evidences.push(yield* evidence(member, stored));
         }
       }
-      const groups = new Map<string, Array<LocationEvidence>>();
+      const groups: Array<{
+        id: string;
+        readonly items: Array<LocationEvidence>;
+      }> = [];
       for (const item of evidences) {
-        const key = item.stored.location.gitCommonDirectoryIdentity ?? item.stored.location.id;
-        groups.set(key, [...(groups.get(key) ?? []), item]);
+        const group = groups.find((candidate) =>
+          candidate.items.every((existing) =>
+            sameGitCommonDirectory(platform, existing.stored.location, item.stored.location),
+          ),
+        );
+        if (group !== undefined) {
+          group.items.push(item);
+          if (
+            item.stored.location.gitCommonDirectoryIdentity !== null &&
+            /^btrfs-[0-9a-f]+:/u.test(item.stored.location.gitCommonDirectoryIdentity)
+          ) {
+            group.id = item.stored.location.gitCommonDirectoryIdentity;
+          }
+          continue;
+        }
+        groups.push({
+          id: item.stored.location.gitCommonDirectoryIdentity ?? item.stored.location.id,
+          items: [item],
+        });
       }
       const repositories: Array<ConversationChangeRepository> = [];
       const claimedRepositoryKeys = new Set<string>();
-      for (const [id, items] of groups) {
+      for (const { id, items } of groups) {
         const identity =
           items.find((item) => item.baseline?.repository)?.baseline?.repository ?? null;
         const repositoryKey = identity?.canonicalKey.toLowerCase() ?? null;

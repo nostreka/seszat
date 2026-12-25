@@ -43,6 +43,7 @@ import {
 } from "../orchestration-v2/ThreadManagementService.ts";
 import { ModelRoutingService } from "../orchestration-v2/ModelRoutingService.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
+import * as HostProcess from "@seszat/shared/HostProcess";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
@@ -95,6 +96,7 @@ function makeHarness(
   options: {
     readonly preparedPaths?: ReadonlyMap<string, string>;
     readonly recordSources?: boolean;
+    readonly gitCommonDirectoryIdentities?: ReadonlyMap<string, string>;
   } = {},
 ) {
   const preparations: WorkingLocationPreparationInput[] = [];
@@ -191,7 +193,8 @@ function makeHarness(
               kind: "git-worktree",
               gitDirectory: `${cwd}/.git`,
               gitCommonDirectory: `${commonRoot}/.git`,
-              gitCommonDirectoryIdentity: commonRoot,
+              gitCommonDirectoryIdentity:
+                options.gitCommonDirectoryIdentities?.get(cwd) ?? commonRoot,
               registeredAt: "2026-09-21T00:00:00.000Z",
             };
             yield* sources
@@ -1639,5 +1642,160 @@ it.effect(
         [[LocationId.make("/prepared/no-ref-fresh"), "working", true]],
       );
     }).pipe(Effect.provide(harness.layer));
+  },
+);
+
+it.effect(
+  "matches a reference and expired worktree without forge identity across Btrfs identity transition",
+  () => {
+    const repoRoot = "/repos/local-only";
+    const oldWorktree = "/worktrees/local-only-old";
+    const freshWorktree = "/prepared/local-only-fresh";
+    const harness = makeHarness({
+      preparedPaths: new Map([["", freshWorktree]]),
+      gitCommonDirectoryIdentities: new Map([
+        [repoRoot, "42:12345:1700000000000"],
+        [oldWorktree, "btrfs-9f8e7d6c:12345:1700000000000"],
+        [freshWorktree, "btrfs-9f8e7d6c:12345:1700000000000"],
+      ]),
+    });
+    harness.setCommonRepositoryRoot(oldWorktree, repoRoot);
+    harness.setCommonRepositoryRoot(freshWorktree, repoRoot);
+    return Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const neutralDir = yield* fs.makeTempDirectoryScoped();
+      const threads = yield* ThreadManagementService;
+      const service = yield* ConversationLocationService;
+      const sources = yield* SourceLocationStore;
+      yield* threads.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-btrfs-expired"),
+        threadId,
+        projectId: null,
+        workspaceRoot: neutralDir,
+        title: "Expired across Btrfs transition",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const attachRef = CommandId.make("attach-btrfs-ref");
+      yield* service.request({
+        commandId: attachRef,
+        threadId,
+        change: { type: "attach", role: "reference", source: { type: "path", cwd: repoRoot } },
+      });
+      yield* service.execute(attachRef);
+
+      const attachWork = CommandId.make("attach-btrfs-work");
+      yield* service.request({
+        commandId: attachWork,
+        threadId,
+        change: { type: "attach", role: "working", source: { type: "path", cwd: oldWorktree } },
+      });
+      yield* service.execute(attachWork);
+
+      const oldId = LocationId.make(oldWorktree);
+      const stored = (yield* sources.get(oldId))!;
+      yield* sources.setHealth({
+        ...stored.health,
+        state: "retained",
+        checkedAt: "2026-12-25T10:00:00.000Z",
+      });
+      harness.setMissingLocation(oldId);
+
+      // Re-preparing from the expired worktree finds the legacy reference instead of calling
+      // validateRepository on the expired location.
+      harness.setInvalidRepository(oldId);
+      const reprepare = CommandId.make("reprepare-btrfs-from-expired");
+      yield* service.request({
+        commandId: reprepare,
+        threadId,
+        change: { type: "prepare", sourceLocationId: oldId },
+      });
+      yield* service.execute(reprepare);
+
+      const after = yield* service.read(threadId);
+      assert.deepEqual(
+        after.attachments.map((entry) => [
+          entry.location.id,
+          entry.attachment.role,
+          entry.attachment.detachedAt === null,
+        ]),
+        [
+          [LocationId.make(repoRoot), "reference", true],
+          [LocationId.make(freshWorktree), "working", true],
+        ],
+      );
+    }).pipe(Effect.provide(harness.layer), Effect.provideService(HostProcess.Platform, "linux"));
+  },
+);
+
+it.effect(
+  "deduplicates expired worktrees across Btrfs identity transition while keeping separate clones of one remote distinct",
+  () => {
+    const cloneA = "/repos/clone-a";
+    const cloneB = "/repos/clone-b";
+    const worktreeALegacy = "/worktrees/clone-a-legacy";
+    const worktreeABtrfs = "/worktrees/clone-a-btrfs";
+    const worktreeB = "/worktrees/clone-b-wt";
+    const harness = makeHarness({
+      gitCommonDirectoryIdentities: new Map([
+        [worktreeALegacy, "42:12345:1700000000000"],
+        [worktreeABtrfs, "btrfs-9f8e7d6c:12345:1700000000000"],
+        [worktreeB, "btrfs-9f8e7d6c:67890:1700000050000"],
+      ]),
+    });
+    harness.setCommonRepositoryRoot(worktreeALegacy, cloneA);
+    harness.setCommonRepositoryRoot(worktreeABtrfs, cloneA);
+    harness.setCommonRepositoryRoot(worktreeB, cloneB);
+    return Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const neutralDir = yield* fs.makeTempDirectoryScoped();
+      const threads = yield* ThreadManagementService;
+      const service = yield* ConversationLocationService;
+      const sources = yield* SourceLocationStore;
+      yield* threads.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-expired-dedupe"),
+        threadId,
+        projectId: null,
+        workspaceRoot: neutralDir,
+        title: "Expired clone dedupe",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      for (const [index, cwd] of [worktreeALegacy, worktreeABtrfs, worktreeB].entries()) {
+        const commandId = CommandId.make(`attach-exp-${index}`);
+        yield* service.request({
+          commandId,
+          threadId,
+          change: { type: "attach", role: "working", source: { type: "path", cwd } },
+        });
+        yield* service.execute(commandId);
+        const locationId = LocationId.make(cwd);
+        const stored = (yield* sources.get(locationId))!;
+        yield* sources.setHealth({
+          ...stored.health,
+          state: "retained",
+          checkedAt: `2026-12-25T10:0${index}:00.000Z`,
+        });
+        harness.setMissingLocation(locationId);
+      }
+
+      const result = yield* service.read(threadId);
+      assert.deepEqual(
+        result.attachments.map((entry) => entry.location.id),
+        [LocationId.make(worktreeABtrfs), LocationId.make(worktreeB)],
+      );
+    }).pipe(Effect.provide(harness.layer), Effect.provideService(HostProcess.Platform, "linux"));
   },
 );
