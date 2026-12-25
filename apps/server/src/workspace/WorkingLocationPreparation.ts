@@ -353,14 +353,15 @@ export const layer = Layer.effect(
                   (yield* git.resolvePrimaryRemoteName(root));
                 const remoteBranch =
                   remoteRef?.branchName ?? trackedRef?.branchName ?? source.baseRef;
-                baseRefName = remoteBranch;
                 yield* git.fetchRemoteTrackingBranch({ cwd: root, remoteName, remoteBranch });
                 targetRef = `${remoteName}/${remoteBranch}`;
-                baseCommit = (yield* git.resolveRemoteTrackingCommit({
+                const resolvedRemoteBase = yield* git.resolveRemoteTrackingCommit({
                   cwd: root,
                   refName: targetRef,
                   fallbackRemoteName: remoteName,
-                })).commitSha;
+                });
+                baseCommit = resolvedRemoteBase.commitSha;
+                baseRefName = `refs/remotes/${resolvedRemoteBase.remoteRefName}`;
               } else {
                 let startRef = source.baseRef === "-" ? "@{-1}" : source.baseRef;
                 const remote =
