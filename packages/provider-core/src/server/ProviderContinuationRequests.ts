@@ -7,6 +7,7 @@ import {
   ThreadId,
 } from "@seszat/contracts";
 import { Quiescence } from "@seszat/shared/Quiescence";
+import type { NotificationRuns } from "./notification.ts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -19,8 +20,8 @@ export interface ProviderContinuationRequest {
   readonly driver: ProviderDriverKind;
   readonly detail: string | null;
   readonly notification?: OrchestrationV2Notification;
-  /** The run that started the work, for a wake without its own notification. */
-  readonly sourceRunId?: RunId | undefined;
+  /** The runs that started the work, for a wake without its own notification. */
+  readonly sourceRuns?: NotificationRuns;
   readonly delegatedCompletion?: {
     readonly parentRunId: RunId;
     readonly generation: number;

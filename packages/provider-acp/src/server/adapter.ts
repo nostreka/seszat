@@ -9488,7 +9488,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           if (known !== undefined && acpSubagentStatusBlocksTurnSettlement(known.task.status)) {
             yield* recordWakeReport(notice.childSessionId, {
               kind: "subagent",
-              runId: known.task.runId,
+              runIds: [known.task.runId],
               label: known.task.title ?? known.task.prompt,
               outcome: notice.status,
               childThreadId: known.childThreadId,
@@ -10465,7 +10465,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                     ) {
                       yield* recordWakeReport(mutation.taskId, {
                         ...mutation.report,
-                        runId: launchedBy,
+                        runIds: [launchedBy],
                         outcome: mutation.status,
                       });
                     }

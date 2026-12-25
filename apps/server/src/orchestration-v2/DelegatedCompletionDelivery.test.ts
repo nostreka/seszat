@@ -3,6 +3,7 @@ import {
   layer as conversationLocationStoreLayer,
 } from "../conversationLocations/ConversationLocationStore.ts";
 import { makeSubagentChildThread } from "@seszat/provider-core/server/subagentProjection";
+import type { NotificationRuns } from "@seszat/provider-core/server/notification";
 import { sourceRecordingTestLayer } from "../testkit/SourceRecording.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
@@ -17,7 +18,6 @@ import {
   type ModelSelection,
   NodeId,
   type OrchestrationV2Run,
-  type OrchestrationV2Notification,
   type OrchestrationV2ThreadProjection,
   ProjectId,
   ProviderDriverKind,
@@ -984,6 +984,35 @@ it.live.each(["isolated", "shared", "linked", "restart", "mixed"] as const)(
           assert.equal(message.runId === run.id, kind !== "restart");
           if (kind === "isolated") assert.isTrue(message.context?.excludePersonalGuidance);
         }
+        // Either attempt may have started late work, with or without the run named.
+        if (kind === "restart")
+          for (const runs of [{ sourceRunId: run.id }, {}]) {
+            const messageId = MessageId.make(`late-${Object.keys(runs).length}`);
+            yield* o.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make(messageId),
+              threadId,
+              messageId,
+              text: "Command finished",
+              notification: {
+                source: { kind: "command" },
+                outcome: "completed",
+                summary: "Command finished",
+                ...runs,
+              },
+              attachments: [],
+              dispatchMode: { type: "queue_after_active" },
+              createdBy: "agent",
+              creationSource: "server",
+            });
+            const { messages } = yield* wait(threadId, (p) =>
+              p.messages.some((m) => m.id === messageId),
+            );
+            assert.equal(
+              messages.find((m) => m.id === messageId)?.context?.sourceSender,
+              "unknown",
+            );
+          }
       }).pipe(
         Effect.provide(
           ProviderReplayHarness.layerWithRegistry(
@@ -1050,11 +1079,7 @@ it.live("a late notification acts for the sender of the run that started its wor
                 }),
           })
           .pipe(Effect.andThen(settled(threadId, id)));
-      const wake = (
-        threadId: ThreadId,
-        id: string,
-        runs: Pick<OrchestrationV2Notification, "sourceRunId" | "sourceRunIds">,
-      ) =>
+      const wake = (threadId: ThreadId, id: string, runs: NotificationRuns) =>
         o
           .dispatch({
             type: "message.dispatch",
@@ -1096,6 +1121,13 @@ it.live("a late notification acts for the sender of the run that started its wor
       assert.deepEqual(yield* wake(mixed, "owner-work", { sourceRunId: owned }), ["owner", false]);
       const unknown = ["unknown", true];
       assert.deepEqual(yield* wake(mixed, "both-work", { sourceRunIds: [linked, owned] }), unknown);
+      assert.deepEqual(
+        yield* wake(mixed, "partly-known-work", {
+          sourceRunId: owned,
+          sourceRunsIncomplete: true,
+        }),
+        unknown,
+      );
       assert.deepEqual(yield* wake(mixed, "unknown-work", {}), unknown);
     }).pipe(
       Effect.provide(

@@ -21,8 +21,8 @@ export type BackgroundWork = {
 
 export type BackgroundWorkReport = BackgroundWork & {
   readonly outcome: NotificationOutcome;
-  /** The run that started the work, when the adapter knows it. */
-  readonly runId?: RunId | null | undefined;
+  /** The runs that asked for the work. Absent or nullish entries are unknown. */
+  readonly runIds?: ReadonlyArray<RunId | null | undefined> | undefined;
 };
 
 const LABEL_MAX_LENGTH = 80;
@@ -155,18 +155,22 @@ function reportsSource(
   }
 }
 
-/** Names the runs behind a notification, or none when any of them is unknown. */
+export type NotificationRuns = Pick<
+  OrchestrationV2Notification,
+  "sourceRunId" | "sourceRunIds" | "sourceRunsIncomplete"
+>;
+
+/** Names the known runs behind a notification and says when others are unknown. */
 export function notificationRuns(
-  runIds: Iterable<RunId | null | undefined>,
-): Pick<OrchestrationV2Notification, "sourceRunId" | "sourceRunIds"> {
-  const known: RunId[] = [];
-  for (const runId of new Set(runIds)) {
-    if (runId == null) return {};
-    known.push(runId);
-  }
+  runIds: ReadonlyArray<RunId | null | undefined>,
+): NotificationRuns {
+  const known = [...new Set(runIds.flatMap((runId) => runId ?? []))];
   const [first, ...rest] = known;
   if (first === undefined) return {};
-  return rest.length === 0 ? { sourceRunId: first } : { sourceRunIds: known };
+  return {
+    ...(rest.length === 0 ? { sourceRunId: first } : { sourceRunIds: known }),
+    ...(runIds.some((runId) => runId == null) ? { sourceRunsIncomplete: true as const } : {}),
+  };
 }
 
 export function backgroundWorkNotification(
@@ -184,7 +188,7 @@ export function backgroundWorkNotification(
   const command = rest.length === 0 && first.kind === "command" ? first.label?.trim() : undefined;
   return {
     source: reportsSource([first, ...rest]),
-    ...notificationRuns(reports.map((report) => report.runId)),
+    ...notificationRuns(reports.flatMap((report) => report.runIds ?? [undefined])),
     outcome,
     summary: reportsSummary([first, ...rest]),
     ...(command && command !== reportLabel(command) ? { detail: command } : {}),

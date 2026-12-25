@@ -5981,10 +5981,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           text: wakeMessage.text,
           notification: {
             ...wakeMessage.notification,
-            // Watches that several runs started share a wake; none named means unknown.
-            ...(new Set(starters).size > 1
-              ? { sourceRunIds: notificationRuns(starters).sourceRunIds ?? [] }
-              : {}),
+            // Watches that several runs started can share a wake.
+            ...(new Set(starters).size > 1 ? notificationRuns(starters) : {}),
             source:
               wake.notification.source.kind === "monitor"
                 ? {
@@ -9863,108 +9861,110 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   // How far back a notification of unknown origin looks for a second sender.
   const recentSenderRuns = 10;
 
-  /** Each run's sender and whether it withholds the library. Undefined when a run has no trigger. */
+  /** Who the runs act for. `complete` is false when a run names nobody. */
   const runSenders = Effect.fnUntraced(function* (
     source: OrchestrationV2AppThread,
     runs: ReadonlyArray<OrchestrationV2Run>,
     late: boolean,
-    firstTriggers = late,
   ) {
-    const { messages } = yield* projectionStore.getThreadRecords(
+    const { messages, attempts } = yield* projectionStore.getThreadRecords(
       source.id,
-      ["messages"],
-      firstTriggers
-        ? { messageRoles: ["user"], messageRunIds: runs.map((run) => run.id) }
-        : { messageIds: runs.flatMap((run) => run.userMessageId ?? []) },
+      ["messages", "attempts"],
+      {
+        ...(late
+          ? { messageRoles: ["user"], messageRunIds: runs.map((run) => run.id) }
+          : { messageIds: runs.flatMap((run) => run.userMessageId ?? []) }),
+        attemptIds: runs.flatMap((run) => run.activeAttemptId ?? []),
+      },
     );
-    const senders = [];
-    for (const run of runs) {
-      const trigger = messages.find((message) => message.id === run.userMessageId);
-      if (trigger === undefined) return undefined;
-      // Seszat's own compaction names nobody.
-      if (late && trigger.idleCompaction !== undefined) continue;
+    let complete = true;
+    const senders = runs.flatMap((run) => {
+      // A restart replaces the trigger under the same run ID, and any attempt may have started
+      // the late work.
+      const restarted =
+        late &&
+        (attempts.find((attempt) => attempt.id === run.activeAttemptId)?.attemptOrdinal ?? 1) > 1;
+      const triggers = messages.filter(
+        (message) =>
+          (message.id === run.userMessageId || (restarted && message.runId === run.id)) &&
+          // Seszat's own compaction names nobody.
+          !(late && message.idleCompaction !== undefined),
+      );
+      if (triggers.length === 0) complete = false;
       const started = run.activeAttemptId && runExecution.authorityForAttempt(run.activeAttemptId);
-      senders.push({
-        sender: started ?? turnSender(source, trigger),
-        exclude: messageExcludesOwnerLibrary(source, trigger),
-      });
-      // A restart replaces the trigger under the same run ID, and either attempt may have
-      // started the work.
-      const first = firstTriggers && messages.find((message) => message.runId === run.id);
-      if (first && first !== trigger) {
-        senders.push({
-          sender: turnSender(source, first),
-          exclude: messageExcludesOwnerLibrary(source, first),
-        });
-      }
-    }
-    return senders;
+      return triggers.map((message) => ({
+        sender:
+          (message.id === run.userMessageId ? started : undefined) ?? turnSender(source, message),
+        exclude: messageExcludesOwnerLibrary(source, message),
+      }));
+    });
+    return { senders, complete };
   });
 
   /**
-   * The sender that server-made work from `sourceThreadId` acts for: that of the named runs, of
-   * the turn running now ("current"), or, for a notification whose runs are unknown ("recent"),
-   * of the recent runs when they all share one.
+   * The sender that server-made work from `sourceThreadId` acts for: that of the named runs, or
+   * without any that of the turn running now. `late` work can report after other turns have run.
+   * When not all of its runs are known, the recent runs have to share the sender too.
    */
   const sourceMessageContext = Effect.fnUntraced(
     function* (
       target: OrchestrationV2AppThread,
       sourceThreadId: ThreadId,
-      from: ReadonlyArray<RunId> | "current" | "recent",
-      late = from === "recent",
+      runIds: ReadonlyArray<RunId>,
+      late?: { readonly incomplete: boolean },
     ) {
-      let source: OrchestrationV2AppThread | undefined;
-      let senders: Effect.Success<ReturnType<typeof runSenders>>;
-      if (from !== "recent") {
-        const records = yield* projectionStore.getThreadRecords(
-          sourceThreadId,
-          ["runs"],
-          from === "current"
-            ? {
+      const { thread: source, runs } = yield* projectionStore.getThreadRecords(
+        sourceThreadId,
+        ["runs"],
+        runIds.length > 0
+          ? { runIds }
+          : late
+            ? undefined
+            : {
                 runStatuses: ["preparing", "starting", "running", "waiting"],
                 includeLatestExecutedRun: true,
-              }
-            : { runIds: from },
-        );
-        source = records.thread;
-        const current = records.runs.find(isActiveRun) ?? latestExecutedRun(records.runs);
-        const runs = from !== "current" ? records.runs : current ? [current] : [];
-        if (runs.length > 0 && (from === "current" || runs.length === new Set(from).size)) {
-          senders = yield* runSenders(source, runs, late);
+              },
+      );
+      const current = runs.find(isActiveRun) ?? latestExecutedRun(runs);
+      const named =
+        runIds.length > 0
+          ? yield* runSenders(source, runs, late !== undefined)
+          : late || !current
+            ? { senders: [], complete: false }
+            : yield* runSenders(source, [current], false);
+      const senders = [...named.senders];
+      if (
+        late &&
+        (late.incomplete || !named.complete || runs.length < new Set(runIds).size || !runIds.length)
+      ) {
+        const all =
+          runIds.length === 0
+            ? runs
+            : (yield* projectionStore.getThreadRecords(sourceThreadId, ["runs"])).runs;
+        const recent = all
+          .filter(
+            (run) =>
+              run.status !== "queued" && (run.status !== "cancelled" || run.startedAt !== null),
+          )
+          .slice(-recentSenderRuns);
+        const found = yield* runSenders(source, recent, true);
+        senders.push(...found.senders);
+        // Nobody else has worked in this thread yet.
+        if (recent.length === 0 && eligibleForOwnerLibrary(source)) {
+          senders.push({ sender: "owner", exclude: false });
         }
       }
-      if (late && !senders?.length) {
-        const records = yield* projectionStore.getThreadRecords(sourceThreadId, ["runs"], {
-          latestRunLimit: recentSenderRuns,
-          runStatuses: ["preparing", "starting", "running", "waiting"],
-        });
-        source = records.thread;
-        const ran = records.runs.filter(
-          (run) =>
-            run.status !== "queued" && (run.status !== "cancelled" || run.startedAt !== null),
-        );
-        senders =
-          ran.length > 0
-            ? yield* runSenders(source, ran, true, false)
-            : // Nobody else has worked in this thread yet.
-              eligibleForOwnerLibrary(source)
-              ? [{ sender: "owner", exclude: false }]
-              : undefined;
-      }
-      const [first, ...others] = senders ?? [];
-      if (!source || !first || others.some(({ sender }) => sender !== first.sender)) {
-        return unknownSender;
-      }
-      const thread = source;
+      const [first, ...others] = senders;
+      if (!first || others.some(({ sender }) => sender !== first.sender)) return unknownSender;
       const origin = first.sender;
       const withinDelegation =
-        thread.id === target.id ||
-        (localSubagent(thread) && thread.lineage.parentThreadId === target.id) ||
-        (localSubagent(target) && target.lineage.parentThreadId === thread.id);
+        source.id === target.id ||
+        (localSubagent(source) && source.lineage.parentThreadId === target.id) ||
+        (localSubagent(target) && target.lineage.parentThreadId === source.id);
       const peer = {
         getThread: (id: ThreadId) =>
-          id === thread.id
-            ? Effect.succeed(thread)
+          id === source.id
+            ? Effect.succeed(source)
             : projectionStore
                 .getThread(id)
                 .pipe(Effect.catchCause(() => Effect.succeed(undefined))),
@@ -9972,15 +9972,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         senderThreadId: sourceThreadId,
         environmentId,
       };
-      const sameOwner = (thread.ownerSubject ?? null) === (target.ownerSubject ?? null);
+      const sameOwner = (source.ownerSubject ?? null) === (target.ownerSubject ?? null);
       const sourceSender =
         withinDelegation && sameOwner
           ? origin
           : origin === "owner" && (yield* eligibleSenderThread({ ...peer, forAuthority: true }))
             ? "owner"
             : JSON.stringify(["thread", sourceThreadId, canonicalJsonDigest(origin)]);
-      const exclude =
-        (senders ?? []).some((run) => run.exclude) || !(yield* eligibleSenderThread(peer));
+      const exclude = senders.some((run) => run.exclude) || !(yield* eligibleSenderThread(peer));
       return { sourceSender, ...(exclude && { excludePersonalGuidance: true as const }) };
     },
     Effect.catchCause(() => Effect.succeed(unknownSender)),
@@ -10087,12 +10086,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const taskIds =
         rawCommand.delegatedCompletion?.taskIds ??
         (notice?.kind === "delegated_task" ? notice.taskIds : []);
-      const late = continuesRunId === undefined && rawCommand.senderThreadId === undefined;
       const fromRun = sourceMessageContext(
         projection.thread,
         sourceId,
-        sourceRunIds.length > 0 ? sourceRunIds : late ? "recent" : "current",
-        late,
+        sourceRunIds,
+        continuesRunId === undefined && rawCommand.senderThreadId === undefined
+          ? { incomplete: rawCommand.notification?.sourceRunsIncomplete === true }
+          : undefined,
       );
       if (taskIds.length === 0) inherited = yield* fromRun;
       for (const id of taskIds) {

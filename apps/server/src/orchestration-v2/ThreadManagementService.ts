@@ -1460,7 +1460,17 @@ const make = Effect.gen(function* () {
                 : message.delegatedCompletion.snapshot.sourceRunId,
             ];
           }
-          const { sourceRunId, sourceRunIds = [] } = message.notification ?? {};
+          const { notification } = message;
+          if (notification === undefined || notification.sourceRunsIncomplete) return [];
+          // Background work that reports into a run started by something else does not make that
+          // run its own.
+          if (
+            message.id !== run.userMessageId &&
+            ["command", "monitor", "subagent", "background_task"].includes(notification.source.kind)
+          ) {
+            return [];
+          }
+          const { sourceRunId, sourceRunIds = [] } = notification;
           return sourceRunId === undefined ? sourceRunIds : [sourceRunId];
         });
         if (wakes.some((parentRunId) => !dropped.has(parentRunId))) continue;

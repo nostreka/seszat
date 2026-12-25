@@ -1093,6 +1093,8 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
     };
 
     const shellInfo = new Map<string, Shell.Info>();
+    // Outlives `shells`, because a shell can exit before its report arrives.
+    const shellRunIds = new Map<string, RunId | null>();
     const shells = new Map<
       string,
       {
@@ -2254,6 +2256,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
               (task) => task.taskId === info.id,
             );
             const held = wakeLaunchingShell(state, info.id);
+            if (target !== undefined) shellRunIds.set(info.id, target.turn.input.runId);
             shells.set(info.id, {
               state: owner,
               ...(target === undefined
@@ -3182,6 +3185,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
             event.data.metadata?.["signal"] === undefined &&
             event.data.metadata?.["timeout"] !== true
           ) {
+            shellRunIds.set(shellId, turn.input.runId);
             shells.set(shellId, {
               state,
               turn,
@@ -3480,11 +3484,12 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           text: payload.text,
           report: {
             kind: "command",
-            runId: shell?.turn?.input.runId,
+            runIds: [id === undefined ? undefined : shellRunIds.get(id)],
             label: shell?.command ?? payload.description,
             outcome: reportOutcome(stringField(payload.metadata, "state")),
           },
         });
+        if (id !== undefined) shellRunIds.delete(id);
         if (id !== undefined && shell === undefined) {
           const outcome = reportOutcome(stringField(payload.metadata, "state"));
           const known = shellInfo.get(id);
@@ -3561,7 +3566,8 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         text: payload.text,
         report: {
           kind: "subagent",
-          runId: call?.turn.input.runId,
+          // Later calls can join a running child, and OpenCode answers them all in one report.
+          runIds: calls.length === 0 ? undefined : calls.map((each) => each.turn.input.runId),
           label: call?.title ?? stringField(payload.metadata, "description"),
           childThreadId: call?.child?.subagent?.appThread.id,
           outcome,
