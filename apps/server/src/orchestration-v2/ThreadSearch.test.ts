@@ -208,13 +208,16 @@ it.layer(layerTest)("ThreadSearch", (it) => {
   it.effect("reads the newest hits without sorting all of them", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
-      const scoped = yield* sql<{
+      const scopedScan = yield* sql<{
         readonly detail: string;
-      }>`EXPLAIN QUERY PLAN ${ThreadSearch.messageHitsQuery(sql, { match: '"needle"', cjkMatch: null, substrings: "[]", shortSpellings: "[]", hitLimit: 2000, projectIds: null, threadIds: ["scope"], person: "reader" })}`;
-      const details = scoped.map((row) => row.detail).join("\n");
-      assert.match(
-        details,
-        /SEARCH messages USING INDEX orchestration_v2_projection_messages_thread_created_idx.*orchestration_v2_message_search VIRTUAL TABLE INDEX [^\n]*=/s,
+      }>`EXPLAIN QUERY PLAN ${ThreadSearch.messageHitsQuery(sql, { match: null, cjkMatch: null, substrings: "[]", shortSpellings: "[]", hitLimit: 2000, projectIds: null, threadIds: ["scope"], person: "reader" })}`;
+      assert.isTrue(
+        scopedScan.some((row) =>
+          row.detail.includes(
+            "SEARCH messages USING INDEX orchestration_v2_projection_messages_thread_created_idx",
+          ),
+        ),
+        scopedScan.map((row) => row.detail).join("\n"),
       );
       for (const [match, cjkMatch] of [
         ['"needle"', null],
@@ -222,31 +225,37 @@ it.layer(layerTest)("ThreadSearch", (it) => {
         [null, null],
       ] as const) {
         for (const person of [null, "reader"]) {
-          const plan = yield* sql<{
-            readonly detail: string;
-          }>`EXPLAIN QUERY PLAN ${ThreadSearch.messageHitsQuery(sql, { match, cjkMatch, substrings: "[]", shortSpellings: "[]", hitLimit: 2000, projectIds: null, person })}`;
-          assert.isFalse(
-            plan.some((row) => row.detail.includes("TEMP B-TREE")),
-            plan.map((row) => row.detail).join("\n"),
-          );
-          if (match !== null || cjkMatch !== null) {
-            assert.lengthOf(
-              plan.filter((row) =>
-                row.detail.startsWith("SEARCH messages USING INTEGER PRIMARY KEY"),
+          for (const threadIds of [undefined, ["scope"]] as const) {
+            if (match === null && cjkMatch === null && threadIds !== undefined) continue;
+            const plan = yield* sql<{
+              readonly detail: string;
+            }>`EXPLAIN QUERY PLAN ${ThreadSearch.messageHitsQuery(sql, { match, cjkMatch, substrings: "[]", shortSpellings: "[]", hitLimit: 2000, projectIds: null, ...(threadIds === undefined ? {} : { threadIds }), person })}`;
+            const details = plan.map((row) => row.detail).join("\n");
+            assert.isFalse(
+              plan.some((row) => row.detail.includes("TEMP B-TREE")),
+              details,
+            );
+            if (match !== null || cjkMatch !== null) {
+              assert.lengthOf(
+                plan.filter((row) =>
+                  row.detail.startsWith("SEARCH messages USING INTEGER PRIMARY KEY"),
+                ),
+                1,
+                details,
+              );
+              // Probing FTS5 by rowid with MATCH runs a virtual-table scan per message.
+              assert.notMatch(details, /VIRTUAL TABLE INDEX [^\n]*=/);
+            }
+            // A cancelled run can hold tens of thousands of items; scanning them per hit took 50 s.
+            assert.isTrue(
+              plan.some(
+                (row) =>
+                  row.detail.includes("orchestration_v2_projection_turn_items_message_ordinal_idx") &&
+                  row.detail.includes("<expr>=?"),
               ),
-              1,
-              plan.map((row) => row.detail).join("\n"),
+              details,
             );
           }
-          // A cancelled run can hold tens of thousands of items; scanning them per hit took 50 s.
-          assert.isTrue(
-            plan.some(
-              (row) =>
-                row.detail.includes("orchestration_v2_projection_turn_items_message_ordinal_idx") &&
-                row.detail.includes("<expr>=?"),
-            ),
-            plan.map((row) => row.detail).join("\n"),
-          );
         }
       }
     }),
