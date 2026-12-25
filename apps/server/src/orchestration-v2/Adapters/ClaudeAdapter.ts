@@ -12391,14 +12391,27 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           // A bare turn start names no cause, so it can come from any Monitor that runs, a
           // ScheduleWakeup that is due or a session cron, whose run is unknown.
           const start = buffered?.messages.find(isClaudeTurnStartMessage);
+          const subagents = yield* Ref.get(sessionSubagentsByTaskId);
           const possibleRuns = [
-            ...[...(yield* Ref.get(claudeMonitors)).tasks].flatMap(([taskId, task]) =>
-              task.nativeThreadId === nativeThreadId ? [runIdsByTaskId.get(taskId)] : [],
+            // A subagent that Claude resumed opens a wake without a turn start.
+            ...(buffered?.messages ?? []).flatMap((entry) =>
+              entry.type === "system" &&
+              entry.subtype === "task_started" &&
+              !isClaudeNonSubagentTask(entry)
+                ? [subagents.get(entry.task_id)?.task.runId]
+                : [],
             ),
-            ...(start !== undefined && possibleScheduledWakeStarts.has(start)
-              ? [possibleScheduledWakeStarts.get(start)]
-              : []),
-            ...(sessionCronNativeThreads.has(nativeThreadId) ? [undefined] : []),
+            ...(start === undefined
+              ? []
+              : [
+                  ...[...(yield* Ref.get(claudeMonitors)).tasks].flatMap(([taskId, task]) =>
+                    task.nativeThreadId === nativeThreadId ? [runIdsByTaskId.get(taskId)] : [],
+                  ),
+                  ...(possibleScheduledWakeStarts.has(start)
+                    ? [possibleScheduledWakeStarts.get(start)]
+                    : []),
+                  ...(sessionCronNativeThreads.has(nativeThreadId) ? [undefined] : []),
+                ]),
           ];
           const notification = backgroundWorkNotification(
             monitorEvent

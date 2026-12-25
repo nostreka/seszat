@@ -2256,7 +2256,6 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
               (task) => task.taskId === info.id,
             );
             const held = wakeLaunchingShell(state, info.id);
-            if (target !== undefined) shellRunIds.set(info.id, target.turn.input.runId);
             shells.set(info.id, {
               state: owner,
               ...(target === undefined
