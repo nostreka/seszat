@@ -12,6 +12,7 @@ import {
 import { PROVIDER_SEND_TURN_SUPPORTED_IMAGE_MIME_TYPES } from "./chatAttachment.ts";
 import { RepositoryIdentity } from "./environment.ts";
 import { GitCommandError } from "./git.ts";
+import { ProjectEntry } from "./project.ts";
 import { SourceRecordingHealth } from "./sourceLocations.ts";
 import { VcsError } from "./vcs.ts";
 
@@ -280,6 +281,12 @@ export const ThreadReadResourceInput = Schema.Union([
     kind: Schema.Literal("search"),
     query: Schema.String.check(Schema.isMaxLength(256)),
   }),
+  // One folder in the thread's own workspace. Needs the `threadFileList` capability.
+  Schema.Struct({
+    threadId: ThreadId,
+    kind: Schema.Literal("list"),
+    directoryPath: Schema.String.check(Schema.isMaxLength(4096)),
+  }),
   Schema.Struct({ threadId: ThreadId, kind: Schema.Literal("changes") }),
   Schema.Struct({
     threadId: ThreadId,
@@ -315,6 +322,11 @@ export const ThreadReadResourceResult = Schema.Union([
     kind: Schema.Literal("search"),
     /** Best match first, relative to the thread's folder. */
     files: Schema.Array(Schema.String),
+    truncated: Schema.Boolean,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("list"),
+    entries: Schema.Array(ProjectEntry),
     truncated: Schema.Boolean,
   }),
   Schema.Struct({

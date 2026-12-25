@@ -102,6 +102,26 @@ it.effect("search names only files of this folder that the thread can read", () 
         read({ threadId, kind: "search", query: "note" }, Effect.fail(denied)),
       ),
     ).toBe(true);
+
+    const list = (directoryPath: string) =>
+      read({ threadId, kind: "list", directoryPath }, Effect.void);
+    const root = yield* list("");
+    expect(root.kind).toBe("list");
+    if (root.kind === "list") {
+      expect(root.entries.map((entry) => entry.path)).toContain("src");
+      expect(root.entries.map((entry) => entry.path)).not.toContain("secret");
+      expect(root.entries.map((entry) => entry.path)).not.toContain("note-link.ts");
+      expect(root.entries.map((entry) => entry.path)).not.toContain("note-alias.ts");
+    }
+    expect(yield* list("src")).toMatchObject({
+      kind: "list",
+      entries: [{ path: "src/note.ts", kind: "file" }],
+    });
+    expect(yield* list("secret")).toEqual({ kind: "unavailable", reason: "missing" });
+    expect(yield* list("../shared")).toEqual({ kind: "unavailable", reason: "missing" });
+    expect(
+      yield* Effect.isFailure(read({ threadId, kind: "list", directoryPath: "" }, Effect.fail(denied))),
+    ).toBe(true);
   }).pipe(
     Effect.provide(layer),
     Effect.ensuring(Effect.sync(() => NodeFS.rmSync(base, { recursive: true, force: true }))),

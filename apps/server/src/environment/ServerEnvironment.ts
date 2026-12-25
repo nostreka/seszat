@@ -307,6 +307,7 @@ export const make = Effect.gen(function* () {
       ...(serverConfig.browserTabs ? { browserTabs: true } : {}),
       scopedThreadSearch: true,
       threadFileSearch: true,
+      threadFileList: true,
       ephemeralGeneration: true,
       scheduledSignals: true,
       htmlPreviewTheme: true,
