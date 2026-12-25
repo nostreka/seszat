@@ -226,15 +226,75 @@ export const initialShellStreamState: ShellStreamState = {
   synchronized: false,
 };
 
+// Only this exact pair differs at one index. Both keys are weak so hints
+// neither retain streaming history nor apply to replacement snapshots.
+const arrayReplacements = new WeakMap<
+  ReadonlyArray<unknown>,
+  WeakMap<ReadonlyArray<unknown>, number>
+>();
+
+export function getProjectionArrayReplacementIndex(
+  previous: ReadonlyArray<unknown>,
+  next: ReadonlyArray<unknown>,
+): number | undefined {
+  return arrayReplacements.get(previous)?.get(next);
+}
+
+export function recordProjectionArrayReplacement(
+  previous: ReadonlyArray<unknown>,
+  next: ReadonlyArray<unknown>,
+  index: number,
+): void {
+  if (previous === next) return;
+  let replacements = arrayReplacements.get(previous);
+  if (replacements === undefined) {
+    replacements = new WeakMap();
+    arrayReplacements.set(previous, replacements);
+  }
+  replacements.set(next, index);
+}
+
+export function replaceProjectionArrayItem<T>(
+  items: ReadonlyArray<T>,
+  index: number,
+  item: T,
+): ReadonlyArray<T> {
+  const next = items.slice();
+  next[index] = item;
+  recordProjectionArrayReplacement(items, next, index);
+  return next;
+}
+
+function findIndexById<T extends { readonly id: unknown }>(
+  items: ReadonlyArray<T>,
+  id: unknown,
+): number {
+  for (let i = 0; i < items.length; i += 1) {
+    if (items[i]!.id === id) return i;
+  }
+  return -1;
+}
+
+function removeById<T extends { readonly id: unknown }>(
+  items: ReadonlyArray<T>,
+  id: unknown,
+): ReadonlyArray<T> {
+  if (items.length === 0) return items;
+  const index = findIndexById(items, id);
+  if (index === -1) return items;
+  if (items.length === 1) return [];
+  const next = items.slice();
+  next.splice(index, 1);
+  return next;
+}
+
 function upsertById<T extends { readonly id: unknown }>(
   items: ReadonlyArray<T>,
   item: T,
 ): ReadonlyArray<T> {
-  const index = items.findIndex((candidate) => candidate.id === item.id);
+  const index = findIndexById(items, item.id);
   if (index === -1) return [...items, item];
-  const next = items.slice();
-  next[index] = item;
-  return next;
+  return replaceProjectionArrayItem(items, index, item);
 }
 
 function retainRepositoryIdentity(
@@ -348,15 +408,37 @@ export function applyShellStreamThreadPatch(
   existing: OrchestrationV2ThreadShell,
   patch: OrchestrationV2ThreadShellPatch,
 ): OrchestrationV2ThreadShell {
+  const existingRecord = existing as Readonly<Record<string, unknown>>;
+  const patchRecord = patch as Readonly<Record<string, unknown>>;
   let next: Record<string, unknown> | undefined;
-  for (const [key, value] of Object.entries(patch)) {
+  for (const key in patchRecord) {
+    if (!Object.hasOwn(patchRecord, key)) continue;
+    const value = patchRecord[key];
     if (value === undefined) continue;
+    if (sameData(existingRecord[key], value)) continue;
     next ??= { ...existing };
     next[key] = value;
   }
-  if (next === undefined) return existing;
-  const patched = next as OrchestrationV2ThreadShell;
-  return sameData(existing, patched) ? existing : patched;
+  return next === undefined ? existing : (next as OrchestrationV2ThreadShell);
+}
+
+function applyActiveThreadPatch(
+  snapshot: OrchestrationV2ShellSnapshot,
+  event: Extract<ShellStreamEvent, { readonly kind: "thread.patched" }>,
+): OrchestrationV2ShellSnapshot | null {
+  const existingIndex = findIndexById(snapshot.threads, event.threadId);
+  if (existingIndex === -1) return null;
+  const existing = snapshot.threads[existingIndex]!;
+  const patched = applyShellStreamThreadPatch(existing, event.patch);
+  if (patched === existing) {
+    return { ...snapshot, snapshotSequence: event.sequence };
+  }
+  return {
+    ...snapshot,
+    threads: replaceProjectionArrayItem(snapshot.threads, existingIndex, patched),
+    archivedThreads: removeById(snapshot.archivedThreads, event.threadId),
+    snapshotSequence: event.sequence,
+  };
 }
 
 export function applyShellStreamEvent(
@@ -373,72 +455,65 @@ export function applyShellStreamEvent(
       // repositoryIdentity while an earlier snapshot already resolved it.
       // Keep the prior identity for the same workspace root so multi-env
       // grouping does not split until a full snapshot refresh arrives.
-      const previous = snapshot.projects.find((project) => project.id === event.project.id);
+      const previousIndex = findIndexById(snapshot.projects, event.project.id);
+      const previous = previousIndex === -1 ? undefined : snapshot.projects[previousIndex];
       const project = retainRepositoryIdentity(previous, event.project);
+      if (previous !== undefined && sameData(previous, project)) {
+        return { ...snapshot, snapshotSequence: event.sequence };
+      }
       return {
         ...snapshot,
-        projects: upsertById(snapshot.projects, project),
+        projects:
+          previousIndex === -1
+            ? [...snapshot.projects, project]
+            : replaceProjectionArrayItem(snapshot.projects, previousIndex, project),
         snapshotSequence: event.sequence,
       };
     }
     case "project.removed":
       return {
         ...snapshot,
-        projects: snapshot.projects.filter((project) => project.id !== event.projectId),
+        projects: removeById(snapshot.projects, event.projectId),
         snapshotSequence: event.sequence,
       };
     case "thread.updated": {
-      const existing =
-        event.location === "active"
-          ? snapshot.threads.find((thread) => thread.id === event.thread.id)
-          : undefined;
+      const existingIndex =
+        event.location === "active" ? findIndexById(snapshot.threads, event.thread.id) : -1;
+      const existing = existingIndex === -1 ? undefined : snapshot.threads[existingIndex];
       if (existing !== undefined && sameData(existing, event.thread)) {
         return { ...snapshot, snapshotSequence: event.sequence };
       }
-      const withoutThread = (threads: OrchestrationV2ShellSnapshot["threads"]) =>
-        threads.filter((thread) => thread.id !== event.thread.id);
       return {
         ...snapshot,
         threads:
           event.location === "active"
-            ? upsertById(snapshot.threads, event.thread)
-            : withoutThread(snapshot.threads),
+            ? existingIndex === -1
+              ? [...snapshot.threads, event.thread]
+              : replaceProjectionArrayItem(snapshot.threads, existingIndex, event.thread)
+            : removeById(snapshot.threads, event.thread.id),
         // The archive has its own bounded query/subscription. Older servers may
         // still send archive-located deltas here; remove them from the normal
         // shell instead of growing its persisted cache again.
-        archivedThreads: withoutThread(snapshot.archivedThreads),
+        archivedThreads: removeById(snapshot.archivedThreads, event.thread.id),
         snapshotSequence: event.sequence,
       };
     }
     case "thread.patched": {
       if (event.location !== "active") {
-        const withoutThread = (threads: OrchestrationV2ShellSnapshot["threads"]) =>
-          threads.filter((thread) => thread.id !== event.threadId);
         return {
           ...snapshot,
-          threads: withoutThread(snapshot.threads),
-          archivedThreads: withoutThread(snapshot.archivedThreads),
+          threads: removeById(snapshot.threads, event.threadId),
+          archivedThreads: removeById(snapshot.archivedThreads, event.threadId),
           snapshotSequence: event.sequence,
         };
       }
-      const existing = snapshot.threads.find((thread) => thread.id === event.threadId);
-      if (existing === undefined) return snapshot;
-      const patched = applyShellStreamThreadPatch(existing, event.patch);
-      if (patched === existing) {
-        return { ...snapshot, snapshotSequence: event.sequence };
-      }
-      return {
-        ...snapshot,
-        threads: upsertById(snapshot.threads, patched),
-        archivedThreads: snapshot.archivedThreads.filter((thread) => thread.id !== event.threadId),
-        snapshotSequence: event.sequence,
-      };
+      return applyActiveThreadPatch(snapshot, event) ?? snapshot;
     }
     case "thread.removed":
       return {
         ...snapshot,
-        threads: snapshot.threads.filter((thread) => thread.id !== event.threadId),
-        archivedThreads: snapshot.archivedThreads.filter((thread) => thread.id !== event.threadId),
+        threads: removeById(snapshot.threads, event.threadId),
+        archivedThreads: removeById(snapshot.archivedThreads, event.threadId),
         snapshotSequence: event.sequence,
       };
     default:
@@ -483,10 +558,12 @@ export function applyShellStreamEventsWithStatus(
     if (
       event.kind === "thread.patched" &&
       event.location === "active" &&
-      event.sequence > snapshot.snapshotSequence &&
-      !snapshot.threads.some((thread) => thread.id === event.threadId)
+      event.sequence > snapshot.snapshotSequence
     ) {
-      return { snapshot, missingPatchTarget: true };
+      const next = applyActiveThreadPatch(snapshot, event);
+      return next === null
+        ? { snapshot, missingPatchTarget: true }
+        : { snapshot: next, missingPatchTarget: false };
     }
     return { snapshot: applyShellStreamEvent(snapshot, event), missingPatchTarget: false };
   }
@@ -617,19 +694,35 @@ type WithSubagentBodies = SubagentBodies & {
   readonly resultOmitted?: true;
 };
 
+/**
+ * A marked body whose record is missing, or whose record field is itself blank and marked, stays
+ * blank and marked. When `compactItemBodies` compacted a settled record to a preview with
+ * `*Omitted: true`, restoring from it preserves the preview and keeps `*Omitted: true` so detail
+ * views still know the full body lives on the server.
+ */
 export function restoreSubagentBodies<T extends WithSubagentBodies>(
   value: T,
   previous: WithSubagentBodies | undefined,
 ): T {
   if (previous === undefined) return value;
-  const prompt = value.promptOmitted === true && previous.promptOmitted !== true;
-  const result = value.resultOmitted === true && previous.resultOmitted !== true;
-  if (!prompt && !result) return value;
-  const { promptOmitted, resultOmitted, ...rest } = value;
+  const restorePrompt =
+    value.promptOmitted === true && value.prompt === "" && previous.prompt !== "";
+  const restoreResult =
+    value.resultOmitted === true && value.result === null && previous.result !== null;
+  if (!restorePrompt && !restoreResult) return value;
+  const keepPromptOmitted = restorePrompt
+    ? previous.promptOmitted === true
+    : value.promptOmitted === true;
+  const keepResultOmitted = restoreResult
+    ? previous.resultOmitted === true
+    : value.resultOmitted === true;
+  const { promptOmitted: _promptOmitted, resultOmitted: _resultOmitted, ...rest } = value;
   return {
     ...rest,
-    ...(prompt ? { prompt: previous.prompt } : promptOmitted === true ? { promptOmitted } : {}),
-    ...(result ? { result: previous.result } : resultOmitted === true ? { resultOmitted } : {}),
+    ...(restorePrompt ? { prompt: previous.prompt } : {}),
+    ...(keepPromptOmitted ? { promptOmitted: true as const } : {}),
+    ...(restoreResult ? { result: previous.result } : {}),
+    ...(keepResultOmitted ? { resultOmitted: true as const } : {}),
   } as T;
 }
 
@@ -649,7 +742,11 @@ export function restoreTurnItemBodies(
       const files =
         item.filesOmitted === true ? source.checkpointFiles(item.checkpointId) : undefined;
       if (files === undefined) return item;
-      const { filesOmitted: _filesOmitted, ...rest } = item;
+      if (files.length === 0 && (item.filesTotal?.count ?? 0) > 0) return item;
+      if (item.filesTotal !== undefined && files.length < item.filesTotal.count) {
+        return { ...item, files };
+      }
+      const { filesOmitted: _filesOmitted, filesTotal: _filesTotal, ...rest } = item;
       return { ...rest, files };
     }
     case "subagent":
@@ -935,6 +1032,15 @@ function shouldDropMissingPartialTurnItem(
   return isBelowPartialWindow(projection, item, latestLocalTurnOrdinal);
 }
 
+// The server's reasoning preview is the settled text with whitespace collapsed, cut with `…`.
+// A mismatch means the provider corrected the text, so prior streamed text is stale.
+function reasoningPreviewMatches(preview: string, text: string): boolean {
+  const collapse = (value: string) => value.replace(/\s+/gu, " ").trim();
+  return collapse(text).startsWith(
+    collapse(preview.endsWith("…") ? preview.slice(0, -1) : preview),
+  );
+}
+
 function upsertVisibleTurnItem(
   projection: OrchestrationV2ThreadProjection,
   item: OrchestrationV2TurnItem,
@@ -943,7 +1049,20 @@ function upsertVisibleTurnItem(
 ): OrchestrationV2ThreadProjection["visibleTurnItems"] {
   const rows = projection.visibleTurnItems;
   let index = rows.length - 1;
-  while (index >= 0 && rows[index]!.sourceItemId !== item.id) index -= 1;
+  // The same scan checks whether a new item can append without the ordering
+  // pass: it is later than every local row and no position needs renumbering.
+  let canAppend = true;
+  while (index >= 0) {
+    const row = rows[index]!;
+    if (row.sourceItemId === item.id) break;
+    if (
+      row.position !== index ||
+      (row.visibility === "local" && row.item.ordinal >= item.ordinal)
+    ) {
+      canAppend = false;
+    }
+    index -= 1;
+  }
   const next = {
     position: 0,
     visibility: "local" as const,
@@ -959,9 +1078,7 @@ function upsertVisibleTurnItem(
   ) {
     if (previous.item === item) return rows;
     if (previous.item.ordinal === item.ordinal) {
-      const replaced = rows.slice();
-      replaced[index] = { ...next, position: previous.position };
-      return replaced;
+      return replaceProjectionArrayItem(rows, index, { ...next, position: previous.position });
     }
   }
   if (
@@ -971,6 +1088,7 @@ function upsertVisibleTurnItem(
   ) {
     return rows;
   }
+  if (index === -1 && canAppend) return [...rows, { ...next, position: rows.length }];
   let insertion = rows.length;
   for (let candidate = 0; candidate < rows.length; candidate += 1) {
     const row = rows[candidate]!;
@@ -1065,7 +1183,7 @@ export function applyOrchestrationV2ProjectionEvent(
 
   const partialTimeline = options?.partialTimeline === true;
   const latestLocalTurnOrdinal = options?.latestLocalTurnOrdinal;
-  const base = { ...projection, updatedAt: event.occurredAt };
+  const base = event.cleanup === true ? projection : { ...projection, updatedAt: event.occurredAt };
 
   switch (event.type) {
     case "thread.pull-request-link-updated":
@@ -1157,16 +1275,17 @@ export function applyOrchestrationV2ProjectionEvent(
           ),
         ),
       };
+    // Session lifecycle is not activity, as on the server.
     case "provider-session.attached":
     case "provider-session.updated":
       return {
-        ...base,
-        providerSessions: upsertById(base.providerSessions, event.payload),
+        ...projection,
+        providerSessions: upsertById(projection.providerSessions, event.payload),
       };
     case "provider-session.detached":
       return {
-        ...base,
-        providerSessions: base.providerSessions.filter(
+        ...projection,
+        providerSessions: projection.providerSessions.filter(
           (session) => session.id !== event.payload.providerSessionId,
         ),
       };
@@ -1208,9 +1327,20 @@ export function applyOrchestrationV2ProjectionEvent(
       while (itemIndex >= 0 && projection.turnItems[itemIndex]!.id !== payload.id) {
         itemIndex -= 1;
       }
-      const deferredWork =
-        itemIndex === -1 ? undefined : projection.turnItems[itemIndex]?.deferredWork;
+      const previous = itemIndex === -1 ? undefined : projection.turnItems[itemIndex];
+      const deferredWork = previous?.deferredWork;
       if (deferredWork !== undefined) payload = { ...payload, deferredWork };
+      if (
+        payload.type === "reasoning" &&
+        payload.textOmitted === true &&
+        previous?.type === "reasoning" &&
+        previous.textOmitted !== true &&
+        previous.text.length > payload.text.length &&
+        reasoningPreviewMatches(payload.text, previous.text)
+      ) {
+        // Keep already-streamed text on screen while `textOmitted` triggers the final detail fetch.
+        payload = { ...payload, text: previous.text };
+      }
       if (
         partialTimeline &&
         itemIndex === -1 &&
@@ -1221,13 +1351,8 @@ export function applyOrchestrationV2ProjectionEvent(
       const turnItems =
         itemIndex === -1
           ? [...projection.turnItems, payload]
-          : (() => {
-              const replaced = projection.turnItems.slice();
-              replaced[itemIndex] = payload;
-              return replaced;
-            })();
+          : replaceProjectionArrayItem(projection.turnItems, itemIndex, payload);
       const next = { ...base, turnItems };
-      const previous = itemIndex === -1 ? undefined : projection.turnItems[itemIndex];
       const visible =
         payload.type === "run_interrupt_request" || previous?.type === "run_interrupt_request"
           ? { ...next, visibleTurnItems: activeVisibleTurnItems(next) }
@@ -1273,16 +1398,6 @@ export const initialThreadStreamState: ThreadStreamState = {
   partial: null,
   historyCursor: null,
 };
-
-function replaceProjectionArrayItem<T>(
-  items: ReadonlyArray<T>,
-  index: number,
-  item: T,
-): ReadonlyArray<T> {
-  const next = items.slice();
-  next[index] = item;
-  return next;
-}
 
 function applyTurnItemTextDelta(
   projection: OrchestrationV2ThreadProjection,
@@ -1360,6 +1475,26 @@ function applyTurnItemTextDelta(
   const latestLocalTurnOrdinal = options?.latestLocalTurnOrdinal;
   const turnItems = replaceProjectionArrayItem(projection.turnItems, itemIndex, nextItem);
   const next = { ...projection, updatedAt: input.occurredAt, turnItems };
+  const rows = projection.visibleTurnItems;
+  for (let visibleIndex = rows.length - 1; visibleIndex >= 0; visibleIndex -= 1) {
+    const row = rows[visibleIndex]!;
+    if (row.sourceItemId === nextItem.id) {
+      if (
+        row.visibility === "local" &&
+        row.sourceThreadId === nextItem.threadId &&
+        row.item.ordinal === nextItem.ordinal
+      ) {
+        return {
+          ...next,
+          visibleTurnItems: replaceProjectionArrayItem(rows, visibleIndex, {
+            ...row,
+            item: nextItem,
+          }),
+        };
+      }
+      break;
+    }
+  }
   return {
     ...next,
     visibleTurnItems: isOrchestrationV2TurnItemVisible({
@@ -1528,6 +1663,179 @@ export function applyThreadStreamItem(
         ? { latestLocalTurnOrdinal: turnItem.ordinal }
         : state.partial,
   };
+}
+
+function canCoalesceTextDeltas(
+  prev: OrchestrationV2ThreadTextDelta,
+  expectedOffset: number,
+  item: OrchestrationV2ThreadStreamItem,
+): item is OrchestrationV2ThreadTextDelta {
+  if (item.kind !== "text-delta") return false;
+  if (item.sequence <= prev.sequence) return false;
+  if (prev.target !== item.target || prev.id !== item.id) return false;
+  if (expectedOffset !== item.offset) return false;
+  if (prev.target === "plan") {
+    return item.target === "plan" && prev.mirrorItemId === item.mirrorItemId;
+  }
+  if (prev.done === true) return false;
+  if (prev.target === "message") {
+    return item.target === "message" && prev.mirrorItemId === item.mirrorItemId;
+  }
+  return item.target === "turn-item";
+}
+
+/**
+ * Merges consecutive compatible `text-delta` items with contiguous offsets into a single delta.
+ * When `afterSequence` is given, stale deltas at or below it are never merged with fresh ones.
+ */
+export function coalesceThreadStreamItems(
+  items: ReadonlyArray<OrchestrationV2ThreadStreamItem>,
+  afterSequence?: number,
+): ReadonlyArray<OrchestrationV2ThreadStreamItem> {
+  if (items.length <= 1) return items;
+  let out: Array<OrchestrationV2ThreadStreamItem> | undefined;
+  let floorSequence = afterSequence;
+  const raiseFloor = (sequence: number) => {
+    if (floorSequence === undefined || sequence > floorSequence) {
+      floorSequence = sequence;
+    }
+  };
+  for (let i = 0; i < items.length; i += 1) {
+    const first = items[i]!;
+    if (first.kind === "snapshot") {
+      floorSequence = first.snapshotSequence;
+    } else if (
+      first.kind === "text-delta" &&
+      (floorSequence === undefined || first.sequence > floorSequence)
+    ) {
+      let runEnd = i;
+      let prevDelta = first;
+      let expectedOffset = first.offset + first.chunk.length;
+      while (runEnd + 1 < items.length) {
+        const candidate = items[runEnd + 1]!;
+        if (!canCoalesceTextDeltas(prevDelta, expectedOffset, candidate)) break;
+        runEnd += 1;
+        prevDelta = candidate;
+        expectedOffset += candidate.chunk.length;
+      }
+      raiseFloor(prevDelta.sequence);
+      if (runEnd > i) {
+        let chunk = first.chunk;
+        for (let k = i + 1; k <= runEnd; k += 1) {
+          chunk += (items[k] as OrchestrationV2ThreadTextDelta).chunk;
+        }
+        const merged: OrchestrationV2ThreadTextDelta = {
+          ...prevDelta,
+          offset: first.offset,
+          chunk,
+        };
+        if (i === 0 && runEnd === items.length - 1) return [merged];
+        out ??= items.slice(0, i);
+        out.push(merged);
+        i = runEnd;
+        continue;
+      }
+    } else if ("sequence" in first) {
+      raiseFloor(first.sequence);
+    }
+    if (out !== undefined) out.push(first);
+  }
+  return out ?? items;
+}
+
+/**
+ * Applies a burst of thread stream items, coalescing consecutive compatible text deltas and
+ * recording transitive single-index array replacements across the batch.
+ */
+export function applyThreadStreamItems(
+  state: ThreadStreamState,
+  items: ReadonlyArray<OrchestrationV2ThreadStreamItem>,
+): ThreadStreamState {
+  if (items.length === 0) return state;
+  const coalesced = coalesceThreadStreamItems(items, state.sequence);
+  if (coalesced.length === 1) {
+    return applyThreadStreamItem(state, coalesced[0]!);
+  }
+  const initialProjection = state.projection;
+  let msgReplacement: number | null | undefined = undefined;
+  let itemReplacement: number | null | undefined = undefined;
+  let visibleReplacement: number | null | undefined = undefined;
+  const trackReplacements = (
+    prev: OrchestrationV2ThreadProjection | null,
+    next: OrchestrationV2ThreadProjection | null,
+  ) => {
+    if (initialProjection === null || prev === null || next === null) {
+      msgReplacement = null;
+      itemReplacement = null;
+      visibleReplacement = null;
+      return;
+    }
+    if (msgReplacement !== null && prev.messages !== next.messages) {
+      const idx = getProjectionArrayReplacementIndex(prev.messages, next.messages);
+      msgReplacement =
+        idx !== undefined && (msgReplacement === undefined || msgReplacement === idx) ? idx : null;
+    }
+    if (itemReplacement !== null && prev.turnItems !== next.turnItems) {
+      const idx = getProjectionArrayReplacementIndex(prev.turnItems, next.turnItems);
+      itemReplacement =
+        idx !== undefined && (itemReplacement === undefined || itemReplacement === idx)
+          ? idx
+          : null;
+    }
+    if (visibleReplacement !== null && prev.visibleTurnItems !== next.visibleTurnItems) {
+      const idx = getProjectionArrayReplacementIndex(prev.visibleTurnItems, next.visibleTurnItems);
+      visibleReplacement =
+        idx !== undefined && (visibleReplacement === undefined || visibleReplacement === idx)
+          ? idx
+          : null;
+    }
+  };
+
+  let current = state;
+  let waitingForSnapshot = false;
+  for (const item of coalesced) {
+    if (waitingForSnapshot) {
+      if (item.kind !== "snapshot") continue;
+      waitingForSnapshot = false;
+    }
+    const prevProj = current.projection;
+    const next = applyThreadStreamItem(current, item);
+    if (item.kind === "text-delta" && item.sequence > current.sequence && next === current) {
+      // Discard the rest of this tail until a repairing snapshot arrives in the batch.
+      waitingForSnapshot = true;
+      continue;
+    }
+    if (initialProjection !== null) {
+      trackReplacements(prevProj, next.projection);
+    }
+    current = next;
+  }
+
+  if (initialProjection !== null && current.projection !== null) {
+    const finalProjection = current.projection;
+    if (typeof msgReplacement === "number") {
+      recordProjectionArrayReplacement(
+        initialProjection.messages,
+        finalProjection.messages,
+        msgReplacement,
+      );
+    }
+    if (typeof itemReplacement === "number") {
+      recordProjectionArrayReplacement(
+        initialProjection.turnItems,
+        finalProjection.turnItems,
+        itemReplacement,
+      );
+    }
+    if (typeof visibleReplacement === "number") {
+      recordProjectionArrayReplacement(
+        initialProjection.visibleTurnItems,
+        finalProjection.visibleTurnItems,
+        visibleReplacement,
+      );
+    }
+  }
+  return current;
 }
 
 function projectedItemKey(row: OrchestrationV2ProjectedTurnItem): string {

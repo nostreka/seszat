@@ -5,6 +5,8 @@ import {
   ORCHESTRATION_PROTOCOL_HEADER,
   ORCHESTRATION_PROTOCOL_VERSION_TEXT,
   OrchestrationV2ShellHttpSnapshot,
+  OrchestrationV2ThreadBoundedSnapshot,
+  OrchestrationV2ThreadHistoryPage,
   OrchestrationV2ThreadTranscript,
   ThreadId,
 } from "@seszat/contracts";
@@ -16,6 +18,8 @@ import * as TestClock from "effect/testing/TestClock";
 
 import {
   fetchShellSnapshot,
+  fetchThreadBoundedSnapshot,
+  fetchThreadHistoryPage,
   fetchThreadTranscript,
   issueWebSocketTicket,
   layerHttpClient,
@@ -24,6 +28,7 @@ import {
 } from "./http.ts";
 import {
   makeShellSnapshot,
+  makeThreadProjection,
   TEST_DESCRIPTOR,
   TEST_ENVIRONMENT_ID,
   TEST_TIMESTAMP,
@@ -31,6 +36,8 @@ import {
 
 const encodeDescriptor = Schema.encodeSync(ExecutionEnvironmentDescriptor);
 const encodeShellHttp = Schema.encodeSync(OrchestrationV2ShellHttpSnapshot);
+const encodeBoundedSnapshot = Schema.encodeSync(OrchestrationV2ThreadBoundedSnapshot);
+const encodeHistoryPage = Schema.encodeSync(OrchestrationV2ThreadHistoryPage);
 const encodeTranscript = Schema.encodeSync(OrchestrationV2ThreadTranscript);
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -214,6 +221,59 @@ describe("http auth, pairing, and orchestration reads", () => {
       }).pipe(Effect.provide(layerHttpClient(fakeFetch)));
 
       expect(transcript.title).toBe("Saved Transcript");
+    }),
+  );
+
+  it.effect("forwards compactItemBodies=1 on bounded snapshot and history page requests", () =>
+    Effect.gen(function* () {
+      const seenUrls: Array<string> = [];
+      const threadId = ThreadId.make("thread-compact-http");
+      const fakeFetch: typeof globalThis.fetch = async (input, init) => {
+        const request = input instanceof Request ? input : new Request(input, init);
+        const url = new URL(request.url);
+        seenUrls.push(`${url.pathname}${url.search}`);
+        if (url.pathname === `/api/orchestration/threads/${threadId}/bounded`) {
+          return jsonResponse(
+            encodeBoundedSnapshot({
+              snapshotSequence: 3,
+              projection: makeThreadProjection({ threadId }),
+              historyCursor: null,
+              hasMoreHistory: false,
+              latestLocalTurnOrdinal: null,
+            }),
+          );
+        }
+        if (url.pathname === `/api/orchestration/threads/${threadId}/history`) {
+          return jsonResponse(
+            encodeHistoryPage({
+              snapshotSequence: 3,
+              items: [],
+              nextCursor: null,
+              hasMoreHistory: false,
+            }),
+          );
+        }
+        return new Response("not found", { status: 404 });
+      };
+
+      const authState = yield* makeDirectAuthState({ type: "bearer", token: "tok-1" });
+      yield* fetchThreadBoundedSnapshot({
+        httpBaseUrl: "http://127.0.0.1:3773",
+        authState,
+        threadId,
+        query: { compactItemBodies: true },
+      }).pipe(Effect.provide(layerHttpClient(fakeFetch)));
+      yield* fetchThreadHistoryPage({
+        httpBaseUrl: "http://127.0.0.1:3773",
+        authState,
+        threadId,
+        query: { cursor: "cur-1", compactItemBodies: true },
+      }).pipe(Effect.provide(layerHttpClient(fakeFetch)));
+
+      expect(seenUrls).toEqual([
+        `/api/orchestration/threads/${threadId}/bounded?compactItemBodies=1`,
+        `/api/orchestration/threads/${threadId}/history?cursor=cur-1&compactItemBodies=1`,
+      ]);
     }),
   );
 });
