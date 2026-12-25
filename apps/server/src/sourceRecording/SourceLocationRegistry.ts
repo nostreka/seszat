@@ -79,6 +79,66 @@ const BTRFS_VOLUME_CACHE_TTL_MS = 15_000;
 // Linux encodes the major number in bits 8–19 and 44–63 of dev_t.
 const isAnonymousLinuxDevice = (dev: bigint) => (dev & 0xfffff000000fff00n) === 0n;
 
+// Darwin assigns st_dev at mount time; an APFS reboot can renumber the same
+// volume. Keep persisted markers intact, but compare its inode and birthtime
+// within the same environment and canonical path instead of the device number.
+export const directoryIdentityKey = (platform: NodeJS.Platform, identity: string | null) =>
+  platform === "darwin" && identity !== null
+    ? identity.replace(/^\d+:(\d+:-?\d+)$/, "$1")
+    : identity;
+
+const matchesLegacyBtrfsIdentity = (recorded: string, observed: string) => {
+  const legacy = /^(\d+):(\d+:-?\d+)$/u.exec(recorded);
+  return (
+    legacy !== null &&
+    isAnonymousLinuxDevice(BigInt(legacy[1]!)) &&
+    /^btrfs-[0-9a-f]+:(\d+:-?\d+)$/u.exec(observed)?.[1] === legacy[2]
+  );
+};
+
+export const sameDirectoryIdentity = (
+  platform: NodeJS.Platform,
+  recorded: string | null,
+  observed: string | null,
+) => {
+  if (directoryIdentityKey(platform, recorded) === directoryIdentityKey(platform, observed))
+    return true;
+  if (platform !== "linux" || recorded === null || observed === null) return false;
+  // Older records have only the anonymous device number, inode and birth time.
+  return matchesLegacyBtrfsIdentity(recorded, observed);
+};
+
+export const sameRecordedDirectoryIdentity = (
+  platform: NodeJS.Platform,
+  left: string | null,
+  right: string | null,
+) =>
+  sameDirectoryIdentity(platform, left, right) ||
+  (platform === "linux" &&
+    left !== null &&
+    right !== null &&
+    matchesLegacyBtrfsIdentity(right, left));
+
+export const sameGitCommonDirectory = (
+  platform: NodeJS.Platform,
+  left: Pick<SourceLocation, "environmentId" | "gitCommonDirectory" | "gitCommonDirectoryIdentity">,
+  right: Pick<
+    SourceLocation,
+    "environmentId" | "gitCommonDirectory" | "gitCommonDirectoryIdentity"
+  >,
+) =>
+  left.gitCommonDirectory !== null &&
+  left.gitCommonDirectoryIdentity !== null &&
+  right.gitCommonDirectory !== null &&
+  right.gitCommonDirectoryIdentity !== null &&
+  left.environmentId === right.environmentId &&
+  left.gitCommonDirectory === right.gitCommonDirectory &&
+  sameRecordedDirectoryIdentity(
+    platform,
+    left.gitCommonDirectoryIdentity,
+    right.gitCommonDirectoryIdentity,
+  );
+
 const defaultBtrfsVolumeId = Effect.fnUntraced(function* (cwd: string) {
   const unavailable = (cause: unknown) =>
     new SourceLocationRegistryError({
@@ -127,24 +187,9 @@ export const layer = Layer.effect(
     const btrfsVolumeId = yield* BtrfsVolumeId;
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
 
-    // Darwin assigns st_dev at mount time; an APFS reboot can renumber the same
-    // volume. Keep persisted markers intact, but compare its inode and birthtime
-    // within the same environment and canonical path instead of the device number.
-    const identityKey = (identity: string | null) =>
-      platform === "darwin" && identity !== null
-        ? identity.replace(/^\d+:(\d+:-?\d+)$/, "$1")
-        : identity;
-    const sameDirectoryIdentity = (recorded: string | null, observed: string | null) => {
-      if (identityKey(recorded) === identityKey(observed)) return true;
-      if (platform !== "linux" || recorded === null || observed === null) return false;
-      // Older records have only the anonymous device number, inode and birth time.
-      const legacy = /^(\d+):(\d+:-?\d+)$/u.exec(recorded);
-      return (
-        legacy !== null &&
-        isAnonymousLinuxDevice(BigInt(legacy[1]!)) &&
-        /^btrfs-[0-9a-f]+:(\d+:-?\d+)$/u.exec(observed)?.[1] === legacy[2]
-      );
-    };
+    const identityKey = (identity: string | null) => directoryIdentityKey(platform, identity);
+    const matchesDirectoryIdentity = (recorded: string | null, observed: string | null) =>
+      sameDirectoryIdentity(platform, recorded, observed);
 
     const fail = (operation: string, cwd: string, cause: unknown) =>
       new SourceLocationRegistryError({
@@ -289,10 +334,10 @@ export const layer = Layer.effect(
       location.environmentId === physical.environmentId &&
       location.cwd === physical.cwd &&
       location.kind === physical.kind &&
-      sameDirectoryIdentity(location.directoryIdentity, physical.directoryIdentity) &&
+      matchesDirectoryIdentity(location.directoryIdentity, physical.directoryIdentity) &&
       location.gitDirectory === physical.gitDirectory &&
       location.gitCommonDirectory === physical.gitCommonDirectory &&
-      sameDirectoryIdentity(
+      matchesDirectoryIdentity(
         location.gitCommonDirectoryIdentity,
         physical.gitCommonDirectoryIdentity,
       );
@@ -491,7 +536,7 @@ export const layer = Layer.effect(
         physical.kind === "git-worktree" &&
         physical.environmentId === location.environmentId &&
         physical.cwd === location.cwd &&
-        sameDirectoryIdentity(location.directoryIdentity, physical.directoryIdentity);
+        matchesDirectoryIdentity(location.directoryIdentity, physical.directoryIdentity);
       if (!current && !becameRepository)
         return yield* fail("validate", location.cwd, "Physical directory identity changed.");
       const stored = yield* store.get(location.id);
@@ -558,7 +603,7 @@ export const layer = Layer.effect(
             common === null ||
             location.gitCommonDirectoryIdentity === null ||
             (yield* fs.realPath(common)) !== common ||
-            !sameDirectoryIdentity(
+            !matchesDirectoryIdentity(
               location.gitCommonDirectoryIdentity,
               yield* directoryIdentity(common),
             )

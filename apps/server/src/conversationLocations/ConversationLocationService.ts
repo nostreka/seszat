@@ -17,6 +17,7 @@ import {
   type ThreadId,
 } from "@seszat/contracts";
 import { formatConversationContext } from "@seszat/shared/conversationContext";
+import * as HostProcess from "@seszat/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -35,7 +36,10 @@ import { EffectOutboxV2 } from "../orchestration-v2/EffectOutbox.ts";
 import { ProviderAdapterRegistryV2 } from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingErrors.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
-import { SourceLocationRegistry } from "../sourceRecording/SourceLocationRegistry.ts";
+import {
+  sameGitCommonDirectory,
+  SourceLocationRegistry,
+} from "../sourceRecording/SourceLocationRegistry.ts";
 import { SourceLocationStore } from "../sourceRecording/SourceLocationStore.ts";
 import { SourceRecordingService } from "../sourceRecording/SourceRecordingService.ts";
 import {
@@ -55,23 +59,6 @@ import { LocationInstructions } from "./LocationInstructions.ts";
 import { RepositoryCheckouts } from "./RepositoryCheckouts.ts";
 
 const isLocationError = Schema.is(ConversationLocationError);
-
-const repositoryMatchKey = (
-  location: SourceLocation,
-  repository: RepositoryIdentity | null = null,
-): string =>
-  location.gitCommonDirectoryIdentity ?? repository?.canonicalKey.toLowerCase() ?? location.id;
-
-const sameRepository = (
-  a: { readonly location: SourceLocation; readonly repository?: RepositoryIdentity | null },
-  b: { readonly location: SourceLocation; readonly repository?: RepositoryIdentity | null },
-): boolean =>
-  a.location.id === b.location.id ||
-  (a.location.gitCommonDirectoryIdentity !== null &&
-    a.location.gitCommonDirectoryIdentity === b.location.gitCommonDirectoryIdentity) ||
-  (a.repository?.canonicalKey !== undefined &&
-    b.repository?.canonicalKey !== undefined &&
-    a.repository.canonicalKey.toLowerCase() === b.repository.canonicalKey.toLowerCase());
 
 export class ConversationLocationService extends Context.Service<
   ConversationLocationService,
@@ -180,6 +167,16 @@ export const layer = Layer.effect(
     const git = yield* GitVcsDriver;
     const repositories = yield* RepositoryIdentityResolver;
     const checkouts = yield* RepositoryCheckouts;
+    const platform = yield* HostProcess.Platform;
+    const sameRepository = (
+      a: { readonly location: SourceLocation; readonly repository?: RepositoryIdentity | null },
+      b: { readonly location: SourceLocation; readonly repository?: RepositoryIdentity | null },
+    ): boolean =>
+      a.location.id === b.location.id ||
+      sameGitCommonDirectory(platform, a.location, b.location) ||
+      (a.repository?.canonicalKey !== undefined &&
+        b.repository?.canonicalKey !== undefined &&
+        a.repository.canonicalKey.toLowerCase() === b.repository.canonicalKey.toLowerCase());
     const delegatedState = makeDelegatedWorkspacePreparationStore({ config, fs, path });
     // A base the repository has locally (branch, tag or commit) is used as Git reads it, so a
     // parent's unpushed branch works. An omitted base, `<remote>/<branch>`, a name the repository
@@ -1228,17 +1225,33 @@ export const layer = Layer.effect(
               }
             }
             const activeWorking = active.filter((entry) => entry.attachment.role === "working");
-            const latestExpired = new Map<
-              string,
-              ConversationLocationsResult["attachments"][number]
-            >();
+            const sameExpiredGroup = (
+              a: ConversationLocationsResult["attachments"][number],
+              b: ConversationLocationsResult["attachments"][number],
+            ): boolean =>
+              a.location.id === b.location.id ||
+              sameGitCommonDirectory(platform, a.location, b.location) ||
+              (a.location.gitCommonDirectoryIdentity === null &&
+                b.location.gitCommonDirectoryIdentity === null &&
+                a.repository?.canonicalKey !== undefined &&
+                b.repository?.canonicalKey !== undefined &&
+                a.repository.canonicalKey.toLowerCase() ===
+                  b.repository.canonicalKey.toLowerCase());
+            const latestExpired: Array<ConversationLocationsResult["attachments"][number]> = [];
             for (const entry of expiredCandidates) {
               if (activeWorking.some((working) => sameRepository(working, entry))) continue;
-              latestExpired.set(repositoryMatchKey(entry.location, entry.repository), entry);
+              const existingIndex = latestExpired.findIndex((existing) =>
+                sameExpiredGroup(existing, entry),
+              );
+              if (existingIndex === -1) {
+                latestExpired.push(entry);
+              } else {
+                latestExpired[existingIndex] = entry;
+              }
             }
             return {
               threadId,
-              attachments: [...active, ...latestExpired.values()],
+              attachments: [...active, ...latestExpired],
               desiredRevision: snapshot.desiredRevision,
               appliedRevision: snapshot.appliedRevision,
               operations: snapshot.operations,
