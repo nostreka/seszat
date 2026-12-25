@@ -113,6 +113,7 @@ export interface ThreadBoundedSnapshotQuery {
   readonly compactTurnItems?: boolean;
   readonly dedupeBodies?: boolean;
   readonly compactIds?: boolean;
+  readonly compactItemBodies?: boolean;
 }
 
 export interface ThreadHistoryPageQuery {
@@ -122,6 +123,7 @@ export interface ThreadHistoryPageQuery {
   readonly deferWork?: boolean;
   readonly detach?: boolean;
   readonly compactIds?: boolean;
+  readonly compactItemBodies?: boolean;
 }
 
 export interface PreparedWebSocketAuth {
@@ -903,6 +905,7 @@ export const fetchThreadBoundedSnapshot = Effect.fn("SeszatHttp.fetchThreadBound
       ...(input.query?.compactTurnItems === true ? { compactTurnItems: "1" } : {}),
       ...(input.query?.dedupeBodies === true ? { dedupeBodies: "1" } : {}),
       ...(input.query?.compactIds === true ? { compactIds: "1" } : {}),
+      ...(input.query?.compactItemBodies === true ? { compactItemBodies: "1" } : {}),
     };
     return yield* executeAuthenticatedHttp({
       httpBaseUrl: input.httpBaseUrl,
@@ -938,6 +941,7 @@ export const fetchThreadHistoryPage = Effect.fn("SeszatHttp.fetchThreadHistoryPa
       ...(input.query.deferWork === true ? { deferWork: "1" } : {}),
       ...(input.query.detach === true ? { detach: "1" } : {}),
       ...(input.query.compactIds === true ? { compactIds: "1" } : {}),
+      ...(input.query.compactItemBodies === true ? { compactItemBodies: "1" } : {}),
     };
     return yield* executeAuthenticatedHttp({
       httpBaseUrl: input.httpBaseUrl,

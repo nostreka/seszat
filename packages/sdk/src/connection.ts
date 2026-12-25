@@ -49,6 +49,7 @@ import {
 import {
   applyShellStreamItem,
   applyThreadStreamItem,
+  coalesceThreadStreamItems,
   initialShellStreamState,
   initialThreadStreamState,
   type ShellStreamState,
@@ -150,6 +151,7 @@ export interface ResyncingThreadSubscriptionOptions {
   readonly acceptDedupedBodies?: boolean;
   readonly acceptCompactIds?: boolean;
   readonly acceptTextDeltas?: boolean;
+  readonly acceptCompactItemBodies?: boolean;
   readonly acceptPrunedOffWindowMessages?: boolean;
 }
 
@@ -946,6 +948,9 @@ export const makeDirectConnection = Effect.fn("SeszatSdk.makeDirectConnection")(
             ...(threadOptions.acceptTextDeltas === true && mismatches < TEXT_DELTA_MISMATCH_LIMIT
               ? { acceptTextDeltas: true }
               : {}),
+            ...(threadOptions.acceptCompactItemBodies === true
+              ? { acceptCompactItemBodies: true }
+              : {}),
             ...(threadOptions.acceptPrunedOffWindowMessages === true
               ? { acceptPrunedOffWindowMessages: true }
               : {}),
@@ -953,6 +958,13 @@ export const makeDirectConnection = Effect.fn("SeszatSdk.makeDirectConnection")(
         });
 
       return subscribeDynamic(ORCHESTRATION_V2_WS_METHODS.subscribeThread, makeInput).pipe(
+        Stream.mapArray(
+          (chunk) =>
+            coalesceThreadStreamItems(chunk, state.sequence) as [
+              OrchestrationV2ThreadStreamItem,
+              ...Array<OrchestrationV2ThreadStreamItem>,
+            ],
+        ),
         Stream.mapEffect((item) =>
           Effect.sync(() => {
             if (item.kind === "snapshot") needsSnapshot = false;

@@ -203,6 +203,95 @@ describe("DirectConnection transport, reconnect, and resync", () => {
     ),
   );
 
+  it.effect("forwards acceptCompactItemBodies and coalesces burst text deltas per chunk", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const threadId = ThreadId.make("stream-coalesce");
+        const message = makeMessage({ id: "m-c", threadId, role: "assistant", text: "A" });
+        const requests: Array<unknown> = [];
+        const host = yield* createSyntheticWsHost((socket, req) => {
+          if (req.tag === WS_METHODS.subscribeServerConfig) {
+            socket.serverMessage(
+              rpcChunkFrame(req.id, [encodeServerConfigEvent(makeServerConfigSnapshotEvent())]),
+            );
+            return;
+          }
+          if (req.tag === ORCHESTRATION_V2_WS_METHODS.subscribeThread) {
+            requests.push(req.payload);
+            socket.serverMessage(
+              rpcChunkFrame(req.id, [
+                encodeThreadItem({
+                  kind: "snapshot",
+                  snapshotSequence: 1,
+                  projection: makeThreadProjection({
+                    threadId,
+                    messages: [{ ...message, text: "A", streaming: true }],
+                  }),
+                }),
+                encodeThreadItem({
+                  kind: "text-delta",
+                  sequence: 2,
+                  target: "message",
+                  id: message.id,
+                  offset: 1,
+                  chunk: "B",
+                  occurredAt: TEST_TIMESTAMP,
+                }),
+                encodeThreadItem({
+                  kind: "text-delta",
+                  sequence: 3,
+                  target: "message",
+                  id: message.id,
+                  offset: 2,
+                  chunk: "C",
+                  occurredAt: TEST_TIMESTAMP,
+                  done: true,
+                }),
+                encodeThreadItem({ kind: "synchronized" }),
+              ]),
+            );
+          }
+        });
+
+        const connection = yield* makeDirectConnection({
+          httpBaseUrl: "http://127.0.0.1:3773",
+          auth: { type: "none" },
+          verifyDescriptor: false,
+        }).pipe(
+          Effect.provide(layerHttpClient(async () => new Response(null, { status: 404 }))),
+          Effect.provideService(Socket.WebSocketConstructor, host.constructor),
+        );
+        yield* connection.connect;
+        const updates = yield* connection
+          .subscribeThread(threadId, {
+            acceptTextDeltas: true,
+            acceptCompactItemBodies: true,
+          })
+          .pipe(
+            Stream.takeUntil(({ state }) => state.synchronized),
+            Stream.runCollect,
+          );
+        expect(requests).toEqual([
+          {
+            threadId,
+            requestCompletionMarker: true,
+            acceptTextDeltas: true,
+            acceptCompactItemBodies: true,
+          },
+        ]);
+        expect(updates.map(({ item }) => item.kind)).toEqual([
+          "snapshot",
+          "text-delta",
+          "synchronized",
+        ]);
+        expect(updates.at(-1)?.state.projection?.messages[0]).toMatchObject({
+          text: "ABC",
+          streaming: false,
+        });
+      }),
+    ),
+  );
+
   it.effect(
     "reassembles split frames, reconnects with fresh wsTicket, and resyncs shell & thread",
     () =>
