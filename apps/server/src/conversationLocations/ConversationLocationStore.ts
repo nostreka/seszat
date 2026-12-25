@@ -40,7 +40,10 @@ export class ConversationLocationStore extends Context.Service<
   {
     readonly changes: (threadId: ThreadId) => Stream.Stream<void>;
     readonly notify: (threadId: ThreadId) => Effect.Effect<void>;
-    readonly list: (threadId: ThreadId) => Stored<ConversationLocationsResult["attachments"]>;
+    readonly list: (
+      threadId: ThreadId,
+      includeDetached?: boolean,
+    ) => Stored<ConversationLocationsResult["attachments"]>;
     readonly attachedCwd: (threadId: ThreadId, locationId: LocationId) => Stored<string | null>;
     readonly latestRevision: (threadId: ThreadId) => Stored<number | null>;
     readonly current: (threadId: ThreadId) => Stored<Snapshot | null>;
@@ -233,7 +236,7 @@ export const layer = Layer.effect(
             AND a.detached_at IS NULL AND s.release_pending = 0 LIMIT 1
         `.pipe(Effect.map((rows) => rows[0]?.cwd ?? null)),
         ),
-      list: (threadId) =>
+      list: (threadId, includeDetached = false) =>
         wrap(
           "list",
           Effect.gen(function* () {
@@ -254,7 +257,9 @@ export const layer = Layer.effect(
               WHERE thread_id = a.thread_id AND location_id = a.location_id
               ORDER BY rowid DESC LIMIT 1
             )
-            WHERE a.thread_id = ${threadId} AND a.detached_at IS NULL ORDER BY a.rowid`;
+            WHERE a.thread_id = ${threadId}
+              AND (${includeDetached ? 1 : 0} = 1 OR a.detached_at IS NULL)
+            ORDER BY a.rowid`;
             return yield* Effect.forEach(rows, (row) =>
               Effect.gen(function* () {
                 const attachment = yield* decodeAttachment(row.attachment);
