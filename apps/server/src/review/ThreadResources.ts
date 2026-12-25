@@ -4,6 +4,7 @@ import {
   isRuntimeModeAbove,
   ThreadImageMime,
   type ConversationChangeLocation,
+  type ProjectEntry,
   type ReviewDiffFileStat,
   type ThreadId,
   type ThreadReadResourceInput,
@@ -142,6 +143,37 @@ export const makeThreadReader = Effect.gen(function* () {
         matches.push(entry.path);
       }
       return { kind: "search", files: matches, truncated: found.truncated };
+    }
+    if (input.kind === "list") {
+      const realCwd = yield* fs.realPath(cwd);
+      const within = { ...limits, roots: [realCwd] };
+      const allowedDirectory = Effect.fnUntraced(function* (directory: string) {
+        const real = yield* fs.realPath(directory).pipe(Effect.orElseSucceed(() => null));
+        if (real === null || !isWithinRoot(path, real, realCwd)) return false;
+        if (yield* internal(real)) return false;
+        return !refuses || (!refuses(real) && !refuses(real + path.sep));
+      });
+      const targetDirectory =
+        input.directoryPath === "" ? cwd : path.resolve(cwd, input.directoryPath);
+      if (!(yield* allowedDirectory(targetDirectory)))
+        return { kind: "unavailable", reason: "missing" };
+      const listed = yield* entries
+        .list({ cwd, directoryPath: input.directoryPath })
+        .pipe(Effect.result);
+      if (listed._tag === "Failure") return { kind: "unavailable", reason: "missing" };
+      const visible: ProjectEntry[] = [];
+      for (const entry of listed.success.entries) {
+        const entryPath = path.join(cwd, entry.path);
+        if (entry.kind === "directory") {
+          if (yield* allowedDirectory(entryPath)) visible.push(entry);
+          continue;
+        }
+        const readable = yield* files
+          .resolveRead({ cwd, relativePath: entryPath }, within)
+          .pipe(Effect.orElseSucceed(() => null));
+        if (readable !== null) visible.push(entry);
+      }
+      return { kind: "list", entries: visible, truncated: listed.success.truncated };
     }
     if (input.kind === "file" || input.kind === "image" || input.kind === "download") {
       // Resolve links such as ../notes.md on the host. The actual target is

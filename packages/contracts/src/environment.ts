@@ -240,6 +240,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   htmlPreviewTheme: Schema.optionalKey(Schema.Boolean),
   /** Answers `thread.readResource` with `kind: "search"`; older servers reject the request. */
   threadFileSearch: Schema.optionalKey(Schema.Boolean),
+  /** Answers `thread.readResource` with `kind: "list"`; older servers reject the request. */
+  threadFileList: Schema.optionalKey(Schema.Boolean),
   /** Publishes a pull request refresh when linked-thread answers change; older servers need polling. */
   linkedThreadRefreshes: Schema.optionalKey(Schema.Boolean),
   /** Answers `issues.linkedThreads`, the threads an issue is linked to. */
