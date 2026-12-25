@@ -9894,6 +9894,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 driver: CODEX_PROVIDER,
                 detail:
                   "Codex returned a turn belonging to an earlier run. Stop the existing turn before retrying this message.",
+                reason: "previous_turn_active",
               });
             }
             const locationContext = turnInput.runtimePolicy.locationContext;

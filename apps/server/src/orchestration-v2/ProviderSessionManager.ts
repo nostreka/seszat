@@ -3054,7 +3054,9 @@ export const layerWithOptions = (
                             threadId: input.threadId,
                             providerThreadId: input.providerThread.id,
                             runId: input.runId,
-                            cause: "The provider session was released while the turn started.",
+                            cause: new ProviderAdapter.ProviderAdapterSessionStoppedError({
+                              driver: runtime.driver,
+                            }),
                           }),
                         ),
                   ),
