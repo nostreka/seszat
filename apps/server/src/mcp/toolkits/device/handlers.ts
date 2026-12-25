@@ -90,6 +90,12 @@ export function agentDeviceQuickStart(
     `  ${run("screenshot /tmp/shot.png")}  # ${device.platform === "ios" ? "iOS saves 1x points; add --pixel-density <n> (3 on most iPhones) for device resolution, " : ""}or call device_screenshot to look`,
     `  ${run("record start --scope device /tmp/run.mp4")}  # then record stop`,
     `  ${run("install <app> <path-to-.app-or-.apk>")}  # installs or updates in place while keeping local app data; \`reinstall\` uninstalls first and wipes local app data`,
+    // agent-device confirms a fill from an XCTest snapshot, which cuts values at 512 characters.
+    ...(device.platform === "ios"
+      ? [
+          `On iOS, fill reports TEXT_ENTRY_MISMATCH for any text over 512 characters, even when all of it went in. Do not fill again yet: run snapshot -i for a new ref (the field may have moved), read it with ${run('get text "@e5"')}, and continue if the text matches.`,
+        ]
+      : []),
     `Prefer snapshot refs over coordinates. Run ${executable} help <command> for flags and ${executable} help workflow for guides.`,
     "Do not use simctl, idb, adb or ssh for those actions. They stay fine for builds, installs, code sync, Metro, port forwards, logs, test runners and what this command cannot do; come back to it for every UI action and screenshot so the user can watch.",
     "Each device_open returns its own command; opening another device does not retarget this one.",
