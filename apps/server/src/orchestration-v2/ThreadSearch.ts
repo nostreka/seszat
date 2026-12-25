@@ -498,35 +498,31 @@ export const messageHitsQuery = (
     cjkMatch === null ? "orchestration_v2_message_search" : "orchestration_v2_message_cjk_search",
   );
   const indexMatch = cjkMatch ?? match;
-  // A small explicit scope is cheaper to probe by rowid than to find in a global FTS scan.
-  const scoped = threadIds !== undefined && threadIds.length <= 20;
-  const ftsHits = !scoped && indexMatch !== null;
-  const source = scoped
+  // Without an FTS index, a small explicit scope is cheaper to scan via the thread index
+  // than to read all messages. With an FTS index, always drive from fts_hits: probing FTS5
+  // by rowid with MATCH runs a virtual-table lookup per message, which takes seconds on long threads.
+  const scopedScan = indexMatch === null && threadIds !== undefined && threadIds.length <= 20;
+  const ftsHits = indexMatch !== null;
+  const source = ftsHits
     ? sql`
-        FROM eligible
+        FROM fts_hits
         CROSS JOIN orchestration_v2_projection_messages AS messages
-          INDEXED BY orchestration_v2_projection_messages_thread_created_idx
-          ON messages.thread_id = eligible.thread_id
-        ${indexMatch === null ? sql`` : sql`CROSS JOIN ${index} ON ${index}.rowid = messages.rowid`}
-        WHERE ${
-          indexMatch === null
-            ? indexedMessageCondition(sql)
-            : sql`${index} MATCH ${indexMatch}
-          AND ${nonPlaceholderMessageCondition(sql)}`
-        }
+          ON messages.rowid = fts_hits.rowid
+        INNER JOIN eligible ON eligible.thread_id = messages.thread_id
+        WHERE ${nonPlaceholderMessageCondition(sql)}
       `
-    : indexMatch === null
+    : scopedScan
       ? sql`
-          FROM orchestration_v2_projection_messages AS messages
-          INNER JOIN eligible ON eligible.thread_id = messages.thread_id
+          FROM eligible
+          CROSS JOIN orchestration_v2_projection_messages AS messages
+            INDEXED BY orchestration_v2_projection_messages_thread_created_idx
+            ON messages.thread_id = eligible.thread_id
           WHERE ${indexedMessageCondition(sql)}
         `
       : sql`
-          FROM fts_hits
-          CROSS JOIN orchestration_v2_projection_messages AS messages
-            ON messages.rowid = fts_hits.rowid
+          FROM orchestration_v2_projection_messages AS messages
           INNER JOIN eligible ON eligible.thread_id = messages.thread_id
-          WHERE ${nonPlaceholderMessageCondition(sql)}
+          WHERE ${indexedMessageCondition(sql)}
         `;
   return sql`
     WITH eligible AS MATERIALIZED (
@@ -590,7 +586,7 @@ export const messageHitsQuery = (
       }
     -- The index's own rowid, so FTS5 returns hits newest first and stops at
     -- the limit; ordering by the messages table's rowid sorts every hit.
-    ORDER BY ${ftsHits ? sql`fts_hits.rowid` : indexMatch === null ? sql`messages.rowid` : sql`${index}.rowid`} DESC
+    ORDER BY ${ftsHits ? sql`fts_hits.rowid` : sql`messages.rowid`} DESC
     LIMIT ${hitLimit}
   `;
 };
