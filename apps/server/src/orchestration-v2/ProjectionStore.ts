@@ -7522,7 +7522,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             const messageIds = [run, unsentSource].flatMap((source) =>
               source === undefined ? [] : [source.userMessageId],
             );
-            // Earlier slash command turns defer context too; isSlashCommandMessage narrows the match.
+            // Earlier slash command and provider continuation turns defer context too;
+            // ProviderTurnStartService narrows the match.
             const messages = yield* sql<PayloadRow>`
               SELECT payload_json FROM (
                 SELECT payload_json, created_at, message_id FROM orchestration_v2_projection_messages
@@ -7530,6 +7531,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 UNION
                 SELECT payload_json, created_at, message_id FROM orchestration_v2_projection_messages
                 WHERE thread_id = ${threadId} AND ${sql.literal(DEFERRED_COMMAND_MESSAGE_CONDITION)}
+                UNION
+                SELECT payload_json, created_at, message_id FROM orchestration_v2_projection_messages
+                WHERE thread_id = ${threadId}
+                  AND json_extract(payload_json, '$.createdBy') = 'agent'
+                  AND json_extract(payload_json, '$.creationSource') = 'provider'
               ) ORDER BY created_at ASC, message_id ASC
             `.pipe(Effect.flatMap(decodeRows(decodeMessagePayload, threadId)));
             const conversation = yield* sql<{ present: number }>`

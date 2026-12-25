@@ -11436,8 +11436,9 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
          * agy keeps the system prompt a session opened with and appends a different one when it
          * resumes, so a session never continues under other owner instructions. Refused as a
          * resume, the turn's caller opens a fresh session instead (`forceNewNativeThread`).
-         * Only a wake the session still owes may drain there after an owner edit, and never once
-         * the instructions are withdrawn.
+         * Only a wake the session still owes may drain there after an owner edit or when owner
+         * instructions are added to an uninstructed session, and never once instructions are
+         * withdrawn.
          */
         const refuseOtherOwnerInstructions = Effect.fnUntraced(function* (
           next: string | undefined,
@@ -11445,11 +11446,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         ) {
           const ownerInstructions = next || undefined;
           if (!carriesInstructions || ownerInstructions === sessionOwnerInstructions) return;
-          if (
-            ownerInstructions !== undefined &&
-            sessionOwnerInstructions !== undefined &&
-            (yield* drainsOwedWake)
-          ) {
+          if (ownerInstructions !== undefined && (yield* drainsOwedWake)) {
             return;
           }
           return yield* new EffectAcpErrors.AcpRequestError({

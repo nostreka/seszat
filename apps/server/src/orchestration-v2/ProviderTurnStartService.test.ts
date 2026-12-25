@@ -11,6 +11,7 @@ import {
   ThreadId,
 } from "@seszat/contracts";
 import * as IdAllocator from "@seszat/provider-core/server/IdAllocator";
+import { ContextHandoffBackgroundWorkError } from "@seszat/provider-core/server/failure";
 import * as ProviderContinuationRequests from "@seszat/provider-core/server/ProviderContinuationRequests";
 import * as ProviderHost from "@seszat/provider-core/server/ProviderHost";
 import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@seszat/provider-core/server/runtimeInstructions";
@@ -170,10 +171,14 @@ const antigravityThread = (name: string) => {
     });
 
     // agy replies after its turn settled, which wakes the thread under `next` owner instructions.
-    const wake = Effect.fn(function* (next: string | undefined, nativeId: string) {
+    const wake = Effect.fn(function* (
+      next: string | undefined,
+      nativeId: string,
+      agy?: (typeof fakeAgy.agys)[number],
+    ) {
       rules.current = next;
       const runs = (yield* orchestrator.getThreadProjection(threadId)).runs.length;
-      yield* fakeAgy.agys.at(-1)!.reply!(nativeId, "Done in the background.");
+      yield* (agy ?? fakeAgy.agys.at(-1)!).reply!(nativeId, "Done in the background.");
       return yield* ended(runs + 1);
     });
 
@@ -187,7 +192,7 @@ const antigravityThread = (name: string) => {
       assert.isEmpty(fakeAgy.agys);
       return turn;
     });
-    return { send, wake, revisionOf, dispatch, rules, orchestrator, waitingTurn };
+    return { send, wake, revisionOf, dispatch, rules, orchestrator, waitingTurn, sql };
   });
   return { fakeAgy, layer, start };
 };
@@ -295,6 +300,143 @@ it.effect("wakes the thread again after a refused wake run", () => {
     const drained = yield* wake(rulesA, "agy-session-1");
     assert.equal(drained.run.status, "completed");
     assert.equal(drained.nativeId, "agy-session-1");
+  }).pipe(Effect.provide(layer));
+});
+
+// regression: a wake owed by an uninstructed session (or one whose guidance binding is absent)
+// must drain in that session instead of failing with ContextHandoffBackgroundWorkError when owner
+// instructions are active; the next user turn then moves to a fresh session.
+it.effect(
+  "drains a wake in an uninstructed session after owner instructions are added, then moves to a fresh one",
+  () => {
+    const { fakeAgy, layer, start } = antigravityThread("antigravity-uninstructed-wake");
+    return Effect.gen(function* () {
+      const { send, wake, revisionOf } = yield* start;
+      const first = yield* send(undefined);
+      assert.equal(first.nativeId, "agy-session-1");
+      assert.isUndefined(yield* revisionOf(first.nativeId));
+
+      const drained = yield* wake(rulesA, "agy-session-1");
+      assert.equal(drained.run.status, "completed");
+      assert.include(drained.message, { createdBy: "agent", creationSource: "provider" });
+      assert.equal(drained.nativeId, "agy-session-1");
+      assert.equal(fakeAgy.agys.length, 1);
+
+      const next = yield* send(rulesA);
+      assert.equal(next.nativeId, "agy-session-2");
+      assert.equal(
+        fakeAgy.agys.at(-1)?.append,
+        `${rulesA}\n\n${PULL_REQUEST_LINKING_INSTRUCTIONS}`,
+      );
+    }).pipe(Effect.provide(layer));
+  },
+);
+
+// regression: a real fresh-session handoff while background work is still pending remains rejected
+// with ContextHandoffBackgroundWorkError, while the owed wake itself can still drain and unblock it.
+it.effect(
+  "still rejects a fresh-session handoff while background work is pending, then unblocks after the wake drains",
+  () => {
+    const { fakeAgy, layer, start } = antigravityThread("antigravity-handoff-background-work");
+    return Effect.gen(function* () {
+      const { send, dispatch, wake, sql } = yield* start;
+      yield* send(rulesA);
+
+      // A withdrawn wake leaves the reply buffered on agy-session-1.
+      const refusedWake = yield* wake(undefined, "agy-session-1");
+      assert.notEqual(refusedWake.run.status, "completed");
+
+      // A user turn that requires a fresh session is still rejected with ContextHandoffBackgroundWorkError.
+      const refusedHandoff = yield* dispatch(rulesB);
+      assert.equal(refusedHandoff.run.status, "failed");
+      assert.equal(
+        refusedHandoff.projection.turnItems.findLast((item) => item.type === "error")?.failure
+          .message,
+        new ContextHandoffBackgroundWorkError().message,
+      );
+      assert.equal(fakeAgy.agys.length, 1);
+
+      // Clear the guidance binding to also exercise a session whose native binding was absent.
+      yield* sql`DELETE FROM guidance_sessions WHERE native_id = 'agy-session-1'`;
+
+      // The owed wake drains in agy-session-1 even without a stored guidance binding.
+      const drained = yield* wake(rulesB, "agy-session-1");
+      assert.equal(drained.run.status, "completed");
+      assert.equal(drained.nativeId, "agy-session-1");
+      assert.equal(fakeAgy.agys.length, 1);
+
+      // Once drained, the next user turn moves cleanly to a fresh session.
+      const next = yield* send(rulesB);
+      assert.equal(next.nativeId, "agy-session-2");
+    }).pipe(Effect.provide(layer));
+  },
+);
+
+// regression: a wake run sends no prompt, so a pending merge-back handoff on the resumed session
+// must neither rotate/fail the wake nor be dropped before the next user prompt receives it.
+it.effect("defers a pending merge-back handoff across a wake and delivers it to the next user prompt", () => {
+  const { fakeAgy, layer, start } = antigravityThread("antigravity-wake-defers-merge-back");
+  return Effect.gen(function* () {
+    const { send, wake, orchestrator } = yield* start;
+    const first = yield* send(rulesA);
+    const parentAgy = fakeAgy.agys[0]!;
+    const forkThreadId = ThreadId.make("thread:antigravity-wake-fork");
+    yield* orchestrator.dispatch({
+      type: "thread.fork",
+      commandId: CommandId.make("fork:1"),
+      sourceThreadId: threadId,
+      targetThreadId: forkThreadId,
+      sourcePoint: { type: "run", runId: first.run.id },
+      title: "Fork",
+      createdBy: "user",
+      creationSource: "web",
+    });
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("fork-send:1"),
+      threadId: forkThreadId,
+      messageId: MessageId.make("fork-message:1"),
+      text: "Fork discovery: remember-this-detail",
+      attachments: [],
+      dispatchMode: { type: "start_immediately" },
+      createdBy: "user",
+      creationSource: "web",
+    });
+    let forkRunId = "";
+    for (let tick = 0; tick < 300; tick++) {
+      const forkProjection = yield* orchestrator.getThreadProjection(forkThreadId);
+      const forkRun = forkProjection.runs[0];
+      if (forkRun?.status === "completed" && forkRun.checkpointId !== null) {
+        forkRunId = forkRun.id;
+        break;
+      }
+      yield* TestClock.adjust("100 millis");
+      yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 10)));
+    }
+    assert.isNotEmpty(forkRunId, "Fork run did not complete");
+
+    yield* orchestrator.dispatch({
+      type: "thread.merge_back",
+      commandId: CommandId.make("merge-back:1"),
+      sourceThreadId: forkThreadId,
+      targetThreadId: threadId,
+      sourcePoint: { type: "run", runId: forkRunId as never },
+      createdBy: "user",
+      creationSource: "web",
+    });
+
+    // Wake drains on the parent session without prompting or dropping the merge-back handoff.
+    const promptsBeforeWake = parentAgy.prompts.length;
+    const drained = yield* wake(rulesA, "agy-session-1", parentAgy);
+    assert.equal(drained.run.status, "completed");
+    assert.equal(drained.nativeId, "agy-session-1");
+    assert.equal(parentAgy.prompts.length, promptsBeforeWake);
+
+    // The next user prompt on the parent session receives the deferred merge-back context.
+    const next = yield* send(rulesA);
+    assert.equal(next.run.status, "completed");
+    assert.equal(next.nativeId, "agy-session-1");
+    assert.include(parentAgy.prompts.at(-1) ?? "", "Fork discovery: remember-this-detail");
   }).pipe(Effect.provide(layer));
 });
 
