@@ -235,6 +235,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   scopedGuidance: Schema.optionalKey(Schema.Boolean),
   browserTabs: Schema.optionalKey(Schema.Boolean),
   scopedThreadSearch: Schema.optionalKey(Schema.Boolean),
+  /** Supports `includeQuestionAnswers` on `orchestration.searchThreads` and `orchestration.getMessageContext`. */
+  questionAnswerSearch: Schema.optionalKey(Schema.Boolean),
   ephemeralGeneration: Schema.optionalKey(Schema.Boolean),
   scheduledSignals: Schema.optionalKey(Schema.Boolean),
   htmlPreviewTheme: Schema.optionalKey(Schema.Boolean),

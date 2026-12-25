@@ -5312,6 +5312,8 @@ export const OrchestrationV2SearchThreadsInput = Schema.Struct({
   environmentLabel: Schema.optionalKey(Schema.String),
   /** Skips message search, for pickers that match titles only. */
   titlesOnly: Schema.optionalKey(Schema.Boolean),
+  /** Include visible resolved question-card answers in scoped message search. */
+  includeQuestionAnswers: Schema.optionalKey(Schema.Boolean),
 });
 export type OrchestrationV2SearchThreadsInput = typeof OrchestrationV2SearchThreadsInput.Type;
 
@@ -5335,6 +5337,8 @@ export const OrchestrationV2GetMessageContextInput = Schema.Struct({
   turnItemId: Schema.optionalKey(TurnItemId),
   before: Schema.optionalKey(MessageContextCount),
   after: Schema.optionalKey(MessageContextCount),
+  /** Include visible resolved question-card answers in target lookup and surrounding context. */
+  includeQuestionAnswers: Schema.optionalKey(Schema.Boolean),
 });
 export type OrchestrationV2GetMessageContextInput =
   typeof OrchestrationV2GetMessageContextInput.Type;
