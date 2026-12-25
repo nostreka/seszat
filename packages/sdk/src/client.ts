@@ -372,7 +372,11 @@ export const makeSeszatEffectClient = Effect.fn("SeszatSdk.makeSeszatEffectClien
       .request(ORCHESTRATION_V2_WS_METHODS.dispatchCommand, command)
       .pipe(Effect.exit);
     if (first._tag === "Success") return first.value;
-    if (!retryOnLostAck || !isLostTransportCause(first.cause)) {
+    if (
+      !retryOnLostAck ||
+      options.reconnect?.enabled === false ||
+      !isLostTransportCause(first.cause)
+    ) {
       return yield* Effect.failCause(first.cause);
     }
     const waitNextSession = SubscriptionRef.changes(connection.state).pipe(
