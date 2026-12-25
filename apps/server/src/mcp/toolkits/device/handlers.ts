@@ -40,7 +40,7 @@ const commandWord = (value: string, platform: NodeJS.Platform) =>
     : shellWord(value);
 
 /** `targetArgs` are the flags the command still needs; a bound launcher needs none. */
-function agentDeviceQuickStart(
+export function agentDeviceQuickStart(
   device: DeviceSummary,
   targetArgs = agentDeviceTargetArgs(device),
   command = "agent-device",
@@ -89,7 +89,7 @@ function agentDeviceQuickStart(
     `  ${run("settings appearance dark")}  # also text-size, permission grant <name>`,
     `  ${run("screenshot /tmp/shot.png")}  # ${device.platform === "ios" ? "iOS saves 1x points; add --pixel-density <n> (3 on most iPhones) for device resolution, " : ""}or call device_screenshot to look`,
     `  ${run("record start --scope device /tmp/run.mp4")}  # then record stop`,
-    `  ${run("install <app> <path-to-.app-or-.apk>")}`,
+    `  ${run("install <app> <path-to-.app-or-.apk>")}  # installs or updates in place while keeping local app data; \`reinstall\` uninstalls first and wipes local app data`,
     `Prefer snapshot refs over coordinates. Run ${executable} help <command> for flags and ${executable} help workflow for guides.`,
     "Do not use simctl, idb, adb or ssh for those actions. They stay fine for builds, installs, code sync, Metro, port forwards, logs, test runners and what this command cannot do; come back to it for every UI action and screenshot so the user can watch.",
     "Each device_open returns its own command; opening another device does not retarget this one.",
