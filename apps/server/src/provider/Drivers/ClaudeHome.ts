@@ -190,3 +190,19 @@ export const claudeSignedOutMessage = (input: {
       : "";
   return `Claude could not authenticate. Sign in to Claude Code in this provider's settings, or run \`claude auth login\` on this environment's machine${configuration}, then start a new thread. For API-key authentication, check this instance's configured credentials.`;
 };
+
+export const claudeCredentialsUnavailableMessage = (input: {
+  readonly platform: NodeJS.Platform;
+  readonly configDir: string | undefined;
+}): string => {
+  const configuration =
+    input.configDir !== undefined
+      ? ` with CLAUDE_CONFIG_DIR set to ${quotePath(input.configDir)}`
+      : "";
+  const store = input.platform === "darwin" ? "the macOS Keychain" : "the local credential store";
+  const action =
+    input.platform === "darwin"
+      ? "Unlock or allow access to the Claude Code Keychain entry, or sign in again in this provider's settings"
+      : "Sign in again in this provider's settings";
+  return `Claude Code could not read its local credentials from ${store}. Background checks are paused to avoid repeated credential prompts. ${action} (or run \`claude auth login\`${configuration}), then refresh.`;
+};

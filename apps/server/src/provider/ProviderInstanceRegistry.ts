@@ -136,6 +136,13 @@ const withLivePresentation = (
       ...snapshot,
       getSnapshot: Effect.suspend(() => snapshot.getSnapshot).pipe(Effect.map(restamp)),
       refresh: Effect.suspend(() => snapshot.refresh).pipe(Effect.map(restamp)),
+      ...(snapshot.refreshBackground
+        ? {
+            refreshBackground: Effect.suspend(() => snapshot.refreshBackground!).pipe(
+              Effect.map(restamp),
+            ),
+          }
+        : {}),
       streamChanges: Stream.suspend(() => snapshot.streamChanges).pipe(Stream.map(restamp)),
     },
     ...(snapshotForCwd

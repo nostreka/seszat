@@ -2060,9 +2060,9 @@ const make = Effect.gen(function* () {
         (error) => error.code === "provider_unavailable" || error.code === "model_unavailable",
         () =>
           (input.cwd === undefined
-            ? providerRegistry.refreshInstance(instanceId)
+            ? providerRegistry.refreshInstance(instanceId, { background: true })
             : providerRegistry
-                .refreshInstance(instanceId)
+                .refreshInstance(instanceId, { background: true })
                 .pipe(Effect.andThen(scanWorkspace(instanceId, input.cwd)))
           ).pipe(
             Effect.flatMap((providers) =>

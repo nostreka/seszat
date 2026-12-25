@@ -91,10 +91,14 @@ export const usageHttpApiLayer = HttpApiBuilder.group(
       );
       yield* Effect.all(
         [
-          Effect.forEach(stale, (provider) => providers.refreshInstance(provider.instanceId), {
-            concurrency: 4,
-            discard: true,
-          }),
+          Effect.forEach(
+            stale,
+            (provider) => providers.refreshInstance(provider.instanceId, { background: true }),
+            {
+              concurrency: 4,
+              discard: true,
+            },
+          ),
           staleSources ? sources.refresh : Effect.void,
         ],
         { concurrency: "unbounded", discard: true },

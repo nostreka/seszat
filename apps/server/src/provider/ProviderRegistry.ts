@@ -81,6 +81,7 @@ export class ProviderRegistry extends Context.Service<
     /** Unknown instance ids return the cached list without error. */
     readonly refreshInstance: (
       instanceId: ProviderInstanceId,
+      options?: { readonly background?: boolean },
     ) => Effect.Effect<ReadonlyArray<ServerProvider>>;
 
     /** Re-reads secret-backed environments first, so a fixed secret applies without a restart. */
@@ -572,6 +573,9 @@ const buildSnapshotSource = (instance: ProviderInstance): ProviderSnapshotSource
     driverKind: instance.driverKind,
     getSnapshot: instance.snapshot.getSnapshot.pipe(Effect.flatMap(withCapabilities)),
     refresh: instance.snapshot.refresh.pipe(Effect.flatMap(withCapabilities)),
+    refreshBackground: (instance.snapshot.refreshBackground ?? instance.snapshot.refresh).pipe(
+      Effect.flatMap(withCapabilities),
+    ),
     streamChanges: instance.snapshot.streamChanges.pipe(Stream.mapEffect(withCapabilities)),
   };
 };
@@ -880,13 +884,17 @@ export const layer = Layer.effect(
         .getInstance(instance.instanceId)
         .pipe(Effect.map((current) => current === instance));
 
-    const refreshOneSource = Effect.fn("refreshOneSource")(function* (instance: ProviderInstance) {
+    const refreshOneSource = Effect.fn("refreshOneSource")(function* (
+      instance: ProviderInstance,
+      options?: { readonly background?: boolean },
+    ) {
       const providerSource = buildSnapshotSource(instance);
       // Enrichment can publish a newer snapshot before refresh returns its pre-enrichment probe.
-      const probe = yield* providerSource.refresh.pipe(
-        Effect.andThen(providerSource.getSnapshot),
-        Effect.exit,
-      );
+      const probe = yield* (
+        options?.background === true
+          ? (providerSource.refreshBackground ?? providerSource.refresh)
+          : providerSource.refresh
+      ).pipe(Effect.andThen(providerSource.getSnapshot), Effect.exit);
       // Settings can replace or remove the instance mid-probe; its late result or failure is stale.
       if (!(yield* isCurrentInstance(instance))) {
         return yield* Ref.get(providersRef);
@@ -1028,6 +1036,7 @@ export const layer = Layer.effect(
 
     const refreshInstance = Effect.fn("refreshInstance")(function* (
       instanceId: ProviderInstanceId,
+      options?: { readonly background?: boolean },
     ) {
       yield* refreshHostPath;
       yield* retryUnavailable(instanceId);
@@ -1036,7 +1045,7 @@ export const layer = Layer.effect(
       if (!instance) {
         return yield* Ref.get(providersRef);
       }
-      return yield* refreshOneSource(instance);
+      return yield* refreshOneSource(instance, options);
     });
 
     const reloadSecretsAndRefresh = Effect.fn("reloadSecretsAndRefresh")(function* (
@@ -1080,7 +1089,9 @@ export const layer = Layer.effect(
       value: string,
     ) {
       const instanceIds = yield* instanceRegistryMutator.applySecret(reference, value);
-      yield* Effect.forEach(instanceIds, refreshInstance, { discard: true });
+      yield* Effect.forEach(instanceIds, (instanceId) => refreshInstance(instanceId), {
+        discard: true,
+      });
       return yield* Ref.get(providersRef);
     });
 
@@ -1771,8 +1782,10 @@ export const layer = Layer.effect(
       ),
       refresh: (provider?: ProviderDriverKind) =>
         refresh(provider).pipe(Effect.catchCause(recoverRefreshFailure)),
-      refreshInstance: (instanceId: ProviderInstanceId) =>
-        refreshInstance(instanceId).pipe(Effect.catchCause(recoverRefreshFailure)),
+      refreshInstance: (
+        instanceId: ProviderInstanceId,
+        options?: { readonly background?: boolean },
+      ) => refreshInstance(instanceId, options).pipe(Effect.catchCause(recoverRefreshFailure)),
       reloadSecretsAndRefresh: (instanceId?: ProviderInstanceId) =>
         reloadSecretsAndRefresh(instanceId).pipe(Effect.catchCause(recoverRefreshFailure)),
       rebuildMissingAndRefresh: rebuildMissingAndRefresh().pipe(
