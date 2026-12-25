@@ -5338,33 +5338,51 @@ export function claudeApprovalPresentation(input: {
   readonly prompt: string;
   readonly callbackOptions: Pick<
     Parameters<CanUseTool>[2],
-    "decisionReason" | "matchedAskRule" | "suppressAlwaysAllowRule"
+    "blockedPath" | "decisionReason" | "matchedAskRule" | "suppressAlwaysAllowRule"
   >;
 }): {
   readonly reason?: string;
   readonly fullAccessOverride?: ProviderApprovalFullAccessOverride;
   readonly options?: ReadonlyArray<ProviderApprovalOption>;
 } {
-  // The reason can carry terminal escapes from the CLI's own prompt renderer.
-  const reason = NodeUtil.stripVTControlCharacters(
+  // The reason and blocked path can carry terminal escapes from the CLI or command text.
+  const rawReason = NodeUtil.stripVTControlCharacters(
     input.callbackOptions.decisionReason ?? "",
+  ).trim();
+  const blockedPath = NodeUtil.stripVTControlCharacters(
+    input.callbackOptions.blockedPath ?? "",
   ).trim();
   // Bypass auto-allows everything it can, so any ask that still reaches the
   // callback is one bypass refused. The CLI names the matched rule only when the
   // ask also carries the tool's own reason. For a plain rule it sends just the
   // reason type, which the SDK passes on but leaves out of its types. A rule on
-  // part of a longer command is "subcommandResults"; a check there states a reason.
+  // part of a longer command arrives as "subcommandResults" without a reason and
+  // without suppressAlwaysAllowRule; a safety check inside a compound command
+  // (such as a glob + ".." path checked against Read deny rules) also arrives as
+  // "subcommandResults" without a reason, but sets suppressAlwaysAllowRule: true.
   const reasonType = Reflect.get(input.callbackOptions, "decisionReasonType");
   const askRule =
     input.callbackOptions.matchedAskRule !== undefined ||
     reasonType === "rule" ||
-    (reasonType === "subcommandResults" && reason === "");
+    (reasonType === "subcommandResults" &&
+      rawReason === "" &&
+      input.callbackOptions.suppressAlwaysAllowRule !== true);
   const fullAccessOverride: ProviderApprovalFullAccessOverride | undefined =
     input.permissionMode !== "bypassPermissions"
       ? undefined
       : askRule
         ? "ask_rule"
         : "provider_check";
+  const reason =
+    rawReason !== ""
+      ? rawReason
+      : fullAccessOverride !== "provider_check"
+        ? ""
+        : blockedPath !== ""
+          ? `Claude Code's safety check could not verify path: ${blockedPath}`
+          : reasonType === "subcommandResults"
+            ? "Claude Code's safety check blocked a subcommand in this command."
+            : "";
   return {
     ...(reason === "" || reason === input.prompt ? {} : { reason }),
     ...(fullAccessOverride === undefined ? {} : { fullAccessOverride }),
@@ -5372,6 +5390,27 @@ export function claudeApprovalPresentation(input: {
       ? { options: CLAUDE_NO_STANDING_GRANT_OPTIONS }
       : {}),
   };
+}
+
+export function claudeBypassSubagentDenialMessage(input: {
+  readonly delegated: boolean;
+  readonly permissionMode: PermissionMode;
+  readonly presentation: ReturnType<typeof claudeApprovalPresentation>;
+}): string | undefined {
+  // Never auto-deny a user's permissions.ask rule: local subagents surface their
+  // approval cards on the parent thread so the user can still answer them.
+  if (
+    !input.delegated ||
+    input.permissionMode !== "bypassPermissions" ||
+    input.presentation.fullAccessOverride !== "provider_check"
+  ) {
+    return undefined;
+  }
+  const details = input.presentation.reason;
+  return [
+    'Claude Code\'s safety check blocked this tool call in full-access mode; the user did not reject it. The tool call did not run. If a shell command combines globs, variables, or ".." path segments (which Claude cannot verify against Read deny rules), rewrite it with explicit, normalized paths or use dedicated file tools (Read, Glob, Grep) instead. Do not bypass deny rules or safety checks on protected files; if you truly need user approval, report it to the parent thread.',
+    ...(details === undefined ? [] : [`Details: ${details}`]),
+  ].join(" ");
 }
 
 export function permissionResultFromDecision(input: {
@@ -15023,17 +15062,46 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             callbackOptions.description ??
             callbackOptions.decisionReason ??
             summarizeClaudeToolRequest(toolName, nativeToolInput);
+          const presentation = claudeApprovalPresentation({
+            permissionMode: activePermissionMode,
+            prompt,
+            callbackOptions,
+          });
+          const delegated = isDelegatedAppThread(context.input.appThread);
+          if (activePermissionMode === "bypassPermissions") {
+            const rawReasonType = Reflect.get(callbackOptions, "decisionReasonType");
+            const rawReasonCode = Reflect.get(callbackOptions, "decisionReasonCode");
+            yield* Effect.logInfo("ClaudeAdapter.bypassApprovalOverride", {
+              threadId: context.input.appThread.id,
+              toolName,
+              delegated,
+              fullAccessOverride: presentation.fullAccessOverride,
+              decisionReasonType: typeof rawReasonType === "string" ? rawReasonType : undefined,
+              decisionReasonCode: typeof rawReasonCode === "string" ? rawReasonCode : undefined,
+              blockedPath: callbackOptions.blockedPath,
+              suppressAlwaysAllowRule: callbackOptions.suppressAlwaysAllowRule === true,
+              hasMatchedAskRule: callbackOptions.matchedAskRule !== undefined,
+            });
+          }
+          const subagentDenial = claudeBypassSubagentDenialMessage({
+            delegated,
+            permissionMode: activePermissionMode,
+            presentation,
+          });
+          if (subagentDenial !== undefined) {
+            return {
+              behavior: "deny",
+              message: subagentDenial,
+              toolUseID: callbackOptions.toolUseID,
+            } satisfies PermissionResult;
+          }
           const artifacts = yield* buildApprovalRequestArtifacts({
             context,
             nativeItemId: nativeRequestId,
             nativeRequestId,
             requestKind,
             prompt,
-            presentation: claudeApprovalPresentation({
-              permissionMode: context.queryPolicy.permissionMode,
-              prompt,
-              callbackOptions,
-            }),
+            presentation,
           });
           const decision = yield* Deferred.make<ClaudeApprovalResponse, never>();
           yield* Ref.update(pendingRuntimeRequests, (current) => {
