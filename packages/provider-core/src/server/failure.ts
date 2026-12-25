@@ -142,6 +142,10 @@ function curatedCauseMessages(cause: unknown): {
             category: categoryMessage(),
           };
         case "AcpModelSelectionError":
+        case "AcpSpawnError":
+        case "AcpProtocolParseError":
+        case "AcpTransportError":
+        case "AcpInputStreamEndedError":
         case "ClaudeBackgroundWorkBlocksQueryReplacementError":
         case "ClaudeAppendSystemPromptFileError":
         case "ClaudeAppendSystemPromptMissingValueError":
@@ -152,16 +156,20 @@ function curatedCauseMessages(cause: unknown): {
         case "ClaudeConversationNotFoundError":
         case "CursorModelUnavailableError":
         case "CodexGoalObjectiveTooLongError":
+        case "CodexAppServerSpawnError":
+        case "CodexAppServerProtocolParseError":
+        case "CodexAppServerTransportError":
+        case "CodexAppServerInputStreamEndedError":
         case "CodexAppServerUnresponsiveError":
         case "CodexAppServerRetiredError":
         case "ProviderSetupError":
+        case "ProviderResumeUnsupportedError":
+        case "ProviderAdapterSessionStoppedError":
         case "ProviderAdapterThreadInUseError":
         case "ProviderCompactionUnsupportedError":
           return { known: stringField(cause, "message"), category: categoryMessage() };
         case "CodexAppServerRequestError": {
-          // Only Codex's fixed-shape goal validation and managed-requirements
-          // text is actionable and safe to show; other request error text stays hidden.
-          const rejection = stringField(cause, "message");
+          const rejection = stringField(cause, "errorMessage") ?? stringField(cause, "message");
           if (
             (cause as Record<string, unknown>).method === "thread/goal/set" &&
             rejection !== undefined &&
@@ -184,6 +192,10 @@ function curatedCauseMessages(cause: unknown): {
               known: `Codex's managed requirements do not allow the \`${profile[1]}\` permission profile, which this thread's access mode uses. Switch the thread to an access mode the policy allows.`,
               category: categoryMessage(),
             };
+          }
+          const formatted = formatProtocolRequestFailure("Codex", cause, category?.summary);
+          if (formatted !== undefined) {
+            return { known: formatted, category: categoryMessage() };
           }
           break;
         }
@@ -214,14 +226,22 @@ function curatedCauseMessages(cause: unknown): {
             category: categoryMessage(),
           };
         }
-        // ACP reserves -32000 for auth_required; the agent's own text is not shown.
-        case "AcpRequestError":
-          if ((cause as Record<string, unknown>).code !== -32000) break;
-          return {
-            known:
-              "The provider needs you to sign in. Sign in from its provider settings or with its own CLI or app, then retry the turn.",
-            category: categoryMessage(),
-          };
+        // ACP reserves -32000 for auth_required; other RPC errors surface their
+        // redacted method, code, and message.
+        case "AcpRequestError": {
+          if ((cause as Record<string, unknown>).code === -32000) {
+            return {
+              known:
+                "The provider needs you to sign in. Sign in from its provider settings or with its own CLI or app, then retry the turn.",
+              category: categoryMessage(),
+            };
+          }
+          const formatted = formatProtocolRequestFailure("ACP", cause, category?.summary);
+          if (formatted !== undefined) {
+            return { known: formatted, category: categoryMessage() };
+          }
+          break;
+        }
         case "ContextHandoffDeliveryUncertainError":
           return {
             known:
@@ -270,7 +290,35 @@ export function knownProviderFailureMessage(cause: unknown): string | undefined 
   return curatedCauseMessages(cause).known;
 }
 
-function stringField(value: unknown, key: "message" | "code"): string | undefined {
+function formatProtocolRequestFailure(
+  providerLabel: "Codex" | "ACP",
+  cause: object,
+  categorySummary: string | undefined,
+): string | undefined {
+  const detail = (stringField(cause, "errorMessage") ?? stringField(cause, "message"))?.trim();
+  const method = stringField(cause, "method")?.trim();
+  const rawCode = (cause as Record<string, unknown>).code;
+  const code = typeof rawCode === "number" && Number.isSafeInteger(rawCode) ? rawCode : undefined;
+  if (!detail && !method && code === undefined) return undefined;
+
+  const contextParts: Array<string> = [
+    method ? `${providerLabel} \`${method}\`` : `${providerLabel} request`,
+  ];
+  if (code !== undefined) {
+    contextParts.push(`code ${code}`);
+  }
+  const context = contextParts.join(", ");
+  const prefix =
+    categorySummary === undefined ? `${context} failed` : `${categorySummary} (${context})`;
+
+  if (!detail) return `${prefix}.`;
+  return /[.!?]$/u.test(detail) ? `${prefix}: ${detail}` : `${prefix}: ${detail}.`;
+}
+
+function stringField(
+  value: unknown,
+  key: "message" | "errorMessage" | "method" | "code",
+): string | undefined {
   if (typeof value !== "object" || value === null) return undefined;
   try {
     const candidate = (value as Record<string, unknown>)[key];

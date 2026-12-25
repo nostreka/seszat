@@ -17,6 +17,8 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import { CodexAppServerRequestError } from "@seszat/effect-codex-app-server/errors";
+import * as ProviderAdapter from "@seszat/provider-core/server/ProviderAdapter";
 import { subagentUserWait } from "@seszat/shared/agentAwareness";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { DispatchModeLimit } from "./DispatchModeLimit.ts";
@@ -73,9 +75,17 @@ const restartedServer = Effect.fn(function* (
   const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
   let held = 0;
   let holdNext = false;
+  const failStartTurn: {
+    current?:
+      | ((
+          turnInput: ProviderAdapter.ProviderAdapterTurnInput,
+        ) => Effect.Effect<void, ProviderAdapter.ProviderAdapterError>)
+      | undefined;
+  } = {};
   const adapter = makeCapturingCodexAdapter(turns, {
     response: "Done",
     modelSelection,
+    failStartTurn: (turnInput) => failStartTurn.current?.(turnInput) ?? Effect.void,
     holdTurn: Effect.suspend(() => {
       if (holdNext) {
         holdNext = false;
@@ -237,6 +247,7 @@ const restartedServer = Effect.fn(function* (
     release: Deferred.succeed(release, undefined),
     releaseNext: Effect.suspend(() => Deferred.succeed(releaseNext, undefined)),
     duringRecovery,
+    failStartTurn,
     turns: Ref.get(turns),
     create,
     send,
@@ -1883,6 +1894,122 @@ it.live.each(
           if (!delivered) assert.isTrue(runs[1]?.queueHeld);
         }
       }).pipe(Effect.scoped, Effect.provide(server.layer));
+    }),
+  30_000,
+);
+
+it.live(
+  "delegated continuation exposes CodexAppServerRequestError in task_status and timeline and retries on the same child",
+  () =>
+    Effect.gen(function* () {
+      const server = yield* restartedServer(2);
+      yield* Effect.gen(function* () {
+        const engine = yield* Orchestrator.OrchestratorV2;
+        const mcp = yield* OrchestratorMcp.OrchestratorMcpService;
+        yield* EffectWorker.runDaemon.pipe(Effect.forkScoped);
+
+        // Initial delegation completes on the child thread.
+        const { childThreadId } = yield* delegate(server);
+        yield* server.release;
+        const child = engine.getThreadProjection(childThreadId);
+        const initialChild = yield* server.eventually(
+          child,
+          (projection) =>
+            projection.runs[0]?.status === "completed" && projection.runs[0]?.checkpointId != null,
+        );
+        yield* server.eventually(
+          engine.getThreadProjection(threadId),
+          (projection) => projection.runs[0]?.checkpointId != null,
+        );
+
+        // Hold the parent in an active run while it retries the delegated child.
+        yield* server.holdNext;
+        yield* server.send(threadId, "second", "user");
+        yield* server.eventually(
+          engine.getThreadProjection(threadId),
+          (projection) => projection.providerTurns[1]?.status === "running",
+        );
+        const taskId = (yield* engine.getThreadProjection(threadId)).subagents[0]!.id;
+        const initialProviderThreadId = initialChild.runs[0]!.providerThreadId;
+
+        // Fail the next turn start on the child with a CodexAppServerRequestError.
+        server.failStartTurn.current = (turnInput) =>
+          turnInput.threadId === childThreadId
+            ? Effect.fail(
+                new ProviderAdapter.ProviderAdapterTurnStartError({
+                  driver: ProviderDriverKind.make("codex"),
+                  threadId: turnInput.threadId,
+                  providerThreadId: turnInput.providerThread.id,
+                  runId: turnInput.runId,
+                  cause: CodexAppServerRequestError.fromProtocolError(
+                    { code: -32600, message: "thread session busy" },
+                    "turn/start",
+                    "req-retry-1",
+                  ),
+                }),
+              )
+            : Effect.void;
+
+        const failedFollowup = yield* mcp.delegateTask(parentScope, {
+          taskId,
+          task: "retry follow-up 1",
+          clientRequestId: "bh77-followup-1",
+          mode: "wait",
+        });
+        const expectedMessage =
+          "The provider could not start this turn (Codex `turn/start`, code -32600): thread session busy.";
+
+        assert.equal(failedFollowup.status, "failed");
+        assert.equal(failedFollowup.summary, expectedMessage);
+        assert.isNull(failedFollowup.latestTerminalSummary);
+
+        const failedStatus = yield* mcp.taskStatus(parentScope, failedFollowup.taskId);
+        assert.equal(failedStatus.status, "failed");
+        assert.equal(failedStatus.summary, expectedMessage);
+
+        const failedChild = yield* child;
+        assert.lengthOf(failedChild.runs, 2);
+        const failedRun = failedChild.runs[1]!;
+        assert.equal(failedRun.status, "failed");
+        const errorItem = failedChild.turnItems.find(
+          (item): item is Extract<typeof item, { readonly type: "error" }> =>
+            item.runId === failedRun.id && item.type === "error",
+        );
+        assert.isDefined(errorItem);
+        assert.equal(errorItem!.failure.message, expectedMessage);
+
+        // Once the cause is cleared, a normal retry runs on the same child with its saved history and model.
+        server.failStartTurn.current = undefined;
+        const recoveredFollowup = yield* mcp.delegateTask(parentScope, {
+          taskId,
+          task: "retry follow-up 2",
+          clientRequestId: "bh77-followup-2",
+          mode: "wait",
+        });
+
+        assert.equal(recoveredFollowup.status, "completed");
+        assert.equal(recoveredFollowup.childThreadId, childThreadId);
+
+        const recoveredChild = yield* server.eventually(
+          child,
+          (projection) =>
+            projection.runs.length === 3 &&
+            projection.runs[2]?.status === "completed" &&
+            projection.runs[2]?.checkpointId != null,
+        );
+        assert.equal(recoveredChild.runs[0]?.status, "completed");
+        assert.equal(recoveredChild.runs[1]?.status, "failed");
+        assert.equal(recoveredChild.runs[2]?.status, "completed");
+        assert.equal(recoveredChild.runs[2]?.providerThreadId, initialProviderThreadId);
+        assert.deepEqual(recoveredChild.runs[2]?.modelSelection, modelSelection);
+        assert.deepEqual(recoveredChild.thread.modelSelection, modelSelection);
+
+        yield* server.releaseNext;
+        yield* server.eventually(
+          engine.getThreadProjection(threadId),
+          (projection) => projection.runs[1]?.checkpointId != null,
+        );
+      }).pipe(Effect.scoped, Effect.provide(taskMcp), Effect.provide(server.layer));
     }),
   30_000,
 );
