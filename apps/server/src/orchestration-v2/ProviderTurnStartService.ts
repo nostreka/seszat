@@ -1070,8 +1070,17 @@ export const layer: Layer.Layer<
       const deliveredAttemptIds = new Set(
         projection.providerTurns.filter(isDeliveredProviderTurn).map((turn) => turn.runAttemptId),
       );
-      const slashCommandMessageIds = new Set(
-        projection.messages.filter(isSlashCommandMessage).map((candidate) => candidate.id),
+      const isProviderContinuationMessage = (candidate: {
+        readonly createdBy: string;
+        readonly creationSource: string;
+      }) => candidate.createdBy === "agent" && candidate.creationSource === "provider";
+      const deferredContextMessageIds = new Set(
+        projection.messages
+          .filter(
+            (candidate) =>
+              isSlashCommandMessage(candidate) || isProviderContinuationMessage(candidate),
+          )
+          .map((candidate) => candidate.id),
       );
       let deliveredRuns: ReadonlySet<RunId> | undefined;
       const deliveredRunIds = () =>
@@ -1117,12 +1126,12 @@ export const layer: Layer.Layer<
         isRewoundBoundaryHandoff && keptAcceptedAfterFirstHandoff.length === 0
           ? firstHandoff
           : undefined;
-      // Slash commands defer inline delivery, so keep the rewound handoff pending until a prompt consumes it.
+      // Slash commands and provider wakes defer inline delivery, so keep the rewound handoff pending until a prompt consumes it.
       const deferredRewoundHandoff =
         isRewoundBoundaryHandoff &&
         firstHandoff.delivery === undefined &&
         keptAcceptedAfterFirstHandoff.every((source) =>
-          slashCommandMessageIds.has(source.userMessageId),
+          deferredContextMessageIds.has(source.userMessageId),
         )
           ? firstHandoff
           : undefined;
@@ -1152,8 +1161,8 @@ export const layer: Layer.Layer<
                   )) ||
                   (source.status === "completed" &&
                     handoff.delivery === undefined &&
-                    // Slash command turns defer history to the next turn.
-                    slashCommandMessageIds.has(source.userMessageId))),
+                    // Slash command and provider wake turns defer history to the next prompt.
+                    deferredContextMessageIds.has(source.userMessageId))),
             )));
       const isSideChatHandoff = (handoff: OrchestrationV2ContextHandoff) =>
         projection.thread.lineage.sideChat === true &&
@@ -1831,6 +1840,7 @@ export const layer: Layer.Layer<
       const keysOwnerInstructions = LocalGuidance.keysHistoryByOwnerInstructions(
         providerThread.driver,
       );
+      const isProviderContinuation = isProviderContinuationMessage(message);
       const guidanceRevision =
         work && (LocalGuidance.supportsDriver(providerThread.driver) || keysOwnerInstructions)
           ? `remote:${crypto.randomUUID()}`
@@ -1843,14 +1853,14 @@ export const layer: Layer.Layer<
           : LocalGuidance.nativeRevision(sql, source.nativeThreadRef.nativeId).pipe(
               Effect.flatMap((revision) => {
                 if (revision === guidanceRevision) return Effect.succeed(true);
-                // A provider wake drains in the session that owes it even after an owner edit, and
-                // the next turn moves to a fresh session. Withdrawn instructions never drain there.
+                // A provider wake drains in the session that owes it even after an owner edit or
+                // when owner instructions are added to a session that had none, and the next turn
+                // moves to a fresh session. Withdrawn instructions and work grants never drain there.
                 if (
                   keysOwnerInstructions &&
-                  message.createdBy === "agent" &&
-                  message.creationSource === "provider" &&
+                  isProviderContinuation &&
                   guidanceRevision?.startsWith("owner-instructions:") === true &&
-                  revision?.startsWith("owner-instructions:") === true
+                  (revision === undefined || revision.startsWith("owner-instructions:"))
                 ) {
                   return Effect.succeed(true);
                 }
@@ -2634,7 +2644,11 @@ export const layer: Layer.Layer<
             const source = runsById.get(attempt.runId);
             if (source === undefined) continue;
             const message = messagesById.get(source.userMessageId);
-            if (message !== undefined && isSlashCommandMessage(message)) continue;
+            if (
+              message !== undefined &&
+              (isSlashCommandMessage(message) || isProviderContinuationMessage(message))
+            )
+              continue;
             lastPromptOrdinal = Math.max(lastPromptOrdinal, source.ordinal);
           }
           const attachments = missedHistory.flatMap((item) =>
@@ -3203,6 +3217,9 @@ export const layer: Layer.Layer<
           return resumed.success;
         }
         if (resumed._tag === "Success") {
+          // A provider continuation drains buffered wake output from the resumed native session;
+          // it sends no prompt, defers inline handoffs, and must never rotate to a fresh session.
+          if (isProviderContinuation) return resumed.success;
           const context = handoffContextForThread(resumed.success);
           context.budget = yield* Effect.cached(context.budget);
           resumedHandoffContext = context;
@@ -3712,7 +3729,7 @@ export const layer: Layer.Layer<
           const retryHandoffIds = new Set(retryHandoff.handoffs.map((handoff) => handoff.id));
           const delivery = yield* deliverContextHandoffs({
             handoffs: [...effectiveHandoffs, ...retryHandoff.handoffs],
-            deferInline: compact || slashCommand,
+            deferInline: compact || slashCommand || isProviderContinuation,
             providerThread: targetThread,
             runId: run.id,
             budget: turnBudget,
@@ -3743,7 +3760,8 @@ export const layer: Layer.Layer<
           const redeliveredSideChatHandoff =
             activeSideChatHandoff?.delivery === undefined ? undefined : pendingSideChatHandoff;
           const deferSideChatContext =
-            activeSideChatHandoff !== undefined && (compact || slashCommand);
+            activeSideChatHandoff !== undefined &&
+            (compact || slashCommand || isProviderContinuation);
           // Like history, the side chat context waits for a turn that sends a prompt.
           const sideChatContext =
             activeSideChatHandoff === undefined || deferSideChatContext
@@ -3759,7 +3777,7 @@ export const layer: Layer.Layer<
             ...(pendingSideChatHandoff === undefined ? [] : [pendingSideChatHandoff]),
           ];
           const feedback =
-            compact || turnInput.resume || slashCommand
+            compact || turnInput.resume || slashCommand || isProviderContinuation
               ? ""
               : yield* reactionContext(projectionStore, providerMessage);
           const context = [delivery.context, sideChatContext, turnContext, feedback]
@@ -3770,7 +3788,7 @@ export const layer: Layer.Layer<
           const { resume: _resume, ...contextInput } = startInput;
           const { message: resumeMessage, resume: _resumeIntent, ...resumeInput } = startInput;
           const missedAttachments =
-            compact || slashCommand
+            compact || slashCommand || isProviderContinuation
               ? []
               : retryHandoff.attachments.filter(
                   (missed) =>
