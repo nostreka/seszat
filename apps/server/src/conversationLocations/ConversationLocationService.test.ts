@@ -105,6 +105,8 @@ function makeHarness(
   let failSetup = options.preparedPaths === undefined;
   let instructionText = "First instruction";
   const missingLocations = new Set<LocationId>();
+  const invalidRepositories = new Set<LocationId>();
+  const commonRepositoryRoots = new Map<string, string>();
   // Folders whose Git repository was initialized after their attachment.
   const repositoryFolders = new Set<string>();
   const locationIdFor = (cwd: string) =>
@@ -162,7 +164,17 @@ function makeHarness(
                 }),
               )
             : Effect.void,
-        validateRepository: () => Effect.void,
+        validateRepository: (location) =>
+          invalidRepositories.has(location.id)
+            ? Effect.fail(
+                new SourceLocationRegistryError({
+                  operation: "validateRepository",
+                  cwd: location.cwd,
+                  message: "Retained Git repository identity is unavailable or changed.",
+                  cause: "Fixture repository replaced",
+                }),
+              )
+            : Effect.void,
         resolveCurrent: (location, mode) =>
           location.id === locationIdFor(location.cwd)
             ? registry.validate(location).pipe(Effect.as(location))
@@ -170,6 +182,7 @@ function makeHarness(
         adopt: (input) =>
           Effect.gen(function* () {
             const cwd = canonicalPaths.get(input.cwd) ?? input.cwd;
+            const commonRoot = commonRepositoryRoots.get(cwd) ?? cwd;
             const location: SourceLocation = {
               id: locationIdFor(cwd),
               cwd,
@@ -177,8 +190,8 @@ function makeHarness(
               directoryIdentity: cwd,
               kind: "git-worktree",
               gitDirectory: `${cwd}/.git`,
-              gitCommonDirectory: `${cwd}/.git`,
-              gitCommonDirectoryIdentity: cwd,
+              gitCommonDirectory: `${commonRoot}/.git`,
+              gitCommonDirectoryIdentity: commonRoot,
               registeredAt: "2026-09-21T00:00:00.000Z",
             };
             yield* sources
@@ -355,6 +368,13 @@ function makeHarness(
     },
     setMissingLocation: (id: LocationId) => {
       missingLocations.add(id);
+    },
+    setInvalidRepository: (id: LocationId, invalid = true) => {
+      if (invalid) invalidRepositories.add(id);
+      else invalidRepositories.delete(id);
+    },
+    setCommonRepositoryRoot: (cwd: string, root: string) => {
+      commonRepositoryRoots.set(cwd, root);
     },
     setInstruction: (text: string) => {
       instructionText = text;
@@ -1411,3 +1431,213 @@ it.effect("continues a folder attachment as the repository initialized in it", (
     );
   }).pipe(Effect.provide(harness.layer));
 });
+
+// Catches: expired worktrees disappearing from read() or failing to re-prepare with or without a reference.
+it.effect(
+  "lists expired working locations and prepares a fresh workspace while preserving history",
+  () => {
+    const harness = makeHarness({
+      preparedPaths: new Map([
+        ["first", "/prepared/first"],
+        ["", "/prepared/fresh"],
+      ]),
+    });
+    return Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const neutralDir = yield* fs.makeTempDirectoryScoped();
+      const repoRoot = yield* fs.makeTempDirectoryScoped();
+      harness.setCommonRepositoryRoot("/prepared/first", repoRoot);
+      harness.setCommonRepositoryRoot("/prepared/fresh", repoRoot);
+      const threads = yield* ThreadManagementService;
+      const service = yield* ConversationLocationService;
+      const store = yield* ConversationLocationStore;
+      const sources = yield* SourceLocationStore;
+      const context = yield* ConversationContextService;
+      yield* threads.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-expired-reprepare"),
+        threadId,
+        projectId: null,
+        workspaceRoot: neutralDir,
+        title: "Expired worktree re-prepare",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const attachRef = CommandId.make("attach-ref-reprepare");
+      yield* service.request({
+        commandId: attachRef,
+        threadId,
+        change: { type: "attach", role: "reference", source: { type: "path", cwd: repoRoot } },
+      });
+      yield* service.execute(attachRef);
+      const prepFirst = CommandId.make("prep-first-worktree");
+      yield* service.request({
+        commandId: prepFirst,
+        threadId,
+        change: {
+          type: "prepare",
+          sourceLocationId: LocationId.make(repoRoot),
+          branch: "first",
+        },
+      });
+      yield* service.execute(prepFirst);
+
+      // Simulate retention expiry: source history is retained and the worktree directory is gone.
+      const firstId = LocationId.make("/prepared/first");
+      const firstStored = (yield* sources.get(firstId))!;
+      yield* sources.setHealth({
+        ...firstStored.health,
+        state: "retained",
+        checkedAt: "2026-12-25T10:00:00.000Z",
+      });
+      harness.setMissingLocation(firstId);
+
+      // Even before a turn runs, read() classifies the expired working location as detached/expired.
+      const beforeResume = yield* service.read(threadId);
+      assert.deepEqual(
+        beforeResume.attachments.map((entry) => [
+          entry.location.id,
+          entry.attachment.role,
+          entry.attachment.detachedAt !== null,
+        ]),
+        [
+          [LocationId.make(repoRoot), "reference", false],
+          [firstId, "working", true],
+        ],
+      );
+
+      // Resuming the conversation detaches the expired worktree from active context without error.
+      const resumed = yield* context.captureForRun({ threadId, runId: RunId.make("resume-1") });
+      assert.deepEqual(
+        resumed?.locations.map((entry) => entry.location.id),
+        [LocationId.make(repoRoot)],
+      );
+      const afterResume = yield* service.read(threadId);
+      assert.deepEqual(
+        afterResume.attachments.map((entry) => [
+          entry.location.id,
+          entry.attachment.detachedAt !== null,
+        ]),
+        [
+          [LocationId.make(repoRoot), false],
+          [firstId, true],
+        ],
+      );
+
+      // Re-preparing by the expired location id prefers the attached reference and creates a fresh worktree.
+      const prepFresh = CommandId.make("prep-fresh-worktree");
+      yield* service.request({
+        commandId: prepFresh,
+        threadId,
+        change: { type: "prepare", sourceLocationId: firstId },
+      });
+      yield* service.execute(prepFresh);
+
+      const afterFresh = yield* service.read(threadId);
+      assert.deepEqual(
+        afterFresh.attachments.map((entry) => [
+          entry.location.id,
+          entry.attachment.role,
+          entry.attachment.detachedAt === null,
+        ]),
+        [
+          [LocationId.make(repoRoot), "reference", true],
+          [LocationId.make("/prepared/fresh"), "working", true],
+        ],
+      );
+      // Historical identity remains preserved in the attachment store.
+      const history = yield* store.attachments(threadId, true);
+      const historical = history.find((entry) => entry.locationId === firstId);
+      assert.isNotNull(historical?.detachedAt);
+    }).pipe(Effect.provide(harness.layer));
+  },
+);
+
+// Catches: failing to re-prepare an expired working location when no reference is attached,
+// or bypassing repository identity validation when the checkout path was replaced.
+it.effect(
+  "re-prepares an expired working location without a reference only when repository identity validates",
+  () => {
+    const harness = makeHarness({
+      preparedPaths: new Map([["", "/prepared/no-ref-fresh"]]),
+    });
+    return Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const neutralDir = yield* fs.makeTempDirectoryScoped();
+      const repoRoot = yield* fs.makeTempDirectoryScoped();
+      const oldWorktree = yield* fs.makeTempDirectoryScoped();
+      harness.setCommonRepositoryRoot(oldWorktree, repoRoot);
+      harness.setCommonRepositoryRoot("/prepared/no-ref-fresh", repoRoot);
+      const threads = yield* ThreadManagementService;
+      const service = yield* ConversationLocationService;
+      const sources = yield* SourceLocationStore;
+      yield* threads.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-no-ref-expired"),
+        threadId,
+        projectId: null,
+        workspaceRoot: neutralDir,
+        title: "Expired without reference",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const attachWork = CommandId.make("attach-only-working");
+      yield* service.request({
+        commandId: attachWork,
+        threadId,
+        change: { type: "attach", role: "working", source: { type: "path", cwd: oldWorktree } },
+      });
+      yield* service.execute(attachWork);
+
+      const oldId = LocationId.make(oldWorktree);
+      const stored = (yield* sources.get(oldId))!;
+      yield* sources.setHealth({
+        ...stored.health,
+        state: "retained",
+        checkedAt: "2026-12-25T10:00:00.000Z",
+      });
+      harness.setMissingLocation(oldId);
+
+      // Replaced repository at the same path must be rejected by validateRepository.
+      harness.setInvalidRepository(oldId);
+      const blocked = CommandId.make("prep-blocked-replaced");
+      yield* service.request({
+        commandId: blocked,
+        threadId,
+        change: { type: "prepare", sourceLocationId: oldId },
+      });
+      const error = yield* Effect.flip(service.execute(blocked));
+      assert.include(error.message, "Fixture repository replaced");
+
+      // When repository identity validates, re-preparing without a reference succeeds from repoRoot.
+      harness.setInvalidRepository(oldId, false);
+      const reprepare = CommandId.make("prep-no-ref-valid");
+      yield* service.request({
+        commandId: reprepare,
+        threadId,
+        change: { type: "prepare", sourceLocationId: oldId },
+      });
+      yield* service.execute(reprepare);
+
+      const after = yield* service.read(threadId);
+      assert.deepEqual(
+        after.attachments.map((entry) => [
+          entry.location.id,
+          entry.attachment.role,
+          entry.attachment.detachedAt === null,
+        ]),
+        [[LocationId.make("/prepared/no-ref-fresh"), "working", true]],
+      );
+    }).pipe(Effect.provide(harness.layer));
+  },
+);

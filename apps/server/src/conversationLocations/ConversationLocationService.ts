@@ -13,6 +13,7 @@ import {
   type OrchestrationV2PreparedWorkspace,
   type ProjectId,
   type ProviderInstanceId,
+  type RepositoryIdentity,
   type ThreadId,
 } from "@seszat/contracts";
 import { formatConversationContext } from "@seszat/shared/conversationContext";
@@ -54,6 +55,23 @@ import { LocationInstructions } from "./LocationInstructions.ts";
 import { RepositoryCheckouts } from "./RepositoryCheckouts.ts";
 
 const isLocationError = Schema.is(ConversationLocationError);
+
+const repositoryMatchKey = (
+  location: SourceLocation,
+  repository: RepositoryIdentity | null = null,
+): string =>
+  location.gitCommonDirectoryIdentity ?? repository?.canonicalKey.toLowerCase() ?? location.id;
+
+const sameRepository = (
+  a: { readonly location: SourceLocation; readonly repository?: RepositoryIdentity | null },
+  b: { readonly location: SourceLocation; readonly repository?: RepositoryIdentity | null },
+): boolean =>
+  a.location.id === b.location.id ||
+  (a.location.gitCommonDirectoryIdentity !== null &&
+    a.location.gitCommonDirectoryIdentity === b.location.gitCommonDirectoryIdentity) ||
+  (a.repository?.canonicalKey !== undefined &&
+    b.repository?.canonicalKey !== undefined &&
+    a.repository.canonicalKey.toLowerCase() === b.repository.canonicalKey.toLowerCase());
 
 export class ConversationLocationService extends Context.Service<
   ConversationLocationService,
@@ -549,13 +567,61 @@ export const layer = Layer.effect(
                         entry.locationId === sourceLocation.id && entry.detachedAt === null,
                     )?.projectId ?? null;
                 } else {
-                  const reference = attachments.find(
-                    (entry) => entry.locationId === change.sourceLocationId,
+                  const activeSource = attachments.find(
+                    (entry) =>
+                      entry.detachedAt === null && entry.locationId === change.sourceLocationId,
                   );
-                  if (!reference)
-                    return yield* fail("Select a repository attached to this conversation.");
-                  projectId = reference.projectId;
-                  sourceLocation = yield* locationById(change.sourceLocationId);
+                  if (activeSource) {
+                    projectId = activeSource.projectId;
+                    sourceLocation = yield* locationById(change.sourceLocationId);
+                  } else {
+                    const history = yield* store.attachments(threadId, true);
+                    const expired = [...history]
+                      .reverse()
+                      .find(
+                        (entry) =>
+                          entry.locationId === change.sourceLocationId && entry.role === "working",
+                      );
+                    if (!expired)
+                      return yield* fail("Select a repository attached to this conversation.");
+                    const expiredRow = yield* sourceStore.get(expired.locationId);
+                    if (
+                      expiredRow === null ||
+                      expiredRow.releasePending ||
+                      !(yield* registry.isRetainedMissing(expiredRow.location))
+                    )
+                      return yield* fail("Select a repository attached to this conversation.");
+                    const expiredLocation = expiredRow.location;
+                    projectId = expired.projectId;
+                    // Prefer an attached reference for the same repository when available.
+                    const matchingReference = attachments.find((entry) => {
+                      if (entry.detachedAt !== null || entry.role !== "reference") return false;
+                      const loc = locations.get(entry.locationId);
+                      if (!loc || loc.gitDirectory === null) return false;
+                      return sameRepository({ location: loc }, { location: expiredLocation });
+                    });
+                    if (matchingReference) {
+                      projectId = matchingReference.projectId ?? expired.projectId;
+                      sourceLocation = locations.get(matchingReference.locationId)!;
+                    } else {
+                      // No attached reference: validate the retained repository identity so
+                      // same-path replacement validation stays intact before preparing fresh.
+                      yield* registry.validateRepository(expiredLocation);
+                      const common = expiredLocation.gitCommonDirectory;
+                      const mainCheckout =
+                        common !== null && path.basename(common) === ".git"
+                          ? path.dirname(common)
+                          : null;
+                      if (mainCheckout === null || !(yield* fs.exists(mainCheckout)))
+                        return yield* fail(
+                          "No local repository checkout is available to prepare a fresh workspace from this expired location.",
+                        );
+                      sourceLocation = yield* registry.adopt({
+                        cwd: mainCheckout,
+                        mode: "reference",
+                      });
+                    }
+                  }
                 }
                 if (sourceLocation.gitDirectory === null)
                   return yield* fail(
@@ -1122,17 +1188,61 @@ export const layer = Layer.effect(
         wrap(
           Effect.gen(function* () {
             yield* threads.getThreadRecords(threadId, []);
-            return yield* sql.withTransaction(
+            const snapshot = yield* sql.withTransaction(
               Effect.gen(function* () {
                 return {
-                  threadId,
-                  attachments: yield* store.list(threadId),
+                  entries: yield* store.list(threadId, true),
                   desiredRevision: yield* store.latestRevision(threadId),
                   appliedRevision: yield* store.appliedRevision(threadId),
                   operations: yield* store.operations(threadId),
                 };
               }),
             );
+            const active: Array<ConversationLocationsResult["attachments"][number]> = [];
+            const expiredCandidates: Array<ConversationLocationsResult["attachments"][number]> = [];
+            for (const entry of snapshot.entries) {
+              const isExpiredWorking =
+                entry.attachment.role === "working" &&
+                (yield* registry
+                  .isRetainedMissing(entry.location)
+                  .pipe(Effect.catch(() => Effect.succeed(false))));
+              if (isExpiredWorking) {
+                const stored =
+                  entry.attachment.detachedAt === null
+                    ? yield* sourceStore.get(entry.location.id)
+                    : null;
+                expiredCandidates.push({
+                  ...entry,
+                  attachment:
+                    entry.attachment.detachedAt === null
+                      ? {
+                          ...entry.attachment,
+                          detachedAt: stored?.health.checkedAt ?? entry.attachment.attachedAt,
+                        }
+                      : entry.attachment,
+                });
+                continue;
+              }
+              if (entry.attachment.detachedAt === null) {
+                active.push(entry);
+              }
+            }
+            const activeWorking = active.filter((entry) => entry.attachment.role === "working");
+            const latestExpired = new Map<
+              string,
+              ConversationLocationsResult["attachments"][number]
+            >();
+            for (const entry of expiredCandidates) {
+              if (activeWorking.some((working) => sameRepository(working, entry))) continue;
+              latestExpired.set(repositoryMatchKey(entry.location, entry.repository), entry);
+            }
+            return {
+              threadId,
+              attachments: [...active, ...latestExpired.values()],
+              desiredRevision: snapshot.desiredRevision,
+              appliedRevision: snapshot.appliedRevision,
+              operations: snapshot.operations,
+            };
           }),
         ),
       ),
