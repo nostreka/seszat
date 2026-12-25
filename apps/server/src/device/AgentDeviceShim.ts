@@ -241,9 +241,30 @@ for (let index = 0; index < options.length; index++) {
   else if (!selectors.some(flag => options[index].startsWith(flag + "="))) guide.push(options[index]);
 }
 const cliArgs = !informational ? command : end < 0 ? guide : [...guide, ...args.slice(end)];
+const helpNotes = new Map([
+  [
+    "reinstall",
+    "\\nNote: reinstall uninstalls the app first and wipes its local app data. To update an installed app while keeping its local data, use \`install <app> <path>\` instead.\\n",
+  ],
+  [
+    "install",
+    "\\nNote: install updates an already-installed app in place and keeps its local app data. Use \`reinstall\` only when you want to uninstall first and wipe local app data.\\n",
+  ],
+]);
+const helpTopic = !informational || options.includes("--json")
+  ? undefined
+  : guide[0] === "help"
+    ? guide[1]
+    : options.includes("--help") || options.includes("-h")
+      ? name
+      : undefined;
+const helpNote = helpTopic ? helpNotes.get(helpTopic) : undefined;
 const child = spawn(${JSON.stringify(node)}, [entry, ...cliArgs], { stdio: "inherit", env });
 child.on("error", error => { console.error(error.message); process.exitCode = 1; });
-child.on("exit", code => { process.exitCode = code ?? 1; });
+child.on("exit", code => {
+  if (code === 0 && helpNote) process.stdout.write(helpNote);
+  process.exitCode = code ?? 1;
+});
 `;
 
 /** Writes a launcher into `dir` and returns the executable agents run. */
