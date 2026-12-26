@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -628,6 +628,142 @@ it.effect("restores a removed worktree for a conversation with working locations
     });
     yield* send(undefined);
     assert.isTrue(existsSync(join(worktree, ".git")));
+  }).pipe(
+    Effect.ensuring(Effect.sync(() => rmSync(root, { recursive: true, force: true }))),
+    Effect.provide(layer),
+  );
+});
+
+// Rejects checkpoint.rollback when another run arrived since the user confirmed, leaving history
+// and workspace files intact, while matching and omitted expectedLatestRunId still roll back.
+it.effect("guards checkpoint.rollback against a newer run with expectedLatestRunId", () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "rollback-expected-run-")));
+  const repository = join(root, "repo");
+  const worktree = join(root, "worktrees", "prepared", "topic");
+  const note = join(worktree, "note.txt");
+  const git = (...args: Array<string>) =>
+    execFileSync("git", [
+      ...["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"],
+      ...args,
+    ]);
+  git("init", "-q", "-b", "main", repository);
+  writeFileSync(join(repository, "note.txt"), "v1");
+  git("-C", repository, "add", "note.txt");
+  git("-C", repository, "commit", "-q", "-m", "init");
+  git("-C", repository, "worktree", "add", "-q", "-b", "topic", worktree);
+
+  const { layer, start } = antigravityThread("rollback-expected-latest-run-id", {
+    settings: { worktreesDirectory: join(root, "worktrees") },
+    projectService: Layer.mock(ProjectService.ProjectService)({
+      getById: (id) => Effect.succeed(Option.some({ id, workspaceRoot: repository } as never)),
+    }),
+  });
+
+  return Effect.gen(function* () {
+    const { send, orchestrator } = yield* start;
+    yield* orchestrator.dispatch({
+      type: "thread.metadata.update",
+      commandId: CommandId.make("own-worktree"),
+      threadId,
+      workspaceRoot: worktree,
+      worktreePath: worktree,
+      branch: "topic",
+    });
+
+    const waitRolledBack = Effect.fn(function* (runId: string) {
+      for (let tick = 0; tick < 300; tick++) {
+        const current = yield* orchestrator.getThreadProjection(threadId);
+        assert.isNotOk(current.thread.rollbackFailure);
+        if (current.runs.some((run) => run.id === runId && run.status === "rolled_back")) {
+          return current;
+        }
+        yield* TestClock.adjust("100 millis");
+        yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 10)));
+      }
+      return assert.fail(`Rollback of ${runId} did not finish`);
+    });
+
+    const turn1 = yield* send(undefined);
+    const turn2 = yield* send(undefined);
+    writeFileSync(note, "v3");
+
+    const baseline = turn2.projection.checkpoints.find(
+      (c) => (c.appRunOrdinal ?? c.ordinalWithinScope) === 0,
+    )!;
+    const afterTurn1 = turn2.projection.checkpoints.find(
+      (c) => c.appRunOrdinal === turn1.run.ordinal,
+    )!;
+
+    // A stale expectedLatestRunId (turn 1) is rejected after turn 2 arrives, with no changes.
+    const rejected = yield* Effect.flip(
+      orchestrator.dispatch({
+        type: "checkpoint.rollback",
+        commandId: CommandId.make("rewind-stale"),
+        threadId,
+        checkpointId: baseline.id,
+        scopeId: baseline.scopeId,
+        restoreFiles: true,
+        expectedLatestRunId: turn1.run.id,
+      }),
+    );
+    assert.equal(rejected._tag, "OrchestratorDispatchError");
+    assert.include(String(rejected.cause), "another run before rollback");
+
+    const unchanged = yield* orchestrator.getThreadProjection(threadId);
+    assert.equal(unchanged.thread.rollbackRequestId, null);
+    assert.deepEqual(
+      unchanged.runs.map((run) => [run.id, run.status]),
+      [
+        [turn1.run.id, "completed"],
+        [turn2.run.id, "completed"],
+      ],
+    );
+    assert.equal(readFileSync(note, "utf8"), "v3");
+
+    // Matching expectedLatestRunId rolls back turn 2 and restores the file to after turn 1.
+    yield* orchestrator.dispatch({
+      type: "checkpoint.rollback",
+      commandId: CommandId.make("rewind-matching-turn2"),
+      threadId,
+      checkpointId: afterTurn1.id,
+      scopeId: afterTurn1.scopeId,
+      restoreFiles: true,
+      expectedLatestRunId: turn2.run.id,
+    });
+    const afterRewindTurn2 = yield* waitRolledBack(turn2.run.id);
+    assert.equal(
+      afterRewindTurn2.runs.find((run) => run.id === turn1.run.id)?.status,
+      "completed",
+    );
+    assert.equal(readFileSync(note, "utf8"), "v1");
+
+    // Rolled-back runs are ignored when checking expectedLatestRunId: turn 1 is now latest.
+    yield* orchestrator.dispatch({
+      type: "checkpoint.rollback",
+      commandId: CommandId.make("rewind-matching-turn1"),
+      threadId,
+      checkpointId: baseline.id,
+      scopeId: baseline.scopeId,
+      restoreFiles: true,
+      expectedLatestRunId: turn1.run.id,
+    });
+    yield* waitRolledBack(turn1.run.id);
+    assert.equal(readFileSync(note, "utf8"), "v1");
+
+    // Omitting expectedLatestRunId still rolls back (backwards compatibility for older clients).
+    const turn3 = yield* send(undefined);
+    const baselineAfterTurn3 = turn3.projection.checkpoints.find(
+      (c) => (c.appRunOrdinal ?? c.ordinalWithinScope) === 0,
+    )!;
+    yield* orchestrator.dispatch({
+      type: "checkpoint.rollback",
+      commandId: CommandId.make("rewind-omitted"),
+      threadId,
+      checkpointId: baselineAfterTurn3.id,
+      scopeId: baselineAfterTurn3.scopeId,
+      restoreFiles: false,
+    });
+    yield* waitRolledBack(turn3.run.id);
   }).pipe(
     Effect.ensuring(Effect.sync(() => rmSync(root, { recursive: true, force: true }))),
     Effect.provide(layer),
