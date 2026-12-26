@@ -41,6 +41,7 @@ import {
   unbindGitRecordingHooks,
   gitRecordingRefPrefix,
   readGitRecordingLocation,
+  readGitRecordingOwner,
 } from "./GitRecordingHooks.ts";
 
 export class SourceRecordingError extends Schema.TaggedError<SourceRecordingError>()(
@@ -522,6 +523,10 @@ export const layer = Layer.effect(
       );
     const unfinishedCallbacks =
       "Git recorder has active or unidentified callback evidence. Retry when Git finishes.";
+    const recorderElsewhere =
+      "Another Seszat environment records Git operations in this repository. This one records its own snapshots and the worktree's HEAD history.";
+    const recorderMissing =
+      "Git operations are not recorded here until the next turn starts in this location.";
     /** Import a location whose recording must be complete before the caller goes on. */
     const importSpool = Effect.fn("SourceRecordingService.importSpool")(function* (
       location: SourceLocation,
@@ -815,6 +820,13 @@ export const layer = Layer.effect(
             cause,
           }),
       });
+    // Git runs one recorder per repository. When another environment owns it, such as the
+    // installed server while a development one opens the same worktree, leave its hooks alone:
+    // this environment records from the reflog and its own snapshots.
+    const recorderOwnedElsewhere = (location: SourceLocation) =>
+      io(() => readGitRecordingOwner(hookOptions(location))).pipe(
+        Effect.map((owner) => owner !== null && owner !== location.environmentId),
+      );
     // A sound binding costs no write. Wrappers name this process's interpreter, which a
     // restart or update removes (an AppImage mounts it per launch). Repair only this
     // location's existing binding.
@@ -844,6 +856,11 @@ export const layer = Layer.effect(
       if (unfinished && !options?.whileGitRuns)
         return yield* new SourceRecordingError({ message: unfinishedCallbacks });
       yield* importReflog(location);
+      if (yield* recorderOwnedElsewhere(location))
+        return yield* health(location, "incomplete", recorderElsewhere);
+      // The other environment has left. The next prepare installs this one's recorder.
+      if ((yield* io(() => readGitRecordingLocation(hookOptions(location)))) === null)
+        return yield* health(location, "incomplete", recorderMissing);
       yield* ensureHooks(location);
       yield* unfinished
         ? health(location, "incomplete", unfinishedCallbacks)
@@ -942,7 +959,7 @@ export const layer = Layer.effect(
               message:
                 "This source location is still being released. Retry after retention completes.",
             });
-          if (location.kind === "git-worktree") {
+          if (location.kind === "git-worktree" && !(yield* recorderOwnedElsewhere(location))) {
             const boundId = yield* io(() => readGitRecordingLocation(hookOptions(location)));
             // Binding a Git directory is the only installation; an existing binding is
             // checked, and repaired if needed, by settle below.
@@ -1216,7 +1233,8 @@ export const layer = Layer.effect(
           ["update-ref", "--stdin"],
           refs.map((ref) => `delete ${ref}`).join("\n") + "\n",
         );
-      yield* io(() => unbindGitRecordingHooks(hookOptions(location)));
+      if (!(yield* recorderOwnedElsewhere(location)))
+        yield* io(() => unbindGitRecordingHooks(hookOptions(location)));
       reflogFastState.delete(location.id);
     });
     return SourceRecordingService.of({

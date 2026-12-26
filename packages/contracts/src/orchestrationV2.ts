@@ -2034,6 +2034,10 @@ export type OrchestrationV2NotificationSource = typeof OrchestrationV2Notificati
 export const OrchestrationV2Notification = Schema.Struct({
   source: OrchestrationV2NotificationSource,
   sourceRunId: Schema.optional(RunId),
+  /** Instead of `sourceRunId` when one notification covers work of several runs. */
+  sourceRunIds: Schema.optional(Schema.Array(RunId)),
+  /** The runs named above are only some of those the notification covers. */
+  sourceRunsIncomplete: Schema.optional(Schema.Literal(true)),
   outcome: OrchestrationV2NotificationOutcome,
   summary: TrimmedNonEmptyString,
   detail: Schema.optional(Schema.String),

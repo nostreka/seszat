@@ -94,6 +94,7 @@ export function agentDeviceQuickStart(
     ...(device.platform === "ios"
       ? [
           `On iOS, fill reports TEXT_ENTRY_MISMATCH for any text over 512 characters, even when all of it went in. Do not fill again yet: run snapshot -i for a new ref (the field may have moved), read it with ${run('get text "@e5"')}, and continue if the text matches.`,
+          "On iOS, press can refuse a ref as covered by an element that is part of it, such as the icon of a share sheet action. Nothing was tapped: press the ref of the image inside it instead.",
         ]
       : []),
     `Prefer snapshot refs over coordinates. Run ${executable} help <command> for flags and ${executable} help workflow for guides.`,

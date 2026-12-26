@@ -202,7 +202,7 @@ import {
   visibleConversationItems,
   visibleDeltaRunOrdinals,
 } from "./ContextHandoffService.ts";
-import { notificationTurnItem } from "@seszat/provider-core/server/notification";
+import { notificationRuns, notificationTurnItem } from "@seszat/provider-core/server/notification";
 import {
   cancelledBeforeStart,
   continuationFailedBeforePrompt,
@@ -289,6 +289,7 @@ import { ServerEnvironmentIdentity } from "../environment/ServerEnvironment.ts";
 import { isAutomaticCompletionRun, queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 import { isRuntimePolicyAboveCeilingError, RuntimePolicyV2 } from "./RuntimePolicy.ts";
 import {
+  eligibleForOwnerLibrary,
   eligibleSenderThread,
   GuidanceOwner,
   messageExcludesOwnerLibrary,
@@ -5960,7 +5961,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (wake === undefined || outdated[0]) return;
       const { sections, ...wakeMessage } = wake;
       // The wake continues the run whose agent started the watch, recorded with the watch.
-      const continuesRunId = entries[0]!.link?.watch?.startedInRunId;
+      const starters = entries.map(({ link }) => link?.watch?.startedInRunId);
+      const continuesRunId = starters[0];
       const stamps = entries.map(({ entry, key }, index) => ({
         ...key,
         watchStartedAt: entry.startedAt,
@@ -5979,6 +5981,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           text: wakeMessage.text,
           notification: {
             ...wakeMessage.notification,
+            // Watches that several runs started can share a wake.
+            ...(new Set(starters).size > 1 ? notificationRuns(starters) : {}),
             source:
               wake.notification.source.kind === "monitor"
                 ? {
@@ -9854,28 +9858,105 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   });
 
   const unknownSender = { sourceSender: "unknown", excludePersonalGuidance: true } as const;
+  // How far back a notification of unknown origin looks for a second sender.
+  const recentSenderRuns = 10;
+
+  /** Who the runs act for. `complete` is false when a run names nobody. */
+  const runSenders = Effect.fnUntraced(function* (
+    source: OrchestrationV2AppThread,
+    runs: ReadonlyArray<OrchestrationV2Run>,
+    late: boolean,
+  ) {
+    const { messages, attempts } = yield* projectionStore.getThreadRecords(
+      source.id,
+      ["messages", "attempts"],
+      {
+        ...(late
+          ? { messageRoles: ["user"], messageRunIds: runs.map((run) => run.id) }
+          : { messageIds: runs.flatMap((run) => run.userMessageId ?? []) }),
+        attemptIds: runs.flatMap((run) => run.activeAttemptId ?? []),
+      },
+    );
+    let complete = true;
+    const senders = runs.flatMap((run) => {
+      // A restart replaces the trigger under the same run ID, and any attempt may have started
+      // the late work.
+      const restarted =
+        late &&
+        (attempts.find((attempt) => attempt.id === run.activeAttemptId)?.attemptOrdinal ?? 1) > 1;
+      const triggers = messages.filter(
+        (message) =>
+          (message.id === run.userMessageId || (restarted && message.runId === run.id)) &&
+          // Seszat's own compaction names nobody.
+          !(late && message.idleCompaction !== undefined),
+      );
+      if (triggers.length === 0) complete = false;
+      const started = run.activeAttemptId && runExecution.authorityForAttempt(run.activeAttemptId);
+      return triggers.map((message) => ({
+        sender:
+          (message.id === run.userMessageId ? started : undefined) ?? turnSender(source, message),
+        exclude: messageExcludesOwnerLibrary(source, message),
+      }));
+    });
+    return { senders, complete };
+  });
+
+  /**
+   * The sender that server-made work from `sourceThreadId` acts for: that of the named runs, or
+   * without any that of the turn running now. `late` work can report after other turns have run.
+   * When not all of its runs are known, the recent runs have to share the sender too.
+   */
   const sourceMessageContext = Effect.fnUntraced(
-    function* (target: OrchestrationV2AppThread, sourceThreadId: ThreadId, sourceRunId?: RunId) {
+    function* (
+      target: OrchestrationV2AppThread,
+      sourceThreadId: ThreadId,
+      runIds: ReadonlyArray<RunId>,
+      late?: { readonly incomplete: boolean },
+    ) {
       const { thread: source, runs } = yield* projectionStore.getThreadRecords(
         sourceThreadId,
         ["runs"],
-        sourceRunId === undefined
-          ? {
-              runStatuses: ["preparing", "starting", "running", "waiting"],
-              includeLatestExecutedRun: true,
-            }
-          : { runIds: [sourceRunId] },
+        runIds.length > 0
+          ? { runIds }
+          : late
+            ? undefined
+            : {
+                runStatuses: ["preparing", "starting", "running", "waiting"],
+                includeLatestExecutedRun: true,
+              },
       );
-      const run = sourceRunId ? runs[0] : (runs.find(isActiveRun) ?? latestExecutedRun(runs));
-      const trigger =
-        run?.userMessageId == null
-          ? undefined
-          : (yield* projectionStore.getThreadRecords(sourceThreadId, ["messages"], {
-              messageIds: [run.userMessageId],
-            })).messages[0];
-      if (!trigger) return unknownSender;
-      const started = run?.activeAttemptId && runExecution.authorityForAttempt(run.activeAttemptId);
-      const origin = started ?? turnSender(source, trigger);
+      const current = runs.find(isActiveRun) ?? latestExecutedRun(runs);
+      const named =
+        runIds.length > 0
+          ? yield* runSenders(source, runs, late !== undefined)
+          : late || !current
+            ? { senders: [], complete: false }
+            : yield* runSenders(source, [current], false);
+      const senders = [...named.senders];
+      if (
+        late &&
+        (late.incomplete || !named.complete || runs.length < new Set(runIds).size || !runIds.length)
+      ) {
+        const all =
+          runIds.length === 0
+            ? runs
+            : (yield* projectionStore.getThreadRecords(sourceThreadId, ["runs"])).runs;
+        const recent = all
+          .filter(
+            (run) =>
+              run.status !== "queued" && (run.status !== "cancelled" || run.startedAt !== null),
+          )
+          .slice(-recentSenderRuns);
+        const found = yield* runSenders(source, recent, true);
+        senders.push(...found.senders);
+        // Nobody else has worked in this thread yet.
+        if (recent.length === 0 && eligibleForOwnerLibrary(source)) {
+          senders.push({ sender: "owner", exclude: false });
+        }
+      }
+      const [first, ...others] = senders;
+      if (!first || others.some(({ sender }) => sender !== first.sender)) return unknownSender;
+      const origin = first.sender;
       const withinDelegation =
         source.id === target.id ||
         (localSubagent(source) && source.lineage.parentThreadId === target.id) ||
@@ -9898,8 +9979,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           : origin === "owner" && (yield* eligibleSenderThread({ ...peer, forAuthority: true }))
             ? "owner"
             : JSON.stringify(["thread", sourceThreadId, canonicalJsonDigest(origin)]);
-      const exclude =
-        messageExcludesOwnerLibrary(source, trigger) || !(yield* eligibleSenderThread(peer));
+      const exclude = senders.some((run) => run.exclude) || !(yield* eligibleSenderThread(peer));
       return { sourceSender, ...(exclude && { excludePersonalGuidance: true as const }) };
     },
     Effect.catchCause(() => Effect.succeed(unknownSender)),
@@ -9988,19 +10068,32 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       rawCommand.usageLimitContinuationOfRunId ??
       rawCommand.restartContinuationOfRunId;
     const notice = rawCommand.notification?.source;
-    const sourceRunId =
-      continuesRunId ??
+    const lateRunId =
       rawCommand.notification?.sourceRunId ??
+      (notice?.kind === "monitor" ? notice.continuesRunId : undefined) ??
       rawCommand.delegatedCompletion?.parentRunId;
+    const sourceRunIds =
+      continuesRunId !== undefined
+        ? [continuesRunId]
+        : (rawCommand.notification?.sourceRunIds ?? (lateRunId === undefined ? [] : [lateRunId]));
     const sourceId =
       rawCommand.senderThreadId ??
-      (rawCommand.createdBy === "agent" && (sourceRunId || notice) ? rawCommand.threadId : undefined);
+      (rawCommand.createdBy === "agent" && (sourceRunIds.length > 0 || notice)
+        ? rawCommand.threadId
+        : undefined);
     let inherited;
     if (sourceId && !originalSteer && !rawCommand.context?.sourceSender) {
       const taskIds =
         rawCommand.delegatedCompletion?.taskIds ??
         (notice?.kind === "delegated_task" ? notice.taskIds : []);
-      const fromRun = sourceMessageContext(projection.thread, sourceId, sourceRunId);
+      const fromRun = sourceMessageContext(
+        projection.thread,
+        sourceId,
+        sourceRunIds,
+        continuesRunId === undefined && rawCommand.senderThreadId === undefined
+          ? { incomplete: rawCommand.notification?.sourceRunsIncomplete === true }
+          : undefined,
+      );
       if (taskIds.length === 0) inherited = yield* fromRun;
       for (const id of taskIds) {
         const task = projection.subagents.find((task) => task.id === id);
@@ -13552,7 +13645,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         context: {
           version: 1,
           records: [],
-          ...(yield* sourceMessageContext(childThread, command.parentThreadId, parentRun.id)),
+          ...(yield* sourceMessageContext(childThread, command.parentThreadId, [parentRun.id])),
         },
         text: command.task,
         attachments: [],
