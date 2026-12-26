@@ -341,27 +341,28 @@ export const layer = Layer.effect(
         location.gitCommonDirectoryIdentity,
         physical.gitCommonDirectoryIdentity,
       );
-    // Ordinary folders are often synchronized between machines, so each environment
-    // publishes its own folder marker. Git keeps its marker inside the Git directory.
-    const markerPath = (location: Pick<SourceLocation, "cwd" | "gitDirectory" | "environmentId">) =>
+    // Ordinary folders are often synchronized between machines, and a development server can
+    // open a worktree the installed one registered, so each environment publishes its own marker.
+    const markerDirectory = (location: Pick<SourceLocation, "cwd" | "gitDirectory">) =>
       location.gitDirectory === null
-        ? path.join(
-            location.cwd,
-            ".seszat-source-recording",
-            `location-${encodeURIComponent(location.environmentId)}.json`,
-          )
-        : path.join(location.gitDirectory, "seszat-source-recording", "location.json");
+        ? path.join(location.cwd, ".seszat-source-recording")
+        : path.join(location.gitDirectory, "seszat-source-recording");
+    const markerPath = (location: Pick<SourceLocation, "cwd" | "gitDirectory" | "environmentId">) =>
+      path.join(
+        markerDirectory(location),
+        `location-${encodeURIComponent(location.environmentId)}.json`,
+      );
     const readMarker = (marker: string) =>
       fs.readFileString(marker).pipe(Effect.flatMap(decodeLocation));
-    // Folder markers were once shared by all environments. Such a marker still identifies
-    // its writer; a copy synchronized from another environment is no marker here.
+    // Markers were once shared by all environments. Such a marker still identifies its
+    // writer; one written by another environment is no marker here.
     const ownMarker = Effect.fn("SourceLocationRegistry.ownMarker")(function* (
       location: Pick<SourceLocation, "cwd" | "gitDirectory" | "environmentId">,
     ) {
       const own = markerPath(location);
       if (yield* fs.exists(own)) return { path: own, location: yield* readMarker(own) };
-      const shared = path.join(location.cwd, ".seszat-source-recording", "location.json");
-      if (location.gitDirectory !== null || !(yield* fs.exists(shared))) return null;
+      const shared = path.join(markerDirectory(location), "location.json");
+      if (!(yield* fs.exists(shared))) return null;
       const marked = yield* readMarker(shared);
       return marked.environmentId === location.environmentId
         ? { path: shared, location: marked }

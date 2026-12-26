@@ -37,7 +37,7 @@ type Hold = {
  * The real recorder over synthetic repositories. A hold parks the next working-tree
  * snapshot, or the next lookup of a run's baselines, until the test releases it.
  */
-function makeHarness() {
+function makeHarness(environmentId = "source-recording-test") {
   const holds: { capture: Hold | null; lookup: Hold | null } = { capture: null, lookup: null };
   const park = (step: keyof typeof holds) =>
     Effect.suspend(() => {
@@ -89,7 +89,7 @@ function makeHarness() {
     ),
     Layer.provide(
       Layer.succeed(ServerEnvironmentIdentity, {
-        getEnvironmentId: Effect.succeed(EnvironmentId.make("source-recording-test")),
+        getEnvironmentId: Effect.succeed(EnvironmentId.make(environmentId)),
       }),
     ),
     Layer.provide(SqlitePersistence.layerMemory),
@@ -556,3 +556,83 @@ it.live(
       assert.isFalse(yield* access.isForgeMirror(worktree));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
+
+// Catches a development server being refused in, or taking over, a worktree the installed one records.
+it.live("records a worktree another environment already records without disturbing it", () => {
+  const installed = makeHarness("env:installed");
+  const development = makeHarness("env:development");
+  return Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const root = yield* temporaryRoot;
+    const repository = yield* makeRepository(root, "repo");
+    const cwd = path.join(root, "worktree");
+    yield* git(repository, ["worktree", "add", "-b", "feature", cwd]);
+
+    yield* Effect.gen(function* () {
+      const registry = yield* SourceLocationRegistry.SourceLocationRegistry;
+      const recording = yield* SourceRecordingService.SourceRecordingService;
+      const prepare = (baselineKey: string) =>
+        recording.prepare({ threadId, runId: null, cwd, baselineKey });
+      yield* prepare("first");
+      const location = yield* registry.adopt({ cwd, mode: "working" });
+      const paths = gitRecordingHookPaths({
+        gitDirectory: location.gitDirectory!,
+        gitCommonDirectory: location.gitCommonDirectory!,
+      });
+      // Released versions published one marker for every environment.
+      const markers = path.dirname(paths.binding);
+      const shared = path.join(markers, "location.json");
+      yield* fs.rename(path.join(markers, "location-env%3Ainstalled.json"), shared);
+      const files = [
+        shared,
+        paths.binding,
+        paths.manifest,
+        path.join(location.gitCommonDirectory!, "config"),
+      ];
+      const before = yield* Effect.forEach(files, (file) => fs.readFileString(file));
+
+      yield* Effect.gen(function* () {
+        const registry = yield* SourceLocationRegistry.SourceLocationRegistry;
+        const recording = yield* SourceRecordingService.SourceRecordingService;
+        const runId = RunId.make("run:development");
+        const baseline = yield* recording.prepare({ threadId, runId, cwd, baselineKey: "dev" });
+        assert.notStrictEqual(baseline.locationId, location.id);
+        yield* git(cwd, ["commit", "--allow-empty", "-m", "development"]);
+        yield* recording.capture({ threadId, runId });
+        const read = yield* recording.read({ threadId, locationId: baseline.locationId });
+        assert.strictEqual(read.health.state, "incomplete");
+        assert.include(read.health.error, "Another Seszat environment");
+        assert.includeMembers(
+          read.events.map((event) => event.payload.type),
+          ["reflog", "checkpoint"],
+        );
+
+        // A copied repository carries this environment's marker and stays refused.
+        yield* recording.prepare({ threadId, runId: null, cwd: repository, baselineKey: "main" });
+        const copy = path.join(root, "copy");
+        yield* fs.copy(repository, copy);
+        const copied = yield* Effect.result(registry.adopt({ cwd: copy, mode: "working" }));
+        assert.isTrue(Result.isFailure(copied));
+        if (Result.isFailure(copied))
+          assert.include(copied.failure.message, "different directory instance");
+
+        yield* recording.releaseThread(threadId);
+      }).pipe(Effect.provide(development.layer, { local: true }));
+
+      assert.deepStrictEqual(
+        yield* Effect.forEach(files, (file) => fs.readFileString(file)),
+        before,
+      );
+      yield* registry.validate(location);
+      const again = yield* prepare("second");
+      assert.strictEqual(again.locationId, location.id);
+      const read = yield* recording.read({ threadId, locationId: location.id });
+      assert.strictEqual(read.health.state, "ready");
+      assert.include(
+        read.events.map((event) => event.payload.type),
+        "reference-transaction",
+      );
+    }).pipe(Effect.provide(installed.layer));
+  }).pipe(Effect.provide(installed.layer), Effect.scoped);
+});

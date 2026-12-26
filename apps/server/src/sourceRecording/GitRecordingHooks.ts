@@ -885,6 +885,16 @@ export async function readGitRecordingLocation(
   return parseManifest(text).bindings[input.gitDirectory]?.locationId ?? null;
 }
 
+/** The environment whose recorder is installed in this repository, if any location uses it. */
+export async function readGitRecordingOwner(
+  input: Pick<GitRecordingHookLocation, "gitDirectory" | "gitCommonDirectory">,
+): Promise<string | null> {
+  const text = await readOptional(gitRecordingHookPaths(input).manifest);
+  if (text === null) return null;
+  const manifest = parseManifest(text);
+  return Object.keys(manifest.bindings).length ? manifest.environmentId : null;
+}
+
 /**
  * Read-only: whether this location's recorder is installed and current. Callbacks still
  * running are not a fault here: the importer owns their evidence.
@@ -949,8 +959,8 @@ async function checkHooks(
  * Remove one subscriber, including after its worktree was removed. The caller must
  * verify the recorded common-directory identity before cleanup. The last binding
  * restores only configuration still owned by us; retained evidence is not deleted.
- * If path reuse already replaced this location, the requested binding is absent
- * and cleanup is a no-op. Environment ownership conflicts still fail.
+ * If path reuse already replaced this location, or another environment owns the
+ * recorder, the requested binding is absent and cleanup is a no-op.
  */
 export async function unbindGitRecordingHooks(
   input: GitRecordingHookLocation & { environmentId: string; locationId: string },
@@ -966,11 +976,11 @@ export async function unbindGitRecordingHooks(
     const text = await readOptional(paths.manifest);
     if (!text) return;
     const manifest = parseManifest(text);
-    if (manifest.environmentId !== input.environmentId)
-      throw new Error("Git recorder belongs to another environment");
     const binding = manifest.bindings[input.gitDirectory];
     if (!binding) return;
     if (binding.locationId !== input.locationId) return;
+    if (manifest.environmentId !== input.environmentId)
+      throw new Error("Git recorder belongs to another environment");
     const before = await configValues(input.runGit, input.gitCommonDirectory, true);
     const operation: HookOperation = {
       environmentId: input.environmentId,
