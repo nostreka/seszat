@@ -26,7 +26,7 @@ export const ConversationLocationsHandlersLive = ConversationLocationsToolkit.to
     const entry = snapshot?.locations.find((location) => location.location.id === input.locationId);
     if (!snapshot || !entry)
       return yield* failure({ message: "This location is not attached to the active run." });
-    if (entry.instructionsError !== undefined)
+    if (entry.instructionsError !== undefined && entry.instructions.length === 0)
       return yield* failure({ message: entry.instructionsError });
     const path = yield* Path.Path;
     const targetPath = path.resolve(entry.location.cwd, input.path);

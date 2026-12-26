@@ -48,13 +48,16 @@ export const continueAsRepository = (
   },
 });
 
-/** Keeps a location whose instructions cannot be read, and records why for the agent. */
+/** Falls back to what is recorded when instructions cannot be read, and tells the agent why. */
 export const readOrExplain = (
   read: ReturnType<LocationInstructions["Service"]["read"]>,
+  recorded: ConversationContextLocation["instructions"] = [],
 ): Effect.Effect<Pick<ConversationContextLocation, "instructions" | "instructionsError">> =>
   read.pipe(
     Effect.map((instructions) => ({ instructions })),
-    Effect.catch((error) => Effect.succeed({ instructions: [], instructionsError: error.message })),
+    Effect.catch((error) =>
+      Effect.succeed({ instructions: recorded, instructionsError: error.message }),
+    ),
   );
 
 export class ConversationContextService extends Context.Service<
@@ -117,13 +120,13 @@ export const layer = Layer.effect(
             const location = removed
               ? yield* registry.adopt({ cwd: entry.location.cwd, mode: "working" })
               : yield* registry.resolveCurrent(entry.location, entry.role);
-            const { instructionsError, ...known } = entry;
-            const read = instructions.read(location);
-            // A location accepted without readable instructions must not block the thread later.
-            const captured =
-              instructionsError === undefined
-                ? { instructions: yield* read }
-                : yield* readOrExplain(read);
+            const { instructionsError: _, ...known } = entry;
+            // A slow disk or an outgrown folder must not cost the thread its message. What was
+            // recorded for a removed folder says nothing about the one recreated in its place.
+            const captured = yield* readOrExplain(
+              instructions.read(location),
+              removed ? [] : entry.instructions,
+            );
             if (location.id === entry.location.id) return { ...known, ...captured };
             const next = continueAsRepository(attachment, location, now);
             attachments.push(next.detached, next.attachment);
