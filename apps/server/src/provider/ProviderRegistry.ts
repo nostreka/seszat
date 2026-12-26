@@ -444,8 +444,8 @@ const carrySavedAntigravityAccount = (
 
 /**
  * One failed check after a ready one is often transient, so its retained catalog stays offered.
- * A warning means the provider answered, so the catalog also outlives repeated warnings, such as
- * Codex timing out on its model list while the machine is busy.
+ * Codex warns only when it answered but its model list timed out, as on a busy machine, so its
+ * catalog also outlives repeated warnings. Other drivers can warn about a lost sign-in.
  */
 const retainsReadyCatalog = (
   previousProvider: ServerProvider,
@@ -460,7 +460,7 @@ const retainsReadyCatalog = (
   models.length > 0 &&
   (previousProvider.status === "ready" ||
     (previousProvider.modelsRetained === true &&
-      (status === "warning" ||
+      ((nextProvider.driver === ProviderDriverKind.make("codex") && status === "warning") ||
         // Usage and metadata updates republish the same check.
         previousProvider.checkedAt === nextProvider.checkedAt)));
 

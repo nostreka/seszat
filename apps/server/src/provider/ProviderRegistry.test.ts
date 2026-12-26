@@ -69,4 +69,14 @@ describe("Codex model catalog timeouts", () => {
       ),
     ).toBe(false);
   });
+
+  it("stops offering another driver after repeated warnings, which can mean a lost sign-in", () => {
+    const driver = ProviderDriverKind.make("opencode");
+    const warn = (checkedAt: string) => ({ ...catalogTimeout(checkedAt), driver });
+    const once = mergeProviderSnapshot({ ...ready, driver }, warn("2026-12-26T20:50:00.000Z"));
+    expect(offersProviderModels(once)).toBe(true);
+    expect(
+      offersProviderModels(mergeProviderSnapshot(once, warn("2026-12-26T20:55:00.000Z"))),
+    ).toBe(false);
+  });
 });

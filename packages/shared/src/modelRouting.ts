@@ -13,6 +13,7 @@ import {
   type ServerProvider,
   type TaskComplexity,
   modelRoutingCandidateId,
+  offersProviderModels,
 } from "@seszat/contracts";
 
 import { validateModelSelectionOptions } from "./model.ts";
@@ -305,7 +306,7 @@ export function buildDefaultModelRoutingPolicy(
       provider.applicationOnly ||
       !provider.enabled ||
       !provider.installed ||
-      provider.status !== "ready" ||
+      !offersProviderModels(provider) ||
       provider.auth.status === "unauthenticated" ||
       !isProviderAvailable(provider)
     ) {
