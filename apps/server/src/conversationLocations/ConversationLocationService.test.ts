@@ -3,6 +3,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
   CommandId,
+  type ConversationContextSnapshot,
   ConversationLocationError,
   ConversationLocationChange,
   EnvironmentId,
@@ -43,6 +44,7 @@ import {
 } from "../orchestration-v2/ThreadManagementService.ts";
 import { ModelRoutingService } from "../orchestration-v2/ModelRoutingService.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
+import { formatConversationContext } from "@seszat/shared/conversationContext";
 import * as HostProcess from "@seszat/shared/HostProcess";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -614,11 +616,11 @@ it.effect("exposes the existing binding after failed discovery so it can be deta
       creationSource: "web",
     });
     harness.setUnreadableInstructions(cwd);
-    const commandId = CommandId.make("attach-narrow-reference");
+    const commandId = CommandId.make("convert-oversized-legacy");
     yield* service.request({
       commandId,
       threadId,
-      change: { type: "attach", role: "reference", source: { type: "path", cwd: "/reference" } },
+      change: { type: "refresh" },
     });
     const failure = yield* Effect.flip(service.execute(commandId));
     assert.include(failure.message, "exceeded the folder limit");
@@ -664,8 +666,13 @@ it.effect("exposes the existing binding after failed discovery so it can be deta
     assert.lengthOf(history, 1);
     assert.isNotNull(history[0]?.detachedAt);
     assert.deepEqual({ ...history[0]!, detachedAt: null }, existing.attachment);
-    yield* service.retry({ threadId, commandId });
-    yield* service.execute(commandId);
+    const attach = CommandId.make("attach-narrow-reference");
+    yield* service.request({
+      commandId: attach,
+      threadId,
+      change: { type: "attach", role: "reference", source: { type: "path", cwd: "/reference" } },
+    });
+    yield* service.execute(attach);
     const next = yield* context.captureForRun({ threadId, runId: RunId.make("after-narrowing") });
     assert.deepEqual(
       next?.locations.map((entry) => entry.location.cwd),
@@ -708,11 +715,11 @@ it.effect("preserves a legacy handoff made after failed location conversion", ()
       creationSource: "web",
     });
     harness.setUnreadableInstructions(oldCwd);
-    const commandId = CommandId.make("attach-before-handoff");
+    const commandId = CommandId.make("convert-before-handoff");
     yield* service.request({
       commandId,
       threadId,
-      change: { type: "attach", role: "reference", source: { type: "path", cwd: "/reference" } },
+      change: { type: "refresh" },
     });
     yield* Effect.flip(service.execute(commandId));
     const original = (yield* service.read(threadId)).attachments[0]!;
@@ -784,6 +791,91 @@ it.effect("preserves a legacy handoff made after failed location conversion", ()
     );
     for (const cwd of [oldCwd, worktree])
       assert.equal(yield* fs.readFileString(path.join(cwd, "source.txt")), cwd);
+  }).pipe(Effect.provide(harness.layer));
+});
+
+// Catches: a folder attached earlier, whose instructions cannot be read, blocking a narrow attach
+// or prepare, being passed off as a folder without rules, or failing the thread's next turn.
+it.effect("attaches and prepares beside a location whose instructions cannot be read", () => {
+  const harness = makeHarness({ preparedPaths: new Map([["topic", "/prepared"]]) });
+  return Effect.gen(function* () {
+    const oversized = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+    const threads = yield* ThreadManagementService;
+    const service = yield* ConversationLocationService;
+    const store = yield* ConversationLocationStore;
+    const context = yield* ConversationContextService;
+    yield* threads.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create-beside-oversized"),
+      threadId,
+      projectId: ProjectId.make("project:existing-folder"),
+      workspaceRoot: oversized,
+      title: "Oversized folder",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    const apply = Effect.fnUntraced(function* (id: string, change: ConversationLocationChange) {
+      const commandId = CommandId.make(id);
+      yield* service.request({ commandId, threadId, change });
+      yield* service.execute(commandId);
+      return (yield* store.current(threadId))!;
+    });
+    const summary = (snapshot: ConversationContextSnapshot | null) =>
+      snapshot?.locations.map((entry) => [
+        entry.location.cwd,
+        entry.instructions.map(({ content }) => content),
+        entry.instructionsError !== undefined,
+      ]);
+
+    harness.setUnreadableInstructions(oversized);
+    const attached = yield* apply("attach-narrow", {
+      type: "attach",
+      role: "reference",
+      source: { type: "path", cwd: "/reference" },
+    });
+    assert.deepEqual(summary(attached), [
+      [oversized, [], true],
+      ["/reference", ["First instruction"], false],
+    ]);
+    assert.include(formatConversationContext(attached), "exceeded the folder limit");
+    const prepared = yield* apply("prepare-narrow", {
+      type: "prepare",
+      sourceLocationId: LocationId.make("/reference"),
+      branch: "topic",
+    });
+    assert.deepEqual(summary(prepared)?.at(-1), ["/prepared", ["First instruction"], false]);
+    assert.deepEqual(
+      summary(yield* context.captureForRun({ threadId, runId: RunId.make("still-oversized") })),
+      summary(prepared),
+    );
+
+    harness.setReadableInstructions(oversized);
+    const recovered = yield* context.captureForRun({ threadId, runId: RunId.make("recovered") });
+    assert.deepEqual(summary(recovered)?.[0], [oversized, ["First instruction"], false]);
+
+    // A folder that outgrew the limits later keeps the instructions already recorded for it.
+    harness.setUnreadableInstructions(oversized);
+    const second = yield* apply("attach-second", {
+      type: "attach",
+      role: "reference",
+      source: { type: "path", cwd: "/second" },
+    });
+    assert.deepEqual(summary(second)?.[0], [oversized, ["First instruction"], false]);
+
+    // The requested location itself must still be readable.
+    harness.setUnreadableInstructions("/third");
+    const failure = yield* apply("attach-unreadable", {
+      type: "attach",
+      role: "reference",
+      source: { type: "path", cwd: "/third" },
+    }).pipe(Effect.flip);
+    assert.include(failure.message, "exceeded the folder limit");
+    assert.equal((yield* store.current(threadId))?.revision, second.revision);
   }).pipe(Effect.provide(harness.layer));
 });
 

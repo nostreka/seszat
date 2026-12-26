@@ -103,6 +103,11 @@ export function formatConversationContext(
     blocks.push(
       `Location ${entry.location.id}: ${JSON.stringify(entry.location.cwd)} (${entry.role}).`,
     );
+    if (entry.instructionsError !== undefined) {
+      blocks.push(
+        `The instructions of this location are unknown: ${entry.instructionsError} Before working there, look for AGENTS.md and CLAUDE.md files that govern the exact path.`,
+      );
+    }
     const deferredScopes = new Set<string>();
     for (const instruction of entry.instructions) {
       if (!withinScope(entry.location.cwd, instruction.scopePath)) {

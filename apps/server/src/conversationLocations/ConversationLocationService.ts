@@ -53,7 +53,7 @@ import {
 } from "../workspace/WorkingLocationPreparationDelegatedState.ts";
 import { RepositoryIdentityResolver } from "../project/RepositoryIdentityResolver.ts";
 import { GitVcsDriver } from "../vcs/GitVcsDriver.ts";
-import { continueAsRepository } from "./ConversationContextService.ts";
+import { continueAsRepository, readOrExplain } from "./ConversationContextService.ts";
 import { ConversationLocationStore } from "./ConversationLocationStore.ts";
 import { LocationInstructions } from "./LocationInstructions.ts";
 import { RepositoryCheckouts } from "./RepositoryCheckouts.ts";
@@ -530,6 +530,7 @@ export const layer = Layer.effect(
             }
 
             const change = operation.change;
+            const requestedAttachments = new Set<CommandId>();
             if (change.type === "detach") {
               const target = attachments.find((entry) => entry.id === change.attachmentId);
               if (!target)
@@ -739,6 +740,7 @@ export const layer = Layer.effect(
                   detachedAt: null,
                 };
                 if (!existing) attachments.push(attachment);
+                requestedAttachments.add(attachment.id);
                 locations.set(location.id, location);
                 if (id === operationId) yield* update({ attachmentId: attachment.id });
               }
@@ -753,16 +755,26 @@ export const layer = Layer.effect(
                 (entry) =>
                   Effect.gen(function* () {
                     const location = locations.get(entry.locationId)!;
-                    return {
+                    const next = {
                       attachmentId: entry.id,
                       location,
                       role: entry.role,
                       baselineId: entry.baselineId,
-                      instructions:
-                        (change.type === "detach"
-                          ? current?.locations.find((item) => item.attachmentId === entry.id)
-                              ?.instructions
-                          : undefined) ?? (yield* instructions.read(location)),
+                    };
+                    // Other locations keep their recorded instructions until the next run
+                    // reads them again, so an oversized folder cannot block this change.
+                    const recorded =
+                      change.type === "refresh" || requestedAttachments.has(entry.id)
+                        ? undefined
+                        : current?.locations.find((item) => item.attachmentId === entry.id);
+                    if (recorded) return { ...recorded, ...next };
+                    const read = instructions.read(location);
+                    return {
+                      ...next,
+                      ...(yield* requestedAttachments.size > 0 &&
+                      !requestedAttachments.has(entry.id)
+                        ? readOrExplain(read)
+                        : Effect.map(read, (instructions) => ({ instructions }))),
                     };
                   }),
                 { concurrency: 4 },
