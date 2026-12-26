@@ -31,7 +31,7 @@ const makeScriptHost = Effect.gen(function* () {
   yield* fs.makeDirectory(bin);
   const stub = (name: string, body: string) =>
     fs.writeFileString(path.join(bin, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
-  yield* stub("ps", 'cat "$HOME/ps"');
+  yield* stub("ps", 'if [ "$1" = -o ]; then echo "started $4"; else cat "$HOME/ps"; fi');
   yield* stub(
     "adb",
     `if [ "$1" = devices ]; then cat "$HOME/adb"; else [ -s "$HOME/emulator" ] && cat "$HOME/emulator"; fi`,
@@ -64,17 +64,27 @@ const makeScriptHost = Effect.gen(function* () {
     if (result.status !== 0) throw new Error(result.stderr);
     return result.stdout;
   };
-  const sweep = (idleMs: number, open: ReadonlyArray<string> = []) =>
-    JSON.parse(run({ type: "sweep", open, idleMs })) as unknown;
-  return { run, sweep, setSimulator, setEmulator };
+  const sweep = (idleMs: number, open: ReadonlyArray<string> = [], maxStepMs = 60_000) =>
+    JSON.parse(run({ type: "sweep", open, idleMs, maxStepMs })) as {
+      readonly remaining: number;
+      readonly expired: ReadonlyArray<{ platform: string; id: string; boot: string }>;
+    };
+  /** Rewrites a record, as if time had passed or another process had its pid. */
+  const editRecord = (name: string, change: Record<string, unknown>) =>
+    Effect.gen(function* () {
+      const file = path.join(home, ".seszat", "device", "booted", `${name}.json`);
+      const record = JSON.parse(yield* fs.readFileString(file)) as Record<string, unknown>;
+      yield* fs.writeFileString(file, JSON.stringify({ ...record, ...change }));
+    });
+  return { run, sweep, setSimulator, setEmulator, editRecord };
 });
 
 it.layer(NodeServices.layer)("idle device records", (it) => {
   it.effect("reports only recorded devices, once no thread has them open", () =>
     Effect.gen(function* () {
       const host = yield* makeScriptHost;
-      yield* host.setSimulator(100);
-      yield* host.setEmulator(200);
+      yield* host.setSimulator(process.pid);
+      yield* host.setEmulator(process.pid);
       expect(host.sweep(0)).toEqual({ remaining: 0, expired: [] });
       // A person's device stays unrecorded when a thread opens it.
       host.run({ type: "used", platform: "ios", id: simulator });
@@ -85,7 +95,7 @@ it.layer(NodeServices.layer)("idle device records", (it) => {
       expect(host.sweep(60_000)).toEqual({ remaining: 2, expired: [] });
       expect(host.sweep(0, [simulator])).toEqual({
         remaining: 2,
-        expired: [{ platform: "android", id: emulator }],
+        expired: [{ platform: "android", id: emulator, boot: expect.any(String) }],
       });
     }),
   );
@@ -93,22 +103,59 @@ it.layer(NodeServices.layer)("idle device records", (it) => {
   it.effect("forgets a device that was turned off and on again", () =>
     Effect.gen(function* () {
       const host = yield* makeScriptHost;
-      yield* host.setSimulator(100);
-      yield* host.setEmulator(200);
+      yield* host.setSimulator(process.pid);
+      yield* host.setEmulator(process.pid);
       host.run({ type: "booted", platform: "ios", id: simulator });
       host.run({ type: "booted", platform: "android", id: emulator });
-      yield* host.setSimulator(101);
+      yield* host.setSimulator(process.ppid);
       yield* host.setEmulator(null);
       expect(host.sweep(0)).toEqual({ remaining: 0, expired: [] });
-      yield* host.setEmulator(200);
+      yield* host.setEmulator(process.pid);
       expect(host.sweep(0)).toEqual({ remaining: 0, expired: [] });
+    }),
+  );
+
+  it.effect("forgets a boot whose pid now belongs to another process", () =>
+    Effect.gen(function* () {
+      const host = yield* makeScriptHost;
+      yield* host.setSimulator(process.pid);
+      host.run({ type: "booted", platform: "ios", id: simulator });
+      yield* host.editRecord(`ios-${simulator}`, { boot: `${process.pid}:earlier` });
+      expect(host.sweep(0)).toEqual({ remaining: 0, expired: [] });
+    }),
+  );
+
+  it.effect("does not count the time a host slept", () =>
+    Effect.gen(function* () {
+      const host = yield* makeScriptHost;
+      yield* host.setSimulator(process.pid);
+      host.run({ type: "booted", platform: "ios", id: simulator });
+      yield* host.editRecord(`ios-${simulator}`, { checkedAt: Date.now() - 10 * 3_600_000 });
+      expect(host.sweep(7_200_000, [], 900_000)).toEqual({ remaining: 1, expired: [] });
+      yield* host.editRecord(`ios-${simulator}`, { idleMs: 7_200_000 });
+      expect(host.sweep(7_200_000).expired).toHaveLength(1);
+    }),
+  );
+
+  it.effect("confirms an expired device only until another server opens it", () =>
+    Effect.gen(function* () {
+      const host = yield* makeScriptHost;
+      yield* host.setSimulator(process.pid);
+      host.run({ type: "booted", platform: "ios", id: simulator });
+      const { boot } = host.sweep(0).expired[0]!;
+      const confirm = { type: "confirm", platform: "ios", id: simulator, boot } as const;
+      host.run(confirm);
+      expect(() => host.run({ ...confirm, boot: "1:other" })).toThrow("in use again");
+      host.run({ type: "used", platform: "ios", id: simulator });
+      expect(() => host.run(confirm)).toThrow("in use again");
+      expect(host.sweep(1)).toEqual({ remaining: 1, expired: [] });
     }),
   );
 
   it.effect("keeps a device it cannot identify right now", () =>
     Effect.gen(function* () {
       const host = yield* makeScriptHost;
-      yield* host.setEmulator(200);
+      yield* host.setEmulator(process.pid);
       host.run({ type: "booted", platform: "android", id: emulator });
       yield* host.setEmulator(null, true);
       expect(host.sweep(0)).toEqual({ remaining: 1, expired: [] });
@@ -123,6 +170,7 @@ const makeService = Effect.gen(function* () {
   let booted = false;
   let shutdowns = 0;
   let expires = false;
+  let confirms = true;
   let saved: ReadonlyArray<DeviceHostId> = [];
   const requests: Array<IdleDeviceRequest> = [];
   const summary: DeviceHostSummary = {
@@ -141,9 +189,9 @@ const makeService = Effect.gen(function* () {
       Effect.sync(() => {
         const request = JSON.parse(args[2]!) as IdleDeviceRequest;
         requests.push(request);
-        const expired = expires && booted ? [{ platform: "ios", id: simulator }] : [];
+        const expired = expires && booted ? [{ platform: "ios", id: simulator, boot: "1" }] : [];
         return {
-          code: 0,
+          code: request.type === "confirm" && !confirms ? 1 : 0,
           stderr: "",
           stdout: JSON.stringify({ remaining: booted ? 1 : 0, expired }),
         };
@@ -194,6 +242,7 @@ const makeService = Effect.gen(function* () {
     saved: () => saved,
     shutdowns: () => shutdowns,
     expire: () => (expires = true),
+    setConfirms: (value: boolean) => (confirms = value),
   };
 });
 
@@ -219,8 +268,11 @@ it.layer(
       expect(test.shutdowns()).toBe(0);
 
       yield* test.service.close({ threadId });
+      test.setConfirms(false);
       yield* test.shutdownIdleDevices;
-      expect(test.requests.at(-1)).toMatchObject({ type: "sweep", open: [] });
+      expect(test.shutdowns()).toBe(0);
+      test.setConfirms(true);
+      yield* test.shutdownIdleDevices;
       expect(test.shutdowns()).toBe(1);
 
       yield* test.shutdownIdleDevices;

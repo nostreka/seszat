@@ -57,6 +57,7 @@ import {
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -83,6 +84,7 @@ import * as SimlockDeviceHost from "./SimlockDeviceHost.ts";
 import * as HostProcess from "@seszat/shared/HostProcess";
 import { makeExpoApi } from "./ExpoApi.ts";
 import {
+  IDLE_DEVICE_CHECK_MS,
   IDLE_DEVICE_MS,
   IdleDeviceSweep,
   idleDeviceScript,
@@ -93,7 +95,6 @@ import * as LocalDeviceHost from "./LocalDeviceHost.ts";
 
 export const DEVICE_HUB_ROUTE_PREFIX = "/api/device-hub";
 
-const IDLE_DEVICE_CHECK_INTERVAL = "10 minutes";
 const decodeIdleDeviceSweep = Schema.decodeUnknownEffect(IdleDeviceSweep);
 const BootedDeviceHosts = Schema.fromJsonString(Schema.Array(DeviceHostId));
 
@@ -1015,7 +1016,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     const result = yield* ready.run(
       ready.nodePath,
       ["-e", idleDeviceScript, JSON.stringify(request)],
-      { timeoutMs: 60_000 },
+      { timeoutMs: request.type === "sweep" ? 60_000 : 15_000 },
     );
     if (result.code === 0) return result.stdout;
     return yield* new DeviceOperationError({
@@ -1026,6 +1027,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     });
   });
 
+  let recordedBoots = 0;
   /** Best effort: a device without a record stays on. */
   const recordDeviceUse = (
     ready: DeviceReadiness,
@@ -1037,6 +1039,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
           Effect.andThen(
             type === "booted"
               ? Effect.suspend(() => {
+                  recordedBoots += 1;
                   bootedHosts.add(ready.hostId);
                   return saveBootedHosts;
                 })
@@ -1048,7 +1051,6 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
         )
       : Effect.void;
 
-  let opening = 0;
   const openSessionsOn = (hostId: DeviceHostId) =>
     SynchronizedRef.get(stateRef).pipe(
       Effect.map(({ state }) => state.sessions.filter((session) => session.hostId === hostId)),
@@ -1057,24 +1059,33 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
   const shutdownIdleDevicesOn = Effect.fn("DeviceService.shutdownIdleDevicesOn")(function* (
     hostId: DeviceHostId,
   ) {
-    if (!hosts.has(hostId)) return;
-    const ready = (yield* currentReadiness(hostId)) ?? (yield* readiness(hostId));
+    const host = hosts.get(hostId);
+    if (!host) return;
+    // Connecting can take minutes, so unlike `readiness` it must not hold the lifecycle lock.
+    const ready = {
+      hostId,
+      ...((yield* host.current) ?? (yield* host.ensureReady(() => Effect.void))),
+    };
+    if (!(yield* readDeviceSettings).enabled) return yield* host.stop;
+    const boots = recordedBoots;
     if (!keepsDevicesOn(ready)) return;
     const { remaining, expired } = yield* runIdleDeviceScript(ready, {
       type: "sweep",
       open: (yield* openSessionsOn(hostId)).map((session) => session.deviceId),
       idleMs: IDLE_DEVICE_MS,
+      maxStepMs: IDLE_DEVICE_CHECK_MS * 1.5,
     }).pipe(Effect.flatMap(decodeIdleDeviceSweep));
-    if (remaining === 0 && opening === 0 && bootedHosts.delete(hostId)) yield* saveBootedHosts;
-    for (const device of expired) {
-      const deviceId = DeviceId.make(device.id);
+    if (remaining === 0 && boots === recordedBoots && bootedHosts.delete(hostId))
+      yield* saveBootedHosts;
+    for (const { platform, id, boot } of expired) {
       yield* lifecycleLock.withPermit(
         Effect.gen(function* () {
-          // A thread may have opened it since the sweep read the sessions.
+          // A thread here or on another server may have opened it since the sweep.
           const sessions = yield* openSessionsOn(hostId);
-          if (opening > 0 || sessions.some((session) => session.deviceId === deviceId)) return;
-          yield* shutdownDevice(ready, deviceId, device.platform);
-          yield* Effect.logInfo("Shut down an idle device", { hostId, deviceId });
+          if (sessions.some((session) => session.deviceId === id)) return;
+          yield* runIdleDeviceScript(ready, { type: "confirm", platform, id, boot });
+          yield* shutdownDevice(ready, id, platform);
+          yield* Effect.logInfo("Shut down an idle device", { hostId, deviceId: id });
         }),
       );
     }
@@ -1171,8 +1182,8 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
           return yield* missingAfterRefresh(state, host.id, bootedId, bootedPlatform);
         }
       } else if (device.booted) {
-        yield* ready.devices.attach(device);
         if (!device.physical) yield* recordDeviceUse(ready, "used", device);
+        yield* ready.devices.attach(device);
       }
       if (hosts.get(host.id) !== host)
         return yield* new DeviceHostUnavailableError({
@@ -1218,12 +1229,6 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
       );
       return session;
     },
-    (effect) =>
-      Effect.acquireUseRelease(
-        Effect.sync(() => void opening++),
-        () => effect,
-        () => Effect.sync(() => void opening--),
-      ),
   );
 
   const refreshAfterShutdown = (ready: DeviceReadiness) =>
@@ -2055,7 +2060,7 @@ export const make = Effect.gen(function* () {
   );
   yield* service.shutdownIdleDevices.pipe(
     Effect.catch((cause) => Effect.logWarning("Could not check for idle devices", { cause })),
-    Effect.delay(IDLE_DEVICE_CHECK_INTERVAL),
+    Effect.delay(Duration.millis(IDLE_DEVICE_CHECK_MS)),
     Effect.forever,
     Effect.forkIn(scope),
   );
