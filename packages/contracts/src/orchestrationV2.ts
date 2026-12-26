@@ -5054,6 +5054,7 @@ export const ORCHESTRATION_V2_WS_METHODS = {
   getThreadFamily: "orchestration.getThreadFamily",
   getThreadTitles: "orchestration.getThreadTitles",
   getThreadLinkMetadata: "orchestration.getThreadLinkMetadata",
+  getThreadTurnUsage: "orchestration.getThreadTurnUsage",
   getWorktreeThreadIds: "orchestration.getWorktreeThreadIds",
   getOlderSettledThreads: "orchestration.getOlderSettledThreads",
   getThreadProjection: "orchestration.getThreadProjection",
@@ -5294,6 +5295,31 @@ export const OrchestrationV2ThreadLinkMetadata = Schema.Struct({
   projectId: Schema.NullOr(ProjectId),
 });
 export type OrchestrationV2ThreadLinkMetadata = typeof OrchestrationV2ThreadLinkMetadata.Type;
+
+export const OrchestrationV2GetThreadTurnUsageInput = Schema.Struct({
+  threadIds: Schema.Array(ThreadId),
+  since: IsoDateTime,
+  until: IsoDateTime,
+});
+
+export type OrchestrationV2GetThreadTurnUsageInput =
+  typeof OrchestrationV2GetThreadTurnUsageInput.Type;
+
+/** What a thread's turns between two moments took. Turns are listed whole, also when they cross a boundary. */
+export const OrchestrationV2ThreadTurnUsage = Schema.Struct({
+  /** The role its parent delegated it with. */
+  role: DelegationRoutingRequirements.fields.role,
+  turns: Schema.Array(
+    Schema.Struct({
+      status: OrchestrationV2ProviderTurn.fields.status,
+      startedAt: IsoDateTime,
+      completedAt: Schema.NullOr(IsoDateTime),
+      model: OrchestrationV2ProviderTurn.fields.model,
+      usage: Schema.optional(TurnTokenUsage),
+    }),
+  ),
+});
+export type OrchestrationV2ThreadTurnUsage = typeof OrchestrationV2ThreadTurnUsage.Type;
 
 export const OrchestrationV2GetWorktreeThreadIdsInput = Schema.Struct({
   worktreePath: TrimmedNonEmptyString,
@@ -5989,6 +6015,10 @@ export const OrchestrationV2RpcSchemas = {
   getThreadLinkMetadata: {
     input: OrchestrationV2GetThreadTitlesInput,
     output: Schema.Record(ThreadId, OrchestrationV2ThreadLinkMetadata),
+  },
+  getThreadTurnUsage: {
+    input: OrchestrationV2GetThreadTurnUsageInput,
+    output: Schema.Record(ThreadId, OrchestrationV2ThreadTurnUsage),
   },
   getWorktreeThreadIds: {
     input: OrchestrationV2GetWorktreeThreadIdsInput,

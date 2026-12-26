@@ -18,6 +18,7 @@ import { unsentManualContinuationSource } from "@seszat/shared/orchestrationV2Ma
 import { truncatedCommandNotificationPrefix } from "@seszat/shared/toolActivity";
 import type {
   OrchestrationV2ThreadLinkMetadata,
+  OrchestrationV2GetThreadTurnUsageInput,
   OrchestrationV2SearchThreadInput,
   OrchestrationV2SearchThreadResult,
   OrchestrationV2ThreadHistoryPage,
@@ -68,6 +69,7 @@ import type {
   RunAttemptId,
 } from "@seszat/contracts";
 import {
+  OrchestrationV2ThreadTurnUsage,
   IDLE_COMPACTION_TEXT,
   idleCompactionOf,
   isProviderNativeSubagentThread,
@@ -767,6 +769,9 @@ const ThreadAccessMeta = Schema.Struct({
   sharedWith: Schema.fromJsonString(Schema.Array(TrimmedNonEmptyString)),
 });
 const decodeThreadAccess = Schema.decodeUnknownEffect(Schema.Array(ThreadAccessMeta));
+const decodeThreadTurnUsage = Schema.decodeUnknownEffect(
+  Schema.Record(ThreadId, OrchestrationV2ThreadTurnUsage),
+);
 
 export interface ProjectionStoreV2Shape {
   readonly searchThreadStream: (
@@ -969,6 +974,10 @@ export interface ProjectionStoreV2Shape {
   readonly getThreadLinkMetadata: (
     threadIds: ReadonlyArray<ThreadId>,
   ) => Effect.Effect<Record<ThreadId, OrchestrationV2ThreadLinkMetadata>, ProjectionStoreV2Error>;
+  /** Threads without a turn in the period are absent. */
+  readonly getThreadTurnUsage: (
+    input: OrchestrationV2GetThreadTurnUsageInput,
+  ) => Effect.Effect<Record<ThreadId, OrchestrationV2ThreadTurnUsage>, ProjectionStoreV2Error>;
   readonly getThreadTitles: (
     threadIds: ReadonlyArray<ThreadId>,
   ) => Effect.Effect<Record<ThreadId, string>, ProjectionStoreV2Error>;
@@ -13416,6 +13425,45 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       );
     }, Effect.mapError(shellSnapshotReadError));
 
+    const getThreadTurnUsage = Effect.fn("ProjectionStore.getThreadTurnUsage")(function* ({
+      threadIds,
+      since,
+      until,
+    }: OrchestrationV2GetThreadTurnUsageInput) {
+      const ids = encodeIdList(threadIds);
+      const roles = yield* sql<{ readonly thread_id: string; readonly role: string }>`
+        SELECT child_thread_id AS thread_id,
+          json_extract(payload_json, '$.routing.requirements.role') AS role
+        FROM orchestration_v2_projection_subagents
+        WHERE child_thread_id IN (SELECT value FROM json_each(${ids}))
+      `;
+      // A follow-up has its own row. The first that names a role says what the thread is for.
+      const roleOf = new Map<string, string>();
+      for (const { thread_id, role } of roles) {
+        if (role !== null && !roleOf.has(thread_id)) roleOf.set(thread_id, role);
+      }
+      const rows = yield* sql<{ readonly thread_id: string; readonly turn: string }>`
+        SELECT thread_id, json_object(
+          'status', status, 'startedAt', started_at, 'completedAt', completed_at,
+          'model', json_extract(payload_json, '$.model'),
+          'usage', json_extract(payload_json, '$.turnTokenUsage')) AS turn
+        FROM orchestration_v2_projection_provider_turns
+        WHERE thread_id IN (SELECT value FROM json_each(${ids}))
+          AND julianday(started_at) < julianday(${until})
+          AND (completed_at IS NULL OR julianday(completed_at) > julianday(${since}))
+        ORDER BY started_at
+      `;
+      const found: Record<string, { role?: string; turns: Array<unknown> }> = {};
+      for (const { thread_id, turn } of rows) {
+        const role = roleOf.get(thread_id);
+        found[thread_id] ??= { ...(role !== undefined && { role }), turns: [] };
+        // SQL gives null for what the turn did not record.
+        const { model, usage, ...rest } = JSON.parse(turn);
+        found[thread_id].turns.push({ ...rest, ...(model && { model }), ...(usage && { usage }) });
+      }
+      return yield* decodeThreadTurnUsage(found);
+    }, Effect.mapError(shellSnapshotReadError));
+
     const getThreadAccessMeta = Effect.fn("ProjectionStore.getThreadAccessMeta")(function* (
       threadIds: ReadonlyArray<ThreadId>,
     ) {
@@ -13598,6 +13646,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       getThreadsWithPullRequests: readOnReader(getThreadsWithPullRequests),
       getThreadTitles: readOnReader(getThreadTitles),
       getThreadLinkMetadata: readOnReader(getThreadLinkMetadata),
+      getThreadTurnUsage: readOnReader(getThreadTurnUsage),
       getThreadWorktreePaths: readOnReader(getThreadWorktreePaths),
       getOpenRemoteDelegatedTasks: getOpenRemoteDelegatedTasks.pipe(NodeSqliteClient.readOnly),
       getThreadProjection: readOnReader(getThreadProjection),
