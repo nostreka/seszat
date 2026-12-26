@@ -12,12 +12,13 @@ const STALE_RUNTIME =
 
 const quoteShell = (value: string) => "'" + value.replaceAll("'", "'\"'\"'") + "'";
 
-/** agent-device 0.22.0's flags that take a value, so the launcher can find the command past them. */
+/** agent-device 0.22.15's flags that take a value, so the launcher can find the command past them. */
 const VALUE_FLAGS: ReadonlyArray<string> = [
   "--activity",
   "--all",
   "--android-device-allowlist",
   "--app",
+  "--app-group",
   "--app-url",
   "--appium-version",
   "--artifact",
@@ -30,10 +31,13 @@ const VALUE_FLAGS: ReadonlyArray<string> = [
   "-b",
   "--baseline",
   "--bearer-token",
+  "--build-key-env",
+  "--builder",
   "--bundle-url",
   "--button",
   "--capture-backend",
   "--config",
+  "--configuration",
   "--count",
   "--crop-on",
   "--custom-network",
@@ -70,6 +74,7 @@ const VALUE_FLAGS: ReadonlyArray<string> = [
   "--jitter-px",
   "--keyframes",
   "--kind",
+  "--label",
   "--language",
   "--launch-args",
   "--launch-console",
@@ -77,8 +82,11 @@ const VALUE_FLAGS: ReadonlyArray<string> = [
   "--lease-backend",
   "--lease-id",
   "--level",
+  "--limit",
   "--listen-host",
   "--locale",
+  "--match",
+  "--max-build-minutes",
   "--max-minutes",
   "--max-passes",
   "--max-steps",
@@ -86,6 +94,7 @@ const VALUE_FLAGS: ReadonlyArray<string> = [
   "--metro-host",
   "--metro-kind",
   "--metro-port",
+  "--modifiers",
   "--needs",
   "--network-profile",
   "--on-error",
@@ -135,9 +144,11 @@ const VALUE_FLAGS: ReadonlyArray<string> = [
   "--runtime-file",
   "-s",
   "--scale",
+  "--scheme",
   "--scope",
   "--screen-mask",
   "--search-path",
+  "--send-file",
   "--serial",
   "--session",
   "--session-isolation",
@@ -241,9 +252,30 @@ for (let index = 0; index < options.length; index++) {
   else if (!selectors.some(flag => options[index].startsWith(flag + "="))) guide.push(options[index]);
 }
 const cliArgs = !informational ? command : end < 0 ? guide : [...guide, ...args.slice(end)];
+const helpNotes = new Map([
+  [
+    "reinstall",
+    "\\nNote: reinstall uninstalls the app first and wipes its local app data. To update an installed app while keeping its local data, use \`install <app> <path>\` instead.\\n",
+  ],
+  [
+    "install",
+    "\\nNote: install updates an already-installed app in place and keeps its local app data. Use \`reinstall\` only when you want to uninstall first and wipe local app data.\\n",
+  ],
+]);
+const helpTopic = !informational || options.includes("--json")
+  ? undefined
+  : guide[0] === "help"
+    ? guide[1]
+    : options.includes("--help") || options.includes("-h")
+      ? name
+      : undefined;
+const helpNote = helpTopic ? helpNotes.get(helpTopic) : undefined;
 const child = spawn(${JSON.stringify(node)}, [entry, ...cliArgs], { stdio: "inherit", env });
 child.on("error", error => { console.error(error.message); process.exitCode = 1; });
-child.on("exit", code => { process.exitCode = code ?? 1; });
+child.on("exit", code => {
+  if (code === 0 && helpNote) process.stdout.write(helpNote);
+  process.exitCode = code ?? 1;
+});
 `;
 
 /** Writes a launcher into `dir` and returns the executable agents run. */

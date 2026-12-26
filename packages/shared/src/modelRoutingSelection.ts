@@ -197,10 +197,10 @@ function localBudgetWindows(budget: ModelRoutingLocalBudget, nowMs: number): Quo
       {
         kind: window.kind,
         observedAtMs,
-        state: window.exhausted || remainingPercent === 0 ? "exhausted" : "known",
-        headroom: remainingPercent / 100 / timeShare,
+        state: (window.exhausted ?? remainingPercent === 0) ? "exhausted" : "known",
+        headroom: window.headroom ?? remainingPercent / 100 / timeShare,
         remainingPercent,
-        capacityShare: 1,
+        capacityShare: window.capacityShare ?? 1,
         resetsAtMs,
       },
     ];

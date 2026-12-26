@@ -19,7 +19,9 @@ export function sameData(left: unknown, right: unknown): boolean {
   if (Array.isArray(left)) {
     if (!Array.isArray(right) || left.length !== right.length) return false;
     for (let index = 0; index < left.length; index += 1) {
-      if (!sameData(left[index], right[index])) return false;
+      const leftItem = left[index];
+      const rightItem = right[index];
+      if (leftItem !== rightItem && !sameData(leftItem, rightItem)) return false;
     }
     return true;
   }
@@ -32,7 +34,9 @@ export function sameData(left: unknown, right: unknown): boolean {
   const leftRecord = left as Record<string, unknown>;
   const rightRecord = right as Record<string, unknown>;
   for (const key in leftRecord) {
-    if (!sameData(leftRecord[key], rightRecord[key])) return false;
+    const leftValue = leftRecord[key];
+    const rightValue = rightRecord[key];
+    if (leftValue !== rightValue && !sameData(leftValue, rightValue)) return false;
   }
   for (const key in rightRecord) {
     if (rightRecord[key] !== undefined && !Object.hasOwn(leftRecord, key)) return false;

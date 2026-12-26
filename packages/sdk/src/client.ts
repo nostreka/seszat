@@ -33,6 +33,8 @@ import {
   type RuntimeMode,
   type RuntimeRequestId,
   type ServerConfig,
+  type StorageCleanupPreviewInput,
+  type ManagedStoragePreview,
   ThreadId,
   type TurnItemId,
   type UserInputAttachments,
@@ -370,7 +372,11 @@ export const makeSeszatEffectClient = Effect.fn("SeszatSdk.makeSeszatEffectClien
       .request(ORCHESTRATION_V2_WS_METHODS.dispatchCommand, command)
       .pipe(Effect.exit);
     if (first._tag === "Success") return first.value;
-    if (!retryOnLostAck || !isLostTransportCause(first.cause)) {
+    if (
+      !retryOnLostAck ||
+      options.reconnect?.enabled === false ||
+      !isLostTransportCause(first.cause)
+    ) {
       return yield* Effect.failCause(first.cause);
     }
     const waitNextSession = SubscriptionRef.changes(connection.state).pipe(
@@ -690,6 +696,15 @@ export const makeSeszatEffectClient = Effect.fn("SeszatSdk.makeSeszatEffectClien
     close: connection.close,
     probe: connection.probe,
     getConfig,
+    previewManagedStorage: (input: StorageCleanupPreviewInput = {}) =>
+      Effect.gen(function* () {
+        if (!(yield* getConfig).environment.capabilities.managedStorage) return null;
+        const preview = yield* connection.request(WS_METHODS.serverPreviewStorageCleanup, {
+          ...input,
+          includeManagedStorage: true,
+        });
+        return preview.managedStorage ?? null;
+      }),
     subscribeConfig,
     getDescriptor: (timeoutMs?: number) =>
       withHttp(
@@ -801,6 +816,8 @@ export const makeSeszatEffectClient = Effect.fn("SeszatSdk.makeSeszatEffectClien
         connection.request(ORCHESTRATION_V2_WS_METHODS.getThreadTitles, { threadIds }),
       getLinkMetadata: (threadIds: ReadonlyArray<ThreadId>) =>
         connection.request(ORCHESTRATION_V2_WS_METHODS.getThreadLinkMetadata, { threadIds }),
+      getTurnUsage: (input: SdkRpcInput<typeof ORCHESTRATION_V2_WS_METHODS.getThreadTurnUsage>) =>
+        connection.request(ORCHESTRATION_V2_WS_METHODS.getThreadTurnUsage, input),
       create: createThread,
       send: sendMessage,
       wait: waitForThread,
@@ -1315,6 +1332,9 @@ export interface SeszatClient {
   readonly getState: () => Promise<ConnectionState>;
   readonly subscribeState: (signal?: AbortSignal) => AsyncIterable<ConnectionState>;
   readonly getConfig: () => Promise<ServerConfig>;
+  readonly previewManagedStorage: (
+    input?: StorageCleanupPreviewInput,
+  ) => Promise<ManagedStoragePreview | null>;
   readonly subscribeConfig: (
     signal?: AbortSignal,
   ) => AsyncIterable<SdkRpcStreamValue<typeof WS_METHODS.subscribeServerConfig>>;
@@ -1394,6 +1414,9 @@ export interface SeszatClient {
     readonly getLinkMetadata: (
       threadIds: ReadonlyArray<ThreadId>,
     ) => Promise<SdkRpcSuccess<typeof ORCHESTRATION_V2_WS_METHODS.getThreadLinkMetadata>>;
+    readonly getTurnUsage: (
+      input: SdkRpcInput<typeof ORCHESTRATION_V2_WS_METHODS.getThreadTurnUsage>,
+    ) => Promise<SdkRpcSuccess<typeof ORCHESTRATION_V2_WS_METHODS.getThreadTurnUsage>>;
     readonly create: (input?: CreateThreadInput) => Promise<CreateThreadResult>;
     readonly send: (threadId: ThreadId, input: SendMessageInput) => Promise<SendMessageResult>;
     readonly wait: (
@@ -1842,6 +1865,7 @@ export function createSeszatClient(options: SeszatClientOptions): SeszatClient {
     subscribeState: (signal) =>
       lazyStream((client) => SubscriptionRef.changes(client.state), signal),
     getConfig: () => run((client) => client.getConfig),
+    previewManagedStorage: (input) => run((client) => client.previewManagedStorage(input)),
     subscribeConfig: (signal) => lazyStream((client) => client.subscribeConfig(), signal),
     getDescriptor: (timeoutMs) => run((client) => client.getDescriptor(timeoutMs)),
     getSessionState: (timeoutMs) => run((client) => client.getSessionState(timeoutMs)),
@@ -1877,6 +1901,7 @@ export function createSeszatClient(options: SeszatClientOptions): SeszatClient {
       getFamily: (threadId) => run((client) => client.threads.getFamily(threadId)),
       getTitles: (threadIds) => run((client) => client.threads.getTitles(threadIds)),
       getLinkMetadata: (threadIds) => run((client) => client.threads.getLinkMetadata(threadIds)),
+      getTurnUsage: (input) => run((client) => client.threads.getTurnUsage(input)),
       create: async (input) => {
         if (input?.applicationAgentId !== undefined) {
           const entry = registrations.get(input.applicationAgentId);

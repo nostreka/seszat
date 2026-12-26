@@ -23,7 +23,9 @@ import * as T3ProjectFileLoader from "./T3ProjectFileLoader.ts";
 
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { WorkspaceStorageReservationError } from "../maintenance/WorkspaceStorageReservations.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
+import * as ManagedPnpmStore from "../workspace/ManagedPnpmStore.ts";
 import * as ProjectService from "./ProjectService.ts";
 import { cutGraphemes } from "./WorktreeSetupTracker.ts";
 
@@ -80,6 +82,8 @@ export interface ProjectSetupScriptRunnerInput {
   /** Which project script to run. Defaults to the worktree setup script. */
   readonly trigger?: "setup" | "settle";
   readonly canWriteCommand?: Effect.Effect<boolean>;
+  /** Runs only when there is a script to start; failing starts nothing. */
+  readonly beforeRun?: Effect.Effect<void, WorkspaceStorageReservationError>;
   readonly project?: {
     readonly id: ProjectId;
     readonly workspaceRoot: string;
@@ -149,6 +153,7 @@ export const ProjectSetupScriptRunnerError = Schema.Union([
   ProjectSetupScriptProjectNotFoundError,
   ProjectSetupScriptExecutionError,
   ProjectSetupScriptUnsupportedShellError,
+  WorkspaceStorageReservationError,
 ]);
 export type ProjectSetupScriptRunnerError = typeof ProjectSetupScriptRunnerError.Type;
 
@@ -306,6 +311,7 @@ export const make = Effect.gen(function* () {
   const projects = yield* ProjectService.ProjectService;
   const threads = yield* ProjectionStore.ProjectionStoreV2;
   const terminalManager = yield* TerminalManager.TerminalManager;
+  const pnpmStore = yield* ManagedPnpmStore.ManagedPnpmStore;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const random = yield* SecureRandom.SecureRandom;
   const serviceScope = yield* Effect.scope;
@@ -597,6 +603,7 @@ export const make = Effect.gen(function* () {
         status: "no-script",
       } as const;
     }
+    if (input.beforeRun !== undefined) yield* input.beforeRun;
 
     // Earlier settle shells may still run foreground programs; do not type resumed settles into them.
     const terminalId =
@@ -625,6 +632,12 @@ export const make = Effect.gen(function* () {
             .pipe(Effect.ignoreCause({ log: true }))
         : Effect.void;
     const env = {
+      // The same choice the thread's agent gets, so it can add packages to what setup installs.
+      ...(yield* pnpmStore.forThread({
+        thread: { id: ThreadId.make(input.threadId), linkOrigin: thread?.linkOrigin },
+        cwd: thread?.workspaceRoot ?? input.worktreePath,
+        checkout: input.worktreePath,
+      })),
       ...projectScriptRuntimeEnv({
         project: { cwd: project?.workspaceRoot ?? input.projectCwd! },
         worktreePath: input.worktreePath,

@@ -57,7 +57,7 @@ import { writeFileStringAtomically } from "@seszat/shared/atomicWrite";
 import * as HostProcess from "@seszat/shared/HostProcess";
 import { appLinkUrl } from "@seszat/shared/appLinks";
 import { normalizePreviewUrl } from "@seszat/shared/preview";
-import { resolvePreviewViewport } from "@seszat/shared/previewViewport";
+import { resolvePreviewViewport } from "@seszat/sdk/previewViewport";
 import * as NodeAsyncHooks from "node:async_hooks";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
@@ -104,7 +104,9 @@ import * as PreviewBrowserHost from "./PreviewBrowserHost.ts";
 import { presentAsChrome, ServerBrowserContexts } from "./ServerBrowserContexts.ts";
 import { BrowserControlInterrupted, SessionControl } from "./SessionControl.ts";
 import { installPdfDocumentNavigation, isPdfAssetUrl } from "./PdfDocumentNavigation.ts";
+import { geckoFeatures } from "./GeckoAutomation.ts";
 import { makeGeckoBrowser } from "./GeckoBrowser.ts";
+import { makeBrowserService } from "./BrowserService.ts";
 import { sharedServerBrowserAgentId } from "./SharedThreadScope.ts";
 
 type ServerBrowserContextsLike = Pick<
@@ -129,7 +131,6 @@ export const ServerBrowserContextsProvider = Context.Reference<ServerBrowserCont
   },
 );
 
-const SERVER_HOST_CLIENT_ID = SERVER_BROWSER_AUTOMATION_CLIENT_ID;
 // Each client's report is capped, but the saved catalog is their union, so it has no cap.
 const SavedProfilesJson = Schema.fromJsonString(
   Schema.Struct({ profiles: Schema.Array(BrowserProfile), defaultProfileId: BrowserProfileId }),
@@ -145,6 +146,7 @@ const SCREENCAST_MOTION_FRAMES = 4;
 const SCREENCAST_MOTION_WINDOW_MS = 300;
 const SCREENCAST_MOTION_QUALITY = 50;
 const HOST_RECONNECT_DELAY = "1 second";
+const BROWSER_SWITCH_INTERVAL = "1 second";
 const DESKTOP_ATTACH_TIMEOUT = "10 seconds";
 // A viewer still is best-effort; a capture Chromium never answers must not hold the capture lock.
 const VIEWER_STILL_TIMEOUT_MS = 2_000;
@@ -336,6 +338,10 @@ export class ServerBrowserTabNotFoundError extends Schema.TaggedError<ServerBrow
     return "The server preview tab does not exist.";
   }
 }
+
+/** Browser's projected tabs share the server runtime, but Chromium must never open their pages. */
+const isLocalServerTab = (session: PreviewSessionSnapshot) =>
+  session.runtime === "server" && session.remoteBrowser === undefined;
 
 const isTabNotFound = Schema.is(ServerBrowserTabNotFoundError);
 const isHostSetupError = Schema.is(
@@ -631,6 +637,7 @@ interface ServerTab {
   /** A desktop app was connected but did not take the tab, so it runs without the user's profile. */
   readonly desktopMissed: boolean;
   readonly profileId: string | undefined;
+  readonly effectiveProfileId: string | undefined;
   readonly openerTabId: string | undefined;
 
   readonly downloads: Array<ServerDownload>;
@@ -888,10 +895,18 @@ type BrowserRuntimeOptions = Pick<
 > & {
   readonly environmentId: EnvironmentId;
   readonly proxyServer?: string;
+  /** Browser is paired and serves public pages; this Chromium only opens an agent's loopback pages. */
+  readonly besideBrowser?: boolean;
 };
 
 const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOptions) {
   const host = { platform: yield* HostProcess.Platform, arch: yield* HostProcess.Architecture };
+  const clientId = config.besideBrowser
+    ? PreviewAutomationBroker.HOST_CHROMIUM_CLIENT_ID
+    : SERVER_BROWSER_AUTOMATION_CLIENT_ID;
+  // Beside Browser, a tab no agent opened here may hold a public page, so it is not Chromium's.
+  const servesTab = (session: PreviewSessionSnapshot) =>
+    isLocalServerTab(session) && (!config.besideBrowser || session.automationOwner !== undefined);
   const manager = yield* PreviewManager.PreviewManager;
   const broker = yield* PreviewAutomationBroker.PreviewAutomationBroker;
   const threads = yield* ThreadManagementService;
@@ -919,7 +934,12 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
   const closedPendingTabs = new Set<string>();
   const adoptedPages = new Map<
     string,
-    { readonly page: Page; readonly openerTabId: string; readonly desktopMissed: boolean }
+    {
+      readonly page: Page;
+      readonly openerTabId: string;
+      readonly desktopMissed: boolean;
+      readonly effectiveProfileId: string | undefined;
+    }
   >();
   const closedSessions = new Set<string>();
   let hostConnectionId: string | null = null;
@@ -991,7 +1011,7 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
       if (tab.isolatedContext) await tab.page.context().close().catch(constVoid);
       const { sessions } = await runPromise(manager.list({ threadId: tab.threadId }));
       const snapshot = sessions.find(
-        (session) => session.tabId === tab.tabId && session.runtime === "server",
+        (session) => session.tabId === tab.tabId && servesTab(session),
       );
       if (!snapshot) {
         throw new ServerBrowserTabNotFoundError({ threadId: tab.threadId, tabId: tab.tabId });
@@ -1246,7 +1266,7 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
     if (connectionId === null) return;
     runFork(
       broker.focusHost({
-        clientId: SERVER_HOST_CLIENT_ID,
+        clientId,
         environmentId: config.environmentId,
         connectionId,
         focused: true,
@@ -1619,6 +1639,10 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
       desktop: desktop === null ? null : { close: desktop.close },
       desktopMissed: adopted?.desktopMissed ?? (desktopChannel.available && desktop === null),
       profileId: snapshot.profileId,
+      effectiveProfileId:
+        adopted !== undefined
+          ? adopted.effectiveProfileId
+          : (snapshot.profileId ?? (isolatedContext ? undefined : DEFAULT_BROWSER_PROFILE_ID)),
       openerTabId: adopted?.openerTabId,
       downloads: [],
       fileChooser: null,
@@ -2268,6 +2292,7 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
             page: popup,
             openerTabId: opener.tabId,
             desktopMissed: opener.desktopMissed,
+            effectiveProfileId: opener.effectiveProfileId,
           }),
       }),
     ).then(
@@ -2312,9 +2337,7 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
     const existing = tabs.get(tabKey(threadId, tabId));
     if (existing) return existing;
     const { sessions } = yield* manager.list({ threadId: ThreadId.make(threadId) });
-    const snapshot = sessions.find(
-      (session) => session.tabId === tabId && session.runtime === "server",
-    );
+    const snapshot = sessions.find((session) => session.tabId === tabId && servesTab(session));
     if (!snapshot) return yield* new ServerBrowserTabNotFoundError({ threadId, tabId });
     return yield* Effect.tryPromise({
       try: () => ensureTab(snapshot),
@@ -2633,6 +2656,8 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
   );
 
   const profileStatus = () => {
+    // An open that names a profile never reaches this browser.
+    if (config.besideBrowser) return {};
     const profiles = reportedProfiles?.profiles ?? BUILT_IN_BROWSER_PROFILES;
     return {
       profiles: profiles.map((profile) => ({
@@ -2736,6 +2761,7 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
     const visible = isVisible(tab);
     return {
       available: true,
+      ...(!tab.desktop ? { browser: "Host Chromium" } : {}),
       visible,
       ...(visible ? {} : { notVisibleReason: NOT_VISIBLE_REASON }),
       ...(tab.desktopMissed ? { profileWarning: DESKTOP_MISSED_WARNING } : {}),
@@ -2762,6 +2788,7 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
         )
         .map((candidate) => ({
           tabId: candidate.tabId,
+          ...(!candidate.desktop ? { browser: "Host Chromium" } : {}),
           url: candidate.control.isPrivate ? null : statusUrlOf(candidate),
           ...(candidate.openerTabId === undefined ? {} : { openerTabId: candidate.openerTabId }),
           owner: tabOwner(candidate),
@@ -3491,6 +3518,11 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
               : "The requested server preview tab does not exist.",
           });
         }
+        if (found && request.tabIdExplicit && !found.control.agentMayAct(request.agentSessionId))
+          throw new BrowserControlInterrupted({
+            message: "This tab belongs to another agent.",
+            reason: "agentMismatch",
+          });
         // A published page stays in the user's catalog. Background work must never
         // navigate it or make it eligible for idle cleanup.
         const needsBackgroundTab =
@@ -3500,15 +3532,31 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
             message: "This tab is already shared. Use reuseExistingTab=false for a background tab.",
             reason: "tabRequired",
           });
+        const requestedProfileId = resolveOpenProfile(open.profileId);
+        const profileMismatch =
+          found !== undefined &&
+          requestedProfileId !== undefined &&
+          found.effectiveProfileId !== requestedProfileId;
+        if (profileMismatch && request.tabIdExplicit) {
+          const currentProfile =
+            found.effectiveProfileId === undefined
+              ? "an isolated profile"
+              : `profile "${found.effectiveProfileId}"`;
+          throw new ServerBrowserPage.ServerBrowserOperationError({
+            tag: "PreviewAutomationProfileConflictError",
+            message: `Tab ${found.tabId} uses ${currentProfile}, not profile "${requestedProfileId}". Omit tabId and pass reuseExistingTab=false to open a tab in profile "${requestedProfileId}".`,
+          });
+        }
         const existing =
           found &&
           !needsBackgroundTab &&
+          !profileMismatch &&
           (request.tabIdExplicit || found.control.agentId === request.agentSessionId)
             ? found
             : undefined;
         const navigationTimeout = Math.min(request.timeoutMs, NAVIGATION_TIMEOUT_MS);
         if (!existing) requirePage(undefined, request.pageGuard);
-        const profileId = existing ? undefined : resolveOpenProfile(open.profileId);
+        const profileId = existing ? undefined : requestedProfileId;
         const tab =
           existing ??
           (await runPromise(
@@ -3907,7 +3955,7 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
       }),
       Effect.flatMap((outcome) =>
         broker.respond({
-          clientId: SERVER_HOST_CLIENT_ID,
+          clientId,
           connectionId,
           requestId: request.requestId,
           ...outcome,
@@ -3918,7 +3966,7 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
 
   const mirrorManagerEvent = (event: PreviewEvent) =>
     Effect.promise(async () => {
-      if (event.type === "opened" && event.snapshot.runtime === "server") {
+      if (event.type === "opened" && servesTab(event.snapshot)) {
         const key = tabKey(event.snapshot.threadId, event.snapshot.tabId);
         if (event.snapshot.automationOwner === undefined || pendingTabs.has(key) || tabs.has(key))
           await ensureTab(event.snapshot).catch(constVoid);
@@ -4856,7 +4904,7 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
         if (tabs.has(tabKey(key.threadId, key.tabId))) return;
         const { sessions } = yield* manager.list({ threadId: ThreadId.make(key.threadId) });
         const snapshot = sessions.find(
-          (session) => session.tabId === key.tabId && session.runtime === "server",
+          (session) => session.tabId === key.tabId && servesTab(session),
         );
         if (snapshot) yield* Effect.promise(() => ensureTab(snapshot).catch(constVoid));
       }).pipe(Effect.ignore),
@@ -4871,7 +4919,7 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
   const hostSession = broker
     .connect(
       {
-        clientId: SERVER_HOST_CLIENT_ID,
+        clientId,
         environmentId,
         supportedOperations: [...PREVIEW_AUTOMATION_SERVER_OPERATIONS],
       },
@@ -4926,18 +4974,101 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
 
 export const makeHeadlessBrowser = make;
 
+const stoppedBrowser: ServerBrowser["Service"] = {
+  ...geckoFeatures,
+  attachViewer: (input) => Effect.fail(new ServerBrowserTabNotFoundError(input)),
+};
+
+/**
+ * Runs Chromium alone, or Browser with a second Chromium for loopback pages. Pairing Browser waits
+ * for open Chromium tabs, whose pages can hold unsaved work. Once Browser runs, only the end of its
+ * access makes Chromium the default again.
+ */
+const switchBrowser = Effect.fn("ServerBrowser.switchBrowser")(function* <R>(
+  configured: Effect.Effect<boolean>,
+  build: (configured: boolean) => Effect.Effect<ServerBrowser["Service"], never, R>,
+) {
+  const manager = yield* PreviewManager.PreviewManager;
+  const parent = yield* Effect.scope;
+  const start = Effect.fn("ServerBrowser.start")(function* (paired: boolean) {
+    const scope = yield* Scope.fork(parent);
+    const service = yield* build(paired).pipe(
+      Scope.provide(scope),
+      Effect.onError((cause) => Scope.close(scope, Exit.failCause(cause))),
+    );
+    return { paired, scope, service };
+  });
+  // Undefined while switching, or after a failed switch until a later attempt succeeds.
+  let current: Effect.Success<ReturnType<typeof start>> | undefined = yield* start(
+    yield* configured,
+  );
+  let waiting = false;
+  yield* Effect.gen(function* () {
+    const paired = yield* configured;
+    if (paired === current?.paired) {
+      waiting = false;
+      return;
+    }
+    const { sessions } = yield* manager.list({});
+    if (current && paired && sessions.some(isLocalServerTab)) {
+      if (!waiting)
+        yield* Effect.logInfo("Browser is paired and takes over once open Chromium tabs close.");
+      waiting = true;
+      return;
+    }
+    waiting = false;
+    const previous = current;
+    current = undefined;
+    if (previous) yield* Scope.close(previous.scope, Exit.void);
+    if (!paired) {
+      const { sessions } = yield* manager.list({});
+      for (const { threadId, tabId, remoteBrowser } of sessions)
+        if (remoteBrowser)
+          yield* manager
+            .close({ threadId: ThreadId.make(threadId), tabId })
+            .pipe(Effect.ignore);
+    }
+    current = yield* start(paired);
+  }).pipe(
+    Effect.catchCause((cause) => Effect.logWarning("Could not switch the preview browser.", cause)),
+    Effect.andThen(Effect.sleep(BROWSER_SWITCH_INTERVAL)),
+    Effect.forever,
+    Effect.forkScoped,
+  );
+  const service = () => current?.service ?? stoppedBrowser;
+  return {
+    attachViewer: (input) => Effect.suspend(() => service().attachViewer(input)),
+    answerFileChooser: (input) => Effect.suspend(() => service().answerFileChooser(input)),
+    openDownload: (input) => Effect.suspend(() => service().openDownload(input)),
+    downloadLink: (input) => Effect.suspend(() => service().downloadLink(input)),
+    clearProfile: (profileId) => Effect.suspend(() => service().clearProfile(profileId)),
+    profileReporter: Effect.suspend(() => service().profileReporter),
+  } satisfies ServerBrowser["Service"];
+});
+
 export const layer = Layer.effect(
   ServerBrowser,
   Effect.gen(function* () {
     const config = yield* ServerConfig.ServerConfig;
     const environment = yield* ServerEnvironment.ServerEnvironment;
     const environmentId = yield* environment.getEnvironmentId;
+    const browser = yield* PreviewBrowserHost.browserService(config.stateDir);
     const path = PreviewBrowserHost.geckoSocket(yield* HostProcess.Environment);
-    if (path !== undefined) {
-      if (!NodePath.isAbsolute(path))
-        return yield* Effect.die(new Error("The Gecko socket must be an absolute path."));
-      return yield* makeGeckoBrowser(environmentId, path);
-    }
-    return yield* make({ ...config, environmentId });
+    return yield* switchBrowser(
+      browser.configured,
+      Effect.fnUntraced(function* (configured) {
+        if (configured) {
+          yield* makeBrowserService(environmentId, browser.socket, browser.dir);
+          // Browser's viewers connect to it directly, so clients only ask the host for Chromium tabs.
+          return yield* make({ ...config, environmentId, besideBrowser: true });
+        }
+        if (path !== undefined) {
+          if (!NodePath.isAbsolute(path))
+            return yield* Effect.die(new Error("The Gecko socket must be an absolute path."));
+          return yield* makeGeckoBrowser(environmentId, path);
+        }
+        return yield* make({ ...config, environmentId });
+      }),
+    );
   }),
 );

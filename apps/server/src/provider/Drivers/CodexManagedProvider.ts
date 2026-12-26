@@ -405,6 +405,11 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
     snapshot,
     orchestrationAdapter,
     textGeneration,
+    generateEphemeral: (modelSelection, prompt, cwd) =>
+      protect(
+        "generateEphemeral",
+        nativeGeneration.generateEphemeral(modelSelection, prompt, cwd),
+      ),
     investigatesCheckout: true,
     auth: runtime.auth.controller,
     snapshotForCwd: (cwd: string) =>

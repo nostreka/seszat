@@ -4,6 +4,7 @@ import {
   isRuntimeModeAbove,
   ThreadImageMime,
   type ConversationChangeLocation,
+  type ProjectEntry,
   type ReviewDiffFileStat,
   type ThreadId,
   type ThreadReadResourceInput,
@@ -11,13 +12,16 @@ import {
 } from "@seszat/contracts";
 import { imageMimeTypeFromBytes } from "@seszat/shared/image";
 import { readImageDimensions } from "@seszat/shared/imageDimensions";
-import { Effect, FileSystem, Path, Schema } from "effect";
+import { Effect, Fiber, FileSystem, Path, Schema } from "effect";
+import { fileDownload } from "../assets/AssetAccess.ts";
+import { AssetSigner } from "../assets/AssetSigner.ts";
 import { makeIsServerInternalPath } from "../auth/serverInternalPaths.ts";
 import { ServerConfig } from "../config.ts";
 import { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
 import { RuntimePolicyV2 } from "../orchestration-v2/RuntimePolicy.ts";
 import { ProviderInstanceRegistry } from "../provider/ProviderInstanceRegistry.ts";
 import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
+import { WorkspaceEntries } from "../workspace/WorkspaceEntries.ts";
 import { WorkspaceFileSystem, type WorkspaceReadLimits } from "../workspace/WorkspaceFileSystem.ts";
 import { ConversationChangesService } from "./ConversationChangesService.ts";
 import { ReviewService } from "./ReviewService.ts";
@@ -28,6 +32,10 @@ const denied = () =>
     requiredScope: AuthOrchestrationOperateScope,
   });
 
+const SEARCH_LIMIT = 20;
+// Matches the thread may not read are dropped, so more than the limit are looked up.
+const SEARCH_CANDIDATES = 200;
+
 type Source = Extract<ThreadReadResourceResult, { kind: "changes" }>["sources"][number];
 
 export const makeThreadReader = Effect.gen(function* () {
@@ -35,11 +43,13 @@ export const makeThreadReader = Effect.gen(function* () {
   const providers = yield* ProviderInstanceRegistry;
   const policies = yield* RuntimePolicyV2;
   const files = yield* WorkspaceFileSystem;
+  const entries = yield* WorkspaceEntries;
   const changes = yield* ConversationChangesService;
   const review = yield* ReviewService;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const internal = yield* makeIsServerInternalPath;
+  const signer = yield* AssetSigner;
   const { browserArtifactsDir } = yield* ServerConfig;
 
   const access = Effect.fnUntraced(function* (threadId: ThreadId) {
@@ -65,6 +75,7 @@ export const makeThreadReader = Effect.gen(function* () {
     const policy = yield* policies.resolve({
       suppressOwnerInstructions: true,
       allowLegacyLocalGuidance: false,
+      includeTempDir: false,
       thread: started
         ? {
             ...thread,
@@ -112,7 +123,59 @@ export const makeThreadReader = Effect.gen(function* () {
     limits: WorkspaceReadLimits,
   ): Effect.fn.Return<ThreadReadResourceResult, unknown> {
     const { roots, refuses } = limits;
-    if (input.kind === "file" || input.kind === "image") {
+    if (input.kind === "search") {
+      // The next key cancels this request. The lookup outlives it, or typing would keep restarting
+      // the first scan of a large folder.
+      const lookup = yield* entries
+        .search({ cwd, query: input.query, limit: SEARCH_CANDIDATES, kind: "file" })
+        .pipe(Effect.forkDetach);
+      const found = yield* Fiber.join(lookup);
+      // Reading may follow a link into another allowed folder. Search names only what is in this one.
+      const within = { ...limits, roots: [yield* fs.realPath(cwd)] };
+      const matches: string[] = [];
+      for (const entry of found.entries) {
+        const readable = yield* files
+          .resolveRead({ cwd, relativePath: path.join(cwd, entry.path) }, within)
+          .pipe(Effect.orElseSucceed(() => null));
+        if (readable === null) continue;
+        if (matches.length === SEARCH_LIMIT)
+          return { kind: "search", files: matches, truncated: true };
+        matches.push(entry.path);
+      }
+      return { kind: "search", files: matches, truncated: found.truncated };
+    }
+    if (input.kind === "list") {
+      const realCwd = yield* fs.realPath(cwd);
+      const within = { ...limits, roots: [realCwd] };
+      const allowedDirectory = Effect.fnUntraced(function* (directory: string) {
+        const real = yield* fs.realPath(directory).pipe(Effect.orElseSucceed(() => null));
+        if (real === null || !isWithinRoot(path, real, realCwd)) return false;
+        if (yield* internal(real)) return false;
+        return !refuses || (!refuses(real) && !refuses(real + path.sep));
+      });
+      const targetDirectory =
+        input.directoryPath === "" ? cwd : path.resolve(cwd, input.directoryPath);
+      if (!(yield* allowedDirectory(targetDirectory)))
+        return { kind: "unavailable", reason: "missing" };
+      const listed = yield* entries
+        .list({ cwd, directoryPath: input.directoryPath })
+        .pipe(Effect.result);
+      if (listed._tag === "Failure") return { kind: "unavailable", reason: "missing" };
+      const visible: ProjectEntry[] = [];
+      for (const entry of listed.success.entries) {
+        const entryPath = path.join(cwd, entry.path);
+        if (entry.kind === "directory") {
+          if (yield* allowedDirectory(entryPath)) visible.push(entry);
+          continue;
+        }
+        const readable = yield* files
+          .resolveRead({ cwd, relativePath: entryPath }, within)
+          .pipe(Effect.orElseSucceed(() => null));
+        if (readable !== null) visible.push(entry);
+      }
+      return { kind: "list", entries: visible, truncated: listed.success.truncated };
+    }
+    if (input.kind === "file" || input.kind === "image" || input.kind === "download") {
       // Resolve links such as ../notes.md on the host. The actual target is
       // checked against the agent's roots after resolving symbolic links.
       const relativePath =
@@ -121,6 +184,21 @@ export const makeThreadReader = Effect.gen(function* () {
         input.path.split("/").includes("..")
           ? cwd + path.sep + input.path
           : input.path;
+      if (input.kind === "download") {
+        const file = yield* files.resolveRead({ cwd, relativePath }, limits).pipe(
+          Effect.flatMap((real) =>
+            real === null
+              ? Effect.succeed(null)
+              : fileDownload({ _tag: "media-file", threadId: input.threadId, path: real }),
+          ),
+          Effect.provideService(AssetSigner, signer),
+          Effect.provideService(Path.Path, path),
+          Effect.orElseSucceed(() => null),
+        );
+        return file
+          ? { kind: "download", path: relativePath, ...file }
+          : { kind: "unavailable", reason: "missing" };
+      }
       if (input.kind === "image") {
         let within = limits;
         if (input.inline) {

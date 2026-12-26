@@ -203,6 +203,12 @@ export function resolveAddressBarInput(
   return fillSearchUrlTemplate(searchUrlTemplate, trimmed);
 }
 
+// RFC 6761 keeps every *.localhost name on loopback, and Chromium resolves them there.
+export const isLoopbackUrl = ({ hostname }: URL): boolean =>
+  isLocalLoopbackHost(hostname) ||
+  isWildcardHost(hostname) ||
+  normalizeHostname(hostname).endsWith(".localhost");
+
 export function normalizePreviewUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim();
   if (trimmed.length === 0) {
@@ -240,13 +246,8 @@ export function normalizePreviewUrl(rawUrl: string): string {
       protocol: parsed.protocol,
     });
   }
-  // RFC 6761 keeps every *.localhost name on loopback, and Chromium resolves them there.
-  const loopback =
-    isLocalLoopbackHost(parsed.hostname) ||
-    isWildcardHost(parsed.hostname) ||
-    normalizeHostname(parsed.hostname).endsWith(".localhost");
   // Re-parse rather than swap the protocol so an explicit :443 survives as a non-default HTTP port.
-  if (!hasExplicitScheme && !useHttp && loopback) {
+  if (!hasExplicitScheme && !useHttp && isLoopbackUrl(parsed)) {
     return new URL(`http://${trimmed}`).href;
   }
   return parsed.href;

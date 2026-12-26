@@ -126,6 +126,7 @@ export const layerExecutor: Layer.Layer<
   | ProjectionStore.ProjectionStoreV2
   | ProjectionMaintenance.ProjectionMaintenanceV2
   | ServerSettings.ServerSettingsService
+  | EffectOutbox.EffectOutboxV2
 > = Layer.effect(
   OrchestrationEffectExecutorV2,
   Effect.gen(function* () {
@@ -142,6 +143,7 @@ export const layerExecutor: Layer.Layer<
     const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
     const projectionMaintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
     const settings = yield* ServerSettings.ServerSettingsService;
+    const outbox = yield* EffectOutbox.EffectOutboxV2;
     const startRun = (
       effect: EffectOutbox.OrchestrationEffectV2,
       runId: RunId,
@@ -196,6 +198,7 @@ export const layerExecutor: Layer.Layer<
             }).pipe(
               Effect.provideService(ThreadManagementService.ThreadManagementService, threads),
               Effect.provideService(ServerSettings.ServerSettingsService, settings),
+              Effect.provideService(EffectOutbox.EffectOutboxV2, outbox),
               Effect.tapError(() =>
                 willRetry
                   ? Effect.void
@@ -474,6 +477,9 @@ export const layerExecutor: Layer.Layer<
                         ...(message.scheduledTaskId === undefined
                           ? {}
                           : { scheduledTaskId: message.scheduledTaskId }),
+                        ...(message.senderSubject === undefined
+                          ? {}
+                          : { personSubject: message.senderSubject }),
                         ...(message.senderThreadId === undefined
                           ? {}
                           : { senderThreadId: message.senderThreadId }),

@@ -35,7 +35,11 @@ const decodeConnection = (raw: string) =>
       Schema.decodeUnknownEffect(Schema.fromJsonString(SettingsSyncConnection))(raw),
     ),
   );
-const encodeConnection = (value: { readonly url: string; readonly tokenFile: string }) =>
+const encodeConnection = (value: {
+  readonly url: string;
+  readonly tokenFile: string;
+  readonly modelRouting?: boolean;
+}) =>
   loadSettingsSync.pipe(
     Effect.flatMap(({ SettingsSyncConnection }) =>
       Schema.encodeEffect(Schema.fromJsonString(SettingsSyncConnection))(value),
@@ -104,6 +108,10 @@ const connect = Command.make("connect", {
       "Read the token from a private file, or - for stdin; its value is never printed.",
     ),
   ),
+  preferencesOnly: Flag.Boolean("preferences-only").pipe(
+    Flag.withDescription("Share preferences, but keep the model policy and allocations here."),
+    Flag.withDefault(false),
+  ),
 }).pipe(
   Command.withHandler((flags) =>
     Effect.gen(function* () {
@@ -125,7 +133,11 @@ const connect = Command.make("connect", {
       yield* fs.makeDirectory(paths.secretsDir, { recursive: true, mode: 0o700 });
       yield* writeFileStringAtomically({ filePath: tokenFile, contents: token, mode: 0o600 });
       yield* fs.chmod(tokenFile, 0o600);
-      const contents = yield* encodeConnection({ url: flags.url.replace(/\/$/, ""), tokenFile });
+      const contents = yield* encodeConnection({
+        url: flags.url.replace(/\/$/, ""),
+        tokenFile,
+        ...(flags.preferencesOnly ? { modelRouting: false } : {}),
+      });
       yield* writeFileStringAtomically({
         filePath: path.join(paths.stateDir, "settings-sync.json"),
         contents,

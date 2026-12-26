@@ -1,4 +1,4 @@
-export type { ApplicationAgent } from "@seszat/contracts";
+export type { ApplicationAgent, PageRequest, RemoteBrowserDescriptor } from "@seszat/contracts";
 export {
   authFromPairedConnection,
   connectSeszat,
@@ -113,20 +113,26 @@ export {
 
 export {
   applyOrchestrationV2ProjectionEvent,
+  applyOrchestrationV2ThreadTextDelta,
   applyServerConfigProjection,
   applyShellStreamEvent,
   applyShellStreamEvents,
   applyShellStreamItem,
   applyThreadHistoryPage,
   applyThreadStreamItem,
+  applyThreadStreamItems,
   boundedSnapshotProjection,
+  coalesceThreadStreamItems,
   expandServerConfigStreamEvent,
   extractConversationMessages,
+  getProjectionArrayReplacementIndex,
   initialShellStreamState,
   initialThreadStreamState,
   isOrchestrationV2TurnItemVisible,
   mergeOlderHistoryIntoProjection,
   mergeOlderSubagentsIntoProjection,
+  recordProjectionArrayReplacement,
+  replaceProjectionArrayItem,
   restoreSubagentBodies,
   restoreTurnItemBodies,
   sliceMessageContext,

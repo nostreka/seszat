@@ -1,9 +1,14 @@
-import { CommandId, OrchestratorMcpFailure } from "@seszat/contracts";
+import {
+  CommandId,
+  type ConversationLocationChange,
+  OrchestratorMcpFailure,
+} from "@seszat/contracts";
 import * as Effect from "effect/Effect";
 import * as Path from "effect/Path";
 import { instructionsForConversationPath } from "@seszat/shared/conversationContext";
 import { ConversationLocationStore } from "../../../conversationLocations/ConversationLocationStore.ts";
 import { ConversationLocationService } from "../../../conversationLocations/ConversationLocationService.ts";
+import { RepositoryCheckouts } from "../../../conversationLocations/RepositoryCheckouts.ts";
 import { requireMcpCapability } from "../../McpInvocationContext.ts";
 import { readThreadCaller, readThreadForFiles } from "../../threadAccess.ts";
 import { ConversationLocationsToolkit } from "./tools.ts";
@@ -21,6 +26,8 @@ export const ConversationLocationsHandlersLive = ConversationLocationsToolkit.to
     const entry = snapshot?.locations.find((location) => location.location.id === input.locationId);
     if (!snapshot || !entry)
       return yield* failure({ message: "This location is not attached to the active run." });
+    if (entry.instructionsError !== undefined && entry.instructions.length === 0)
+      return yield* failure({ message: entry.instructionsError });
     const path = yield* Path.Path;
     const targetPath = path.resolve(entry.location.cwd, input.path);
     const relative = path.relative(entry.location.cwd, targetPath);
@@ -46,9 +53,22 @@ export const ConversationLocationsHandlersLive = ConversationLocationsToolkit.to
     const commandId = CommandId.make(
       `command:location:mcp:${encodeURIComponent(caller.id)}:${encodeURIComponent(input.clientRequestId)}`,
     );
+    const requested = input.change;
+    const change =
+      "source" in requested && requested.source.type === "repository"
+        ? {
+            ...requested,
+            source: {
+              type: "path" as const,
+              cwd: yield* (yield* RepositoryCheckouts)
+                .locate(requested.source.name)
+                .pipe(Effect.mapError(failure)),
+            },
+          }
+        : (requested as ConversationLocationChange);
     // The tool result carries the context, so the calling run is the one that receives it.
     return yield* locations
-      .change({ threadId: caller.id, commandId, change: input.change }, caller.activeRunId)
+      .change({ threadId: caller.id, commandId, change }, caller.activeRunId)
       .pipe(Effect.mapError(failure));
   }),
 });

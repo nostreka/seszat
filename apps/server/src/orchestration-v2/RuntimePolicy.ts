@@ -11,19 +11,28 @@ import {
 } from "@seszat/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
+import * as Record from "effect/Record";
+import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { TEMP_DIRECTORY_VARIABLES } from "@seszat/shared/AgentScope";
+import * as ServerConfig from "../config.ts";
 import { ServerEnvironmentIdentity } from "../environment/ServerEnvironment.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ProviderAdapter from "@seszat/provider-core/server/ProviderAdapter";
 import * as ServerSettings from "../serverSettings.ts";
 import * as AgentSourceControlEnvironment from "../sourceControl/AgentSourceControlEnvironment.ts";
+import * as ManagedPnpmStore from "../workspace/ManagedPnpmStore.ts";
+import { ensureThreadTempDir, threadTempKey } from "../workspace/threadTempDir.ts";
 import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
 import * as ApplicationAgents from "./ApplicationAgents.ts";
 import * as OwnerInstructions from "./OwnerInstructions.ts";
+import * as OwnerUsers from "./OwnerUsers.ts";
 import * as LocalGuidance from "./LocalGuidance.ts";
 
 export class RuntimePolicyResolveError extends Schema.TaggedError<RuntimePolicyResolveError>()(
@@ -81,9 +90,12 @@ export interface RuntimePolicyV2Shape {
     readonly thread: OrchestrationV2AppThread;
     readonly modelSelection: ModelSelection;
     readonly ownerGuidance?: boolean | undefined;
+    readonly ownerHasLibrary?: boolean;
     readonly suppressOwnerInstructions?: boolean | undefined;
     readonly allowLegacyLocalGuidance?: boolean | undefined;
     readonly includeWorkspace?: boolean;
+    /** False for a caller that starts no agent, so reading a thread creates nothing. */
+    readonly includeTempDir?: boolean;
   }) => Effect.Effect<ProviderAdapter.ProviderAdapterRuntimePolicy, RuntimePolicyV2Error>;
 }
 
@@ -150,11 +162,16 @@ export const layer: Layer.Layer<
   | ServerSettings.ServerSettingsService
   | WorkspaceFolders.WorkspaceFolders
   | AgentSourceControlEnvironment.AgentSourceControlEnvironment
+  | ManagedPnpmStore.ManagedPnpmStore
+  | ServerConfig.ServerConfig
+  | FileSystem.FileSystem
+  | Path.Path
 > = Layer.effect(
   RuntimePolicyV2,
   Effect.gen(function* () {
     const environmentId = yield* (yield* ServerEnvironmentIdentity).getEnvironmentId;
     const agentEnvironment = yield* AgentSourceControlEnvironment.AgentSourceControlEnvironment;
+    const pnpmStore = yield* ManagedPnpmStore.ManagedPnpmStore;
     const workspaceFolders = yield* WorkspaceFolders.WorkspaceFolders;
     const providerInstances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
     const applications = yield* Effect.serviceOption(ApplicationAgents.ApplicationAgents);
@@ -163,6 +180,34 @@ export const layer: Layer.Layer<
     // The same ceiling the orchestrator enforces, fixed for the server's life.
     const serverSettings = yield* ServerSettings.ServerSettingsService;
     const { managedPolicy } = serverSettings;
+    const { baseDir } = yield* ServerConfig.ServerConfig;
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const ownerUsers = yield* Effect.serviceOption(OwnerUsers.OwnerUsers);
+    /** Undefined when it can't be created: the agent then uses its user's own temp folder. */
+    const threadTempDir = Effect.fn("RuntimePolicyV2.threadTempDir")(
+      function* (thread: OrchestrationV2AppThread) {
+        const owner =
+          Option.isNone(ownerUsers) || !ownerUsers.value.configured
+            ? undefined
+            : yield* ownerUsers.value.forOwner(thread.ownerSubject);
+        if (Option.isNone(ownerUsers) || owner === undefined) {
+          return yield* ensureThreadTempDir(baseDir, thread.id).pipe(
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
+          );
+        }
+        const root = OwnerUsers.ownerTempRoot(owner);
+        const directory = `${root}/${threadTempKey(thread.id)}`;
+        yield* ownerUsers.value.ensurePrivateFolder(owner, root, directory);
+        return directory;
+      },
+      Effect.catch((cause) =>
+        Effect.logWarning("Could not create the thread's temporary directory.", { cause }).pipe(
+          Effect.as(undefined),
+        ),
+      ),
+    );
     const maxRuntimeMode = managedPolicy?.limits?.maxRuntimeMode;
     return RuntimePolicyV2.of({
       resolve: Effect.fn("RuntimePolicyV2.resolve")(function* (input) {
@@ -211,8 +256,9 @@ export const layer: Layer.Layer<
           );
         // Registrations can change during the lifetime of the server.
         const ownerHasLibrary =
-          Option.isSome(applications) &&
-          applications.value.hasOwnerLibrary(input.thread.ownerSubject ?? null);
+          input.ownerHasLibrary ??
+          (Option.isSome(applications) &&
+            applications.value.hasOwnerLibrary(input.thread.ownerSubject ?? null));
         const owner =
           ownerHasLibrary || input.suppressOwnerInstructions
             ? undefined
@@ -231,22 +277,38 @@ export const layer: Layer.Layer<
                 provider.driver,
               )
             : undefined;
-        // A GitHub token set on the provider instance itself names who that agent is.
-        const instanceSetsToken = yield* serverSettings.getSettings.pipe(
+        const instanceVariables = yield* serverSettings.getSettings.pipe(
           Effect.map((settings) =>
-            (settings.providerInstances[input.modelSelection.instanceId]?.environment ?? []).some(
-              (variable) => variable.name === "GH_TOKEN" || variable.name === "GITHUB_TOKEN",
+            (settings.providerInstances[input.modelSelection.instanceId]?.environment ?? []).map(
+              (variable) => variable.name,
             ),
           ),
-          Effect.orElseSucceed(() => false),
+          Effect.orElseSucceed((): ReadonlyArray<string> => []),
         );
-        const environment = instanceSetsToken ? {} : yield* agentEnvironment.forCheckout(cwd);
+        // A GitHub token set on the provider instance itself names who that agent is.
+        const instanceSetsToken = instanceVariables.some(
+          (name) => name === "GH_TOKEN" || name === "GITHUB_TOKEN",
+        );
+        const store = instanceVariables.some(ManagedPnpmStore.isPnpmStoreVariable)
+          ? {}
+          : yield* pnpmStore.forThread({ thread: input.thread, cwd });
+        const environment = {
+          ...Record.map(store, (value) => Redacted.make(value)),
+          ...(instanceSetsToken ? {} : yield* agentEnvironment.forCheckout(cwd)),
+        };
+        // A temp folder set on the instance itself is the person's own choice.
+        const tempDir =
+          input.includeTempDir === false ||
+          TEMP_DIRECTORY_VARIABLES.some((name) => instanceVariables.includes(name))
+            ? undefined
+            : yield* threadTempDir(input.thread);
         return ProviderAdapter.ProviderAdapterRuntimePolicy.make({
           ...policy,
           ...(workspace === undefined || workspace.folders.length === 0 ? {} : { workspace }),
           ...(owner === undefined ? {} : { ownerInstructions: owner }),
           ...(localGuidance === undefined ? {} : { localGuidance }),
           ...(Object.keys(environment).length === 0 ? {} : { environment }),
+          ...(tempDir === undefined ? {} : { tempDir }),
         });
       }),
     });

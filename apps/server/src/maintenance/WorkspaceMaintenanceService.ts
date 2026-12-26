@@ -1,14 +1,16 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
+import * as NodeTimers from "node:timers/promises";
 import {
   SourceRecordingError,
   SourceRecordingService,
 } from "../sourceRecording/SourceRecordingService.ts";
 import { SourceLocationStoreError } from "../sourceRecording/SourceLocationStore.ts";
 
-import { type CheckpointRef, ThreadId } from "@seszat/contracts";
+import { type CheckpointRef, type ManagedRetention, ThreadId } from "@seszat/contracts";
 import * as HostProcess from "@seszat/shared/HostProcess";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -20,6 +22,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 import { isSqlError } from "effect/sql/SqlError";
 
@@ -27,29 +30,42 @@ import { writeFileStringAtomically } from "@seszat/shared/atomicWrite";
 import { ServerConfig } from "../config.ts";
 import { scratchFolderRoot } from "../project/ManagedProjectFolders.ts";
 import * as ProcessRunner from "../processRunner.ts";
+import { threadClosedAt } from "./threadClosedAt.ts";
 import { GitVcsDriver } from "../vcs/GitVcsDriver.ts";
 import { hasWorktreeSubmodules } from "../vcs/worktreeRemoval.ts";
+import {
+  withCheckpointRestoreReservation,
+  withWorkspaceLease,
+} from "../workspace/workspaceLease.ts";
 import { worktreeDisk } from "../workspace/worktreeDisk.ts";
 
-const DEFAULT_INACTIVITY_MS = Duration.toMillis(Duration.days(7));
-const FINISHED_INACTIVITY_MS = Duration.toMillis(Duration.hours(24));
-const GENERATED_IDLE_MS = Duration.toMillis(Duration.hours(24));
 const SUBAGENT_IDLE_MS = Duration.toMillis(Duration.hours(48));
 const SOFT_PRESSURE = 0.75;
 const HARD_PRESSURE = 0.85;
 const PROCESS_SCAN_TIMEOUT = Duration.seconds(10);
 const PRIVILEGED_PROCESS_SCAN_MAX_BYTES = 1024 * 1024;
+// Busy Macs exceed 5 MiB of lsof output.
+const MAC_PROCESS_SCAN_MAX_BYTES = 32 * 1024 * 1024;
 const MAX_GIT_OUTPUT_BYTES = 4 * 1024 * 1024;
 const MAX_LINUX_PROCESSES = 32_768;
 const MAX_LINUX_OPEN_FILES = 65_536;
 const MAX_WORKSPACE_FILES = 50_000;
 const FILE_STAT_BATCH_SIZE = 256;
+const SYNC_STAT_BATCH_SIZE = 64;
+/** Workspaces a dry run inspects at once. An applying run takes them one by one. */
+const PREVIEW_CONCURRENCY = 8;
+const MEASURE_CONCURRENCY = 4;
+const SCRATCH_DELETE_TIMEOUT = Duration.minutes(30);
+/** An idle scratch folder leaves its path in one step, before its contents are deleted. */
+const REMOVING_PREFIX = ".removing-";
 const GENERATED_CLEAN_TIMEOUT_MS = Duration.toMillis(Duration.minutes(10));
+/** An observation made without reading the files, so the next reading is no change by itself. */
+const UNREAD_FINGERPRINT = "";
 const OBSERVATIONS_FILE_NAME = "workspace-maintenance.json";
 const CHECKPOINT_REFS_PREFIX = "refs/t3/orchestration-v2/checkpoints/";
 const isSourceRecordingError = Schema.is(SourceRecordingError);
 const isSourceLocationStoreError = Schema.is(SourceLocationStoreError);
-const SETUP_DONE_MARKER = ".seszat/setup-done";
+const SETUP_DONE_MARKERS = [".seszat/setup-done", ".t3/setup-done"];
 // Install metadata proves that a package manager created and can rebuild the tree.
 const NODE_MODULES_MARKERS = [
   ".modules.yaml",
@@ -69,6 +85,10 @@ const IGNORED_GENERATED_NAMES = new Set([
   ".vite",
   ".vite-plus",
 ]);
+
+// Tools tag directories they can recreate: https://bford.info/cachedir/
+const CACHE_TAG_NAME = "CACHEDIR.TAG";
+const CACHE_TAG_SIGNATURE = "Signature: 8a477f597d28d172789f06886806bc55";
 
 const WorkspaceObservation = Schema.Struct({
   firstSeenAt: Schema.String,
@@ -105,6 +125,13 @@ export interface WorkspaceMaintenanceOwner {
   readonly updatedAt: string | null;
 }
 
+export interface WorkspaceMaintenanceThread {
+  readonly threadId: string;
+  readonly title: string | null;
+  /** The person the thread belongs to; null is the environment owner. */
+  readonly ownerSubject: string | null;
+}
+
 export interface WorkspaceMaintenanceEntry {
   readonly path: string;
   readonly repositoryRoot: string;
@@ -113,12 +140,23 @@ export interface WorkspaceMaintenanceEntry {
   readonly status: WorkspaceMaintenanceStatus;
   readonly reason: string;
   readonly inactiveSince: string | null;
+  readonly logicalBytes?: number;
+  readonly generated?: { build: number; dependency: number; complete: boolean };
+  /** Dry runs only: what an applying run would delete here, and whose it is. */
+  readonly removal?: {
+    readonly kind: "worktree" | "scratch" | "generated";
+    readonly threads: ReadonlyArray<WorkspaceMaintenanceThread>;
+    /** Disk space the removal frees; hard links kept elsewhere free nothing. Null: not measured. */
+    readonly bytes: number | null;
+    readonly bytesComplete: boolean;
+  };
 }
 
 export interface WorkspaceMaintenanceReport {
   readonly status: "completed" | "failed";
   readonly apply: boolean;
   readonly scannedRepositories: number;
+  readonly idleLogicalBytes?: number;
   readonly entries: ReadonlyArray<WorkspaceMaintenanceEntry>;
   readonly warnings: ReadonlyArray<string>;
 }
@@ -155,6 +193,12 @@ export interface WorkspaceMaintenanceServiceShape {
     readonly apply: boolean;
     /** Background maintenance only owns checkouts inside this Seszat home. */
     readonly managedOnly?: boolean;
+    readonly retention?: ManagedRetention;
+    readonly budgetGiB?: number | null | undefined;
+    readonly preparing?: string;
+    readonly measureGenerated?: boolean;
+    /** Dry runs only: how long measuring what would be removed may take. Omitted: not measured. */
+    readonly measureMs?: number;
   }) => Effect.Effect<WorkspaceMaintenanceReport, WorkspaceMaintenanceError>;
   readonly cleanupOwnedWorkspace: (
     input: CleanupOwnedWorkspaceInput,
@@ -180,6 +224,7 @@ interface RegisteredWorkspace extends GitWorktreeRegistration {
 }
 
 interface WorkspaceFingerprint {
+  readonly logicalBytes: number;
   readonly fingerprint: string;
   readonly latestFileActivityMs: number | null;
 }
@@ -189,9 +234,12 @@ interface ThreadOwnerRow {
   readonly workspace_root: string | null;
   readonly branch: string | null;
   readonly activity_at: string;
-  readonly settled_at: string | null;
+  readonly closed_at: string | null;
   readonly deleted_at: string | null;
   readonly has_active_run: number;
+  readonly pinned: number;
+  readonly title: string | null;
+  readonly owner_subject: string | null;
   readonly source: "thread" | "child" | "working" | "reference";
 }
 
@@ -207,11 +255,19 @@ interface ProjectRootRow {
   readonly workspace_root: string;
 }
 
+interface GeneratedDataOutcome {
+  readonly status: "protected" | "failed";
+  readonly reason: string;
+  /** Dry runs only: whether the removal would leave no ignored file behind. */
+  readonly clearsIgnored?: boolean;
+  readonly generated?: { build: number; dependency: number; complete: boolean };
+}
+
 interface CheckpointRefRow {
   readonly checkpoint_ref: string | null;
 }
 
-interface ProcessCwdSnapshot {
+export interface ProcessCwdSnapshot {
   readonly available: boolean;
   readonly cwds: ReadonlyArray<string>;
   readonly reason: string | null;
@@ -226,7 +282,10 @@ interface WorkspaceOwnerRecord extends WorkspaceMaintenanceOwner {
   readonly branch: string | null;
   readonly threadId: ThreadId | null;
   readonly active: boolean;
+  readonly pinned?: boolean;
   readonly source?: ThreadOwnerRow["source"];
+  readonly title?: string | null;
+  readonly ownerSubject?: string | null;
 }
 
 function parseWorktreeRegistrations(output: string): ReadonlyArray<GitWorktreeRegistration> {
@@ -270,7 +329,40 @@ function parseWorktreeRegistrations(output: string): ReadonlyArray<GitWorktreeRe
   return registrations;
 }
 
+/**
+ * Stats a few files, null for a missing one. Sweeps read millions, where a promise per file costs
+ * several times the work itself; the turn of the event loop first keeps the server responsive.
+ */
+async function statFiles(files: ReadonlyArray<string>) {
+  await NodeTimers.setImmediate();
+  return files.map((file) => {
+    try {
+      return NodeFS.lstatSync(file, { bigint: true });
+    } catch (cause) {
+      if (
+        cause instanceof Error &&
+        "code" in cause &&
+        (cause.code === "ENOENT" || cause.code === "ENOTDIR")
+      )
+        return null;
+      throw cause;
+    }
+  });
+}
+
+/** An empty, `.` or `..` segment, or a trailing slash: the path has to be resolved first. */
+const UNRESOLVED_PATH = /\/\.{0,2}(?:\/|$)/u;
+
 function isWithinPath(pathService: Path.Path, candidate: string, root: string): boolean {
+  // A sweep compares every folder with every open file, where `relative` would dominate it.
+  if (
+    pathService.sep === "/" &&
+    candidate.startsWith("/") &&
+    root.startsWith("/") &&
+    !UNRESOLVED_PATH.test(candidate) &&
+    !UNRESOLVED_PATH.test(root)
+  )
+    return candidate === root || candidate.startsWith(`${root}/`);
   const relative = pathService.relative(root, candidate);
   return relative === "" || (!relative.startsWith("..") && !pathService.isAbsolute(relative));
 }
@@ -292,7 +384,7 @@ function latestTimestamp(values: ReadonlyArray<string | null>): string | null {
   return latest?.value ?? null;
 }
 
-function processUsesWorkspace(
+export function processUsesWorkspace(
   pathService: Path.Path,
   processPaths: ReadonlyArray<string>,
   workspacePath: string,
@@ -303,6 +395,15 @@ function processUsesWorkspace(
       reference.includes(`${workspacePath}${pathService.sep}`),
   );
 }
+
+const isCompleteScan = (output: ProcessRunner.ProcessRunOutput) =>
+  output.code === 0 &&
+  !output.timedOut &&
+  !output.stdoutTruncated &&
+  !output.stderrTruncated &&
+  !output.stdoutInvalidUtf8 &&
+  !output.stderrInvalidUtf8 &&
+  output.stderr.trim().length === 0;
 
 const scanLinuxProc = (ownUid: number) => {
   const processFailure = (detail: string, cause?: unknown) =>
@@ -427,7 +528,7 @@ export const readLinuxProcessCwds = Effect.fn("WorkspaceMaintenance.readLinuxPro
     const privileged = yield* runner
       .run({
         command: "sudo",
-        args: ["-n", "lsof", "-a", "-u", String(ownUid), "-Fn"],
+        args: ["-n", "lsof", "-P", "-a", "-u", String(ownUid), "-Fn"],
         timeout: PROCESS_SCAN_TIMEOUT,
         maxOutputBytes: PRIVILEGED_PROCESS_SCAN_MAX_BYTES,
       })
@@ -441,15 +542,7 @@ export const readLinuxProcessCwds = Effect.fn("WorkspaceMaintenance.readLinuxPro
       } satisfies ProcessCwdSnapshot;
     }
     const output = privileged.value;
-    if (
-      output.code !== 0 ||
-      output.timedOut ||
-      output.stdoutTruncated ||
-      output.stderrTruncated ||
-      output.stdoutInvalidUtf8 ||
-      output.stderrInvalidUtf8 ||
-      output.stderr.trim().length > 0
-    ) {
+    if (!isCompleteScan(output)) {
       return {
         available: false,
         cwds: [],
@@ -491,46 +584,42 @@ const readMacProcessCwds = Effect.fn("WorkspaceMaintenance.readMacProcessCwds")(
       reason: "The current process UID is unavailable.",
     } satisfies ProcessCwdSnapshot;
   }
+  const scan = (command: string, args: ReadonlyArray<string>) =>
+    runner
+      .run({
+        command,
+        args,
+        timeout: PROCESS_SCAN_TIMEOUT,
+        maxOutputBytes: MAC_PROCESS_SCAN_MAX_BYTES,
+      })
+      .pipe(
+        Effect.map((output) =>
+          isCompleteScan(output)
+            ? { stdout: output.stdout, problem: null }
+            : { stdout: "", problem: `${command} returned an error or incomplete output.` },
+        ),
+        Effect.catch((error) => Effect.succeed({ stdout: "", problem: error.message })),
+      );
   const [openFiles, commands] = yield* Effect.all([
-    runner
-      .run({
-        command: "lsof",
-        args: ["-n", "-P", "-u", String(ownUid), "-Fn"],
-        timeout: PROCESS_SCAN_TIMEOUT,
-        maxOutputBytes: MAX_GIT_OUTPUT_BYTES,
-      })
-      .pipe(Effect.option),
-    runner
-      .run({
-        command: "ps",
-        args: ["-axo", "uid=,command="],
-        timeout: PROCESS_SCAN_TIMEOUT,
-        maxOutputBytes: MAX_GIT_OUTPUT_BYTES,
-      })
-      .pipe(Effect.option),
+    scan("lsof", ["-n", "-P", "-u", String(ownUid), "-Fn"]),
+    scan("ps", ["-axo", "uid=,command="]),
   ]);
-  if (
-    Option.isNone(openFiles) ||
-    openFiles.value.code !== 0 ||
-    openFiles.value.stdoutTruncated ||
-    Option.isNone(commands) ||
-    commands.value.code !== 0 ||
-    commands.value.stdoutTruncated
-  ) {
+  const problem = openFiles.problem ?? commands.problem;
+  if (problem !== null) {
     return {
       available: false,
       cwds: [],
-      reason: "macOS process path scan was unavailable or incomplete.",
+      reason: `macOS process path scan was unavailable or incomplete: ${problem}`,
     } satisfies ProcessCwdSnapshot;
   }
   return {
     available: true,
     cwds: [
-      ...openFiles.value.stdout
+      ...openFiles.stdout
         .split("\n")
         .filter((line) => line.startsWith("n/"))
         .map((line) => line.slice(1)),
-      ...commands.value.stdout.split("\n").flatMap((line) => {
+      ...commands.stdout.split("\n").flatMap((line) => {
         const match = /^\s*(\d+)\s+(.*)$/u.exec(line);
         return match?.[1] === String(ownUid) && match[2] !== undefined ? [match[2]] : [];
       }),
@@ -543,8 +632,51 @@ export const readHostProcessCwds = Effect.fn("WorkspaceMaintenance.readHostProce
   platform: NodeJS.Platform,
   runner: ProcessRunner.ProcessRunner["Service"],
 ) {
-  if (platform === "linux") return yield* readLinuxProcessCwds(runner);
-  if (platform === "darwin") return yield* readMacProcessCwds(runner);
+  if (platform === "linux" || platform === "darwin") {
+    const snapshot = yield* platform === "linux"
+      ? readLinuxProcessCwds(runner)
+      : readMacProcessCwds(runner);
+    if (!snapshot.available) return snapshot;
+    // A nested mount protects its containing workspace just like an open file.
+    // Device numbers alone miss Linux bind mounts.
+    const unavailable = {
+      available: false,
+      cwds: [],
+      reason: "Mount paths could not be verified.",
+    };
+    const mounts: string[] = [];
+    if (platform === "linux") {
+      const info = yield* Effect.tryPromise(() =>
+        NodeFSP.readFile("/proc/self/mountinfo", "utf8"),
+      ).pipe(Effect.option);
+      if (Option.isNone(info)) return unavailable;
+      for (const line of info.value.trimEnd().split("\n")) {
+        const field = line.split(" ")[4];
+        if (!field?.startsWith("/")) return unavailable;
+        mounts.push(
+          field.replace(/\\([0-7]{3})/g, (_, octal: string) =>
+            String.fromCharCode(Number.parseInt(octal, 8)),
+          ),
+        );
+      }
+    } else {
+      const result = yield* runner
+        .run({
+          command: "/sbin/mount",
+          args: [],
+          timeout: PROCESS_SCAN_TIMEOUT,
+          maxOutputBytes: MAX_GIT_OUTPUT_BYTES,
+        })
+        .pipe(Effect.option);
+      if (Option.isNone(result) || !isCompleteScan(result.value)) return unavailable;
+      for (const line of result.value.stdout.trimEnd().split("\n")) {
+        const point = /^.+? on (\/.*) \([^()]+\)$/.exec(line)?.[1];
+        if (!point) return unavailable;
+        mounts.push(point);
+      }
+    }
+    return { ...snapshot, cwds: [...snapshot.cwds, ...mounts] };
+  }
   return {
     available: false,
     cwds: [],
@@ -571,6 +703,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
   const disk = options?.disk ?? worktreeDisk(config.worktreesDir, path);
   const observationsPath = path.join(config.stateDir, OBSERVATIONS_FILE_NAME);
   const homeDir = options?.homeDir ?? NodeOS.homedir();
+  const managedRoot = path.resolve(config.worktreesDir);
   const nativeRoots = [
     path.join(homeDir, ".codex", "worktrees"),
     path.join(homeDir, ".seszat", "worktrees"),
@@ -582,6 +715,13 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
       detail,
       ...(cause === undefined ? {} : { cause }),
     });
+
+  // A dry run takes minutes, and a sweep that has to free space must not wait for it. It lets the
+  // sweep in between two workspaces, so neither mistakes the other's Git for work in a folder.
+  const admission = yield* Semaphore.make(1);
+  const activity = yield* Semaphore.make(PREVIEW_CONCURRENCY);
+  const previewStep = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    admission.withPermit(Effect.void).pipe(Effect.andThen(activity.withPermit(effect)));
 
   const executeGit = (cwd: string, args: ReadonlyArray<string>, operation: string) =>
     git.execute({ operation, cwd, args, maxOutputBytes: MAX_GIT_OUTPUT_BYTES });
@@ -600,8 +740,10 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
     ];
     while (queue.length > 0) {
       const current = queue.shift()!;
-      const info = yield* fs.stat(current.directory).pipe(Effect.option);
-      if (Option.isNone(info) || info.value.type !== "Directory") continue;
+      const info = yield* Effect.tryPromise(() => NodeFSP.lstat(current.directory)).pipe(
+        Effect.option,
+      );
+      if (Option.isNone(info) || !info.value.isDirectory()) continue;
       if (yield* pathExists(path.join(current.directory, ".git"))) {
         checkouts.push(current.directory);
         continue;
@@ -620,13 +762,19 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
     return checkouts;
   });
 
+  const configuredScratchRoot = scratchFolderRoot(config.baseDir, path);
+  const realPathOr = (target: string) =>
+    fs.realPath(target).pipe(Effect.orElseSucceed(() => path.resolve(target)));
+
   const readProjectRoots = Effect.fn("WorkspaceMaintenance.readProjectRoots")(function* () {
     const rows = yield* sql<ProjectRootRow>`
       SELECT workspace_root
       FROM projection_projects
       WHERE workspace_root <> ''
     `;
-    return rows.map((row) => path.resolve(row.workspace_root));
+    return yield* Effect.forEach(rows, (row) => realPathOr(row.workspace_root), {
+      concurrency: FILE_STAT_BATCH_SIZE,
+    });
   });
 
   const discoverWorkspaces = Effect.fn("WorkspaceMaintenance.discoverWorkspaces")(function* (
@@ -676,7 +824,11 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
     for (const [repositoryRoot, registrations] of repositories) {
       for (const registration of registrations.slice(1)) {
         if (registration.bare || registration.locked) continue;
-        if (managedOnly && !isWithinPath(path, registration.path, config.worktreesDir)) continue;
+        if (managedOnly) {
+          if (!isWithinPath(path, registration.path, config.worktreesDir)) continue;
+          const real = yield* fs.realPath(registration.path).pipe(Effect.option);
+          if (Option.isNone(real) || real.value !== path.resolve(registration.path)) continue;
+        }
         workspaces.push({
           ...registration,
           path: path.resolve(registration.path),
@@ -688,6 +840,10 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
   });
 
   const readOwners = Effect.fn("WorkspaceMaintenance.readOwners")(function* () {
+    const pinned = sql`(json_extract(thread.payload_json, '$.pinnedAt') IS NOT NULL
+      OR EXISTS (SELECT 1 FROM json_each(thread.payload_json, '$.personalStates') AS person
+        WHERE json_extract(person.value, '$.pinnedAt') IS NOT NULL))`;
+    const closedAt = threadClosedAt(sql, "thread.thread_id");
     const [threadRows, externalRows] = yield* Effect.all([
       sql<ThreadOwnerRow>`
         SELECT
@@ -697,7 +853,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
           MAX(
             thread.created_at, thread.updated_at,
             COALESCE(thread.deleted_at, thread.created_at),
-            COALESCE(json_extract(thread.payload_json, '$.settledAt'), thread.created_at),
+            COALESCE(${closedAt}, thread.created_at),
             COALESCE(json_extract(thread.payload_json, '$.lastVisitedAt'), thread.created_at),
             COALESCE((
               SELECT MAX(COALESCE(run.completed_at, run.requested_at))
@@ -705,8 +861,11 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
               WHERE run.thread_id = thread.thread_id
             ), thread.created_at)
           ) AS activity_at,
-          json_extract(thread.payload_json, '$.settledAt') AS settled_at,
+          ${closedAt} AS closed_at,
           thread.deleted_at,
+          ${pinned} AS pinned,
+          thread.title,
+          json_extract(thread.payload_json, '$.ownerSubject') AS owner_subject,
           EXISTS (
             SELECT 1
             FROM orchestration_v2_projection_runs AS run
@@ -725,13 +884,17 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
           MAX(
             json_extract(attachment.payload_json, '$.attachedAt'),
             COALESCE(json_extract(thread.payload_json, '$.lastVisitedAt'), json_extract(attachment.payload_json, '$.attachedAt')),
+            COALESCE(${closedAt}, json_extract(attachment.payload_json, '$.attachedAt')),
             COALESCE((SELECT MAX(COALESCE(run.completed_at, run.requested_at))
               FROM orchestration_v2_projection_runs AS run WHERE run.thread_id = attachment.thread_id), json_extract(attachment.payload_json, '$.attachedAt'))
           ) AS activity_at,
           CASE WHEN json_extract(attachment.payload_json, '$.role') = 'reference'
-            THEN NULL ELSE json_extract(thread.payload_json, '$.settledAt') END AS settled_at,
+            THEN NULL ELSE ${closedAt} END AS closed_at,
           CASE WHEN json_extract(attachment.payload_json, '$.role') = 'reference'
             THEN NULL ELSE thread.deleted_at END AS deleted_at,
+          ${pinned} AS pinned,
+          thread.title,
+          json_extract(thread.payload_json, '$.ownerSubject') AS owner_subject,
           (thread.thread_id IS NULL OR json_extract(attachment.payload_json, '$.role') IS NOT 'working' OR EXISTS (SELECT 1 FROM orchestration_v2_projection_runs AS run
             WHERE run.thread_id = attachment.thread_id
               AND run.status IN ('queued', 'preparing', 'starting', 'running', 'waiting'))) AS has_active_run,
@@ -749,8 +912,13 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
     ]);
 
     const owners = new Map<string, Array<WorkspaceOwnerRecord>>();
+    // Threads record the scratch root as configured; processes and mounts name the real one.
+    const realScratchRoot = yield* realPathOr(configuredScratchRoot);
     const append = (workspacePath: string, owner: WorkspaceOwnerRecord) => {
-      const normalized = path.resolve(workspacePath);
+      const resolved = path.resolve(workspacePath);
+      const normalized = isWithinPath(path, resolved, configuredScratchRoot)
+        ? path.join(realScratchRoot, path.relative(configuredScratchRoot, resolved))
+        : resolved;
       let existing = owners.get(normalized);
       if (existing === undefined) {
         existing = [];
@@ -763,21 +931,25 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
       const state =
         row.deleted_at !== null
           ? "deleted"
-          : row.settled_at !== null
+          : row.closed_at !== null
             ? "finished"
             : row.has_active_run === 1
               ? "active"
               : "inactive";
-      append(row.workspace_root, {
+      const owner: WorkspaceOwnerRecord = {
         kind: "thread",
         id: row.thread_id,
         state,
         updatedAt: row.activity_at,
         branch: row.branch,
         threadId: ThreadId.make(row.thread_id),
-        active: row.has_active_run === 1,
+        active: row.has_active_run === 1 || row.pinned === 1,
+        pinned: row.pinned === 1,
         source: row.source,
-      });
+        title: row.title,
+        ownerSubject: row.owner_subject,
+      };
+      append(row.workspace_root, owner);
     }
     // Never active, so only the inactivity threshold and source checks decide their cleanup.
     for (const row of externalRows) {
@@ -793,6 +965,50 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
     }
     return owners;
   });
+
+  // No age limit applies to these. Only a budget or a full disk takes their worktrees, and then
+  // only ones that lose nothing.
+  const isOpenThread = (owner: WorkspaceOwnerRecord) =>
+    owner.kind === "thread" && owner.state !== "finished" && owner.state !== "deleted";
+
+  const ownersWithin = (
+    owners: ReadonlyMap<string, ReadonlyArray<WorkspaceOwnerRecord>>,
+    folder: string,
+  ) => [...owners].flatMap(([cwd, entries]) => (isWithinPath(path, cwd, folder) ? entries : []));
+
+  const ownerThreads = (
+    owners: ReadonlyArray<WorkspaceOwnerRecord>,
+  ): ReadonlyArray<WorkspaceMaintenanceThread> => [
+    ...new Map(
+      owners.flatMap(({ threadId, title = null, ownerSubject = null }) =>
+        threadId === null ? [] : [[threadId, { threadId, title, ownerSubject }] as const],
+      ),
+    ).values(),
+  ];
+
+  // A thread can resume or pin the checkout while Git or the process scan runs.
+  const ownershipChanged = (folder: string, initial: ReadonlyArray<WorkspaceOwnerRecord>) =>
+    readOwners().pipe(
+      Effect.map((owners) => {
+        const current = ownersWithin(owners, folder);
+        return (
+          current.length !== initial.length ||
+          current.some(
+            (owner) =>
+              owner.active ||
+              !initial.some(
+                (prior) =>
+                  prior.kind === owner.kind &&
+                  prior.id === owner.id &&
+                  prior.state === owner.state &&
+                  prior.updatedAt === owner.updatedAt &&
+                  prior.source === owner.source,
+              ),
+          )
+        );
+      }),
+      Effect.orElseSucceed(() => true),
+    );
 
   const findRetainedOwnerForWorkspace = Effect.fn(
     "WorkspaceMaintenance.findRetainedOwnerForWorkspace",
@@ -951,7 +1167,11 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
     workspace: RegisteredWorkspace,
   ) {
     if (!(yield* pathExists(workspace.path))) {
-      return { fingerprint: "missing", latestFileActivityMs: null } satisfies WorkspaceFingerprint;
+      return {
+        fingerprint: "missing",
+        latestFileActivityMs: null,
+        logicalBytes: 0,
+      } satisfies WorkspaceFingerprint;
     }
     const listed = yield* executeGit(
       workspace.path,
@@ -979,45 +1199,32 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
       .update(workspace.head ?? "")
       .update("\0");
     let latestFileActivityMs: number | null = null;
-    for (let offset = 0; offset < files.length; offset += FILE_STAT_BATCH_SIZE) {
-      const batch = files.slice(offset, offset + FILE_STAT_BATCH_SIZE);
+    let logicalBytes = 0;
+    for (let offset = 0; offset < files.length; offset += SYNC_STAT_BATCH_SIZE) {
+      const batch = files.slice(offset, offset + SYNC_STAT_BATCH_SIZE);
       const stats = yield* Effect.tryPromise({
-        try: () =>
-          Promise.all(
-            batch.map(async (file) => {
-              try {
-                return {
-                  file,
-                  stat: await NodeFSP.lstat(path.join(workspace.path, file), { bigint: true }),
-                };
-              } catch (cause) {
-                if (
-                  cause instanceof Error &&
-                  "code" in cause &&
-                  (cause.code === "ENOENT" || cause.code === "ENOTDIR")
-                ) {
-                  return { file, stat: null };
-                }
-                throw cause;
-              }
-            }),
-          ),
+        try: () => statFiles(batch.map((file) => path.join(workspace.path, file))),
         catch: (cause) =>
           fail("fingerprint", `Could not inspect files in workspace ${workspace.path}.`, cause),
       });
-      for (const entry of stats) {
-        hash.update(entry.file).update("\0");
-        if (entry.stat === null) {
+      for (const [index, stat] of stats.entries()) {
+        hash.update(batch[index]!).update("\0");
+        if (stat === null) {
           hash.update("missing\0");
           continue;
         }
-        hash.update(entry.stat.size.toString()).update("\0");
-        hash.update(entry.stat.mtimeNs.toString()).update("\0");
-        const mtimeMs = Number(entry.stat.mtimeNs / 1_000_000n);
+        if (stat.isFile()) logicalBytes += Number(stat.size);
+        hash.update(stat.size.toString()).update("\0");
+        hash.update(stat.mtimeNs.toString()).update("\0");
+        const mtimeMs = Number(stat.mtimeNs / 1_000_000n);
         latestFileActivityMs = Math.max(latestFileActivityMs ?? mtimeMs, mtimeMs);
       }
     }
-    return { fingerprint: hash.digest("hex"), latestFileActivityMs } satisfies WorkspaceFingerprint;
+    return {
+      fingerprint: hash.digest("hex"),
+      latestFileActivityMs,
+      logicalBytes,
+    } satisfies WorkspaceFingerprint;
   });
 
   const readCheckpointRefs = Effect.fn("WorkspaceMaintenance.readCheckpointRefs")(function* (
@@ -1133,7 +1340,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
   // Only whole ignored directories (Git never collapses one holding tracked files)
   // of recognized reconstructible classes; arbitrary ignored data stays.
   const listGeneratedDirectories = Effect.fn("WorkspaceMaintenance.listGeneratedDirectories")(
-    function* (workspacePath: string, before: number) {
+    function* (workspacePath: string, before: number, buildBefore: number) {
       const status = yield* executeGit(
         workspacePath,
         ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"],
@@ -1153,69 +1360,156 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
           try: () => NodeFSP.lstat(absolute),
           catch: (cause) => fail("generated-scan", "Could not inspect generated data.", cause),
         }).pipe(Effect.option);
-        if (Option.isNone(info) || !info.value.isDirectory() || info.value.mtimeMs > before)
+        if (
+          Option.isNone(info) ||
+          !info.value.isDirectory() ||
+          info.value.mtimeMs > Math.max(before, buildBefore)
+        )
           continue;
         if (yield* pathExists(path.join(absolute, ".git"))) continue;
         const venv = yield* pathExists(path.join(absolute, "pyvenv.cfg"));
         const dependency = name === "node_modules" || venv;
         const cargoTarget =
           name === "target" && (yield* pathExists(path.join(path.dirname(absolute), "Cargo.toml")));
-        if (
+        const generated =
           dependency ||
           cargoTarget ||
           name === "__pycache__" ||
-          IGNORED_GENERATED_NAMES.has(name)
-        ) {
+          IGNORED_GENERATED_NAMES.has(name) ||
+          (yield* fs.readFileString(path.join(absolute, CACHE_TAG_NAME)).pipe(
+            Effect.map((tag) => tag.startsWith(CACHE_TAG_SIGNATURE)),
+            Effect.orElseSucceed(() => false),
+          ));
+        if (generated && info.value.mtimeMs <= (dependency ? before : buildBefore)) {
           directories.push({ path: relative, dependency });
         }
       }
-      return {
-        directories,
-        setupMarkerIgnored: ignored.some(
-          (entry) => entry === ".seszat/" || entry === SETUP_DONE_MARKER,
-        ),
-      };
+      return { directories, ignored };
     },
   );
+
+  const measureGenerated = (
+    cwd: string,
+    directories: ReadonlyArray<{ path: string; dependency: boolean }>,
+  ) =>
+    Effect.tryPromise(async (signal) => {
+      const totals = { build: 0, dependency: 0, complete: true };
+      const device = (await NodeFSP.lstat(cwd)).dev;
+      let remaining = 250_000;
+      for (const directory of directories) {
+        const pending = [path.join(cwd, directory.path)];
+        while (pending.length > 0) {
+          signal.throwIfAborted();
+          const batch = pending.splice(-FILE_STAT_BATCH_SIZE);
+          if ((remaining -= batch.length) < 0) return { ...totals, complete: false };
+          await Promise.all(
+            batch.map(async (target) => {
+              const info = await NodeFSP.lstat(target);
+              if (info.dev !== device) {
+                totals.complete = false;
+                return;
+              }
+              if (info.isFile()) totals[directory.dependency ? "dependency" : "build"] += info.size;
+              if (!info.isDirectory()) return;
+              const children = await NodeFSP.readdir(target);
+              if (children.includes(".git")) {
+                totals.complete = false;
+                return;
+              }
+              for (const child of children) pending.push(path.join(target, child));
+            }),
+          );
+        }
+      }
+      return totals;
+    }).pipe(Effect.orElseSucceed(() => ({ build: 0, dependency: 0, complete: false })));
 
   const expireGeneratedData = Effect.fn("WorkspaceMaintenance.expireGeneratedData")(function* (
     workspacePath: string,
     apply: boolean,
     before: number,
+    buildBefore: number,
+    owners: ReadonlyArray<WorkspaceOwnerRecord>,
+    measure: boolean,
   ) {
     if (!(yield* pathExists(workspacePath))) return null;
-    const { directories, setupMarkerIgnored } = yield* listGeneratedDirectories(
+    const { directories, ignored } = yield* listGeneratedDirectories(
       workspacePath,
       before,
+      buildBefore,
     );
     if (directories.length === 0) return null;
     const names = directories.map((directory) => directory.path).join(", ");
-    const markerPath = path.join(workspacePath, SETUP_DONE_MARKER);
-    const invalidateSetup =
-      directories.some((directory) => directory.dependency) && (yield* pathExists(markerPath));
-    if (invalidateSetup) {
-      const setupDirectory = path.dirname(markerPath);
-      const info = yield* Effect.tryPromise({
-        try: () => NodeFSP.lstat(setupDirectory),
-        catch: (cause) => fail("generated-scan", "Could not inspect the setup marker.", cause),
-      }).pipe(Effect.option);
-      if (
-        !setupMarkerIgnored ||
-        Option.isNone(info) ||
-        !info.value.isDirectory() ||
-        (yield* pathExists(path.join(setupDirectory, ".git")))
-      ) {
-        return {
-          status: "protected" as const,
-          reason:
-            "Generated dependencies are retained because the setup marker cannot be safely invalidated.",
-        };
+    const markers: string[] = [];
+    if (directories.some((directory) => directory.dependency)) {
+      // Validate both generations before removing either. A project may still use .t3.
+      for (const relative of SETUP_DONE_MARKERS) {
+        const marker = path.join(workspacePath, relative);
+        if (!(yield* pathExists(marker))) continue;
+        const parent = path.dirname(marker);
+        const safe = yield* Effect.tryPromise({
+          try: async () =>
+            (await NodeFSP.lstat(parent)).isDirectory() && (await NodeFSP.lstat(marker)).isFile(),
+          catch: (cause) => fail("generated-scan", "Could not inspect the setup marker.", cause),
+        }).pipe(Effect.orElseSucceed(() => false));
+        if (
+          !safe ||
+          !(ignored.includes(relative) || ignored.includes(path.dirname(relative) + "/")) ||
+          (yield* pathExists(path.join(parent, ".git")))
+        ) {
+          return {
+            status: "protected" as const,
+            reason:
+              "Generated dependencies are retained because the setup marker cannot be safely invalidated.",
+          };
+        }
+        markers.push(relative);
       }
     }
     if (!apply) {
+      const removed = new Set(directories.map((directory) => `${directory.path}/`));
+      for (const marker of markers) {
+        removed.add(marker);
+        const parent = path.dirname(marker);
+        const siblings = yield* fs
+          .readDirectory(path.join(workspacePath, parent))
+          .pipe(Effect.orElseSucceed(() => []));
+        if (siblings.length === 1) removed.add(`${parent}/`);
+      }
+      const clearsIgnored =
+        ignored.every((entry) => entry === "" || removed.has(entry)) &&
+        // Git keeps a repository nested anywhere below, and then the folders above it.
+        (yield* executeGit(
+          workspacePath,
+          [
+            // Otherwise Git quotes a path with letters outside ASCII, which then matches nothing.
+            "-c",
+            "core.quotePath=false",
+            "--literal-pathspecs",
+            "clean",
+            "-n",
+            "-d",
+            "-X",
+            "--",
+            ...directories.map((directory) => `${directory.path}/`),
+          ],
+          "workspace.maintenance.preview-clean",
+        ).pipe(
+          Effect.map(
+            ({ stdout, stdoutTruncated }) =>
+              !stdoutTruncated &&
+              // Each path ends its line, whatever language Git speaks.
+              directories.every((directory) =>
+                stdout.split("\n").some((line) => line.endsWith(` ${directory.path}/`)),
+              ),
+          ),
+          Effect.orElseSucceed(() => false),
+        ));
       return {
         status: "protected" as const,
         reason: `Source is retained; --apply would remove generated data: ${names}.`,
+        clearsIgnored,
+        ...(measure && { generated: yield* measureGenerated(workspacePath, directories) }),
       };
     }
     const processes = yield* processCwds;
@@ -1231,13 +1525,20 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
         reason: "A running process references a path inside this workspace.",
       };
     }
-    if (invalidateSetup) {
+    if (yield* ownershipChanged(workspacePath, owners)) {
+      return {
+        status: "protected" as const,
+        reason: "Workspace ownership or activity changed during cleanup.",
+      };
+    }
+    if (markers.length > 0) {
       yield* executeGit(
         workspacePath,
-        ["--literal-pathspecs", "clean", "-f", "-d", "-X", "-q", "--", SETUP_DONE_MARKER],
+        ["--literal-pathspecs", "clean", "-f", "-d", "-X", "-q", "--", ...markers],
         "workspace.maintenance.invalidate-setup",
       );
-      if (yield* pathExists(markerPath)) {
+      for (const marker of markers) {
+        if (!(yield* pathExists(path.join(workspacePath, marker)))) continue;
         return {
           status: "protected" as const,
           reason:
@@ -1273,7 +1574,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
             if (!busy.available || processUsesWorkspace(path, busy.cwds, workspacePath))
               return yield* cause;
             // Only clear ACLs inside still-ignored build outputs. Never touch the checkout itself.
-            const remaining = yield* listGeneratedDirectories(workspacePath, before);
+            const remaining = yield* listGeneratedDirectories(workspacePath, before, buildBefore);
             for (const dir of remaining.directories) {
               if (!directories.some((d) => d.path === dir.path)) continue;
               yield* processRunner
@@ -1300,16 +1601,50 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
     };
   });
 
+  const hasIgnoredFiles = Effect.fn("WorkspaceMaintenance.hasIgnoredFiles")(function* (
+    workspacePath: string,
+  ) {
+    const ignored = yield* executeGit(
+      workspacePath,
+      ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"],
+      "workspace.maintenance.check-ignored",
+    );
+    return ignored.stdoutTruncated || ignored.stdout.length > 0;
+  });
+
+  /** Why a folder about to be removed has to stay after all. */
+  const folderInUse = Effect.fnUntraced(function* (
+    folder: string,
+    owners: ReadonlyArray<WorkspaceOwnerRecord> | undefined,
+  ) {
+    const processes = yield* processCwds;
+    if (!processes.available) return processes.reason ?? "Process path protection is unavailable.";
+    if (processUsesWorkspace(path, processes.cwds, folder))
+      return "A running process references a path inside this workspace.";
+    return owners && (yield* ownershipChanged(folder, owners))
+      ? "Workspace ownership or activity changed during cleanup."
+      : null;
+  });
+
+  // Turn starts wait for the reservation, terminals and worktree recovery for the lease. A turn
+  // is recorded before it starts, so it is either seen by the last check or finds the folder gone.
+  const whileUnused = <A, E, R>(folder: string, effect: Effect.Effect<A, E, R>, leased = folder) =>
+    withCheckpointRestoreReservation(fs, path, folder, withWorkspaceLease(leased, effect));
+
   const removeVerifiedWorkspace = Effect.fn("WorkspaceMaintenance.removeVerifiedWorkspace")(
     function* (input: {
       readonly workspacePath: string;
       readonly repositoryRoot: string;
       readonly branch: string | null;
       readonly threadIds: ReadonlyArray<ThreadId>;
+      readonly owners?: ReadonlyArray<WorkspaceOwnerRecord>;
       readonly managedOnly?: boolean;
+      /** Delete local changes, ignored files and unreachable commits with the worktree. */
+      readonly discard?: boolean;
     }) {
       const workspacePath = path.resolve(input.workspacePath);
       const repositoryRoot = path.resolve(input.repositoryRoot);
+      const discard = input.discard === true && isWithinPath(path, workspacePath, managedRoot);
       if (workspacePath === repositoryRoot) {
         return {
           status: "protected",
@@ -1317,21 +1652,13 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
           reason: "The primary repository checkout is never disposable.",
         } satisfies WorkspaceCleanupResult;
       }
-      const processes = yield* processCwds;
-      if (!processes.available) {
+      const inUse = yield* folderInUse(workspacePath, input.owners);
+      if (inUse !== null)
         return {
           status: "protected",
           workspacePath,
-          reason: processes.reason ?? "Process path protection is unavailable.",
+          reason: inUse,
         } satisfies WorkspaceCleanupResult;
-      }
-      if (processUsesWorkspace(path, processes.cwds, workspacePath)) {
-        return {
-          status: "protected",
-          workspacePath,
-          reason: "A running process references a path inside this workspace.",
-        } satisfies WorkspaceCleanupResult;
-      }
       const registrations = yield* listRepositoryWorktrees(repositoryRoot);
       const registration = registrations.find(
         (candidate) => path.resolve(candidate.path) === workspacePath,
@@ -1346,7 +1673,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
         } satisfies WorkspaceCleanupResult;
       }
 
-      if (registration !== undefined) {
+      if (registration !== undefined && (!discard || registration.locked)) {
         const protection = yield* sourceProtection(registration);
         if (protection !== null) {
           return {
@@ -1357,13 +1684,8 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
         }
       }
       // A clean Git status can still hide ignored personal files such as .env.
-      if (exists && input.managedOnly) {
-        const ignored = yield* executeGit(
-          workspacePath,
-          ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"],
-          "workspace.maintenance.check-ignored",
-        );
-        if (ignored.stdoutTruncated || ignored.stdout.length > 0) {
+      if (exists && input.managedOnly && !discard) {
+        if (yield* hasIgnoredFiles(workspacePath)) {
           return {
             status: "protected",
             workspacePath,
@@ -1374,20 +1696,30 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
       if (registration !== undefined) {
         // Remove only this registration, including when its directory is already
         // missing. Repository-wide pruning could drop a protected detached HEAD.
-        yield* sources.beforeRemove({ path: workspacePath });
-        yield* git.removeWorktree({ cwd: repositoryRoot, path: workspacePath, force: false });
+        yield* sources.beforeRemove({ path: workspacePath, snapshot: !discard });
+        // The snapshot waits for other recording work, so nothing before it still holds.
+        const resumed = yield* folderInUse(workspacePath, input.owners);
+        if (resumed !== null)
+          return {
+            status: "protected",
+            workspacePath,
+            reason: resumed,
+          } satisfies WorkspaceCleanupResult;
+        yield* git.removeWorktree({ cwd: repositoryRoot, path: workspacePath, force: discard });
       }
       yield* deleteCheckpointRefs(repositoryRoot, input.threadIds);
       return {
         status: exists ? "removed" : "missing",
         workspacePath,
         reason: exists
-          ? "Removed the expired registered worktree; its local branch was preserved."
+          ? input.branch === null
+            ? "Removed the expired registered worktree."
+            : "Removed the expired registered worktree; its local branch was preserved."
           : "The workspace was already missing; stale Git metadata was cleaned.",
       } satisfies WorkspaceCleanupResult;
     },
     (effect, input) =>
-      Effect.catch(effect, (cause) => {
+      Effect.catch(whileUnused(path.resolve(input.workspacePath), effect), (cause) => {
         // Include only the operation and error class, never SQL or bound values.
         let inner: unknown = cause;
         while (isSourceRecordingError(inner)) inner = inner.cause;
@@ -1447,7 +1779,232 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
       });
     });
 
-  // Scratch folders are plain directories with personal files, so only whole
+  // Adds the disk space each removal frees, as far as the time allows.
+  const measureRemovals = Effect.fn("WorkspaceMaintenance.measureRemovals")(function* (
+    entries: Array<WorkspaceMaintenanceEntry>,
+    limitMs: number,
+  ) {
+    const deadline = (yield* Clock.currentTimeMillis) + limitMs;
+    yield* Effect.forEach(
+      entries.entries(),
+      Effect.fnUntraced(function* ([index, entry]) {
+        if (entry.removal === undefined || entry.removal.bytes !== null) return;
+        // Only a worktree's trimmed folders are measured separately, with `measureGenerated`.
+        if (entry.removal.kind === "generated" && entry.status !== "eligible") return;
+        const remaining = deadline - (yield* Clock.currentTimeMillis);
+        if (remaining <= 0) return;
+        const progress = { bytes: 0 };
+        const complete = yield* Effect.gen(function* () {
+          const { dev } = yield* Effect.tryPromise(() =>
+            NodeFSP.lstat(entry.path, { bigint: true }),
+          );
+          const pending = [entry.path];
+          while (pending.length > 0) {
+            const batch = pending.splice(-SYNC_STAT_BATCH_SIZE);
+            const measured = Effect.tryPromise(async () => {
+              const stats = await statFiles(batch);
+              await Promise.all(
+                stats.map(async (info, position) => {
+                  if (info === null || info.dev !== dev) return;
+                  const target = batch[position]!;
+                  if (info.isDirectory())
+                    for (const child of await NodeFSP.readdir(target))
+                      pending.push(path.join(target, child));
+                  else if (info.nlink === 1n) progress.bytes += Number(info.blocks) * 512;
+                }),
+              );
+            });
+            yield* previewStep(measured);
+          }
+        }).pipe(
+          Effect.timeoutOption(remaining),
+          Effect.map(Option.isSome),
+          Effect.orElseSucceed(() => false),
+        );
+        entries[index] = {
+          ...entry,
+          removal: { ...entry.removal, bytes: progress.bytes, bytesComplete: complete },
+        };
+      }),
+      { concurrency: MEASURE_CONCURRENCY, discard: true },
+    );
+  });
+
+  // Whole folders a dry run would remove; an applying run finds them gone.
+  const removedPath = (entry: WorkspaceMaintenanceEntry) =>
+    entry.status === "eligible" && entry.removal !== undefined && entry.removal.kind !== "generated"
+      ? [entry.path]
+      : [];
+
+  // A repository's worktrees stop working without it. The search ends at each repository, and
+  // `gone` names what this sweep has removed or, in a dry run, would have.
+  const linkedWorktreeOutside = (folder: string, gone: ReadonlyArray<string>) =>
+    Effect.tryPromise(async () => {
+      const optional = async <A>(read: Promise<A>, missing: A) => {
+        try {
+          return await read;
+        } catch (cause) {
+          // ENOTDIR: `.git` is a file in a worktree or submodule, whose repository is elsewhere.
+          if (
+            cause instanceof Error &&
+            "code" in cause &&
+            (cause.code === "ENOENT" || cause.code === "ENOTDIR")
+          )
+            return missing;
+          throw cause;
+        }
+      };
+      const pending = [folder];
+      while (pending.length > 0) {
+        const directory = pending.pop()!;
+        const entries = await optional(NodeFSP.readdir(directory, { withFileTypes: true }), []);
+        const has = (name: string) => entries.some((entry) => entry.name === name);
+        const repository = has(".git")
+          ? path.join(directory, ".git")
+          : has("HEAD") && has("objects") && has("refs")
+            ? directory
+            : null;
+        if (repository === null) {
+          for (const entry of entries)
+            if (entry.isDirectory() && entry.name !== "node_modules")
+              pending.push(path.join(directory, entry.name));
+          continue;
+        }
+        const worktrees = path.join(repository, "worktrees");
+        if (!(await optional(NodeFSP.stat(worktrees), null))?.isDirectory()) continue;
+        for (const name of await NodeFSP.readdir(worktrees)) {
+          const admin = path.join(worktrees, name);
+          const gitdir = await optional(NodeFSP.readFile(path.join(admin, "gitdir"), "utf8"), "");
+          if (gitdir === "") continue;
+          const link = path.resolve(admin, gitdir.trim());
+          if ([folder, ...gone].some((root) => isWithinPath(path, link, root))) continue;
+          if ((await optional(NodeFSP.lstat(link), null)) !== null) return path.dirname(link);
+        }
+      }
+      return null;
+    });
+
+  // Nothing resolves to the folder once it is renamed, so a resumed thread gets a fresh one
+  // instead of files that disappear under it.
+  const deleteMovedScratch = Effect.fn("WorkspaceMaintenance.deleteMovedScratch")(function* (
+    doomed: string,
+  ) {
+    // A separate process keeps a large tree from stalling the server's own file access.
+    const remove = processRunner.run({
+      command: "rm",
+      args: ["-rf", "--", doomed],
+      timeout: SCRATCH_DELETE_TIMEOUT,
+      outputMode: "truncate",
+    });
+    if ((yield* remove).code === 0) return;
+    // Tools such as Go's module cache write read-only folders.
+    yield* processRunner.run({
+      command: "chmod",
+      args: ["-R", "u+rwX", "--", doomed],
+      timeout: SCRATCH_DELETE_TIMEOUT,
+      outputMode: "truncate",
+    });
+    const retried = yield* remove;
+    if (retried.code !== 0)
+      return yield* fail("scratch", retried.stderr.trim().slice(0, 500) || "rm failed.");
+  });
+
+  // Deletes the whole folder once every thread using it is idle. Null leaves the folder to the
+  // dependency cleanup below.
+  const expireScratchFolder = Effect.fn("WorkspaceMaintenance.expireScratchFolder")(function* (
+    folder: string,
+    owners: ReadonlyArray<WorkspaceOwnerRecord>,
+    processes: ProcessCwdSnapshot,
+    before: number,
+    projectRoots: ReadonlyArray<string>,
+    gone: ReadonlyArray<string>,
+    apply: boolean,
+  ) {
+    const representative = owners.find((owner) => owner.active) ?? owners[0];
+    const entry = {
+      path: folder,
+      repositoryRoot: folder,
+      branch: null,
+      owner: representative ?? {
+        kind: "manual" as const,
+        id: null,
+        state: "unknown" as const,
+        updatedAt: null,
+      },
+      inactiveSince: latestTimestamp(owners.map((owner) => owner.updatedAt)),
+    };
+    const protect = (reason: string): WorkspaceMaintenanceEntry => ({
+      ...entry,
+      status: "protected",
+      reason,
+    });
+    if (
+      owners.length === 0 ||
+      owners.some((owner) => owner.kind !== "thread" || timestampMs(owner.updatedAt) === null)
+    )
+      return protect("Managed thread ownership could not be established.");
+    if (owners.some((owner) => (timestampMs(owner.updatedAt) ?? Infinity) > before)) return null;
+    if (representative?.active)
+      return protect(
+        representative.pinned
+          ? "An owning Seszat thread is pinned."
+          : "An owning Seszat thread is active.",
+      );
+    if (owners.some(isOpenThread)) return null;
+    if (projectRoots.some((root) => isWithinPath(path, root, folder)))
+      return protect("The scratch folder holds a project folder.");
+    if (processUsesWorkspace(path, processes.cwds, folder))
+      return protect("A running process references a path inside this workspace.");
+    const linked = yield* linkedWorktreeOutside(folder, gone).pipe(Effect.option);
+    if (Option.isNone(linked))
+      return protect("Repositories in the scratch folder could not be checked.");
+    if (linked.value !== null)
+      return protect(`A repository in the scratch folder serves the worktree ${linked.value}.`);
+    if (!apply)
+      return {
+        ...entry,
+        status: "eligible" as const,
+        reason: "The scratch folder is expired and would be removed by --apply.",
+        removal: {
+          kind: "scratch" as const,
+          threads: ownerThreads(owners),
+          bytes: null,
+          bytesComplete: false,
+        },
+      };
+    const doomed = path.join(path.dirname(folder), `${REMOVING_PREFIX}${NodeCrypto.randomUUID()}`);
+    return yield* whileUnused(
+      folder,
+      Effect.gen(function* () {
+        yield* sources.beforeRemove({ path: folder, snapshot: false });
+        const inUse = yield* folderInUse(folder, owners);
+        if (inUse !== null) return inUse;
+        yield* Effect.tryPromise({
+          try: () => NodeFSP.rename(folder, doomed),
+          catch: (cause) => fail("scratch", `Could not move ${folder} aside.`, cause),
+        });
+        return null;
+      }),
+      path.join(configuredScratchRoot, path.basename(folder)),
+    ).pipe(
+      // Large trees take minutes to delete, and nothing waits for them any more.
+      Effect.tap((inUse) => (inUse === null ? deleteMovedScratch(doomed) : Effect.void)),
+      Effect.map((inUse) =>
+        inUse === null
+          ? { ...entry, status: "removed" as const, reason: "Removed the expired scratch folder." }
+          : protect(inUse),
+      ),
+      Effect.catch((cause) =>
+        Effect.succeed({
+          ...entry,
+          status: "failed" as const,
+          reason: `Scratch folder cleanup failed and will be retried: ${cause.message}`,
+        }),
+      ),
+    );
+  });
+
+  // By default scratch folders keep their personal files, so only whole
   // dependency trees that a package manager rebuilds are expired; the folder stays.
   const expireScratchDependencies = Effect.fn("WorkspaceMaintenance.expireScratchDependencies")(
     function* (
@@ -1455,17 +2012,53 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
       processes: ProcessCwdSnapshot,
       currentMs: number,
       apply: boolean,
+      dependencyMs: number,
+      scratchMs: number | null,
+      projectRoots: ReadonlyArray<string>,
+      removed: ReadonlyArray<string>,
     ) {
       const entries: Array<WorkspaceMaintenanceEntry> = [];
       const lstat = (target: string) =>
         Effect.tryPromise(() => NodeFSP.lstat(target)).pipe(Effect.orElseSucceed(() => null));
       const readdir = (target: string) =>
         Effect.tryPromise(() => NodeFSP.readdir(target)).pipe(Effect.orElseSucceed(() => []));
-      const root = path.resolve(scratchFolderRoot(config.baseDir, path));
+      const root = yield* realPathOr(configuredScratchRoot);
       if (!processes.available || !(yield* lstat(root))?.isDirectory()) return entries;
       const ownerPaths = [...ownersByPath.keys()];
       for (const name of (yield* readdir(root)).toSorted()) {
         const folder = path.join(root, name);
+        if (name.startsWith(REMOVING_PREFIX)) {
+          // An earlier sweep was interrupted, or could not delete everything.
+          if (
+            apply &&
+            (yield* lstat(folder))?.isDirectory() &&
+            (yield* folderInUse(folder, undefined)) === null
+          )
+            yield* deleteMovedScratch(folder).pipe(
+              Effect.catch((cause) =>
+                Effect.logWarning("Unable to finish deleting a scratch folder", {
+                  folder,
+                  reason: cause.message,
+                }),
+              ),
+            );
+          continue;
+        }
+        if (scratchMs !== null && (yield* lstat(folder))?.isDirectory()) {
+          const expired = yield* expireScratchFolder(
+            folder,
+            ownersWithin(ownersByPath, folder),
+            processes,
+            currentMs - scratchMs,
+            projectRoots,
+            [...removed, ...entries.flatMap(removedPath)],
+            apply,
+          );
+          if (expired !== null) {
+            entries.push(expired);
+            continue;
+          }
+        }
         const owners = ownersByPath.get(folder) ?? [];
         // Unknown or live owners, nested locations, symlinks, repositories and
         // running processes keep the whole folder.
@@ -1487,8 +2080,8 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
         const before =
           currentMs -
           (owners.every((owner) => owner.source === "thread")
-            ? GENERATED_IDLE_MS
-            : SUBAGENT_IDLE_MS);
+            ? dependencyMs
+            : Math.max(dependencyMs, SUBAGENT_IDLE_MS));
         if (owners.some((owner) => (timestampMs(owner.updatedAt) ?? currentMs) > before)) continue;
         const children = yield* readdir(folder);
         const stats = [info];
@@ -1534,11 +2127,29 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
               ...entry,
               status: "eligible",
               reason: "Idle scratch dependencies would be removed by --apply.",
+              removal: {
+                kind: "generated",
+                threads: ownerThreads(owners),
+                bytes: null,
+                bytesComplete: false,
+              },
             });
             continue;
           }
           const busy = yield* processCwds;
-          if (!busy.available || processUsesWorkspace(path, busy.cwds, folder)) continue;
+          if (!busy.available) {
+            entries.push({
+              ...entry,
+              status: "protected",
+              reason: busy.reason ?? "Process path protection is unavailable.",
+            });
+            continue;
+          }
+          if (
+            processUsesWorkspace(path, busy.cwds, folder) ||
+            (yield* ownershipChanged(folder, owners))
+          )
+            continue;
           // Recursive rm unlinks symlinks instead of following them.
           const removed = yield* Effect.tryPromise(() =>
             NodeFSP.rm(target, { recursive: true }),
@@ -1583,7 +2194,17 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
           ),
         ),
       );
-      const processes = yield* processCwds;
+      const snapshot = yield* input.apply ? processCwds : previewStep(processCwds);
+      const processes = {
+        ...snapshot,
+        cwds: [
+          ...new Set(
+            input.preparing === undefined
+              ? snapshot.cwds
+              : [...snapshot.cwds, path.resolve(input.preparing)],
+          ),
+        ],
+      };
       const defaultBranchCache = new Map<string, RepositoryDefaultBranch>();
       const nextObservations: Record<string, WorkspaceObservation> = input.managedOnly
         ? Object.fromEntries(
@@ -1594,29 +2215,69 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
         : {};
       const entries: Array<WorkspaceMaintenanceEntry> = [];
       const pressure = (yield* disk)?.used ?? 0;
+      const budget =
+        input.managedOnly && input.budgetGiB != null ? input.budgetGiB * 1024 ** 3 : Infinity;
+      let idleLogicalBytes = 0;
+      const removal = (
+        kind: NonNullable<WorkspaceMaintenanceEntry["removal"]>["kind"],
+        owners: ReadonlyArray<WorkspaceOwnerRecord>,
+        generated?: { build: number; dependency: number; complete: boolean },
+      ) => ({
+        kind,
+        threads: ownerThreads(owners),
+        bytes: generated ? generated.build + generated.dependency : null,
+        bytesComplete: generated?.complete ?? false,
+      });
       const candidates: Array<{
         workspace: RegisteredWorkspace;
         index: number;
         inactiveMs: number;
         ids: ThreadId[];
       }> = [];
-      const generatedBefore = currentMs - GENERATED_IDLE_MS;
-      const trim = (workspacePath: string) =>
-        expireGeneratedData(workspacePath, input.apply, generatedBefore).pipe(
+      const {
+        dependencyHours = 24,
+        buildHours = 24,
+        finishedHours = 24,
+        inactiveHours = 168,
+        discardLocalChanges = false,
+        scratchHours = null,
+      } = input.retention ?? {};
+      const hours = (value: number) => Duration.toMillis(Duration.hours(value));
+      const finishedMs = hours(finishedHours);
+      const inactiveLimitMs = hours(inactiveHours);
+      const shortestLimitMs = hours(
+        Math.min(dependencyHours, buildHours, finishedHours, inactiveHours),
+      );
+      const projectRoots = yield* readProjectRoots().pipe(
+        Effect.mapError((cause) =>
+          fail("read-projects", "Could not read project folders; nothing was removed.", cause),
+        ),
+      );
+      const trim = (
+        workspacePath: string,
+        dependencyBefore: number,
+        buildBefore: number,
+        owners: ReadonlyArray<WorkspaceOwnerRecord>,
+      ) =>
+        expireGeneratedData(
+          workspacePath,
+          input.apply,
+          dependencyBefore,
+          buildBefore,
+          owners,
+          input.measureGenerated === true,
+        ).pipe(
           Effect.catch((cause) =>
             Effect.succeed({
               status: "failed" as const,
               reason: `Generated data cleanup failed and will be retried: ${cause.message}`,
             }),
           ),
+          Effect.map((outcome): GeneratedDataOutcome | null => outcome),
         );
 
-      for (const workspace of discovery.workspaces.toSorted((left, right) =>
-        left.path.localeCompare(right.path),
-      )) {
-        const owners = [...ownersByPath].flatMap(([cwd, entries]) =>
-          isWithinPath(path, cwd, workspace.path) ? entries : [],
-        );
+      const inspect = Effect.fnUntraced(function* (workspace: RegisteredWorkspace) {
+        const owners = ownersWithin(ownersByPath, workspace.path);
         const activeOwner = owners.find((owner) => owner.active);
         const representativeOwner: WorkspaceMaintenanceOwner = activeOwner ??
           owners[0] ?? {
@@ -1633,18 +2294,27 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
           processes.available && processUsesWorkspace(path, processes.cwds, workspace.path);
 
         const managed = isWithinPath(path, workspace.path, config.worktreesDir);
-        // Long conversations retain historical attachments while working elsewhere.
-        // A live root, a reference or a process still protects the whole directory.
-        const idleAttachment =
-          managed &&
-          activeOwner !== undefined &&
-          owners.every((owner) => owner.source === "working") &&
-          processes.available &&
-          !inUseByProcess;
-        if ((activeOwner !== undefined && !idleAttachment) || inUseByProcess) {
+        if (
+          input.managedOnly &&
+          (owners.length === 0 || owners.some((owner) => owner.kind !== "thread"))
+        ) {
+          entries.push({
+            ...workspace,
+            owner: representativeOwner,
+            status: "protected",
+            reason: "Managed thread ownership could not be established.",
+            inactiveSince: null,
+          });
+          return;
+        }
+        if (activeOwner !== undefined || inUseByProcess) {
           const observation: WorkspaceObservation =
             previous === undefined
-              ? { firstSeenAt: currentIso, lastActivityAt: currentIso, fingerprint: "" }
+              ? {
+                  firstSeenAt: currentIso,
+                  lastActivityAt: currentIso,
+                  fingerprint: UNREAD_FINGERPRINT,
+                }
               : { ...previous, lastActivityAt: currentIso };
           nextObservations[workspace.path] = observation;
           const inactiveSince =
@@ -1654,22 +2324,55 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
             ...workspace,
             owner: representativeOwner,
             status: "protected",
-            reason:
-              activeOwner !== undefined
+            reason: activeOwner?.pinned
+              ? "An owning Seszat thread is pinned."
+              : activeOwner !== undefined
                 ? "An owning Seszat thread is active."
                 : "A running process references a path inside this workspace.",
             inactiveSince,
           });
-          continue;
+          return;
         }
 
+        // Reading every file is the expensive part. Files only ever extend the grace period, so
+        // a thread active within every limit settles the answer without them.
+        const ownerActivityMs = timestampMs(ownerActivity);
+        if (
+          ownerActivityMs !== null &&
+          currentMs - ownerActivityMs < shortestLimitMs &&
+          owners.some((owner) => owner.state !== "deleted")
+        ) {
+          const lastActivityAt =
+            latestTimestamp([ownerActivity, previous?.lastActivityAt ?? null]) ?? currentIso;
+          nextObservations[workspace.path] = {
+            firstSeenAt: previous?.firstSeenAt ?? currentIso,
+            lastActivityAt,
+            fingerprint: UNREAD_FINGERPRINT,
+          };
+          entries.push({
+            ...workspace,
+            owner: representativeOwner,
+            status: "retained",
+            reason: "The workspace has not reached its inactivity threshold.",
+            inactiveSince: lastActivityAt,
+          });
+          return;
+        }
+
+        const disposable =
+          discardLocalChanges &&
+          managed &&
+          owners.length > 0 &&
+          owners.every((owner) => owner.kind === "thread");
         const fingerprintResult = yield* workspaceFingerprint(workspace).pipe(
           Effect.match({
             onFailure: (error) => ({ ok: false as const, error }),
             onSuccess: (value) => ({ ok: true as const, value }),
           }),
         );
-        if (!fingerprintResult.ok) {
+        // Too many files to read do not protect a worktree whose files are disposable. Its
+        // threads' activity decides alone.
+        if (!fingerprintResult.ok && !disposable) {
           entries.push({
             ...workspace,
             owner: owners[0] ?? {
@@ -1682,9 +2385,11 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
             reason: fingerprintResult.error.message,
             inactiveSince: null,
           });
-          continue;
+          return;
         }
-        const { fingerprint, latestFileActivityMs } = fingerprintResult.value;
+        const { fingerprint, latestFileActivityMs, logicalBytes } = fingerprintResult.ok
+          ? fingerprintResult.value
+          : { fingerprint: UNREAD_FINGERPRINT, latestFileActivityMs: null, logicalBytes: 0 };
         const latestFileActivityAt =
           latestFileActivityMs === null
             ? null
@@ -1696,9 +2401,12 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
         const observation: WorkspaceObservation =
           previous === undefined
             ? { firstSeenAt: currentIso, lastActivityAt: initialActivityAt, fingerprint }
-            : previous.fingerprint === fingerprint
+            : previous.fingerprint === fingerprint ||
+                previous.fingerprint === UNREAD_FINGERPRINT ||
+                fingerprint === UNREAD_FINGERPRINT
               ? {
                   ...previous,
+                  fingerprint,
                   lastActivityAt:
                     latestTimestamp([previous.lastActivityAt, latestFileActivityAt]) ??
                     previous.lastActivityAt,
@@ -1714,50 +2422,83 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
         const allFinished =
           owners.length > 0 &&
           owners.every((owner) => owner.state === "finished" || owner.state === "deleted");
+        const open = owners.some(isOpenThread);
         const confirmedMerged =
           owners.length === 0 ||
+          open ||
           allDeleted ||
           allFinished ||
-          inactiveMs < FINISHED_INACTIVITY_MS ||
-          inactiveMs >= DEFAULT_INACTIVITY_MS
+          inactiveMs < finishedMs ||
+          inactiveMs >= inactiveLimitMs
             ? false
             : yield* isConfirmedMerged(workspace, defaultBranchCache);
         const expiryMs = allDeleted
           ? 0
           : allFinished || confirmedMerged
-            ? FINISHED_INACTIVITY_MS
-            : DEFAULT_INACTIVITY_MS;
-        const eligible = inactiveMs >= expiryMs && (previous !== undefined || owners.length > 0);
-        const protection = yield* sourceProtection(workspace);
-        const staleFiles =
-          (latestFileActivityMs ?? timestampMs(observation.lastActivityAt) ?? currentMs) <=
-          generatedBefore;
+            ? finishedMs
+            : inactiveLimitMs;
+        const eligible =
+          !open && inactiveMs >= expiryMs && (previous !== undefined || owners.length > 0);
+        const projectRoot =
+          managed && projectRoots.some((root) => isWithinPath(path, root, workspace.path));
+        // Everything in it goes with the worktree, so nothing is checked or trimmed first. Merged
+        // commits say nothing about later local changes: those wait for the inactivity limit.
+        const discard = disposable && eligible && !confirmedMerged && !projectRoot;
+        if (!fingerprintResult.ok && !discard) {
+          entries.push({
+            ...workspace,
+            owner: representativeOwner,
+            status: "protected",
+            reason: fingerprintResult.error.message,
+            inactiveSince,
+          });
+          return;
+        }
+        const protection = projectRoot
+          ? { reason: "The workspace holds a project folder.", verified: true }
+          : discard
+            ? null
+            : yield* sourceProtection(workspace);
+        // A shorter build grace period applies only to positively settled managed owners.
+        // Neither disk pressure nor an old directory timestamp shortens an owner's grace.
+        const cutoff = (retentionHours: number) =>
+          inactiveMs >= hours(retentionHours) ? currentMs - hours(retentionHours) : -Infinity;
+        const dependencyBefore = cutoff(dependencyHours);
+        const buildBefore = cutoff(managed && allFinished ? buildHours : Math.max(24, buildHours));
         const canTrim = managed
-          ? staleFiles &&
-            (idleAttachment ||
-              allDeleted ||
-              inactiveMs >= GENERATED_IDLE_MS ||
-              pressure >= SOFT_PRESSURE ||
-              eligible)
-          : protection !== null && (allDeleted || inactiveMs >= DEFAULT_INACTIVITY_MS);
+          ? owners.length > 0
+          : protection !== null && (allDeleted || inactiveMs >= inactiveLimitMs);
         const generated =
-          processes.available && canTrim && protection?.verified !== false
-            ? yield* trim(workspace.path)
+          processes.available &&
+          canTrim &&
+          !discard &&
+          !projectRoot &&
+          protection?.verified !== false &&
+          Number.isFinite(Math.max(dependencyBefore, buildBefore))
+            ? yield* trim(workspace.path, dependencyBefore, buildBefore, owners)
             : null;
-        const reason = activeOwner
-          ? "An owning Seszat thread is active."
-          : (protection?.reason ??
-            (!processes.available
-              ? (processes.reason ?? "Process path protection is unavailable.")
-              : null));
-        const entry = { ...workspace, owner: representativeOwner, inactiveSince };
+        const reason =
+          protection?.reason ??
+          (!processes.available
+            ? (processes.reason ?? "Process path protection is unavailable.")
+            : null);
+        const entry = {
+          ...workspace,
+          owner: representativeOwner,
+          inactiveSince,
+          logicalBytes,
+          ...(generated?.generated && { generated: generated.generated }),
+          ...(generated?.clearsIgnored !== undefined && {
+            removal: removal("generated", owners, generated.generated),
+          }),
+        };
         if (reason || generated?.status === "failed") {
           entries.push({
             ...entry,
             status: generated?.status ?? "protected",
             reason: [reason, generated?.reason].filter(Boolean).join(" "),
           });
-          continue;
+          return;
         }
 
         // Background sweeps keep checkpoints of retained threads; thread deletion clears them later.
@@ -1769,10 +2510,13 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
         if (!eligible) {
           if (
             managed &&
-            pressure >= HARD_PRESSURE &&
+            (input.managedOnly || pressure >= HARD_PRESSURE) &&
             previous !== undefined &&
-            inactiveMs >= FINISHED_INACTIVITY_MS
+            inactiveMs >= finishedMs &&
+            (generated?.clearsIgnored ||
+              !(yield* hasIgnoredFiles(workspace.path).pipe(Effect.orElseSucceed(() => true))))
           ) {
+            idleLogicalBytes += entry.logicalBytes;
             candidates.push({ workspace, index: entries.length, inactiveMs, ids });
           }
           entries.push({
@@ -1782,60 +2526,117 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
               generated?.reason ??
               (previous === undefined && owners.length === 0
                 ? "First-seen grace period starts on the first applied sweep."
-                : "The workspace has not reached its inactivity threshold."),
+                : open
+                  ? "An owning Seszat thread is still open."
+                  : "The workspace has not reached its inactivity threshold."),
           });
-          continue;
+          return;
         }
         if (!input.apply) {
-          entries.push({
-            ...entry,
-            status: "eligible",
-            reason: "The workspace is expired and would be removed by --apply.",
-          });
-          continue;
+          // The applying run's last refusals, so this never promises a removal it would not make.
+          const refusal = discard
+            ? yield* git
+                .removeWorktree({
+                  cwd: workspace.repositoryRoot,
+                  path: workspace.path,
+                  force: true,
+                  dryRun: true,
+                })
+                .pipe(
+                  Effect.as(null),
+                  Effect.catch((cause) => Effect.succeed(cause.message)),
+                )
+            : input.managedOnly &&
+                generated?.clearsIgnored !== true &&
+                (yield* hasIgnoredFiles(workspace.path).pipe(Effect.orElseSucceed(() => true)))
+              ? "The workspace still contains ignored files."
+              : null;
+          entries.push(
+            refusal === null
+              ? {
+                  ...entry,
+                  status: "eligible",
+                  reason: "The workspace is expired and would be removed by --apply.",
+                  removal: removal("worktree", owners),
+                }
+              : {
+                  ...entry,
+                  status: "protected",
+                  reason: [refusal, generated?.reason].filter(Boolean).join(" "),
+                },
+          );
+          return;
         }
         const result = yield* removeVerifiedWorkspace({
           workspacePath: workspace.path,
           repositoryRoot: workspace.repositoryRoot,
           branch: workspace.branch,
           threadIds: ids,
+          owners,
           managedOnly: input.managedOnly ?? false,
+          discard,
         });
         if (result.status === "removed" || result.status === "missing") {
           delete nextObservations[workspace.path];
         }
         entries.push({ ...entry, status: result.status, reason: result.reason });
-      }
+      });
+      yield* Effect.forEach(
+        discovery.workspaces.toSorted((left, right) => left.path.localeCompare(right.path)),
+        (workspace) => (input.apply ? inspect(workspace) : previewStep(inspect(workspace))),
+        { concurrency: input.apply ? 1 : PREVIEW_CONCURRENCY, discard: true },
+      );
 
       // Re-sample after ordinary expiry and after each removal. Pressure never
       // waives source, process, ownership or first-seen protection.
+      let projectedBytes = idleLogicalBytes;
       for (const { workspace, index, ids } of candidates.sort(
         (a, b) => b.inactiveMs - a.inactiveMs,
       )) {
         const entry = entries[index]!;
+        const overBudget = projectedBytes > budget;
+        if (!overBudget && pressure < HARD_PRESSURE) break;
         if (!input.apply) {
+          projectedBytes -= entry.logicalBytes ?? 0;
           entries[index] = {
             ...entry,
             status: "eligible",
-            reason: "Oldest idle checkout eligible under disk pressure.",
+            reason: overBudget
+              ? "Oldest idle checkout above the managed budget."
+              : "Oldest idle checkout eligible under disk pressure.",
+            removal: removal("worktree", ownersWithin(ownersByPath, workspace.path)),
           };
           continue;
         }
-        if (((yield* disk)?.used ?? 0) < SOFT_PRESSURE) break;
+        if (!overBudget && ((yield* disk)?.used ?? 0) < SOFT_PRESSURE) break;
         const result = yield* removeVerifiedWorkspace({
           workspacePath: workspace.path,
           repositoryRoot: workspace.repositoryRoot,
           branch: workspace.branch,
           threadIds: ids,
+          owners: ownersWithin(ownersByPath, workspace.path),
           managedOnly: true,
         });
-        if (result.status === "removed" || result.status === "missing")
+        if (result.status === "removed" || result.status === "missing") {
+          idleLogicalBytes -= entry.logicalBytes ?? 0;
+          projectedBytes = idleLogicalBytes;
           delete nextObservations[workspace.path];
+        }
         entries[index] = { ...entry, status: result.status, reason: result.reason };
       }
-      entries.push(
-        ...(yield* expireScratchDependencies(ownersByPath, processes, currentMs, input.apply)),
+      const expireScratch = expireScratchDependencies(
+        ownersByPath,
+        processes,
+        currentMs,
+        input.apply,
+        hours(dependencyHours),
+        scratchHours === null ? null : hours(scratchHours),
+        projectRoots,
+        entries.flatMap(removedPath),
       );
+      entries.push(...(yield* input.apply ? expireScratch : previewStep(expireScratch)));
+      if (!input.apply && input.measureMs !== undefined)
+        yield* measureRemovals(entries, input.measureMs);
 
       if (input.apply) {
         const contents = yield* encodeWorkspaceObservationFile({
@@ -1871,13 +2672,23 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
         status: entries.some((entry) => entry.status === "failed") ? "failed" : "completed",
         apply: input.apply,
         scannedRepositories: discovery.repositories,
+        idleLogicalBytes,
         entries,
-        warnings: discovery.warnings,
+        warnings: processes.available
+          ? discovery.warnings
+          : [...discovery.warnings, processes.reason ?? "Process path protection is unavailable."],
       } satisfies WorkspaceMaintenanceReport;
     },
   );
 
-  return WorkspaceMaintenanceService.of({ run, cleanupOwnedWorkspace });
+  const previewLock = yield* Semaphore.make(1);
+  return WorkspaceMaintenanceService.of({
+    run: (input) =>
+      input.apply
+        ? admission.withPermit(activity.withPermits(PREVIEW_CONCURRENCY)(run(input)))
+        : previewLock.withPermit(run(input)),
+    cleanupOwnedWorkspace,
+  });
 });
 
 export const layer = Layer.effect(WorkspaceMaintenanceService, make()).pipe(

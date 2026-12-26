@@ -13,6 +13,7 @@ import {
   type OrchestrationV2GetMessageContextResult,
   OrchestrationV2AppThreadJson,
   OrchestrationV2ThreadOpens,
+  OrchestrationV2UserInputQuestion,
   ThreadLinkedPullRequest,
   ThreadIssueLink,
   ThreadPullRequestLink,
@@ -21,8 +22,13 @@ import {
   type OrchestrationV2SearchThreadsResult,
   type OrchestrationV2ThreadShellSnapshot,
   ProjectId,
+  RunId,
   ThreadId,
+  TurnItemId,
+  UserInputAttachmentAnswerPayload,
 } from "@seszat/contracts";
+import { claudeResumeCompactionAge } from "@seszat/shared/claudeCompaction";
+import { questionAnswerEntries } from "@seszat/shared/questionAnswers";
 import * as DateTime from "effect/DateTime";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -112,6 +118,7 @@ const SearchRequest = Schema.Struct({
   threadIds: Schema.optionalKey(Schema.Array(ThreadId)),
   projectIds: Schema.NullOr(TokenList),
   person: Schema.NullOr(Schema.String),
+  includeQuestionAnswers: Schema.optionalKey(Schema.Boolean),
 });
 const SearchRow = Schema.Struct({
   messageId: MessageId,
@@ -122,6 +129,70 @@ const SearchRow = Schema.Struct({
   hasSearchText: Schema.Number,
   messageCreatedAt: IsoDateTime,
 });
+
+const QuestionCardPayload = Schema.Struct({
+  id: TurnItemId,
+  runId: Schema.NullOr(RunId),
+  questions: Schema.Array(OrchestrationV2UserInputQuestion),
+  questionAnswer: UserInputAttachmentAnswerPayload,
+  startedAt: Schema.optional(IsoDateTime),
+  completedAt: Schema.optional(Schema.NullOr(IsoDateTime)),
+  updatedAt: IsoDateTime,
+});
+const decodeQuestionCard = Schema.decodeUnknownOption(Schema.fromJsonString(QuestionCardPayload));
+
+const QuestionCardSearchRow = Schema.Struct({
+  threadId: ThreadId,
+  projectId: Schema.NullOr(ProjectId),
+  payloadJson: Schema.String,
+  createdAt: IsoDateTime,
+});
+
+const PROVIDER_ATTACHMENT_LINE =
+  /^Attached (?:file|image) ("(?:[^"\\]|\\.)*"): ".*[/\\]attachments[/\\].*$/gm;
+
+function sanitizeQuestionAnswerText(text: string): string {
+  return text.replace(PROVIDER_ATTACHMENT_LINE, "$1").trim();
+}
+
+function formatQuestionCardAnswer(card: typeof QuestionCardPayload.Type): {
+  readonly text: string;
+  readonly attachments: ReadonlyArray<typeof OrchestrationV2ContextAttachment.Type>;
+} {
+  const entries = questionAnswerEntries(card.questionAnswer, card.questions);
+  const text = entries
+    .map((entry) => {
+      const answer = sanitizeQuestionAnswerText(entry.text);
+      return [entry.question, answer].filter(Boolean).join("\n");
+    })
+    .filter(Boolean)
+    .join("\n\n");
+  const seen = new Set<string>();
+  const attachments: Array<typeof OrchestrationV2ContextAttachment.Type> = [];
+  for (const list of Object.values(card.questionAnswer.attachmentsByQuestionId)) {
+    for (const file of list) {
+      if (seen.has(file.id)) continue;
+      seen.add(file.id);
+      attachments.push({ id: file.id, name: file.name, mimeType: file.mimeType });
+    }
+  }
+  return { text, attachments };
+}
+
+function compareContextOrder(
+  left: { readonly at: string; readonly id: string },
+  right: { readonly at: string; readonly id: string },
+): number {
+  return left.at < right.at
+    ? -1
+    : left.at > right.at
+      ? 1
+      : left.id < right.id
+        ? -1
+        : left.id > right.id
+          ? 1
+          : 0;
+}
 
 const ThreadOpensRow = Schema.Struct({
   threadId: ThreadId,
@@ -213,7 +284,10 @@ function buildMessageSearch(
   query: string,
   hasIndex: boolean,
   hasCjkIndex: boolean,
-): Omit<typeof SearchRequest.Type, "projectIds" | "threadIds" | "person"> | null {
+): Omit<
+  typeof SearchRequest.Type,
+  "projectIds" | "threadIds" | "person" | "includeQuestionAnswers"
+> | null {
   const { long, short, words, exact } = messageSearchTokens(query);
   if (long.length === 0) return null;
   const quoted = (tokens: ReadonlyArray<string>) =>
@@ -396,10 +470,10 @@ export function buildSearchSnippet(text: string, matchStart: number): string {
   return `${start > 0 ? "…" : ""}${shown.slice(0, end)}${cut ? "…" : ""}`;
 }
 
-const visibleMessage = (sql: SqlClient.SqlClient) => sql`
-      -- Answers to an agent's question show inside its question card, where
-      -- neither find nor a jump can reach them.
-      messages.message_id NOT LIKE 'async-answer:%'
+const visibleMessage = (sql: SqlClient.SqlClient, includeQuestionAnswers = false) => sql`
+      -- Answers to an agent's question show inside its question card; callers that
+      -- support question-card targets opt in with includeQuestionAnswers.
+      ${includeQuestionAnswers ? sql`1 = 1` : sql`messages.message_id NOT LIKE 'async-answer:%'`}
       -- Nor can they reach a rolled-back turn, or a message of a stopped turn
       -- that no shown item carries, such as a queued prompt that never ran.
       AND NOT EXISTS (
@@ -492,41 +566,38 @@ export const messageHitsQuery = (
     projectIds,
     threadIds,
     person,
+    includeQuestionAnswers,
   }: typeof SearchRequest.Encoded,
 ) => {
   const index = sql.literal(
     cjkMatch === null ? "orchestration_v2_message_search" : "orchestration_v2_message_cjk_search",
   );
   const indexMatch = cjkMatch ?? match;
-  // A small explicit scope is cheaper to probe by rowid than to find in a global FTS scan.
-  const scoped = threadIds !== undefined && threadIds.length <= 20;
-  const ftsHits = !scoped && indexMatch !== null;
-  const source = scoped
+  // Without an FTS index, a small explicit scope is cheaper to scan via the thread index
+  // than to read all messages. With an FTS index, always drive from fts_hits: probing FTS5
+  // by rowid with MATCH runs a virtual-table lookup per message, which takes seconds on long threads.
+  const scopedScan = indexMatch === null && threadIds !== undefined && threadIds.length <= 20;
+  const ftsHits = indexMatch !== null;
+  const source = ftsHits
     ? sql`
-        FROM eligible
+        FROM fts_hits
         CROSS JOIN orchestration_v2_projection_messages AS messages
-          INDEXED BY orchestration_v2_projection_messages_thread_created_idx
-          ON messages.thread_id = eligible.thread_id
-        ${indexMatch === null ? sql`` : sql`CROSS JOIN ${index} ON ${index}.rowid = messages.rowid`}
-        WHERE ${
-          indexMatch === null
-            ? indexedMessageCondition(sql)
-            : sql`${index} MATCH ${indexMatch}
-          AND ${nonPlaceholderMessageCondition(sql)}`
-        }
+          ON messages.rowid = fts_hits.rowid
+        INNER JOIN eligible ON eligible.thread_id = messages.thread_id
+        WHERE ${nonPlaceholderMessageCondition(sql)}
       `
-    : indexMatch === null
+    : scopedScan
       ? sql`
-          FROM orchestration_v2_projection_messages AS messages
-          INNER JOIN eligible ON eligible.thread_id = messages.thread_id
+          FROM eligible
+          CROSS JOIN orchestration_v2_projection_messages AS messages
+            INDEXED BY orchestration_v2_projection_messages_thread_created_idx
+            ON messages.thread_id = eligible.thread_id
           WHERE ${indexedMessageCondition(sql)}
         `
       : sql`
-          FROM fts_hits
-          CROSS JOIN orchestration_v2_projection_messages AS messages
-            ON messages.rowid = fts_hits.rowid
+          FROM orchestration_v2_projection_messages AS messages
           INNER JOIN eligible ON eligible.thread_id = messages.thread_id
-          WHERE ${nonPlaceholderMessageCondition(sql)}
+          WHERE ${indexedMessageCondition(sql)}
         `;
   return sql`
     WITH eligible AS MATERIALIZED (
@@ -557,7 +628,7 @@ export const messageHitsQuery = (
       messages.search_text IS NOT NULL AS "hasSearchText",
       messages.created_at AS "messageCreatedAt"
     ${source}
-      AND ${visibleMessage(sql)}
+      AND ${visibleMessage(sql, includeQuestionAnswers === true)}
       -- SQLite normalizes each message once per filter, even when json_each has no rows.
       ${
         substrings === "[]"
@@ -590,7 +661,7 @@ export const messageHitsQuery = (
       }
     -- The index's own rowid, so FTS5 returns hits newest first and stops at
     -- the limit; ordering by the messages table's rowid sorts every hit.
-    ORDER BY ${ftsHits ? sql`fts_hits.rowid` : indexMatch === null ? sql`messages.rowid` : sql`${index}.rowid`} DESC
+    ORDER BY ${ftsHits ? sql`fts_hits.rowid` : sql`messages.rowid`} DESC
     LIMIT ${hitLimit}
   `;
 };
@@ -600,6 +671,7 @@ const decodeContextRows = Schema.decodeUnknownEffect(
   Schema.Array(
     OrchestrationV2ContextMessage.mapFields((fields) => ({
       ...fields,
+      author: Schema.NullOr(Schema.String),
       attachments: Schema.fromJsonString(Schema.Array(OrchestrationV2ContextAttachment)),
       streaming: Schema.BooleanFromBit,
       createdAt: Schema.DateTimeUtcFromString,
@@ -640,7 +712,10 @@ export class ThreadSearch extends Context.Service<
     /** Message text matches, for clients that rank their own thread list. */
     readonly search: (
       input: OrchestrationSearchThreadsInput &
-        Pick<OrchestrationV2SearchThreadsInput, "projectIds" | "threadIds">,
+        Pick<
+          OrchestrationV2SearchThreadsInput,
+          "projectIds" | "threadIds" | "includeQuestionAnswers"
+        >,
       person: string | null,
     ) => Effect.Effect<OrchestrationV2SearchThreadsResult, ThreadSearchError>;
     /**
@@ -714,6 +789,51 @@ export const make = Effect.gen(function* () {
     Request: SearchRequest,
     Result: SearchRow,
     execute: (request) => messageHitsQuery(sql, request),
+  });
+
+  const cardAnswerSearchRows = SqlSchema.findAll({
+    Request: Schema.Struct({
+      threadIds: Schema.optionalKey(Schema.Array(ThreadId)),
+      projectIds: Schema.NullOr(TokenList),
+      person: Schema.NullOr(Schema.String),
+    }),
+    Result: QuestionCardSearchRow,
+    execute: ({ threadIds, projectIds, person }) => sql`
+      WITH eligible AS MATERIALIZED (
+        SELECT threads.thread_id, threads.project_id
+        FROM orchestration_v2_projection_threads AS threads
+        WHERE ${readableThread(sql, person)}
+          ${threadIds === undefined ? sql`` : sql`AND threads.thread_id IN (SELECT value FROM json_each(${encodeThreadIds(threadIds)}))`}
+          ${projectIds === null ? sql`` : sql`AND threads.project_id IN (SELECT value FROM json_each(${projectIds}))`}
+      )
+      SELECT
+        items.thread_id AS "threadId",
+        eligible.project_id AS "projectId",
+        items.payload_json AS "payloadJson",
+        COALESCE(
+          json_extract(items.payload_json, '$.completedAt'),
+          items.updated_at,
+          json_extract(items.payload_json, '$.startedAt')
+        ) AS "createdAt"
+      FROM orchestration_v2_projection_turn_items AS items
+      INNER JOIN eligible ON eligible.thread_id = items.thread_id
+      WHERE items.type = 'user_input_request'
+        AND items.status != 'cancelled'
+        AND json_valid(items.payload_json)
+        AND json_type(items.payload_json, '$.questionAnswer') IS NOT NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_runs AS runs
+          WHERE runs.run_id = items.run_id
+            AND runs.status = 'rolled_back'
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_messages AS messages
+          WHERE messages.thread_id = items.thread_id
+            AND messages.message_id = 'async-answer:' || json_extract(items.payload_json, '$.questionAnswer.requestId')
+            AND ${visibleMessage(sql, true)}
+        )
+      ORDER BY "createdAt" DESC, items.turn_item_id DESC
+    `,
   });
 
   const threadOpens = SqlSchema.findAll({
@@ -816,6 +936,7 @@ export const make = Effect.gen(function* () {
       readonly threadIds?: ReadonlyArray<ThreadId>;
       readonly projectIds: ReadonlyArray<ProjectId> | null;
       readonly person: string | null;
+      readonly includeQuestionAnswers?: boolean;
       /** Off for an agent's search, which has no use for the user's picks. */
       readonly picks?: boolean;
     },
@@ -831,6 +952,7 @@ export const make = Effect.gen(function* () {
       readonly offset: number;
     };
     const limit = input.limit ?? 50;
+    const includeQuestionAnswers = input.includeQuestionAnswers === true;
     const rows = yield* read(
       Effect.gen(function* () {
         const indexes = yield* sql<{ readonly name: string }>`
@@ -844,12 +966,39 @@ export const make = Effect.gen(function* () {
           has("orchestration_v2_message_cjk_search"),
         );
         if (messageSearch === null) return [];
-        return yield* searchRows({
+        const messageRows = yield* searchRows({
           ...messageSearch,
           ...(input.threadIds === undefined ? {} : { threadIds: input.threadIds }),
           projectIds: input.projectIds,
           person: input.person,
+          includeQuestionAnswers,
         });
+        if (!includeQuestionAnswers || input.threadIds?.length === 0) return messageRows;
+        const cardRows = yield* cardAnswerSearchRows({
+          ...(input.threadIds === undefined ? {} : { threadIds: input.threadIds }),
+          projectIds: input.projectIds,
+          person: input.person,
+        });
+        if (cardRows.length === 0) return messageRows;
+        const cardHits: Array<typeof SearchRow.Type> = [];
+        for (const cardRow of cardRows) {
+          const decoded = decodeQuestionCard(cardRow.payloadJson);
+          if (Option.isNone(decoded)) continue;
+          const card = decoded.value;
+          if (claudeResumeCompactionAge(card.questionAnswer) !== null) continue;
+          const { text } = formatQuestionCardAnswer(card);
+          if (!text) continue;
+          cardHits.push({
+            messageId: MessageId.make(card.id),
+            threadId: cardRow.threadId,
+            projectId: cardRow.projectId,
+            source: "user",
+            text,
+            hasSearchText: 0,
+            messageCreatedAt: cardRow.createdAt,
+          });
+        }
+        return cardHits.length === 0 ? messageRows : [...messageRows, ...cardHits];
       }),
     );
     const best = new Map<ThreadId, Hit>();
@@ -866,7 +1015,10 @@ export const make = Effect.gen(function* () {
       // tokens are withheld before matching, so a snippet cut inside the URL has none.
       // search_text is already the readable text; streaming rows have none yet.
       const readable = row.hasSearchText === 1 ? row.text : plainSearchText(row.text);
-      const text = readable.includes("/hooks/") ? withoutWebhookUrlToken(readable) : readable;
+      const clean = row.messageId.startsWith("async-answer:")
+        ? sanitizeQuestionAnswerText(readable)
+        : readable;
+      const text = clean.includes("/hooks/") ? withoutWebhookUrlToken(clean) : clean;
       const match = matchMessage(text);
       if (match === null) continue;
       passages?.push({ row, text, quality: match.quality, offset: match.offset });
@@ -925,8 +1077,17 @@ export const make = Effect.gen(function* () {
       now,
       { picks: input.picks ?? true },
     );
+    // Every thread's best passage precedes any second one, so a thread with many hits
+    // cannot fill the limit and hide the others.
+    const seen = new Set<ThreadId>();
+    const first: typeof ranked = [];
+    const more: typeof ranked = [];
+    for (const hit of ranked) {
+      (seen.has(hit.row.threadId) ? more : first).push(hit);
+      seen.add(hit.row.threadId);
+    }
     return {
-      matches: ranked.slice(0, limit).map(({ row, text, quality, offset }) => ({
+      matches: [...first, ...more].slice(0, limit).map(({ row, text, quality, offset }) => ({
         hits: hitCount(row.threadId),
         threadId: row.threadId,
         messageId: row.messageId,
@@ -1156,6 +1317,7 @@ export const make = Effect.gen(function* () {
     "ThreadSearch.getMessageContext",
   )(function* (input, person) {
     const { threadId, messageId, turnItemId } = input;
+    const includeQuestionAnswers = input.includeQuestionAnswers === true;
     const [row] = yield* sql<{ thread: string }>`
         SELECT threads.payload_json AS thread
         FROM orchestration_v2_projection_threads AS threads
@@ -1167,8 +1329,161 @@ export const make = Effect.gen(function* () {
         FROM orchestration_v2_projection_messages AS messages
         WHERE messages.thread_id = ${threadId}
           AND messages.role IN ('user', 'assistant')
-          AND ${visibleMessage(sql)}
+          AND ${visibleMessage(sql, includeQuestionAnswers)}
       `;
+    const cardAttachmentsByRequestId = new Map<
+      string,
+      ReadonlyArray<typeof OrchestrationV2ContextAttachment.Type>
+    >();
+    type CardContextEntry = {
+      readonly at: string;
+      readonly id: MessageId;
+      readonly message: typeof OrchestrationV2ContextMessage.Type;
+    };
+    const cardOnlyEntries: Array<CardContextEntry> = [];
+    if (includeQuestionAnswers) {
+      const cardRows = yield* sql<{
+        readonly payloadJson: string;
+        readonly createdAt: string;
+        readonly updatedAt: string;
+        readonly hasVisibleMessage: number;
+      }>`
+        SELECT
+          items.payload_json AS payloadJson,
+          COALESCE(
+            json_extract(items.payload_json, '$.completedAt'),
+            items.updated_at,
+            json_extract(items.payload_json, '$.startedAt')
+          ) AS createdAt,
+          items.updated_at AS updatedAt,
+          EXISTS (
+            SELECT 1 FROM orchestration_v2_projection_messages AS messages
+            WHERE messages.thread_id = items.thread_id
+              AND messages.message_id = 'async-answer:' || json_extract(items.payload_json, '$.questionAnswer.requestId')
+              AND ${visibleMessage(sql, true)}
+          ) AS hasVisibleMessage
+        FROM orchestration_v2_projection_turn_items AS items
+        WHERE items.thread_id = ${threadId}
+          AND items.type = 'user_input_request'
+          AND items.status != 'cancelled'
+          AND json_valid(items.payload_json)
+          AND json_type(items.payload_json, '$.questionAnswer') IS NOT NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM orchestration_v2_projection_runs AS runs
+            WHERE runs.run_id = items.run_id
+              AND runs.status = 'rolled_back'
+          )
+        ORDER BY createdAt ASC, items.turn_item_id ASC
+      `;
+      for (const cardRow of cardRows) {
+        const decoded = decodeQuestionCard(cardRow.payloadJson);
+        if (Option.isNone(decoded)) continue;
+        const card = decoded.value;
+        if (claudeResumeCompactionAge(card.questionAnswer) !== null) continue;
+        const formatted = formatQuestionCardAnswer(card);
+        if (formatted.attachments.length > 0) {
+          cardAttachmentsByRequestId.set(card.questionAnswer.requestId, formatted.attachments);
+        }
+        if (cardRow.hasVisibleMessage === 1) continue;
+        if (!formatted.text && formatted.attachments.length === 0) continue;
+        const id = MessageId.make(card.id);
+        const createdAt = DateTime.makeUnsafe(cardRow.createdAt);
+        const updatedAt = DateTime.makeUnsafe(cardRow.updatedAt);
+        cardOnlyEntries.push({
+          at: cardRow.createdAt,
+          id,
+          message: {
+            messageId: id,
+            attachments: formatted.attachments,
+            turnItemId: card.id,
+            runId: card.runId,
+            role: "user",
+            text: formatted.text,
+            streaming: false,
+            createdAt,
+            updatedAt,
+          },
+        });
+      }
+      cardOnlyEntries.sort(compareContextOrder);
+    }
+
+    const fields = sql`
+        SELECT messages.message_id AS messageId, messages.run_id AS runId,
+          messages.role, COALESCE(json_extract(messages.payload_json, '$.context.guest.text'),
+            json_extract(messages.payload_json, '$.text')) AS text,
+          COALESCE(json_extract(messages.payload_json, '$.attachments'), '[]') AS attachments,
+          CASE
+            WHEN messages.message_id LIKE 'async-answer:%' THEN
+              COALESCE(
+                json_extract(messages.payload_json, '$.context.guest.name'),
+                json_extract(messages.payload_json, '$.linkedSender.title'),
+                json_extract(messages.payload_json, '$.senderSubject'),
+                json_extract(messages.payload_json, '$.senderThreadId'),
+                CASE
+                  WHEN json_extract(messages.payload_json, '$.scheduledTaskId') IS NOT NULL THEN 'Scheduled task'
+                  WHEN json_extract(messages.payload_json, '$.createdBy') = 'agent' THEN 'Assistant'
+                  WHEN json_extract(messages.payload_json, '$.createdBy') = 'user' THEN 'You'
+                  ELSE NULL
+                END
+              )
+            ELSE
+              COALESCE(
+                json_extract(messages.payload_json, '$.context.guest.name'),
+                json_extract(messages.payload_json, '$.linkedSender.title'),
+                json_extract(messages.payload_json, '$.senderSubject'),
+                json_extract(messages.payload_json, '$.senderThreadId'),
+                CASE
+                  WHEN json_extract(messages.payload_json, '$.scheduledTaskId') IS NOT NULL THEN 'Scheduled task'
+                  WHEN messages.role = 'assistant' OR json_extract(messages.payload_json, '$.createdBy') = 'agent'
+                  THEN 'Assistant' ELSE 'You'
+                END
+              )
+          END AS author,
+          messages.streaming, messages.created_at AS createdAt, messages.updated_at AS updatedAt,
+          (
+            SELECT turn_item_id FROM orchestration_v2_projection_turn_items AS items
+            WHERE items.thread_id = messages.thread_id
+              AND items.type IN ('user_message', 'assistant_message') AND json_valid(items.payload_json)
+              AND json_extract(items.payload_json, '$.messageId') = +messages.message_id
+            ORDER BY items.ordinal DESC LIMIT 1
+          ) AS turnItemId
+        ${conversation}
+      `;
+
+    const normalizeMessage = (
+      message: Omit<typeof OrchestrationV2ContextMessage.Type, "author"> & {
+        readonly author?: string | null;
+      },
+    ): typeof OrchestrationV2ContextMessage.Type => {
+      const requestId = message.messageId.startsWith("async-answer:")
+        ? message.messageId.slice("async-answer:".length)
+        : null;
+      const cardAttachments =
+        requestId !== null ? cardAttachmentsByRequestId.get(requestId) : undefined;
+      const attachments =
+        message.attachments && message.attachments.length > 0
+          ? message.attachments
+          : (cardAttachments ?? message.attachments ?? []);
+      const cleaned =
+        requestId !== null ? sanitizeQuestionAnswerText(message.text) : message.text;
+      const rawText = withoutWebhookUrlToken(cleaned);
+      const text = rawText.length > 16_000 ? rawText.slice(0, 15_999).toWellFormed() + "…" : rawText;
+      const { author, ...rest } = message;
+      return {
+        ...rest,
+        ...(author != null ? { author } : {}),
+        attachments,
+        text,
+      };
+    };
+
+    const cardAnchor =
+      messageId !== undefined
+        ? cardOnlyEntries.find((entry) => entry.id === messageId)
+        : turnItemId !== undefined
+          ? cardOnlyEntries.find((entry) => entry.message.turnItemId === turnItemId)
+          : undefined;
     const target =
       messageId !== undefined
         ? sql`AND messages.message_id = ${messageId}`
@@ -1180,61 +1495,112 @@ export const make = Effect.gen(function* () {
                 AND type IN ('user_message', 'assistant_message') AND json_valid(payload_json)
             )`
           : sql``;
-    const [anchor] = yield* sql<{ id: MessageId; at: string }>`
-        SELECT message_id AS id, created_at AS at
-        ${conversation} ${target}
-        ORDER BY created_at DESC, message_id DESC LIMIT 1
-      `;
-    if (!anchor) return null;
-    // Seek on (thread_id, created_at, message_id). Only the requested window reads text.
-    const fields = sql`
-        SELECT messages.message_id AS messageId, messages.run_id AS runId,
-          messages.role, COALESCE(json_extract(messages.payload_json, '$.context.guest.text'),
-            json_extract(messages.payload_json, '$.text')) AS text,
-          COALESCE(json_extract(messages.payload_json, '$.attachments'), '[]') AS attachments,
-          COALESCE(json_extract(messages.payload_json, '$.context.guest.name'),
-            json_extract(messages.payload_json, '$.linkedSender.title'),
-            json_extract(messages.payload_json, '$.senderSubject'),
-            json_extract(messages.payload_json, '$.senderThreadId'),
-            CASE WHEN json_extract(messages.payload_json, '$.scheduledTaskId') IS NOT NULL THEN 'Scheduled task'
-              WHEN messages.role = 'assistant' OR json_extract(messages.payload_json, '$.createdBy') = 'agent'
-              THEN 'Assistant' ELSE 'You' END) AS author,
-          messages.streaming, messages.created_at AS createdAt, messages.updated_at AS updatedAt,
-          (
-            SELECT turn_item_id FROM orchestration_v2_projection_turn_items AS items
-            WHERE items.thread_id = messages.thread_id
-              AND items.type IN ('user_message', 'assistant_message') AND json_valid(items.payload_json)
-              AND json_extract(items.payload_json, '$.messageId') = +messages.message_id
-            ORDER BY items.ordinal DESC LIMIT 1
-          ) AS turnItemId
-        ${conversation}
-      `;
+    const [sqlAnchor] =
+      cardAnchor !== undefined
+        ? []
+        : yield* sql<{ id: MessageId; at: string }>`
+            SELECT message_id AS id, created_at AS at
+            ${conversation} ${target}
+            ORDER BY created_at DESC, message_id DESC LIMIT 1
+          `;
+
+    let anchor: { readonly id: MessageId; readonly at: string; readonly card?: CardContextEntry };
+    if (cardAnchor !== undefined) {
+      anchor = { id: cardAnchor.id, at: cardAnchor.at, card: cardAnchor };
+    } else if (messageId === undefined && turnItemId === undefined && cardOnlyEntries.length > 0) {
+      const latestCard = cardOnlyEntries[cardOnlyEntries.length - 1]!;
+      if (sqlAnchor === undefined || compareContextOrder(sqlAnchor, latestCard) < 0) {
+        anchor = { id: latestCard.id, at: latestCard.at, card: latestCard };
+      } else {
+        anchor = sqlAnchor;
+      }
+    } else if (sqlAnchor !== undefined) {
+      anchor = sqlAnchor;
+    } else {
+      return null;
+    }
+
+    const beforeLimit = contextCount(input.before);
+    const afterLimit = contextCount(input.after);
     const earlier = sql`(created_at, message_id) < (${anchor.at}, ${anchor.id})`;
-    const before = yield* sql`
+    const later = sql`(created_at, message_id) > (${anchor.at}, ${anchor.id})`;
+    const beforeSql = yield* sql`
         ${fields} AND ${earlier}
-        ORDER BY created_at DESC, message_id DESC LIMIT ${contextCount(input.before)}
-      `;
-    const rest = yield* sql`
-        ${fields} AND (created_at, message_id) >= (${anchor.at}, ${anchor.id})
-        ORDER BY created_at, message_id LIMIT ${1 + contextCount(input.after)}
+        ORDER BY created_at DESC, message_id DESC LIMIT ${beforeLimit}
       `;
     const [counts] = yield* sql<{ targetIndex: number; totalMessages: number }>`
         SELECT count(*) FILTER (WHERE ${earlier}) AS targetIndex, count(*) AS totalMessages
         ${conversation}
       `;
-    const messages = yield* decodeContextRows([...before.toReversed(), ...rest]);
+
+    if (cardOnlyEntries.length === 0) {
+      const restSql = yield* sql`
+          ${fields} AND (created_at, message_id) >= (${anchor.at}, ${anchor.id})
+          ORDER BY created_at, message_id LIMIT ${1 + afterLimit}
+        `;
+      const messages = yield* decodeContextRows([...beforeSql.toReversed(), ...restSql]);
+      return {
+        thread,
+        messageId: anchor.id,
+        targetIndex: counts!.targetIndex,
+        totalMessages: counts!.totalMessages,
+        messages: messages.map(normalizeMessage),
+      };
+    }
+
+    const targetSql =
+      anchor.card !== undefined
+        ? []
+        : yield* sql`
+            ${fields} AND created_at = ${anchor.at} AND message_id = ${anchor.id}
+            LIMIT 1
+          `;
+    const afterSql = yield* sql`
+        ${fields} AND ${later}
+        ORDER BY created_at, message_id LIMIT ${afterLimit}
+      `;
+    const decodedBefore = (yield* decodeContextRows(beforeSql.toReversed())).map((m) => ({
+      at: DateTime.formatIso(m.createdAt),
+      id: m.messageId,
+      message: normalizeMessage(m),
+    }));
+    const decodedTarget =
+      anchor.card !== undefined
+        ? normalizeMessage(anchor.card.message)
+        : (yield* decodeContextRows(targetSql)).map(normalizeMessage)[0];
+    if (!decodedTarget) return null;
+    const decodedAfter = (yield* decodeContextRows(afterSql)).map((m) => ({
+      at: DateTime.formatIso(m.createdAt),
+      id: m.messageId,
+      message: normalizeMessage(m),
+    }));
+
+    const cardsBefore = cardOnlyEntries.filter((entry) => compareContextOrder(entry, anchor) < 0);
+    const cardsAfter = cardOnlyEntries.filter((entry) => compareContextOrder(entry, anchor) > 0);
+    const mergedBefore =
+      beforeLimit === 0
+        ? []
+        : [
+            ...decodedBefore,
+            ...cardsBefore.map((entry) => ({ ...entry, message: normalizeMessage(entry.message) })),
+          ]
+            .sort(compareContextOrder)
+            .slice(-beforeLimit)
+            .map((entry) => entry.message);
+    const mergedAfter = [
+      ...decodedAfter,
+      ...cardsAfter.map((entry) => ({ ...entry, message: normalizeMessage(entry.message) })),
+    ]
+      .sort(compareContextOrder)
+      .slice(0, afterLimit)
+      .map((entry) => entry.message);
+
     return {
       thread,
       messageId: anchor.id,
-      targetIndex: counts!.targetIndex,
-      totalMessages: counts!.totalMessages,
-      messages: messages.map((message) => {
-        const text = withoutWebhookUrlToken(message.text);
-        return {
-          ...message,
-          text: text.length > 16_000 ? text.slice(0, 15_999).toWellFormed() + "…" : text,
-        };
-      }),
+      targetIndex: counts!.targetIndex + cardsBefore.length,
+      totalMessages: counts!.totalMessages + cardOnlyEntries.length,
+      messages: [...mergedBefore, decodedTarget, ...mergedAfter],
     };
   }, read);
 

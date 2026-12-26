@@ -1,33 +1,7 @@
 // oxlint-disable effecttsgo/node-builtin-import -- The Gecko host speaks framed JSON on a private Unix socket.
 import { createConnection } from "node:net";
+import type { Command, Scene } from "@seszat/sdk/gecko";
 
-export interface Target {
-  id: number;
-  x: number;
-  v: number;
-  name: string;
-  link?: boolean;
-  field?: boolean;
-}
-export interface Scene {
-  rev: number;
-  y: number;
-  height: number;
-  url: string;
-  title: string;
-  loading: boolean;
-  text: string;
-  controls: Target[];
-  refused?: string;
-  closed?: boolean;
-  back?: boolean;
-  forward?: boolean;
-  loginScope?: string;
-  newTabScope?: string;
-  focus?: { id: number; value: string; start: number; end: number };
-  tabstop?: { id: number };
-}
-export type Command = Record<string, unknown> & { op: string };
 export type Reply = { meta: Partial<Scene>; packet: Buffer; pixels: Buffer };
 
 // There are no wire request IDs. Never retry a write or let a late response
@@ -186,14 +160,18 @@ export function viewerCommand(raw: unknown, controlled: boolean): Command | null
   const q = raw as Record<string, unknown>;
   const op = q.op;
   if (typeof op !== "string") return null;
-  if (op === "attach") return { op, jxl: q.jxl === true };
+  // The viewer can play CSS animations by itself. Older viewers never say so.
+  const play = q.play === true ? { play: true } : {};
+  if (op === "attach") return { op, jxl: q.jxl === true, ...play };
   if (!controlled && !(op === "sync" && (q.scroll === false || q.scroll === undefined)))
     return null;
   if (op === "profile")
     return q.scope === "thread" || q.scope === "shared" ? { op, scope: q.scope } : null;
   if (!operations.has(op)) return null;
   if (op === "go")
-    return typeof q.url === "string" ? { op, url: q.url, thread: true, jxl: q.jxl === true } : null;
+    return typeof q.url === "string"
+      ? { op, url: q.url, thread: true, jxl: q.jxl === true, ...play }
+      : null;
   const command: Command = { op };
   for (const field of [
     "rev",

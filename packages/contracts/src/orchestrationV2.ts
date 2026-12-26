@@ -1,3 +1,4 @@
+import { PageRequest, PreviewTabId, RemoteBrowserDescriptor } from "./preview.ts";
 import { SourceLocation } from "./sourceLocations.ts";
 import { OrchestrationMessageContext } from "./composerContext.ts";
 import { withRecordIdTable } from "./orchestrationV2IdTable.ts";
@@ -231,6 +232,8 @@ export const OrchestrationV2LinkOrigin = Schema.Struct({
   label: Schema.String,
   access: Schema.optional(AuthMcpClientAccess),
   adopted: Schema.optional(Schema.Literal(true)),
+  /** Identifies a retry of the same reserved import over this link. */
+  importId: Schema.optionalKey(TrimmedNonEmptyString),
 });
 export type OrchestrationV2LinkOrigin = typeof OrchestrationV2LinkOrigin.Type;
 
@@ -287,6 +290,13 @@ const OrchestrationV2ThreadHandoffBundle = Schema.Struct({
   snapshot: TrimmedNonEmptyString.check(Schema.isMaxLength(64)),
 });
 
+/** A Git project to add there. Without a remote the move carries the whole repository. */
+export const ThreadHandoffNewProject = Schema.Struct({
+  title: TrimmedNonEmptyString,
+  repository: Schema.optionalKey(TrimmedNonEmptyString),
+});
+export type ThreadHandoffNewProject = typeof ThreadHandoffNewProject.Type;
+
 /**
  * A thread moving to a linked environment. `pending` waits for the thread's turn to end;
  * `departing` takes no new runs; `departed` continues there as `threadId` and only reads here.
@@ -299,6 +309,9 @@ export const OrchestrationV2ThreadHandoff = Schema.Union([
     label: Schema.String,
     projectId: Schema.optional(ProjectId),
     continuationPrompt: Schema.optional(Schema.String),
+    addProject: Schema.optionalKey(ThreadHandoffNewProject),
+    importId: Schema.optionalKey(TrimmedNonEmptyString),
+    excludePersonalGuidance: Schema.optionalKey(Schema.Literal(true)),
     /** When the user accepted, as ISO text; a message after it keeps the thread here. */
     acceptedAt: Schema.optional(Schema.String),
   }),
@@ -309,6 +322,9 @@ export const OrchestrationV2ThreadHandoff = Schema.Union([
     label: Schema.String,
     projectId: Schema.optional(ProjectId),
     continuationPrompt: Schema.optional(Schema.String),
+    addProject: Schema.optionalKey(ThreadHandoffNewProject),
+    importId: Schema.optionalKey(TrimmedNonEmptyString),
+    excludePersonalGuidance: Schema.optionalKey(Schema.Literal(true)),
     confirmingImport: Schema.optionalKey(Schema.Literal(true)),
     sentBundle: Schema.optionalKey(OrchestrationV2ThreadHandoffBundle),
     sentScratch: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(256))),
@@ -1208,6 +1224,8 @@ export const OrchestrationV2Run = Schema.Struct({
   checkpointId: Schema.NullOr(CheckpointId),
   contextHandoffId: Schema.NullOr(ContextHandoffId),
   restartContinuationOfRunId: Schema.optional(RunId),
+  /** The run whose page request the person answered to start this turn. */
+  pageContinuationOfRunId: Schema.optional(RunId),
   manualContinuationOfRunId: Schema.optional(RunId),
   /** Links an automatic usage-limit resume to the limited run dispatch validated it continues. */
   usageLimitContinuationOfRunId: Schema.optional(RunId),
@@ -1897,6 +1915,8 @@ export const OrchestrationV2RuntimeRequest = Schema.Struct({
   nodeId: NodeId,
   providerTurnId: Schema.NullOr(ProviderTurnId),
   nativeRequestRef: Schema.NullOr(OrchestrationV2ProviderRef),
+  /** A coordinating agent may neither answer this request nor take it over. */
+  userOnly: Schema.optional(Schema.Boolean),
   kind: Schema.Union([
     ProviderRequestKind,
     Schema.Literals(["dynamic_tool_call", "user_input", "auth_refresh"]),
@@ -2014,6 +2034,10 @@ export type OrchestrationV2NotificationSource = typeof OrchestrationV2Notificati
 export const OrchestrationV2Notification = Schema.Struct({
   source: OrchestrationV2NotificationSource,
   sourceRunId: Schema.optional(RunId),
+  /** Instead of `sourceRunId` when one notification covers work of several runs. */
+  sourceRunIds: Schema.optional(Schema.Array(RunId)),
+  /** The runs named above are only some of those the notification covers. */
+  sourceRunsIncomplete: Schema.optional(Schema.Literal(true)),
   outcome: OrchestrationV2NotificationOutcome,
   summary: TrimmedNonEmptyString,
   detail: Schema.optional(Schema.String),
@@ -2597,6 +2621,7 @@ function turnItemSchema<T extends Schema.DateTimeUtc | Schema.DateTimeUtcFromStr
       questions: Schema.Array(OrchestrationV2UserInputQuestion),
       questionAnswer: Schema.optional(UserInputAttachmentAnswerPayload),
       responseMode: Schema.optional(Schema.Literal("message")),
+      page: Schema.optional(PageRequest),
     }),
     Schema.Struct({
       ...base,
@@ -3051,7 +3076,7 @@ export const OrchestrationV2PendingRuntimeRequestSummary = Schema.Struct({
   createdAt: Schema.DateTimeUtc,
   /** False for async questions the run keeps working past. Absent from older servers. */
   blocking: Schema.optional(Schema.Boolean),
-  /** Secret and link cards: only the user can answer them, never a coordinating agent. */
+  /** Secret, link and page cards: only the user can answer them, never a coordinating agent. */
   userOnly: Schema.optional(Schema.Boolean),
 });
 export type OrchestrationV2PendingRuntimeRequestSummary =
@@ -4057,6 +4082,8 @@ export const OrchestrationV2Command = Schema.Union([
   Schema.Struct({ type: Schema.Literal("thread.message.react"), ...reactFields }),
   Schema.Struct({
     type: Schema.Literal("thread.settle"),
+    /** Closing a tab must not detach a command that appeared since the shell snapshot. */
+    onlyIfIdle: Schema.optional(Schema.Boolean),
     commandId: CommandId,
     threadId: ThreadId,
   }),
@@ -4509,6 +4536,10 @@ export const OrchestrationV2Command = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("runtime-request.respond"),
     ...OrchestrationV2ActingPersonFields,
+    /** Trusted MCP attribution for questions answered by a follow-up message. */
+    senderThreadId: Schema.optional(ThreadId),
+    linkedSender: Schema.optional(OrchestrationV2LinkedSender),
+    context: Schema.optional(OrchestrationMessageContext),
     commandId: CommandId,
     threadId: ThreadId,
     requestId: RuntimeRequestId,
@@ -4533,6 +4564,7 @@ export const OrchestrationV2Command = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("checkpoint.rollback"),
     restoreFiles: Schema.optional(Schema.Boolean),
+    expectedLatestRunId: Schema.optional(RunId),
     commandId: CommandId,
     threadId: ThreadId,
     scopeId: CheckpointScopeId,
@@ -4676,6 +4708,29 @@ export type OrchestrationV2Command = typeof OrchestrationV2Command.Type;
 
 // Excluded from dispatchCommand so only the server can send these.
 const OrchestrationV2InternalCommand = Schema.Union([
+  Schema.Struct({
+    type: Schema.Literal("page_request.return"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    requestId: RuntimeRequestId,
+    tabId: PreviewTabId,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("page_request.move"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    requestId: RuntimeRequestId,
+    fromTabId: PreviewTabId,
+    remoteBrowser: RemoteBrowserDescriptor,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("page_request.record"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    runId: RunId,
+    instruction: TrimmedNonEmptyString,
+    page: PageRequest,
+  }),
   Schema.Struct({ type: Schema.Literal("thread.message.agent-react"), ...reactFields }),
   // The server issues this after checking the value against the run's declared schema.
   Schema.Struct({
@@ -4999,12 +5054,14 @@ export const ORCHESTRATION_V2_WS_METHODS = {
   getThreadFamily: "orchestration.getThreadFamily",
   getThreadTitles: "orchestration.getThreadTitles",
   getThreadLinkMetadata: "orchestration.getThreadLinkMetadata",
+  getThreadTurnUsage: "orchestration.getThreadTurnUsage",
   getWorktreeThreadIds: "orchestration.getWorktreeThreadIds",
   getOlderSettledThreads: "orchestration.getOlderSettledThreads",
   getThreadProjection: "orchestration.getThreadProjection",
   getWorkflowScript: "orchestration.getWorkflowScript",
   getNativeChildWork: "orchestration.getNativeChildWork",
   stopWorkflow: "orchestration.stopWorkflow",
+  backgroundCommand: "orchestration.backgroundCommand",
   forceStopThread: "orchestration.forceStopThread",
   getTurnItem: "orchestration.getTurnItem",
   registerApplicationAgent: "orchestration.registerApplicationAgent",
@@ -5239,6 +5296,33 @@ export const OrchestrationV2ThreadLinkMetadata = Schema.Struct({
 });
 export type OrchestrationV2ThreadLinkMetadata = typeof OrchestrationV2ThreadLinkMetadata.Type;
 
+export const OrchestrationV2GetThreadTurnUsageInput = Schema.Struct({
+  threadIds: Schema.Array(ThreadId),
+  since: IsoDateTime,
+  until: IsoDateTime,
+});
+
+export type OrchestrationV2GetThreadTurnUsageInput =
+  typeof OrchestrationV2GetThreadTurnUsageInput.Type;
+
+/** What a thread's turns between two moments took. Turns are listed whole, also when they cross a boundary. */
+export const OrchestrationV2ThreadTurnUsage = Schema.Struct({
+  /** The role its parent delegated it with. */
+  role: DelegationRoutingRequirements.fields.role,
+  /** Threads it delegated as a reviewer to another environment, which does not know their role. */
+  remoteReviewThreadIds: Schema.optional(Schema.Array(ThreadId)),
+  turns: Schema.Array(
+    Schema.Struct({
+      status: OrchestrationV2ProviderTurn.fields.status,
+      startedAt: IsoDateTime,
+      completedAt: Schema.NullOr(IsoDateTime),
+      model: OrchestrationV2ProviderTurn.fields.model,
+      usage: Schema.optional(TurnTokenUsage),
+    }),
+  ),
+});
+export type OrchestrationV2ThreadTurnUsage = typeof OrchestrationV2ThreadTurnUsage.Type;
+
 export const OrchestrationV2GetWorktreeThreadIdsInput = Schema.Struct({
   worktreePath: TrimmedNonEmptyString,
 });
@@ -5261,6 +5345,8 @@ export const OrchestrationV2SearchThreadsInput = Schema.Struct({
   environmentLabel: Schema.optionalKey(Schema.String),
   /** Skips message search, for pickers that match titles only. */
   titlesOnly: Schema.optionalKey(Schema.Boolean),
+  /** Include visible resolved question-card answers in scoped message search. */
+  includeQuestionAnswers: Schema.optionalKey(Schema.Boolean),
 });
 export type OrchestrationV2SearchThreadsInput = typeof OrchestrationV2SearchThreadsInput.Type;
 
@@ -5284,6 +5370,8 @@ export const OrchestrationV2GetMessageContextInput = Schema.Struct({
   turnItemId: Schema.optionalKey(TurnItemId),
   before: Schema.optionalKey(MessageContextCount),
   after: Schema.optionalKey(MessageContextCount),
+  /** Include visible resolved question-card answers in target lookup and surrounding context. */
+  includeQuestionAnswers: Schema.optionalKey(Schema.Boolean),
 });
 export type OrchestrationV2GetMessageContextInput =
   typeof OrchestrationV2GetMessageContextInput.Type;
@@ -5639,6 +5727,20 @@ export class OrchestrationV2StopWorkflowError extends Schema.TaggedError<Orchest
   }
 }
 
+export const BackgroundCommandInput = Schema.Struct({
+  threadId: ThreadId,
+  runId: RunId,
+  taskId: TrimmedNonEmptyString,
+  action: Schema.Literals(["inspect", "stop"]),
+});
+export type BackgroundCommandInput = typeof BackgroundCommandInput.Type;
+
+export const BackgroundCommandResult = Schema.Struct({
+  status: Schema.Literals(["running", "stopped", "finished", "unsupported", "failed"]),
+  ports: Schema.optional(Schema.Array(PositiveInt)),
+});
+export type BackgroundCommandResult = typeof BackgroundCommandResult.Type;
+
 export const OrchestrationV2ForceStopThreadInput = Schema.Struct({
   threadId: ThreadId,
   /** The run the user saw ignore Stop; Force stop refuses once a newer run has started. */
@@ -5916,6 +6018,10 @@ export const OrchestrationV2RpcSchemas = {
     input: OrchestrationV2GetThreadTitlesInput,
     output: Schema.Record(ThreadId, OrchestrationV2ThreadLinkMetadata),
   },
+  getThreadTurnUsage: {
+    input: OrchestrationV2GetThreadTurnUsageInput,
+    output: Schema.Record(ThreadId, OrchestrationV2ThreadTurnUsage),
+  },
   getWorktreeThreadIds: {
     input: OrchestrationV2GetWorktreeThreadIdsInput,
     output: OrchestrationV2WorktreeThreadIds,
@@ -5932,6 +6038,7 @@ export const OrchestrationV2RpcSchemas = {
     input: OrchestrationV2StopWorkflowInput,
     output: Schema.Void,
   },
+  backgroundCommand: { input: BackgroundCommandInput, output: BackgroundCommandResult },
   forceStopThread: {
     input: OrchestrationV2ForceStopThreadInput,
     output: OrchestrationV2ForceStopThreadResult,

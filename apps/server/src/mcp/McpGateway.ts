@@ -8,7 +8,10 @@ import {
   type ResolvedMcpServer,
   type ThreadId,
 } from "@seszat/contracts";
-import type { McpProviderSessionTools } from "@seszat/provider-core/server/mcpSession";
+import type {
+  McpGatewaySignInRequired,
+  McpProviderSessionTools,
+} from "@seszat/provider-core/server/mcpSession";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -38,7 +41,7 @@ interface ThreadBinding {
   /** Upstream MCP session ids each routed server issued to this credential. */
   readonly sessions: Map<string, Set<string>>;
   /** Routed servers Seszat holds no usable grant for, as the relay last found. */
-  readonly signInRequired: Set<string>;
+  readonly signInRequired: Map<string, McpGatewaySignInRequired>;
   /** Done once the binding is replaced or revoked; open relays end with it. */
   readonly revoked: Deferred.Deferred<void>;
 }
@@ -62,8 +65,8 @@ export interface McpGatewayRoute {
   readonly active: Effect.Effect<boolean>;
   readonly ownsSession: (sessionId: string) => boolean;
   readonly claimSession: (sessionId: string) => void;
-  /** Records whether the upstream needs Seszat to sign it in again. */
-  readonly setSignInRequired: (required: boolean) => void;
+  /** Records whether the upstream needs Seszat to sign it in again, and if a sign-in expired. */
+  readonly setSignInRequired: (required: "expired" | boolean) => void;
   readonly dropSession: (sessionId: string) => void;
 }
 
@@ -87,7 +90,10 @@ export class McpGateway extends Context.Service<
       name: string,
     ) => Effect.Effect<McpGatewayRoute | undefined>;
     /** Whether the thread's routed server waits on a Seszat sign-in. */
-    readonly signInRequired: (threadId: ThreadId, name: string) => Effect.Effect<boolean>;
+    readonly signInRequired: (
+      threadId: ThreadId,
+      name: string,
+    ) => Effect.Effect<McpGatewaySignInRequired | undefined>;
     /** Whether the thread's current route sends this server through the gateway. */
     readonly routes: (threadId: ThreadId, name: string) => Effect.Effect<boolean>;
     readonly forgetThread: (threadId: ThreadId) => Effect.Effect<void>;
@@ -200,7 +206,7 @@ const make = Effect.gen(function* () {
         candidates,
         routed,
         sessions: new Map(),
-        signInRequired: new Set(),
+        signInRequired: new Map(),
         revoked: freshRevoked,
       };
       return [previous, new Map(map).set(input.threadId, binding)] as const;
@@ -257,8 +263,12 @@ const make = Effect.gen(function* () {
       ]).pipe(Effect.map((done) => !done.some(Boolean))),
       ownsSession: (sessionId: string) => sessions.has(sessionId),
       claimSession: (sessionId: string) => void sessions.add(sessionId),
-      setSignInRequired: (required: boolean) =>
-        void (required ? binding.signInRequired.add(name) : binding.signInRequired.delete(name)),
+      setSignInRequired: (required: "expired" | boolean) => {
+        if (required === false) binding.signInRequired.delete(name);
+        // The lapsed grant is gone by the next request, so what the first one found stays.
+        else if (required === "expired") binding.signInRequired.set(name, { signInExpired: true });
+        else if (!binding.signInRequired.has(name)) binding.signInRequired.set(name, {});
+      },
       dropSession: (sessionId: string) => void sessions.delete(sessionId),
     } satisfies McpGatewayRoute;
   });
@@ -278,7 +288,7 @@ const make = Effect.gen(function* () {
       name: string,
     ) {
       const binding = (yield* Ref.get(bindings)).get(threadId);
-      return binding?.routed.has(name) === true && binding.signInRequired.has(name);
+      return binding?.routed.has(name) === true ? binding.signInRequired.get(name) : undefined;
     }),
     routes: Effect.fn("McpGateway.routes")(function* (threadId: ThreadId, name: string) {
       return (yield* Ref.get(bindings)).get(threadId)?.routed.has(name) === true;

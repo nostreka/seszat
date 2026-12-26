@@ -1,10 +1,11 @@
+import { ManagedStorageSettings } from "@seszat/contracts";
 import * as Console from "effect/Console";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { Command, Flag } from "effect/cli";
+import { CliError, Command, Flag } from "effect/cli";
 
 import * as ServerConfig from "../config.ts";
 import type {
@@ -19,6 +20,9 @@ import { baseDirFlag, resolveServerConfig } from "./config.ts";
 
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
+/** Nobody waits on a connection here, so large folders are measured to the end. */
+const PROPOSED_MEASURE_MS = 60 * 60_000;
+
 const applyFlag = Flag.Boolean("apply").pipe(
   Flag.withDefault(false),
   Flag.withDescription("Apply eligible cleanup. Without this flag maintenance is read-only."),
@@ -27,6 +31,17 @@ const jsonFlag = Flag.Boolean("json").pipe(
   Flag.withDefault(false),
   Flag.withDescription("Print the complete maintenance report as JSON."),
 );
+
+const proposedFlag = Flag.String("managed-storage").pipe(
+  Flag.optional,
+  Flag.withDescription(
+    'Only list what the server would remove from its own worktrees and scratch folders under these settings, without saving them, for example \'{"managedRetention":{"finishedHours":48,"discardLocalChanges":true,"scratchHours":48}}\'.',
+  ),
+);
+const decodeProposed = Schema.decodeUnknownEffect(Schema.fromJsonString(ManagedStorageSettings), {
+  // A misspelled setting must not produce a list for something else.
+  onExcessProperty: "error",
+});
 
 const resolveServerState = Effect.fn("maintenance.resolveServerState")(function* (
   statePath: string,
@@ -59,18 +74,60 @@ const formatReport = (report: {
     `Seszat maintenance ${report.apply ? "apply" : "dry-run"} (${report.mode})`,
     `Threads: ${report.threads.summary}`,
     `Workspaces: ${report.workspaces.entries.length} inspected; ${report.workspaces.entries.filter((entry) => entry.status === "eligible").length} eligible; ${report.workspaces.entries.filter((entry) => entry.status === "removed").length} removed.`,
+    ...report.workspaces.warnings.map((warning) => `Workspace warning: ${warning}`),
     `Native history: ${report.history.planned.length} planned; ${report.history.deleted.length} deleted; ${report.history.preserved.length} preserved; ${report.history.failures.length} failed; ${report.history.reportErrors.length} report errors.`,
     `SQLite: ${report.sqlite.summary}`,
   ].join("\n");
+
+const formatBytes = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(2)} GiB`;
+
+const formatRemovals = (report: WorkspaceMaintenanceReport) => {
+  const removals = report.entries
+    .flatMap((entry) => (entry.removal ? [{ ...entry, removal: entry.removal }] : []))
+    .sort((a, b) => (b.removal.bytes ?? 0) - (a.removal.bytes ?? 0));
+  const total = removals.reduce((sum, { removal }) => sum + (removal.bytes ?? 0), 0);
+  return [
+    ...removals.map(({ path, removal, inactiveSince, reason }) =>
+      [
+        `${removal.bytesComplete ? "" : ">= "}${formatBytes(removal.bytes ?? 0)}`,
+        removal.kind,
+        path,
+        `idle since ${inactiveSince ?? "unknown"}`,
+        removal.threads
+          .map(
+            ({ threadId, title, ownerSubject }) =>
+              `${title ?? "Untitled"} (${threadId}${ownerSubject === null ? "" : `, belongs to ${ownerSubject}`})`,
+          )
+          .join("; "),
+        reason,
+      ].join("\t"),
+    ),
+    ...report.warnings.map((warning) => `Warning: ${warning}`),
+    `${String(removals.length)} removals, ${formatBytes(total)}. Nothing was changed.`,
+  ].join("\n");
+};
 
 export const maintenanceCommand = Command.make("maintenance", {
   baseDir: baseDirFlag,
   apply: applyFlag,
   json: jsonFlag,
+  managedStorage: proposedFlag,
 }).pipe(
   Command.withDescription("Inspect or apply Seszat disk-retention maintenance."),
   Command.withHandler((flags) =>
     Effect.gen(function* () {
+      if (flags.apply && Option.isSome(flags.managedStorage))
+        return yield* new CliError.UserError({
+          cause: "--managed-storage only lists removals and cannot be combined with --apply.",
+        });
+      const proposed = Option.isSome(flags.managedStorage)
+        ? yield* decodeProposed(flags.managedStorage.value).pipe(
+            Effect.mapError(
+              (cause) =>
+                new CliError.UserError({ cause: `Invalid --managed-storage: ${cause.message}` }),
+            ),
+          )
+        : null;
       const config = yield* resolveServerConfig(
         {
           mode: Option.none(),
@@ -130,6 +187,20 @@ export const maintenanceCommand = Command.make("maintenance", {
       );
       const history = ProviderHistoryMaintenanceLive.pipe(Layer.provide(configLayer));
       const maintenanceLayer = Layer.mergeAll(configLayer, workspace, history);
+      if (proposed !== null) {
+        const report = yield* Effect.gen(function* () {
+          return yield* (yield* WorkspaceMaintenanceService).run({
+            apply: false,
+            managedOnly: true,
+            measureGenerated: true,
+            measureMs: PROPOSED_MEASURE_MS,
+            ...(proposed.managedRetention && { retention: proposed.managedRetention }),
+            budgetGiB: proposed.managedBudgetGiB,
+          });
+        }).pipe(Effect.provide(workspace), Effect.scoped);
+        yield* Console.log(flags.json ? encodeJson(report) : formatRemovals(report));
+        return;
+      }
       const server = yield* resolveServerState(config.serverRuntimeStatePath);
 
       const sections = yield* Effect.gen(function* () {

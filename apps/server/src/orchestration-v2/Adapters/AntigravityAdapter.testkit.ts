@@ -9,6 +9,7 @@ import type { AntigravityAdapterRuntimeInput } from "./AntigravityAdapter.ts";
 
 /** What one stubbed `agy acp` process was started with and asked to do. */
 export interface FakeAgy {
+  readonly input: AntigravityAdapterRuntimeInput;
   readonly append: string | undefined;
   /** Sessions this process opened with `session/new`. */
   readonly created: Array<string>;
@@ -49,6 +50,7 @@ export function makeFakeAgy(options: { readonly appendsSystemPrompt: boolean }) 
   const makeRuntime = (input: AntigravityAdapterRuntimeInput) =>
     Effect.sync(() => {
       const agy: FakeAgy = {
+        input,
         append: input.sessionSystemPromptAppend,
         created: [],
         resumed: [],

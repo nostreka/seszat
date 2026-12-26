@@ -135,13 +135,21 @@ export const ThreadPullRequestWatch = Schema.Struct({
   pushedAt: Schema.optional(IsoDateTime),
   /** How long the watch holds its thread. Absent means until every check finished. */
   until: Schema.optional(Schema.Literal("merged")),
+  /**
+   * After the merge, the watch goes on until the merge commit's checks finish. Kept apart from
+   * `until`, which clients released before this field decode as "merged" only.
+   */
+  mergeChecks: Schema.optional(Schema.Boolean),
   /** Set on an ended watch when Stop cleared it, so the next turn is told once. */
   stoppedAt: Schema.optional(IsoDateTime),
 });
 export type ThreadPullRequestWatch = typeof ThreadPullRequestWatch.Type;
 
-/** `merged` also ends when the PR closes or the agent unwatches it. */
-export const PullRequestWatchUntil = Schema.Literals(["checks", "merged"]);
+/**
+ * `merged` also ends when the PR closes or the agent unwatches it. `merge-checks` goes on after the
+ * merge until the checks on the merge commit finish.
+ */
+export const PullRequestWatchUntil = Schema.Literals(["checks", "merged", "merge-checks"]);
 export type PullRequestWatchUntil = typeof PullRequestWatchUntil.Type;
 
 export const ThreadPullRequestLink = Schema.Struct({

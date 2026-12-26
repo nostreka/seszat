@@ -1,3 +1,6 @@
+// @effect-diagnostics nodeBuiltinImport:off - The agent's files are on this host's own disk.
+import { readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { expect, it } from "@effect/vitest";
 import { NodeHttpServer } from "@effect/platform-node";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -16,9 +19,12 @@ import {
   ProviderSessionId,
   RunId,
   RuntimeMode,
+  PREVIEW_AUTOMATION_DESKTOP_OPERATIONS,
+  PREVIEW_AUTOMATION_SERVER_OPERATIONS,
   SERVER_BROWSER_AUTOMATION_CLIENT_ID,
   ThreadId,
 } from "@seszat/contracts";
+import { makeAcpMcpOverAcpBridge } from "@seszat/provider-acp/server/mcpOverAcpBridge";
 import * as McpProviderSessions from "@seszat/provider-core/server/McpProviderSessions";
 import * as NetService from "@seszat/shared/Net";
 import * as SourceControlRateLimit from "@seszat/source-control-core/server/SourceControlRateLimit";
@@ -48,6 +54,7 @@ import * as DeviceService from "../device/DeviceService.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as GitManager from "../git/GitManager.ts";
 import * as ServerHttp from "../http.ts";
+import * as ApplicationAgents from "../orchestration-v2/ApplicationAgents.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as PullRequestSyncReactor from "../orchestration-v2/PullRequestSyncReactor.ts";
@@ -184,6 +191,8 @@ const decodeJsonText = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Unk
 const invocation = {
   environmentId,
   requestNamespace: "provider-session-mcp-test",
+  // Exercise invocation checks even when Browser disconnected after discovery.
+  ownerBrowser: true,
   thread: {
     threadId,
     providerSessionId: "provider-session-mcp-test",
@@ -230,12 +239,31 @@ const snapshotResult = {
   },
 };
 
-const serveSnapshots = (clientId: string, result: unknown) =>
+const serveSnapshots = (
+  clientId: string,
+  result: unknown,
+  personalBrowser = false,
+  options: PreviewAutomationBroker.PreviewAutomationConnectOptions = {},
+) =>
   Effect.gen(function* () {
     const broker = yield* PreviewAutomationBroker.PreviewAutomationBroker;
     const connected = yield* Deferred.make<void>();
     const inputs: Array<unknown> = [];
-    const events = yield* broker.connect({ clientId, environmentId });
+    const events = yield* broker.connect(
+      {
+        clientId,
+        environmentId,
+        ...(clientId === SERVER_BROWSER_AUTOMATION_CLIENT_ID
+          ? {
+              supportedOperations: [
+                ...PREVIEW_AUTOMATION_SERVER_OPERATIONS,
+                "requestTakeover" as const,
+              ],
+            }
+          : {}),
+      },
+      { personalBrowser, remoteFirefox: personalBrowser, ...options },
+    );
     yield* Stream.runForEach(events, (event) => {
       if (event.type === "connected") return Deferred.succeed(connected, undefined);
       inputs.push(event.request.input);
@@ -284,7 +312,352 @@ const callTool = (name: string, args: Record<string, unknown>) =>
 
 const callSnapshot = (args: Record<string, unknown>) => callTool("preview_snapshot", args);
 
+it.effect("only sends page requests to the owner's Browser and returns a fixed handoff", () =>
+  Effect.gen(function* () {
+    const ask = (args: object) =>
+      callTool("preview_request_takeover", { instruction: "Sign in", ...args });
+    const chromium = yield* serveSnapshots(SERVER_BROWSER_AUTOMATION_CLIENT_ID, {});
+    const refused = yield* ask({ kind: "code" });
+    expect(refused.isError).toBe(true);
+    expect(JSON.stringify(refused.content)).toContain("remote Firefox");
+    expect(chromium).toEqual([]);
+    const inputs = yield* serveSnapshots(
+      SERVER_BROWSER_AUTOMATION_CLIENT_ID,
+      { kept: "private" },
+      true,
+    );
+    for (const invalid of [
+      { locator: "#field" },
+      { kind: "code", locator: "aria-ref=x" },
+      { kind: "other" },
+      { instruction: "" },
+    ]) {
+      expect((yield* Effect.flip(ask(invalid))).code).toBe(-32602);
+    }
+    const asked = yield* ask({ kind: "card" });
+    expect(asked.structuredContent).toEqual({
+      message: expect.stringMatching(/End your turn.*preview_snapshot/),
+    });
+    expect(inputs).toEqual([{ instruction: "Sign in", kind: "card" }]);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+// Catches development ports or personal shares accidentally reaching Browser via preview_open.
+it.effect("keeps development tunnels and explicit desktop opens off the Browser service", () =>
+  Effect.gen(function* () {
+    const base = { available: true, visible: false, loading: false, title: null, url: null };
+    const remote = yield* serveSnapshots(
+      SERVER_BROWSER_AUTOMATION_CLIENT_ID,
+      { ...base, tabId: "remote" },
+      true,
+    );
+    const native = yield* serveSnapshots("native", { ...base, tabId: "local" });
+    const target = { kind: "environment-port", port: 8080 };
+    expect((yield* callTool("preview_open", { target })).structuredContent).toMatchObject({
+      tabId: "local",
+    });
+    expect(
+      (yield* callTool("preview_open", { profileId: "shared", url: "https://example.test/" }))
+        .structuredContent,
+    ).toMatchObject({ tabId: "local" });
+    expect(native).toMatchObject([
+      { profileId: "agent", reuseExistingTab: false },
+      { target },
+      { profileId: "shared" },
+    ]);
+    expect(remote).toEqual([]);
+    expect(
+      (yield* callTool("preview_open", { url: "https://example.test/" })).structuredContent,
+    ).toMatchObject({ tabId: "remote" });
+    expect(remote).toEqual([{ url: "https://example.test/", reuseExistingTab: true }]);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+// Catches a paired host failing a loopback page while no desktop is connected, or sending any other
+// page or an explicit desktop request to host Chromium.
+it.effect("opens only loopback pages in host Chromium while no desktop is connected", () =>
+  Effect.gen(function* () {
+    const base = { available: true, visible: false, loading: false, title: null, url: null };
+    const remote = yield* serveSnapshots(
+      SERVER_BROWSER_AUTOMATION_CLIENT_ID,
+      { ...base, tabId: "remote" },
+      true,
+    );
+    const host = yield* serveSnapshots(PreviewAutomationBroker.HOST_CHROMIUM_CLIENT_ID, {
+      ...base,
+      tabId: "host",
+      browser: "Host Chromium",
+    });
+    const open = (args: Record<string, unknown>) => callTool("preview_open", args);
+    const target = { kind: "environment-port", port: 8080 };
+    const url = "http://localhost:8080/";
+    const inHost = { tabId: "host", browser: "Host Chromium" };
+    expect((yield* open({ target })).structuredContent).toMatchObject(inHost);
+    expect((yield* open({ url })).structuredContent).toMatchObject(inHost);
+    expect(host).toEqual([{ reuseExistingTab: true }, { target }, { url, reuseExistingTab: true }]);
+    expect(remote).toEqual([]);
+
+    expect((yield* open({ url: "http://192.0.2.1/" })).structuredContent).toMatchObject({
+      tabId: "remote",
+    });
+    const refused = yield* open({ target, profileId: "agent" });
+    expect(refused.isError).toBe(true);
+    expect(JSON.stringify(refused.content)).toContain("desktop browser");
+    expect(host).toHaveLength(3);
+
+    const native = yield* serveSnapshots("native", { ...base, tabId: "local" });
+    expect((yield* open({ target })).structuredContent).toMatchObject({ tabId: "local" });
+    expect(native).toEqual([{ profileId: "agent", reuseExistingTab: false }, { target }]);
+    // An explicit tab keeps its place even after a desktop connects.
+    expect((yield* open({ target, tabId: "host" })).structuredContent).toMatchObject(inHost);
+    expect(host).toHaveLength(5);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+// Catches an agent that names no profile missing the desktop, opening the wrong computer's
+// localhost there, or an action moving to another browser because the desktop cannot do it.
+it.effect("opens pages without a profile on the desktop that takes agent tabs", () =>
+  Effect.gen(function* () {
+    const base = { available: true, visible: false, loading: false, title: null, url: null };
+    const server = yield* serveSnapshots(SERVER_BROWSER_AUTOMATION_CLIENT_ID, {
+      ...base,
+      tabId: "server",
+    });
+    const desktop = yield* serveSnapshots("desktop", { ...base, tabId: "local" }, false, {
+      threadId,
+      standing: { claimedAt: 1 },
+    });
+    const open = (args: Record<string, unknown>) => callTool("preview_open", args);
+    const local = { tabId: "local", browser: "Nostreka on the user's computer" };
+    const isolated = { profileId: "agent", reuseExistingTab: true };
+    const target = { kind: "environment-port", port: 5173 };
+    const url = "https://example.test/";
+
+    expect((yield* open({ url })).structuredContent).toMatchObject({ tabId: "local" });
+    expect((yield* open({ target })).structuredContent).toMatchObject({ tabId: "local" });
+    yield* open({ url: "localhost:5173/a?b=1" });
+    yield* callTool("preview_navigate", { tabId: "local", url: "http://127.0.0.1:5173/c" });
+    expect(desktop).toEqual([
+      { ...isolated, url },
+      { ...isolated, target },
+      { ...isolated, target: { ...target, protocol: "http", path: "/a?b=1" } },
+      { target: { ...target, protocol: "http", path: "/c" } },
+    ]);
+    // Naming the tab, or the address as a target, does not change whose localhost it is.
+    desktop.length = 0;
+    yield* open({ tabId: "local", url: "http://localhost:5173/d" });
+    yield* callTool("preview_navigate", {
+      tabId: "local",
+      target: { kind: "url", url: "http://localhost:5173/e" },
+    });
+    yield* open({ tabId: "local", url });
+    expect(desktop).toEqual([
+      { ...isolated, target: { ...target, protocol: "http", path: "/d" } },
+      { target: { ...target, protocol: "http", path: "/e" } },
+      { url, reuseExistingTab: true },
+    ]);
+    expect((yield* callTool("preview_resize", { tabId: "local", mode: "fill" })).isError).toBe(
+      true,
+    );
+    expect(server).toEqual([]);
+    expect((yield* callTool("preview_status", { tabId: "local" })).structuredContent).toMatchObject(
+      { ...local, unsupported: expect.arrayContaining(["resize"]) },
+    );
+
+    // Only the host knows what a name under .localhost means, and it alone has saved profiles.
+    for (const args of [{ url: "http://app.localhost:5173/" }, { url, profileId: "saved" }])
+      expect((yield* open(args)).structuredContent).toMatchObject({ tabId: "server" });
+
+    // The owner's remote Firefox keeps websites. Development servers still open on the desktop.
+    const remote = yield* serveSnapshots(
+      SERVER_BROWSER_AUTOMATION_CLIENT_ID,
+      { ...base, tabId: "remote" },
+      true,
+    );
+    desktop.length = 0;
+    expect((yield* open({ url })).structuredContent).toMatchObject({ tabId: "remote" });
+    expect((yield* open({ target })).structuredContent).toMatchObject({ tabId: "local" });
+    expect(desktop).toEqual([{ ...isolated, target }]);
+    expect(remote).toHaveLength(1);
+    expect((yield* callTool("preview_status", {})).structuredContent).toMatchObject({
+      opensIn: { website: "Remote Firefox", devServer: local.browser },
+    });
+  }).pipe(Effect.provide(layerTest)),
+);
+
 // Catches MCP dropping per-tab access, hiding a mid-turn attachment or reusing an old executor.
+// Tet's own model holds this credential, so it must never reach threads, browsers or files.
+it.effect("an application's credential opens only the tools of its running turn", () =>
+  Effect.gen(function* () {
+    const registry = yield* McpSessionRegistry.McpSessionRegistry;
+    const { config } = yield* registry.issue({
+      threadId,
+      providerInstanceId: invocation.thread.providerInstanceId,
+      application: true,
+    });
+    const inputSchema = { type: "object" as const, properties: {} };
+    const unused = () => {
+      throw new Error("unused");
+    };
+    const applications = Layer.succeed(ApplicationAgents.ApplicationAgents, {
+      connection: unused,
+      forRun: unused,
+      forOwner: unused,
+      hasOwnerLibrary: unused,
+      turnTools: () => ({
+        runId: "run",
+        tools: [{ name: "home", description: "Home", inputSchema }],
+        call: ({ name }) =>
+          name === "home" ? Effect.succeed("plans") : Effect.fail("This tool is not granted."),
+      }),
+    });
+    yield* HttpRouter.serve(
+      McpHttpServer.layerMcpTransport(McpHttpServer.layerPreviewToolkit).pipe(
+        Layer.provide(applications),
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(McpProviderSessions.layer),
+        Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
+        Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "mcp-application-" })),
+      ),
+      { disableListenLog: true, disableLogger: true },
+    ).pipe(Layer.build);
+    const http = yield* HttpClient.HttpClient;
+    const rpc = (method: string, params: object = {}) =>
+      http
+        .post("/mcp", {
+          headers: { authorization: config.authorizationHeader },
+          body: HttpBody.text(
+            JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+            "application/json",
+          ),
+        })
+        .pipe(
+          Effect.flatMap((response) => response.json),
+          Effect.map((body) => (body as { result: unknown }).result),
+        );
+    expect(yield* rpc("tools/list")).toEqual({
+      tools: [{ name: "home", description: "Home", inputSchema }],
+    });
+    // An agent on the newer protocol never sends `initialize`.
+    const _meta = { "io.modelcontextprotocol/protocolVersion": "2026-07-28" };
+    expect(yield* rpc("server/discover", { _meta })).toMatchObject({
+      supportedVersions: ["2026-07-28", "2025-06-18"],
+      resultType: "complete",
+    });
+    expect(yield* rpc("tools/list", { _meta })).toMatchObject({
+      tools: [{ name: "home" }],
+      resultType: "complete",
+      ttlMs: 0,
+    });
+    expect(yield* rpc("tools/call", { name: "home", arguments: {} })).toMatchObject({
+      isError: false,
+      content: [{ text: '"plans"' }],
+    });
+    expect(yield* rpc("tools/call", { name: "preview_status", arguments: {} })).toMatchObject({
+      isError: true,
+    });
+  }).pipe(
+    Effect.provide(Layer.mergeAll(layerSessionRegistry, PreviewAutomationBroker.layer)),
+    Effect.provide(Layer.mergeAll(NodeHttpServer.layerTest, NodeServices.layer, NodeCrypto.layer)),
+  ),
+);
+
+it.effect(
+  "keeps takeover discoverable between turns and explains a disconnected Browser on call",
+  () =>
+    Effect.gen(function* () {
+      const registry = yield* McpSessionRegistry.McpSessionRegistry;
+      const runtimeSessionId = ProviderSessionId.make("executor");
+      const { config } = yield* registry.issue({
+        threadId,
+        runtimeSessionId,
+        subagent: true,
+        providerInstanceId: invocation.thread.providerInstanceId,
+        capabilities: new Set(["preview"]),
+      });
+      let activeRunId: RunId | null = null;
+      let ownerSubject: string | null = null;
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const transport = McpHttpServer.layerMcpTransport(McpHttpServer.layerPreviewToolkit).pipe(
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(McpProviderSessions.layer),
+        Layer.provide(
+          Layer.succeed(ThreadManagementService.ThreadManagementService, {
+            ...threads,
+            getThreadShell: (id) =>
+              Effect.succeed({
+                ...McpToolAccessTestkit.liveThreadShell(id, { activeRunId }),
+                ownerSubject,
+              }),
+          }),
+        ),
+        Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "mcp-browser-list-" })),
+      );
+      yield* HttpRouter.serve(transport, { disableListenLog: true, disableLogger: true }).pipe(
+        Layer.build,
+      );
+      const http = yield* HttpClient.HttpClient;
+      const name = "preview_request_takeover";
+      const rpc = (method: "tools/list" | "tools/call") =>
+        Effect.gen(function* () {
+          const response = yield* http.post("/mcp", {
+            headers: {
+              authorization: config.authorizationHeader,
+              accept: "application/json, text/event-stream",
+              "mcp-method": method,
+              ...(method === "tools/call" && { "mcp-name": name }),
+              "mcp-protocol-version": "2026-07-28",
+            },
+            body: HttpBody.text(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: 1,
+                method,
+                params: {
+                  ...(method === "tools/call" && { name, arguments: { instruction: "Sign in" } }),
+                  _meta: {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                    "io.modelcontextprotocol/clientInfo": { name: "test", version: "1" },
+                  },
+                },
+              }),
+              "application/json",
+            ),
+          });
+          return (yield* response.json) as {
+            result: { tools?: { name: string }[]; isError?: boolean; content?: unknown };
+          };
+        });
+      const listed = rpc("tools/list").pipe(
+        Effect.map(({ result }) => result.tools?.map((tool) => tool.name)),
+      );
+      expect(yield* listed).toContain(name);
+      activeRunId = RunId.make("run:mcp-test");
+      yield* registry.touch(threadId, runtimeSessionId, activeRunId);
+      yield* serveSnapshots(SERVER_BROWSER_AUTOMATION_CLIENT_ID, {}, true);
+      expect(yield* listed).toContain(name);
+      yield* serveSnapshots(SERVER_BROWSER_AUTOMATION_CLIENT_ID, {});
+      const { result } = yield* rpc("tools/call");
+      expect(result.isError).toBe(true);
+      expect(JSON.stringify(result.content)).toContain("remote Firefox");
+      expect(yield* listed).toContain(name);
+      ownerSubject = "guest";
+      expect(yield* listed).not.toContain(name);
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          layerSessionRegistry,
+          PreviewAutomationBroker.layer,
+          McpToolAccessTestkit.liveThreadsLayer,
+        ),
+      ),
+      Effect.provide(
+        Layer.mergeAll(NodeHttpServer.layerTest, NodeServices.layer, NodeCrypto.layer),
+      ),
+    ),
+);
+
 it.effect("refreshes native tabs alongside server tabs across authenticated turns", () =>
   Effect.gen(function* () {
     const registry = yield* McpSessionRegistry.McpSessionRegistry;
@@ -721,6 +1094,102 @@ it.effect("advertises the compact input schema for every registered tool", () =>
   }).pipe(Effect.provide(layerTest)),
 );
 
+// The desktop cannot read the agent's disk, and the agent cannot read the person's.
+it.effect("carries files between this host and a desktop tab", () =>
+  Effect.gen(function* () {
+    const broker = yield* PreviewAutomationBroker.PreviewAutomationBroker;
+    const connected = yield* Deferred.make<void>();
+    const fs = yield* FileSystem.FileSystem;
+    const folder = yield* fs.makeTempDirectoryScoped({ prefix: "seszat-desktop-files-" });
+    const path = join(folder, "note.txt");
+    const content = "x".repeat(70_000);
+    yield* Effect.promise(() => writeFile(path, content));
+    const download = Buffer.from("Downloaded on the desktop");
+    let received = "";
+    let checks = 0;
+    let missing = true;
+    const events = yield* broker.connect(
+      {
+        clientId: "desktop",
+        environmentId,
+        supportedOperations: PREVIEW_AUTOMATION_DESKTOP_OPERATIONS,
+      },
+      { explainsRefusals: true },
+    );
+    const answer = (operation: string, input: Record<string, unknown>) => {
+      if (operation === "upload") return { tabId: "tab", picker: { id: 3, multiple: false } };
+      if (operation === "status") checks++;
+      if (operation === "status")
+        return {
+          available: true,
+          visible: false,
+          tabId: "tab",
+          url: "https://example.org/",
+          title: "Page",
+          loading: false,
+          tabs: [{ tabId: "tab", url: "https://example.org/" }],
+          transfers: [
+            {
+              id: "3f0c1c9e-7c39-4a53-9d9b-0a2f4d1f5b11",
+              fileName: "report.txt",
+              sizeBytes: download.length,
+              url: "https://example.org",
+              completedAt: "2026-12-23T20:00:00.000Z",
+            },
+          ],
+        };
+      if (input.op === "download" && missing) return { refused: "download" };
+      if (input.op === "download")
+        return { data: download.subarray(Number(input.offset)).toString("base64") };
+      if (input.step === "data") received += Buffer.from(String(input.data), "base64").toString();
+      if (input.step === "attach") return received === content ? {} : { refused: "upload" };
+      const done = received.length === content.length;
+      return {
+        upload: "u",
+        file: done ? 1 : 0,
+        offset: done ? 0 : received.length,
+        received: received.length,
+      };
+    };
+    yield* Stream.runForEach(events, (event) =>
+      event.type === "connected"
+        ? Deferred.succeed(connected, undefined)
+        : broker.respond({
+            clientId: "desktop",
+            connectionId: event.connectionId,
+            requestId: event.request.requestId,
+            ok: true,
+            result: answer(event.request.operation, event.request.input as Record<string, unknown>),
+          }),
+    ).pipe(Effect.forkScoped);
+    yield* Deferred.await(connected);
+
+    const upload = yield* callTool("preview_act", {
+      action: "upload",
+      tabId: "tab",
+      locator: "aria-ref=e1",
+      paths: [path],
+    });
+    expect(upload.isError, JSON.stringify(upload.content)).toBe(false);
+    expect(received).toBe(content);
+    // One look at the page after the action, however many pieces the file has.
+    expect(checks).toBe(1);
+
+    // A file that cannot be copied must not hide the page or its question.
+    const without = yield* callTool("preview_status", { tabId: "tab" });
+    expect(without.structuredContent).toMatchObject({ tabId: "tab", title: "Page" });
+    expect(without.structuredContent).not.toHaveProperty("downloads");
+    missing = false;
+    const status = yield* callTool("preview_status", {});
+    const [saved] = (
+      status.structuredContent as { downloads: { path: string; fileName: string }[] }
+    ).downloads;
+    expect(saved!.fileName).toBe("report.txt");
+    expect(yield* Effect.promise(() => readFile(saved!.path, "utf8"))).toBe(download.toString());
+    expect(status.structuredContent).not.toHaveProperty("transfers");
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("checks each preview_act action against that action's own input", () =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -738,8 +1207,49 @@ it.effect("checks each preview_act action against that action's own input", () =
       expect(click.isError).toBe(false);
       expect(inputs[0]).toEqual({ locator: "text=Send" });
 
+      const beforeDesktopMod = inputs.length;
+      const desktopModClick = yield* callTool("preview_act", {
+        action: "click",
+        locator: "text=Photo",
+        modifiers: ["Control"],
+      });
+      expect(desktopModClick.isError).toBe(true);
+      expect(JSON.stringify(desktopModClick.content)).toContain(
+        "Use a plain click there, or open the page in the server browser.",
+      );
+      expect((yield* callTool("preview_act", { action: "click", x: 1, y: 1 })).isError).toBe(true);
+      expect(inputs).toHaveLength(beforeDesktopMod);
+
+      const badMod = yield* callTool("preview_act", {
+        action: "hover",
+        locator: "text=Photo",
+        modifiers: ["Control"],
+      });
+      expect(badMod.isError).toBe(true);
+
       yield* callTool("preview_act", { action: "type", selector: "#name", text: "Ada" });
       expect(inputs.at(-2)).toEqual({ selector: "#name", text: "Ada" });
+
+      const serverInputs = yield* serveSnapshots(SERVER_BROWSER_AUTOMATION_CLIENT_ID, {});
+      yield* callTool("preview_open", { url: "https://example.org", reuseExistingTab: false });
+      const serverModClick = yield* callTool("preview_act", {
+        action: "click",
+        locator: "text=Photo",
+        modifiers: ["Control"],
+      });
+      expect(serverModClick.isError).toBe(false);
+      expect(serverInputs.at(-2)).toEqual({ locator: "text=Photo", modifiers: ["Control"] });
+      const source = { x: 20, y: 30 };
+      for (const target of ["text=Photo", { x: 90, y: 120 }]) {
+        expect((yield* callTool("preview_act", { action: "drag", source, target })).isError).toBe(
+          false,
+        );
+        expect(serverInputs.at(-2)).toEqual({ source, target });
+      }
+      const invalid = yield* Effect.flip(
+        callTool("preview_act", { action: "drag", source, target: { x: 2 } }),
+      );
+      expect(invalid.message).toContain('["target"]["y"]');
     }),
   ).pipe(Effect.provide(layerTest)),
 );
@@ -1147,6 +1657,94 @@ it.effect("answers 2026-07-28 discovery and keeps 2025-06-18 as the initialize f
       expect(initialized.result.protocolVersion).toBe("2025-06-18");
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("serves ACP agents that connect first and agents that send standalone requests", () =>
+  Effect.gen(function* () {
+    const ProbeToolkit = Toolkit.make(
+      Tool.make("probe", {
+        description: "Reports success.",
+        success: Schema.Struct({ ok: Schema.Boolean }),
+      }),
+    );
+    const meta = {
+      "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+      "io.modelcontextprotocol/clientCapabilities": {},
+      "io.modelcontextprotocol/clientInfo": { name: "acp-test", version: "1.0.0" },
+    };
+    const registryContext = yield* Layer.build(layerSessionRegistry);
+    const issued = yield* Context.get(registryContext, McpSessionRegistry.McpSessionRegistry).issue(
+      {
+        threadId: ThreadId.make("thread-provider"),
+        providerInstanceId: ProviderInstanceId.make("acpRegistry"),
+        capabilities: new Set(["orchestration"]),
+      },
+    );
+    yield* HttpRouter.serve(
+      McpHttpServer.layerMcpTransport(
+        McpHttpServer.toolkitRegistration(
+          ProbeToolkit,
+          McpToolAccess.toLayer(ProbeToolkit, {
+            probe: McpToolAccess.reads(() => Effect.succeed({ ok: true })),
+          }),
+        ),
+      ).pipe(
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(Layer.succeedContext(registryContext)),
+      ),
+      { disableListenLog: true, disableLogger: true },
+    ).pipe(Layer.build);
+    const { address } = yield* HttpServer.HttpServer;
+    if (!("port" in address)) return expect.fail("expected a TCP address");
+    const bridge = yield* makeAcpMcpOverAcpBridge({
+      endpoint: `http://127.0.0.1:${address.port}/mcp`,
+      authorization: issued.config.authorizationHeader,
+      allocateConnectionId: Effect.succeed("connection"),
+    });
+
+    const { connectionId } = yield* bridge.connect({ serverId: "seszat" });
+    yield* bridge.message({
+      connectionId,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-06-18",
+        capabilities: {},
+        clientInfo: { name: "acp-test", version: "1.0.0" },
+      },
+    });
+    yield* bridge.notification({ connectionId, method: "notifications/initialized" });
+    expect(
+      yield* bridge.message({
+        connectionId,
+        method: "tools/call",
+        params: { name: "probe", arguments: {} },
+      }),
+    ).toMatchObject({ structuredContent: { ok: true } });
+
+    const standalone = (method: string, params: Readonly<Record<string, Schema.Json>> = {}) =>
+      bridge.message({
+        serverId: "seszat",
+        requestId: `request-${method}`,
+        method,
+        params: { ...params, _meta: meta },
+      });
+    expect(yield* standalone("server/discover")).toMatchObject({
+      result: { supportedVersions: expect.arrayContaining(["2026-07-28"]) },
+    });
+    expect(yield* standalone("tools/call", { name: "probe", arguments: {} })).toMatchObject({
+      result: { structuredContent: { ok: true } },
+    });
+    expect(yield* standalone("no/such-method")).toMatchObject({ error: { code: -32601 } });
+
+    const subscription = yield* standalone("subscriptions/listen", {
+      notifications: { toolsListChanged: true },
+    }).pipe(Effect.exit, Effect.forkChild({ startImmediately: true }));
+    yield* bridge.stopCalls;
+    yield* standalone("tools/call", { name: "probe", arguments: {} });
+    expect(subscription.pollUnsafe()).toBeUndefined();
+    yield* bridge.dispose;
+    expect(yield* Fiber.join(subscription)).toMatchObject({ _tag: "Failure" });
+  }).pipe(Effect.scoped, Effect.provide(NodeHttpServer.layerTest)),
 );
 
 it.effect("admits provider and OAuth client credentials and points only clients at OAuth", () =>

@@ -357,6 +357,7 @@ import {
   OrchestrationV2RpcSchemas,
   OrchestrationV2ThreadHistoryPage,
   OrchestrationV2ThreadHandoff,
+  ThreadHandoffNewProject,
   ApplicationAgent,
   ApplicationAgentCommand,
   ApplicationAgentEvent,
@@ -455,6 +456,8 @@ import {
   ServerProviderUpdateInput,
   ServerLifecycleStreamEvent,
   ServerRemoveKeybindingInput,
+  McpStartupMessageInput,
+  McpStartupMessageResult,
   ServerRemoveKeybindingResult,
   ServerProviderUpdatedPayload,
   ProviderRuntimeModeLimitsInput,
@@ -484,6 +487,8 @@ import {
   ProviderThreadLastAccount,
 } from "./providerUsageLimits.ts";
 import {
+  StorageCleanupPreview,
+  StorageCleanupPreviewInput,
   StorageCleanupReport,
   DatabaseReclaimError,
   DatabaseStorageStatus,
@@ -621,6 +626,7 @@ export const WS_METHODS = {
   mcpAppsUpdateModelContext: "mcpApps.updateModelContext",
 
   providerMcpSignInStart: "provider.mcpSignIn.start",
+  providerMcpStartupMessage: "provider.mcpStartupMessage",
   mcpGatewayServers: "mcpGateway.servers",
   mcpServerIcons: "mcpGateway.serverIcons",
   mcpGatewaySignInStart: "mcpGateway.signIn.start",
@@ -712,6 +718,7 @@ export const WS_METHODS = {
   serverRemoveKeybinding: "server.removeKeybinding",
   serverRunStorageCleanup: "server.runStorageCleanup",
   serverGetStorageCleanupReport: "server.getStorageCleanupReport",
+  serverPreviewStorageCleanup: "server.previewStorageCleanup",
   serverGetDatabaseStorage: "server.getDatabaseStorage",
   serverReclaimDatabaseSpace: "server.reclaimDatabaseSpace",
   peerLinksList: "peerLinks.list",
@@ -1096,6 +1103,13 @@ const WsServerGetStorageCleanupReportRpc = Rpc.make(WS_METHODS.serverGetStorageC
   error: EnvironmentAuthorizationError,
 });
 
+/** What a cleanup would remove and keep. Changes nothing; interrupting the request stops the work. */
+const WsServerPreviewStorageCleanupRpc = Rpc.make(WS_METHODS.serverPreviewStorageCleanup, {
+  payload: StorageCleanupPreviewInput,
+  success: StorageCleanupPreview,
+  error: Schema.Union([ServerSettingsError, EnvironmentAuthorizationError]),
+});
+
 const WsServerGetDatabaseStorageRpc = Rpc.make(WS_METHODS.serverGetDatabaseStorage, {
   payload: Schema.Struct({}),
   success: Schema.NullOr(DatabaseStorageStatus),
@@ -1115,7 +1129,11 @@ const ThreadHandoffOption = Schema.Struct({
   label: Schema.String,
   projectId: Schema.NullOr(ProjectId),
   reason: Schema.NullOr(Schema.String),
+  /** Stable client translation key. Fall back to reason for unrecognized values. */
+  reasonCode: Schema.optionalKey(Schema.String),
   projectSelectionRequired: Schema.optionalKey(Schema.Boolean),
+  /** Re-submit this choice to add the missing project as part of the move. */
+  addProject: Schema.optionalKey(ThreadHandoffNewProject),
   projectChoices: Schema.optionalKey(Schema.Array(ThreadHandoffProjectChoice)),
 });
 export type ThreadHandoffOption = typeof ThreadHandoffOption.Type;
@@ -1134,6 +1152,10 @@ const WsThreadHandoffStartRpc = Rpc.make(WS_METHODS.threadHandoffStart, {
     threadId: ThreadId,
     environmentId: EnvironmentId,
     projectId: Schema.optional(ProjectId),
+    addProject: Schema.optional(ThreadHandoffNewProject),
+    /** A fresh reservation for this source and destination, never a destination thread ID. */
+    handoffId: Schema.optional(Schema.String.check(Schema.isPattern(/^[a-f0-9]{32}$/))),
+    excludePersonalGuidance: Schema.optional(Schema.Literal(true)),
     /** The agent's request this accepts, when the move answers one. */
     turnItemId: Schema.optional(TurnItemId),
   }),
@@ -2090,6 +2112,12 @@ const WsProviderMcpSignInStartRpc = Rpc.make(WS_METHODS.providerMcpSignInStart, 
   error: Schema.Union([ProviderMcpSignInError, EnvironmentAuthorizationError]),
 });
 
+const WsProviderMcpStartupMessageRpc = Rpc.make(WS_METHODS.providerMcpStartupMessage, {
+  payload: McpStartupMessageInput,
+  success: McpStartupMessageResult,
+  error: EnvironmentAuthorizationError,
+});
+
 const WsProviderMcpSignInCompleteRpc = Rpc.make(WS_METHODS.providerMcpSignInComplete, {
   payload: ProviderMcpSignInCompleteInput,
   success: ProviderMcpSignInCompleteResult,
@@ -2358,7 +2386,21 @@ export const BrowserTabScope = Schema.Struct({
 export type BrowserTabScope = typeof BrowserTabScope.Type;
 
 const WsSubscribeBrowserTabsRpc = Rpc.make(WS_METHODS.subscribeBrowserTabs, {
-  payload: Schema.Struct({ proof: Schema.String, scope: Schema.optionalKey(BrowserTabScope) }),
+  payload: Schema.Struct({
+    proof: Schema.String,
+    scope: Schema.optionalKey(BrowserTabScope),
+    /**
+     * What this desktop serves. It refuses input it cannot honor and explains why. A desktop
+     * without the list ignores such input. Names a server does not know are skipped.
+     */
+    operations: Schema.optionalKey(Schema.Array(Schema.String)),
+    /**
+     * The person lets agents open their own tabs in this desktop without asking. Needs a `scope`
+     * with control. The desktop with the latest `claimedAt` gets the thread's new tabs. It is when
+     * the person last wrote in or opened the thread there, in epoch milliseconds, or 0 if unknown.
+     */
+    standing: Schema.optionalKey(Schema.Struct({ claimedAt: Schema.Finite })),
+  }),
   success: PreviewAutomationStreamEvent,
   error: EnvironmentAuthorizationError,
   stream: true,
@@ -2585,6 +2627,15 @@ const WsOrchestrationV2GetThreadLinkMetadataRpc = Rpc.make(
   },
 );
 
+const WsOrchestrationV2GetThreadTurnUsageRpc = Rpc.make(
+  ORCHESTRATION_V2_WS_METHODS.getThreadTurnUsage,
+  {
+    payload: OrchestrationV2RpcSchemas.getThreadTurnUsage.input,
+    success: OrchestrationV2RpcSchemas.getThreadTurnUsage.output,
+    error: Schema.Union([OrchestrationV2GetShellSnapshotError, EnvironmentAuthorizationError]),
+  },
+);
+
 const WsOrchestrationV2GetWorktreeThreadIdsRpc = Rpc.make(
   ORCHESTRATION_V2_WS_METHODS.getWorktreeThreadIds,
   {
@@ -2616,6 +2667,12 @@ const WsOrchestrationV2StopWorkflowRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.st
   payload: OrchestrationV2RpcSchemas.stopWorkflow.input,
   success: OrchestrationV2RpcSchemas.stopWorkflow.output,
   error: Schema.Union([OrchestrationV2StopWorkflowError, EnvironmentAuthorizationError]),
+});
+
+const WsBackgroundCommandRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.backgroundCommand, {
+  payload: OrchestrationV2RpcSchemas.backgroundCommand.input,
+  success: OrchestrationV2RpcSchemas.backgroundCommand.output,
+  error: EnvironmentAuthorizationError,
 });
 
 const WsOrchestrationV2ForceStopThreadRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.forceStopThread, {
@@ -3025,6 +3082,7 @@ export const WsServerRpcGroup = RpcGroup.make(
   WsServerRemoveKeybindingRpc,
   WsServerRunStorageCleanupRpc,
   WsServerGetStorageCleanupReportRpc,
+  WsServerPreviewStorageCleanupRpc,
   WsServerGetDatabaseStorageRpc,
   WsServerGetSettingsRpc,
   WsServerReclaimDatabaseSpaceRpc,
@@ -3184,6 +3242,7 @@ export const WsWorkspaceRpcGroup = RpcGroup.make(
   WsMcpAppsUpdateModelContextRpc,
   WsProviderMcpSignInStartRpc,
   WsProviderMcpSignInCompleteRpc,
+  WsProviderMcpStartupMessageRpc,
   WsMcpGatewayServersRpc,
   WsMcpServerIconsRpc,
   WsMcpGatewaySignInStartRpc,
@@ -3253,6 +3312,7 @@ export const WsSessionRpcGroup = RpcGroup.make(
   WsOrchestrationV2GetWorkflowScriptRpc,
   WsOrchestrationV2GetNativeChildWorkRpc,
   WsOrchestrationV2StopWorkflowRpc,
+  WsBackgroundCommandRpc,
   WsOrchestrationV2ForceStopThreadRpc,
   WsOrchestrationV2GetTurnItemRpc,
   WsOrchestrationV2GetTurnDiffRpc,
@@ -3265,6 +3325,7 @@ export const WsSessionRpcGroup = RpcGroup.make(
   WsOrchestrationV2GetThreadFamilyRpc,
   WsOrchestrationV2GetThreadTitlesRpc,
   WsOrchestrationV2GetThreadLinkMetadataRpc,
+  WsOrchestrationV2GetThreadTurnUsageRpc,
   WsOrchestrationV2GetWorktreeThreadIdsRpc,
   WsOrchestrationV2GetOlderSettledThreadsRpc,
   WsOrchestrationV2GetThreadProjectionRpc,

@@ -53,6 +53,7 @@ export const RPC_REQUIRED_SCOPES = {
   [ORCHESTRATION_V2_WS_METHODS.getWorkflowScript]: AuthFilesystemReadScope,
   [ORCHESTRATION_V2_WS_METHODS.getNativeChildWork]: AuthOrchestrationReadScope,
   [ORCHESTRATION_V2_WS_METHODS.stopWorkflow]: AuthOrchestrationOperateScope,
+  [ORCHESTRATION_V2_WS_METHODS.backgroundCommand]: AuthOrchestrationOperateScope,
   [ORCHESTRATION_V2_WS_METHODS.forceStopThread]: AuthOrchestrationOperateScope,
   [ORCHESTRATION_V2_WS_METHODS.getTurnDiff]: AuthFilesystemReadScope,
   [ORCHESTRATION_V2_WS_METHODS.getFullThreadDiff]: AuthFilesystemReadScope,
@@ -64,6 +65,7 @@ export const RPC_REQUIRED_SCOPES = {
   [ORCHESTRATION_V2_WS_METHODS.getThreadFamily]: AuthOrchestrationReadScope,
   [ORCHESTRATION_V2_WS_METHODS.getThreadTitles]: AuthOrchestrationReadScope,
   [ORCHESTRATION_V2_WS_METHODS.getThreadLinkMetadata]: AuthOrchestrationReadScope,
+  [ORCHESTRATION_V2_WS_METHODS.getThreadTurnUsage]: AuthOrchestrationReadScope,
   [ORCHESTRATION_V2_WS_METHODS.getWorktreeThreadIds]: AuthOrchestrationReadScope,
   [ORCHESTRATION_V2_WS_METHODS.getOlderSettledThreads]: AuthOrchestrationReadScope,
   [ORCHESTRATION_V2_WS_METHODS.getThreadProjection]: AuthOrchestrationReadScope,
@@ -90,6 +92,7 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.mcpGatewayServers]: AuthOrchestrationReadScope,
   [WS_METHODS.mcpServerIcons]: AuthOrchestrationReadScope,
   [WS_METHODS.providerMcpSignInComplete]: AuthProvidersManageScope,
+  [WS_METHODS.providerMcpStartupMessage]: AuthProvidersManageScope,
   [WS_METHODS.chatGptReconnectProfile]: AuthProvidersManageScope,
   [WS_METHODS.chatGptImportProfile]: AuthProvidersManageScope,
   [WS_METHODS.chatGptHandoffSubscribe]: AuthProvidersManageScope,
@@ -108,6 +111,7 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.serverUpsertKeybinding]: AuthSettingsWriteScope,
   [WS_METHODS.serverRemoveKeybinding]: AuthSettingsWriteScope,
   [WS_METHODS.serverGetStorageCleanupReport]: AuthOrchestrationReadScope,
+  [WS_METHODS.serverPreviewStorageCleanup]: AuthOrchestrationReadScope,
   [WS_METHODS.serverGetDatabaseStorage]: AuthOrchestrationReadScope,
   [WS_METHODS.serverGetSettings]: AuthOrchestrationReadScope,
   [WS_METHODS.toolsList]: AuthOrchestrationReadScope,
@@ -355,10 +359,30 @@ const sendsProviderSignOutPrompt = (method: string, payload: unknown): boolean =
   }
 };
 
+const isPrepareBySourceLocationId = (payload: unknown): boolean => {
+  if (typeof payload !== "object" || payload === null || !("change" in payload)) return false;
+  const change = (payload as { readonly change: unknown }).change;
+  return (
+    typeof change === "object" &&
+    change !== null &&
+    "type" in change &&
+    change.type === "prepare" &&
+    "sourceLocationId" in change
+  );
+};
+
 const requiredScopesForRpcCall = (
   method: string,
   payload: unknown,
 ): ReadonlyArray<AuthEnvironmentScope> => {
+  // Re-preparing an expired working location of this conversation (or retrying it) only needs
+  // orchestration:operate; ws.ts enforces filesystem:write for every other target.
+  if (method === WS_METHODS.conversationLocationsChange && isPrepareBySourceLocationId(payload)) {
+    return [AuthOrchestrationOperateScope];
+  }
+  if (method === WS_METHODS.conversationLocationsRetry) {
+    return [AuthOrchestrationOperateScope];
+  }
   if (
     method === ORCHESTRATION_V2_WS_METHODS.registerApplicationAgent ||
     method === ORCHESTRATION_V2_WS_METHODS.applicationAgentCommand
@@ -439,6 +463,7 @@ const PERSON_READS: ReadonlySet<string> = new Set([
   ORCHESTRATION_V2_WS_METHODS.getThreadFamily,
   ORCHESTRATION_V2_WS_METHODS.getThreadTitles,
   ORCHESTRATION_V2_WS_METHODS.getThreadLinkMetadata,
+  ORCHESTRATION_V2_WS_METHODS.getThreadTurnUsage,
   ORCHESTRATION_V2_WS_METHODS.getOlderSettledThreads,
   ORCHESTRATION_V2_WS_METHODS.getArchivedShellSnapshot,
   ORCHESTRATION_V2_WS_METHODS.getTurnItem,
@@ -461,6 +486,7 @@ const PERSON_ACTS: ReadonlySet<string> = new Set([
   ORCHESTRATION_V2_WS_METHODS.applicationAgentCommand,
   ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
   ORCHESTRATION_V2_WS_METHODS.launchThread,
+  ORCHESTRATION_V2_WS_METHODS.backgroundCommand,
   ORCHESTRATION_V2_WS_METHODS.forceStopThread,
   WS_METHODS.conversationLocationsRead,
   WS_METHODS.attachmentsDelete,

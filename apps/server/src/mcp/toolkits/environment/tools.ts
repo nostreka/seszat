@@ -3,6 +3,8 @@ import {
   BackgroundActivityProfileSelection,
   ExecutionEnvironmentDescriptor,
   HostPressureLevel,
+  ManagedStoragePreview,
+  ManagedStorageSettings,
   McpServerName,
   OrchestratorMcpEnvironmentTarget,
   OrchestratorMcpFailure,
@@ -14,6 +16,8 @@ import {
 } from "@seszat/contracts";
 import * as Schema from "effect/Schema";
 import { Tool, Toolkit } from "effect/ai";
+import { WorkspaceMaintenanceService } from "../../../maintenance/WorkspaceMaintenanceService.ts";
+import { WorkspaceStorageReservations } from "../../../maintenance/WorkspaceStorageReservations.ts";
 import * as ServerEnvironment from "../../../environment/ServerEnvironment.ts";
 import * as McpSignIn from "../../../mcpApps/McpSignIn.ts";
 import * as HostResources from "../../../resourceTelemetry/HostResources.ts";
@@ -25,6 +29,7 @@ import * as Settings from "../../../serverSettings.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 
 const PreferenceFields = {
+  storageCleanup: Schema.optionalKey(ManagedStorageSettings),
   defaultThreadEnvMode: ServerSettings.fields.defaultThreadEnvMode,
   newWorktreesStartFromOrigin: ServerSettings.fields.newWorktreesStartFromOrigin,
   enableProviderUpdateChecks: ServerSettings.fields.enableProviderUpdateChecks,
@@ -69,7 +74,11 @@ const EnvironmentReadTool = Tool.make("t3_environment_read", {
   ...shared,
   description:
     "Read this server's identity, preferences and current machine load. To pick the least loaded machine, read each linked environment and compare `machine`. Providers and models: `orchestrator_capabilities`.",
-  parameters: Schema.Struct({ environmentId: OrchestratorMcpEnvironmentTarget }),
+  dependencies: [...shared.dependencies, WorkspaceMaintenanceService, WorkspaceStorageReservations],
+  parameters: Schema.Struct({
+    environmentId: OrchestratorMcpEnvironmentTarget,
+    includeManagedStorage: Schema.optionalKey(Schema.Boolean),
+  }),
   success: Schema.Struct({
     environmentId: ExecutionEnvironmentDescriptor.fields.environmentId,
     label: Schema.String,
@@ -78,6 +87,7 @@ const EnvironmentReadTool = Tool.make("t3_environment_read", {
     preferences: Schema.optionalKey(Schema.Struct(PreferenceFields)),
     /** Absent from older servers. */
     machine: Schema.optionalKey(Machine),
+    managedStorage: Schema.optionalKey(ManagedStoragePreview),
   }),
 })
   .annotate(Tool.Readonly, true)
@@ -88,6 +98,7 @@ const EnvironmentPreferencesTool = Tool.make("t3_environment_preferences_update"
     "Update environment-wide preferences. Live full-access or default caller thread only. Omitted fields are unchanged; `customInstructions: ''` clears it.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
+    storageCleanup: Schema.optionalKey(ManagedStorageSettings),
     defaultThreadEnvMode: ServerSettingsPatch.fields.defaultThreadEnvMode,
     newWorktreesStartFromOrigin: ServerSettingsPatch.fields.newWorktreesStartFromOrigin,
     enableProviderUpdateChecks: ServerSettingsPatch.fields.enableProviderUpdateChecks,

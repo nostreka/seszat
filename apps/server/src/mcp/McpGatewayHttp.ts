@@ -213,12 +213,13 @@ const makeHandler = Effect.gen(function* () {
 
     // Startup failures live in Settings. Only a failed call mid-turn needs a chat prompt.
     const handshake = body === undefined || isHandshake(body);
-    const signInRequired = Effect.sync(() => route.setSignInRequired(true)).pipe(
-      Effect.andThen(handshake ? Effect.void : notices.announce(scope.thread.threadId, name)),
-      Effect.as(
-        refuse(401, "mcp_sign_in_required", `Sign in to ${name} in Seszat, then try again.`),
-      ),
-    );
+    const signInRequired = (expired: boolean) =>
+      Effect.sync(() => route.setSignInRequired(expired ? "expired" : true)).pipe(
+        Effect.andThen(handshake ? Effect.void : notices.announce(scope.thread.threadId, name)),
+        Effect.as(
+          refuse(401, "mcp_sign_in_required", `Sign in to ${name} in Seszat, then try again.`),
+        ),
+      );
     /**
      * Authorization as of now, checked right before anything goes upstream: the credential still
      * resolves to this session, the route is still current, and settings still allow it.
@@ -240,9 +241,13 @@ const makeHandler = Effect.gen(function* () {
         route.ended.pipe(Effect.as(undefined)),
       );
 
+    const held = yield* oauth.holdsToken(upstream);
     const token = yield* whileRouted(oauth.accessToken(upstream));
     if (token === undefined) return revokedResponse;
-    if (token.value === undefined) return yield* signInRequired;
+    if (token.value === undefined) {
+      // A refused grant is forgotten; one kept through an outage may still work later.
+      return yield* signInRequired(held && !(yield* oauth.holdsToken(upstream)));
+    }
     if (!(yield* authorized)) return revokedResponse;
     const sent = yield* whileRouted(send(token.value));
     if (sent === undefined) return revokedResponse;
@@ -251,13 +256,14 @@ const makeHandler = Effect.gen(function* () {
       // The upstream may have revoked it early: refresh once, then ask for a new sign-in.
       const next = yield* whileRouted(oauth.accessToken(upstream, token.value));
       if (next === undefined) return revokedResponse;
-      if (next.value === undefined || next.value === token.value) return yield* signInRequired;
+      if (next.value === undefined || next.value === token.value)
+        return yield* signInRequired(true);
       // Anything may have changed while the refresh waited.
       if (!(yield* authorized)) return revokedResponse;
       const retried = yield* whileRouted(send(next.value));
       if (retried === undefined) return revokedResponse;
       response = retried.value;
-      if (response.status === 401) return yield* signInRequired;
+      if (response.status === 401) return yield* signInRequired(true);
     }
     if (response.status >= 300 && response.status < 400) {
       yield* Effect.logWarning("mcp-gateway.refused", {

@@ -345,6 +345,9 @@ export const OrchestratorMcpDelegateTaskResult = Schema.Struct({
     description:
       "Current child-thread progress, including native children and background work. Independent of the selected run's status and result: later work does not replace a terminal result.",
   }),
+  waitingFor: Schema.optional(Schema.Literal("person")).annotate({
+    description: "The child needs the person to proceed. Another agent cannot answer for them.",
+  }),
   hasPendingChildRuns: Schema.Boolean,
   latestTerminalRunId: Schema.NullOr(RunId),
   latestTerminalStatus: Schema.NullOr(OrchestratorMcpTerminalDelegatedTaskStatus),
@@ -868,6 +871,9 @@ export type OrchestratorMcpImportedMessage = typeof OrchestratorMcpImportedMessa
 export const MAX_HANDOFF_SUBAGENT_BRANCHES = 500;
 
 export const OrchestratorMcpThreadImportInput = Schema.Struct({
+  importId: Schema.optional(TrimmedNonEmptyString),
+  pinned: Schema.optional(Schema.Literal(true)),
+  excludePersonalGuidance: Schema.optional(Schema.Literal(true)),
   group: Schema.optional(ThreadGroup),
   /** Where the conversation comes from; with `handoffId`, this names the import. */
   source: Schema.Struct({
@@ -1169,7 +1175,7 @@ export const OrchestratorMcpRequestSecretInput = Schema.Struct({
       'Values only the user has, in one card, e.g. email + password, with delivery "file". Returns `files` by name.',
   }),
   value: Schema.optional(PastedSecretValue).annotate({
-    description: "Pasted in this thread; no card.",
+    description: 'Pasted in this thread; no card. A file unless delivery is "secretRef".',
   }),
   /** Default 10 minutes. */
   timeoutMs: Schema.optional(

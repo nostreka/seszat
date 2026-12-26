@@ -22,6 +22,7 @@ import {
 import { assertTargetWithinLimits, dispatchFailure, unavailable } from "../mcp/threadAccess.ts";
 import {
   ModelRoutingService,
+  REMOTE_CLOSE_COMMAND_PREFIX,
   REMOTE_DELEGATE_PREFIX,
 } from "../orchestration-v2/ModelRoutingService.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
@@ -160,7 +161,13 @@ export const make = Effect.gen(function* () {
                 delegatedFrom: sender,
                 createdBy: "agent",
                 creationSource: "mcp",
-                initialMessage: { messageId, text: input.task, attachments: [] },
+                initialMessage: {
+                  messageId,
+                  text: input.task,
+                  attachments: [],
+                  linkedSender: sender,
+                  context: { version: 1, records: [], senderLinkId: sessionId },
+                },
               })
               .pipe(Effect.mapError(dispatchFailure));
           }).pipe(
@@ -200,7 +207,7 @@ export const make = Effect.gen(function* () {
           .dispatch({
             type: "thread.stop",
             threadId,
-            commandId: CommandId.make(`command:remote-close:${threadId}`),
+            commandId: CommandId.make(REMOTE_CLOSE_COMMAND_PREFIX + threadId),
           })
           .pipe(Effect.mapError(dispatchFailure));
       }

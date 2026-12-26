@@ -3,6 +3,7 @@ import {
   type EphemeralRunInput,
   textGeneratorForSelection,
 } from "@seszat/contracts";
+import type { EphemeralAnswer } from "@seszat/provider-core/server/driver";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Result from "effect/Result";
@@ -49,24 +50,32 @@ export const makeRunEphemeral = Effect.gen(function* () {
       }
       const settings = yield* settingsService.getSettings.pipe(Effect.mapError(unavailable));
       const providers = yield* instances.listInstances;
-      const { selection, reason } = yield* routing
-        .independent({
-          projectId: null,
-          settings,
-          ephemeral: new Set(providers.filter((p) => p.generateEphemeral).map((p) => p.instanceId)),
-          complexity: input.complexity ?? "standard",
-          ...(input.modelSelection ? { pin: input.modelSelection } : {}),
-        })
-        .pipe(
-          Effect.mapError((error) =>
-            error.exhausted
-              ? new EphemeralRunError({
-                  code: "exhausted",
-                  message: "The eligible models are exhausted.",
-                })
-              : unavailable(),
-          ),
-        );
+      const job = {
+        projectId: null,
+        settings,
+        ephemeral: new Set(providers.filter((p) => p.generateEphemeral).map((p) => p.instanceId)),
+      };
+      // As in a thread, a chosen model neither follows the routing policy nor waits for its limit.
+      const { selection, reason } = yield* (
+        input.modelSelection
+          ? routing
+              .checkThreadModel({
+                ...job,
+                pin: input.modelSelection,
+                context: { repositoryFree: true, locationContext: false },
+              })
+              .pipe(Effect.map((selection) => ({ selection, reason: "Chosen model." })))
+          : routing.independent({ ...job, complexity: input.complexity ?? "standard" })
+      ).pipe(
+        Effect.mapError((error) =>
+          error.exhausted
+            ? new EphemeralRunError({
+                code: "exhausted",
+                message: "The eligible models are exhausted.",
+              })
+            : unavailable(),
+        ),
+      );
 
       // The usual text helpers can substitute a different provider. Here only the
       // admitted instance may receive the prompt, including on provider failure.
@@ -74,10 +83,10 @@ export const makeRunEphemeral = Effect.gen(function* () {
         ? `${input.prompt}\n\nReturn only JSON matching this schema, without Markdown.\n${yield* encodeSchema(schema).pipe(Effect.mapError(unavailable))}`
         : input.prompt;
       const generator = textGeneratorForSelection(settings, selection.instanceId);
-      const text = generator
+      const answer: EphemeralAnswer = generator
         ? yield* generators
             .generateEphemeral(selection, prompt, generator)
-            .pipe(Effect.mapError(providerFailure))
+            .pipe(Effect.mapBoth({ onFailure: providerFailure, onSuccess: (text) => ({ text }) }))
         : yield* gate.execute(
             selection.instanceId,
             Effect.gen(function* () {
@@ -92,13 +101,15 @@ export const makeRunEphemeral = Effect.gen(function* () {
                 .pipe(Effect.mapError(providerFailure));
             }),
           );
+      const { text, usage } = answer;
       if (!text.trim() || text.length > 128_000) {
         return yield* new EphemeralRunError({
           code: "invalid_output",
           message: "Empty or oversized response.",
         });
       }
-      if (!schema) return { output: text, modelSelection: selection, reason };
+      const result = { modelSelection: selection, reason, ...(usage && { usage }) };
+      if (!schema) return { output: text, ...result };
       const checked = yield* checkOutput(schema, text);
       if (Result.isFailure(checked)) {
         return yield* new EphemeralRunError({
@@ -106,7 +117,7 @@ export const makeRunEphemeral = Effect.gen(function* () {
           message: "Response did not match the output schema.",
         });
       }
-      return { output: checked.success, modelSelection: selection, reason };
+      return { output: checked.success, ...result };
     },
     Effect.scoped,
     Effect.catchDefect(() => Effect.fail(providerFailure())),

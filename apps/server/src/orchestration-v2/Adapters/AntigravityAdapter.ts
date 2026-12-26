@@ -45,7 +45,11 @@ import {
   readAntigravitySubagentTranscript,
 } from "../../provider/acp/AntigravityChildWork.ts";
 import { readAntigravityClientTextFile } from "../../provider/acp/AntigravityClientFiles.ts";
-import { antigravitySessionBelongsToOtherWorkspace } from "../../provider/acp/AntigravitySessionFiles.ts";
+import { writeAntigravityApplicationAgent } from "../../provider/acp/AntigravityApplicationAgent.ts";
+import {
+  antigravitySessionBelongsToOtherWorkspace,
+  removeAntigravitySessionFiles,
+} from "../../provider/acp/AntigravitySessionFiles.ts";
 import { watchAntigravityPromptOutcome } from "../../provider/acp/AntigravityTurnOutcome.ts";
 import {
   antigravityApprovalOptions,
@@ -73,6 +77,7 @@ import {
 } from "../../provider/acp/AntigravityPromptFailure.ts";
 import { isAntigravitySignInRequiredError } from "../../provider/antigravityAuthSupport.ts";
 import {
+  ACP_APPLICATION_MCP_SERVER,
   makeAcpAdapter,
   type AcpAdapterFlavor,
   type AcpAdapterRuntimeInput,
@@ -99,6 +104,8 @@ export type AntigravityAdapterRuntimeInput = Omit<
 > & {
   readonly processEnvironment?: NodeJS.ProcessEnv;
   readonly profileMcpLogFile?: string;
+  /** Starts agy as the application agent that `writeAntigravityApplicationAgent` left in `cwd`. */
+  readonly application?: boolean;
 };
 
 export interface AntigravityAdapterOptions {
@@ -175,9 +182,37 @@ export function makeAntigravityAcpAdapterFlavor(
   ];
   const makeRuntime = Effect.fn("AntigravityAdapter.makeRuntime")(
     function* (input: AcpAdapterRuntimeInput) {
+      const application = input.runtimePolicy.applicationAgent;
+      let applicationSessionId: string | undefined;
+      if (application !== undefined) {
+        yield* writeAntigravityApplicationAgent(input.cwd, application).pipe(
+          Effect.provideService(FileSystem.FileSystem, options.fileSystem),
+          Effect.provideService(Path.Path, options.path),
+          Effect.mapError(
+            (cause) =>
+              new EffectAcpErrors.AcpTransportError({
+                detail: "Could not write the application agent's role for Antigravity.",
+                cause,
+              }),
+          ),
+        );
+        // Registered before the process scope, so it runs once agy has closed.
+        if (profileDirectory !== undefined) {
+          yield* Effect.addFinalizer(() =>
+            removeAntigravitySessionFiles({
+              profileDirectory,
+              sessionId: applicationSessionId,
+              cwd: input.cwd,
+            }).pipe(
+              Effect.provideService(FileSystem.FileSystem, options.fileSystem),
+              Effect.provideService(Path.Path, options.path),
+            ),
+          );
+        }
+      }
       const scope = yield* Scope.fork(yield* Effect.scope);
       const profileMcpLogFile =
-        profileDirectory === undefined
+        profileDirectory === undefined || application !== undefined
           ? undefined
           : options.path.join(
               profileDirectory,
@@ -206,10 +241,17 @@ export function makeAntigravityAcpAdapterFlavor(
                 }
               : {}),
             ...(profileMcpLogFile === undefined ? {} : { profileMcpLogFile }),
-            clientFileReads: true,
-            sessionSystemPromptAppend: buildSessionSystemPrompt(
-              input.runtimePolicy.ownerInstructions,
-            ),
+            ...(application === undefined
+              ? {
+                  clientFileReads: true,
+                  sessionSystemPromptAppend: buildSessionSystemPrompt(
+                    input.runtimePolicy.ownerInstructions,
+                  ),
+                }
+              : {
+                  application: true,
+                  eagerMcpServers: [ACP_APPLICATION_MCP_SERVER],
+                }),
           }),
         )
         .pipe(Effect.provideService(Scope.Scope, scope));
@@ -370,6 +412,11 @@ export function makeAntigravityAcpAdapterFlavor(
             }
             return yield* runtime.start();
           },
+          Effect.tap((started) =>
+            Effect.sync(() => {
+              applicationSessionId = started.sessionId;
+            }),
+          ),
           Effect.tap(
             (started) =>
               options.onSessionStarted?.(started, input.cwd, {
@@ -399,6 +446,7 @@ export function makeAntigravityAcpAdapterFlavor(
     // Antigravity freezes its toolbox per turn, so optional Seszat tools run through `tool_call`.
     deferMcpTools: "proxy",
     sessionCarriesInstructions: antigravityAppendsSystemPrompt,
+    startsApplicationRole: true,
     bindTurn: (turnInput) =>
       options.mcpSessions
         .read(turnInput.threadId)

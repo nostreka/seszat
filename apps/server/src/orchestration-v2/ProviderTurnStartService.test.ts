@@ -1,3 +1,8 @@
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
 import { NodeServices } from "@effect/platform-node";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, it } from "@effect/vitest";
@@ -11,17 +16,27 @@ import {
   ThreadId,
 } from "@seszat/contracts";
 import * as IdAllocator from "@seszat/provider-core/server/IdAllocator";
+import { ContextHandoffBackgroundWorkError } from "@seszat/provider-core/server/failure";
 import * as ProviderContinuationRequests from "@seszat/provider-core/server/ProviderContinuationRequests";
 import * as ProviderHost from "@seszat/provider-core/server/ProviderHost";
 import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@seszat/provider-core/server/runtimeInstructions";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
+import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import { TestClock } from "effect/testing";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import { withCheckpointRestoreReservation } from "../workspace/workspaceLease.ts";
 import { makeAntigravityAdapter } from "./Adapters/AntigravityAdapter.ts";
+import * as ProjectService from "../project/ProjectService.ts";
 import { makeFakeAgy } from "./Adapters/AntigravityAdapter.testkit.ts";
+import * as ApplicationAgents from "./ApplicationAgents.ts";
 import * as LocalGuidance from "./LocalGuidance.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import { OwnerInstructionsReadError } from "./OwnerInstructions.ts";
@@ -37,8 +52,15 @@ const rulesB = "## Rules\nAlways answer in English.";
  * An Antigravity thread on the full orchestrator over a stubbed `agy acp`, whose owner
  * instructions the test sets before each turn.
  */
-const antigravityThread = (name: string) => {
+const antigravityThread = (
+  name: string,
+  options: Pick<
+    ProviderReplayHarness.ProviderReplayLayerOptions,
+    "conversationContext" | "projectService" | "settings"
+  > = {},
+) => {
   const fakeAgy = makeFakeAgy({ appendsSystemPrompt: true });
+  const missingRead = Deferred.makeUnsafe<void>();
   const rules: { current: string | undefined | OwnerInstructionsReadError } = {
     current: undefined,
   };
@@ -67,19 +89,26 @@ const antigravityThread = (name: string) => {
       ),
     ),
   );
-  const layer = Layer.merge(
+  const layer = Layer.mergeAll(
+    ApplicationAgents.layer,
     ProviderReplayHarness.layerWithRegistry({ name }, registry, {
+      ...options,
       databaseLayer: SqlitePersistence.layerMemory,
       runContinuationWorker: true,
-      // Continuation runs only start on an enabled instance.
-      settings: ProviderReplayHarness.enabledInstanceSettings({
-        driver: ProviderDriverKind.make("antigravity"),
-        modelSelection: { instanceId },
-      }),
+      settings: {
+        ...options.settings,
+        // Continuation runs only start on an enabled instance.
+        ...ProviderReplayHarness.enabledInstanceSettings({
+          driver: ProviderDriverKind.make("antigravity"),
+          modelSelection: { instanceId },
+        }),
+      },
       ownerInstructions: {
         forOwner: () =>
           rules.current instanceof OwnerInstructionsReadError
-            ? Effect.fail(rules.current)
+            ? Deferred.succeed(missingRead, undefined).pipe(
+                Effect.andThen(Effect.fail(rules.current)),
+              )
             : Effect.succeed(rules.current),
       },
     }),
@@ -162,16 +191,28 @@ const antigravityThread = (name: string) => {
     });
 
     // agy replies after its turn settled, which wakes the thread under `next` owner instructions.
-    const wake = Effect.fn(function* (next: string | undefined, nativeId: string) {
+    const wake = Effect.fn(function* (
+      next: string | undefined,
+      nativeId: string,
+      agy?: (typeof fakeAgy.agys)[number],
+    ) {
       rules.current = next;
       const runs = (yield* orchestrator.getThreadProjection(threadId)).runs.length;
-      yield* fakeAgy.agys.at(-1)!.reply!(nativeId, "Done in the background.");
+      yield* (agy ?? fakeAgy.agys.at(-1)!).reply!(nativeId, "Done in the background.");
       return yield* ended(runs + 1);
     });
 
     const revisionOf = (nativeId: string | null | undefined) =>
       LocalGuidance.nativeRevision(sql, nativeId ?? "");
-    return { send, wake, revisionOf, dispatch, rules, orchestrator };
+    const waitingTurn = Effect.gen(function* () {
+      const turn = yield* dispatch(missingProfile).pipe(Effect.forkScoped);
+      yield* Deferred.await(missingRead);
+      yield* TestClock.adjust("60 seconds");
+      assert.equal((yield* orchestrator.getThreadProjection(threadId)).runs[0]?.status, "starting");
+      assert.isEmpty(fakeAgy.agys);
+      return turn;
+    });
+    return { send, wake, revisionOf, dispatch, rules, orchestrator, waitingTurn, sql };
   });
   return { fakeAgy, layer, start };
 };
@@ -282,19 +323,208 @@ it.effect("wakes the thread again after a refused wake run", () => {
   }).pipe(Effect.provide(layer));
 });
 
+// regression: a wake owed by an uninstructed session (or one whose guidance binding is absent)
+// must drain in that session instead of failing with ContextHandoffBackgroundWorkError when owner
+// instructions are active; the next user turn then moves to a fresh session.
+it.effect(
+  "drains a wake in an uninstructed session after owner instructions are added, then moves to a fresh one",
+  () => {
+    const { fakeAgy, layer, start } = antigravityThread("antigravity-uninstructed-wake");
+    return Effect.gen(function* () {
+      const { send, wake, revisionOf } = yield* start;
+      const first = yield* send(undefined);
+      assert.equal(first.nativeId, "agy-session-1");
+      assert.isUndefined(yield* revisionOf(first.nativeId));
+
+      const drained = yield* wake(rulesA, "agy-session-1");
+      assert.equal(drained.run.status, "completed");
+      assert.include(drained.message, { createdBy: "agent", creationSource: "provider" });
+      assert.equal(drained.nativeId, "agy-session-1");
+      assert.equal(fakeAgy.agys.length, 1);
+
+      const next = yield* send(rulesA);
+      assert.equal(next.nativeId, "agy-session-2");
+      assert.equal(
+        fakeAgy.agys.at(-1)?.append,
+        `${rulesA}\n\n${PULL_REQUEST_LINKING_INSTRUCTIONS}`,
+      );
+    }).pipe(Effect.provide(layer));
+  },
+);
+
+// regression: a real fresh-session handoff while background work is still pending remains rejected
+// with ContextHandoffBackgroundWorkError, while the owed wake itself can still drain and unblock it.
+it.effect(
+  "still rejects a fresh-session handoff while background work is pending, then unblocks after the wake drains",
+  () => {
+    const { fakeAgy, layer, start } = antigravityThread("antigravity-handoff-background-work");
+    return Effect.gen(function* () {
+      const { send, dispatch, wake, sql } = yield* start;
+      yield* send(rulesA);
+
+      // A withdrawn wake leaves the reply buffered on agy-session-1.
+      const refusedWake = yield* wake(undefined, "agy-session-1");
+      assert.notEqual(refusedWake.run.status, "completed");
+
+      // A user turn that requires a fresh session is still rejected with ContextHandoffBackgroundWorkError.
+      const refusedHandoff = yield* dispatch(rulesB);
+      assert.equal(refusedHandoff.run.status, "failed");
+      assert.equal(
+        refusedHandoff.projection.turnItems.findLast((item) => item.type === "error")?.failure
+          .message,
+        new ContextHandoffBackgroundWorkError().message,
+      );
+      assert.equal(fakeAgy.agys.length, 1);
+
+      // Clear the guidance binding to also exercise a session whose native binding was absent.
+      yield* sql`DELETE FROM guidance_sessions WHERE native_id = 'agy-session-1'`;
+
+      // The owed wake drains in agy-session-1 even without a stored guidance binding.
+      const drained = yield* wake(rulesB, "agy-session-1");
+      assert.equal(drained.run.status, "completed");
+      assert.equal(drained.nativeId, "agy-session-1");
+      assert.equal(fakeAgy.agys.length, 1);
+
+      // Once drained, the next user turn moves cleanly to a fresh session.
+      const next = yield* send(rulesB);
+      assert.equal(next.nativeId, "agy-session-2");
+    }).pipe(Effect.provide(layer));
+  },
+);
+
+// regression: a wake run sends no prompt, so a pending merge-back handoff on the resumed session
+// must neither rotate/fail the wake nor be dropped before the next user prompt receives it.
+it.effect(
+  "defers a pending merge-back handoff across a wake and delivers it to the next user prompt",
+  () => {
+    const { fakeAgy, layer, start } = antigravityThread("antigravity-wake-defers-merge-back");
+    return Effect.gen(function* () {
+      const { send, wake, orchestrator } = yield* start;
+      const first = yield* send(rulesA);
+      const parentAgy = fakeAgy.agys[0]!;
+      const forkThreadId = ThreadId.make("thread:antigravity-wake-fork");
+      yield* orchestrator.dispatch({
+        type: "thread.fork",
+        commandId: CommandId.make("fork:1"),
+        sourceThreadId: threadId,
+        targetThreadId: forkThreadId,
+        sourcePoint: { type: "run", runId: first.run.id },
+        title: "Fork",
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("fork-send:1"),
+        threadId: forkThreadId,
+        messageId: MessageId.make("fork-message:1"),
+        text: "Fork discovery: remember-this-detail",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      let forkRunId = "";
+      for (let tick = 0; tick < 300; tick++) {
+        const forkProjection = yield* orchestrator.getThreadProjection(forkThreadId);
+        const forkRun = forkProjection.runs[0];
+        if (forkRun?.status === "completed" && forkRun.checkpointId !== null) {
+          forkRunId = forkRun.id;
+          break;
+        }
+        yield* TestClock.adjust("100 millis");
+        yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 10)));
+      }
+      assert.isNotEmpty(forkRunId, "Fork run did not complete");
+
+      yield* orchestrator.dispatch({
+        type: "thread.merge_back",
+        commandId: CommandId.make("merge-back:1"),
+        sourceThreadId: forkThreadId,
+        targetThreadId: threadId,
+        sourcePoint: { type: "run", runId: forkRunId as never },
+        createdBy: "user",
+        creationSource: "web",
+      });
+
+      // Wake drains on the parent session without prompting or dropping the merge-back handoff.
+      const promptsBeforeWake = parentAgy.prompts.length;
+      const drained = yield* wake(rulesA, "agy-session-1", parentAgy);
+      assert.equal(drained.run.status, "completed");
+      assert.equal(drained.nativeId, "agy-session-1");
+      assert.equal(parentAgy.prompts.length, promptsBeforeWake);
+
+      // The next user prompt on the parent session receives the deferred merge-back context.
+      const next = yield* send(rulesA);
+      assert.equal(next.run.status, "completed");
+      assert.equal(next.nativeId, "agy-session-1");
+      assert.include(parentAgy.prompts.at(-1) ?? "", "Fork discovery: remember-this-detail");
+    }).pipe(Effect.provide(layer));
+  },
+);
+
 const missingProfile = new OwnerInstructionsReadError({
   path: "/home/owner/.agents/people/owner.md",
   cause: new Error("ENOENT"),
 });
 
-// A missing legacy profile must fail the turn only after dispatch accepts the message.
-it.effect("accepts a message but fails its legacy turn when the owner profile is missing", () => {
+// A late registration must start the accepted message with its own rules, never another owner's.
+it.effect("waits for the matching library when the owner profile is missing", () => {
+  const { fakeAgy, layer, start } = antigravityThread("late-owner-library");
+  return Effect.gen(function* () {
+    const { waitingTurn } = yield* start;
+    const apps = yield* ApplicationAgents.ApplicationAgents;
+    const register = Effect.fn(function* (person: string | null, rules: string) {
+      const ready = yield* Deferred.make<void>();
+      const connection = apps.connection(
+        person ?? "local",
+        person,
+        () => Effect.die("unexpected dispatch"),
+        person,
+      );
+      yield* connection
+        .register({ agentId: "library", instructions: "", turnContext: "owner", tools: [] })
+        .pipe(
+          Stream.runForEach((event) =>
+            event.type === "call"
+              ? connection.command({
+                  type: "result",
+                  agentId: "library",
+                  callId: event.callId,
+                  result: { ok: true, value: { revision: "1", rules, skills: [] } },
+                })
+              : event.type === "ready"
+                ? Deferred.succeed(ready, undefined).pipe(Effect.asVoid)
+                : Effect.void,
+          ),
+          Effect.forkScoped,
+        );
+      yield* Deferred.await(ready);
+    });
+    yield* register("other", rulesB);
+    const turn = yield* waitingTurn;
+    yield* register(null, rulesA);
+    yield* TestClock.adjust("1 second");
+    assert.equal((yield* Fiber.join(turn)).run.status, "completed");
+    assert.include(fakeAgy.agys[0]?.append ?? "", rulesA);
+    assert.notInclude(fakeAgy.agys[0]?.append ?? "", rulesB);
+  }).pipe(Effect.provide(layer));
+});
+
+// A permanently missing profile must still fail with the original error after the bounded wait.
+it.effect("fails a missing profile after two minutes without a library", () => {
   const { layer, start } = antigravityThread("missing-profile-dispatch");
   return Effect.gen(function* () {
-    const { dispatch } = yield* start;
-    const { run, message } = yield* dispatch(missingProfile);
+    const { waitingTurn } = yield* start;
+    const turn = yield* waitingTurn;
+    yield* TestClock.adjust("61 seconds");
+    const { run, message, projection } = yield* Fiber.join(turn);
     assert.equal(message?.text, "Question 1");
     assert.equal(run.status, "failed");
+    assert.equal(
+      projection.turnItems.find((item) => item.type === "error")?.failure.message,
+      missingProfile.message,
+    );
   }).pipe(Effect.provide(layer));
 });
 
@@ -325,4 +555,217 @@ it.effect("rewinds a completed turn after the owner profile disappears", () => {
     }
     assert.fail("Rollback did not finish");
   }).pipe(Effect.provide(layer));
+});
+
+// Catches a turn starting in an attached worktree while maintenance removes it.
+it.effect("waits for work that rewrites or removes an attached working folder", () => {
+  const { fakeAgy, layer, start } = antigravityThread("antigravity-attached-reservation");
+  return Effect.gen(function* () {
+    const { dispatch, orchestrator, sql } = yield* start;
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const attached = yield* fs.makeTempDirectoryScoped();
+    yield* sql`INSERT INTO source_locations (location_id, environment_id, cwd, payload_json, health_json)
+      VALUES ('attached', 'local', ${attached}, '{}', '{}')`;
+    yield* sql`INSERT INTO conversation_location_attachments (attachment_id, thread_id, location_id, payload_json)
+      VALUES ('attached', ${threadId}, 'attached', ${JSON.stringify({ role: "working" })})`;
+    const held = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    const removal = yield* withCheckpointRestoreReservation(
+      fs,
+      path,
+      attached,
+      Deferred.succeed(held, undefined).pipe(Effect.andThen(Deferred.await(release))),
+    ).pipe(Effect.forkScoped);
+    yield* Deferred.await(held);
+    const turn = yield* dispatch(undefined).pipe(Effect.forkScoped);
+    yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 1500)));
+    assert.equal((yield* orchestrator.getThreadProjection(threadId)).runs[0]?.status, "starting");
+    assert.isEmpty(fakeAgy.agys);
+    yield* Deferred.succeed(release, undefined);
+    yield* Fiber.join(removal);
+    assert.equal((yield* Fiber.join(turn)).run.status, "completed");
+  }).pipe(Effect.scoped, Effect.provide(Layer.merge(layer, NodeServices.layer)));
+});
+
+// Catches a conversation with attached locations that runs in its own worktree starting without
+// it after maintenance removed it.
+it.effect("restores a removed worktree for a conversation with working locations", () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "turn-start-restore-")));
+  const repository = join(root, "repo");
+  const worktree = join(root, "worktrees", "prepared", "topic");
+  const git = (...args: Array<string>) =>
+    execFileSync("git", [
+      ...["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"],
+      ...args,
+    ]);
+  git("init", "-q", "-b", "main", repository);
+  git("-C", repository, "commit", "-q", "--allow-empty", "-m", "init");
+  git("-C", repository, "branch", "topic");
+  const createdAt = "2026-12-25T00:00:00.000Z";
+  const { layer, start } = antigravityThread("antigravity-restored-worktree", {
+    settings: { worktreesDirectory: join(root, "worktrees") },
+    projectService: Layer.mock(ProjectService.ProjectService)({
+      getById: (id) => Effect.succeed(Option.some({ id, workspaceRoot: repository } as never)),
+    }),
+    conversationContext: {
+      threadId,
+      revision: 1,
+      createdAt,
+      executionCwd: worktree,
+      locations: [],
+    },
+  });
+  return Effect.gen(function* () {
+    const { send, orchestrator } = yield* start;
+    yield* orchestrator.dispatch({
+      type: "thread.metadata.update",
+      commandId: CommandId.make("own-worktree"),
+      threadId,
+      workspaceRoot: worktree,
+      worktreePath: worktree,
+      branch: "topic",
+    });
+    yield* send(undefined);
+    assert.isTrue(existsSync(join(worktree, ".git")));
+  }).pipe(
+    Effect.ensuring(Effect.sync(() => rmSync(root, { recursive: true, force: true }))),
+    Effect.provide(layer),
+  );
+});
+
+// Rejects checkpoint.rollback when another run arrived since the user confirmed, leaving history
+// and workspace files intact, while matching and omitted expectedLatestRunId still roll back.
+it.effect("guards checkpoint.rollback against a newer run with expectedLatestRunId", () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "rollback-expected-run-")));
+  const repository = join(root, "repo");
+  const worktree = join(root, "worktrees", "prepared", "topic");
+  const note = join(worktree, "note.txt");
+  const git = (...args: Array<string>) =>
+    execFileSync("git", [
+      ...["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"],
+      ...args,
+    ]);
+  git("init", "-q", "-b", "main", repository);
+  writeFileSync(join(repository, "note.txt"), "v1");
+  git("-C", repository, "add", "note.txt");
+  git("-C", repository, "commit", "-q", "-m", "init");
+  git("-C", repository, "worktree", "add", "-q", "-b", "topic", worktree);
+
+  const { layer, start } = antigravityThread("rollback-expected-latest-run-id", {
+    settings: { worktreesDirectory: join(root, "worktrees") },
+    projectService: Layer.mock(ProjectService.ProjectService)({
+      getById: (id) => Effect.succeed(Option.some({ id, workspaceRoot: repository } as never)),
+    }),
+  });
+
+  return Effect.gen(function* () {
+    const { send, orchestrator } = yield* start;
+    yield* orchestrator.dispatch({
+      type: "thread.metadata.update",
+      commandId: CommandId.make("own-worktree"),
+      threadId,
+      workspaceRoot: worktree,
+      worktreePath: worktree,
+      branch: "topic",
+    });
+
+    const waitRolledBack = Effect.fn(function* (runId: string) {
+      for (let tick = 0; tick < 300; tick++) {
+        const current = yield* orchestrator.getThreadProjection(threadId);
+        assert.isNotOk(current.thread.rollbackFailure);
+        if (current.runs.some((run) => run.id === runId && run.status === "rolled_back")) {
+          return current;
+        }
+        yield* TestClock.adjust("100 millis");
+        yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 10)));
+      }
+      return assert.fail(`Rollback of ${runId} did not finish`);
+    });
+
+    const turn1 = yield* send(undefined);
+    const turn2 = yield* send(undefined);
+    writeFileSync(note, "v3");
+
+    const baseline = turn2.projection.checkpoints.find(
+      (c) => (c.appRunOrdinal ?? c.ordinalWithinScope) === 0,
+    )!;
+    const afterTurn1 = turn2.projection.checkpoints.find(
+      (c) => c.appRunOrdinal === turn1.run.ordinal,
+    )!;
+
+    // A stale expectedLatestRunId (turn 1) is rejected after turn 2 arrives, with no changes.
+    const rejected = yield* Effect.flip(
+      orchestrator.dispatch({
+        type: "checkpoint.rollback",
+        commandId: CommandId.make("rewind-stale"),
+        threadId,
+        checkpointId: baseline.id,
+        scopeId: baseline.scopeId,
+        restoreFiles: true,
+        expectedLatestRunId: turn1.run.id,
+      }),
+    );
+    assert.equal(rejected._tag, "OrchestratorDispatchError");
+    assert.include(String(rejected.cause), "another run before rollback");
+
+    const unchanged = yield* orchestrator.getThreadProjection(threadId);
+    assert.equal(unchanged.thread.rollbackRequestId, null);
+    assert.deepEqual(
+      unchanged.runs.map((run) => [run.id, run.status]),
+      [
+        [turn1.run.id, "completed"],
+        [turn2.run.id, "completed"],
+      ],
+    );
+    assert.equal(readFileSync(note, "utf8"), "v3");
+
+    // Matching expectedLatestRunId rolls back turn 2 and restores the file to after turn 1.
+    yield* orchestrator.dispatch({
+      type: "checkpoint.rollback",
+      commandId: CommandId.make("rewind-matching-turn2"),
+      threadId,
+      checkpointId: afterTurn1.id,
+      scopeId: afterTurn1.scopeId,
+      restoreFiles: true,
+      expectedLatestRunId: turn2.run.id,
+    });
+    const afterRewindTurn2 = yield* waitRolledBack(turn2.run.id);
+    assert.equal(
+      afterRewindTurn2.runs.find((run) => run.id === turn1.run.id)?.status,
+      "completed",
+    );
+    assert.equal(readFileSync(note, "utf8"), "v1");
+
+    // Rolled-back runs are ignored when checking expectedLatestRunId: turn 1 is now latest.
+    yield* orchestrator.dispatch({
+      type: "checkpoint.rollback",
+      commandId: CommandId.make("rewind-matching-turn1"),
+      threadId,
+      checkpointId: baseline.id,
+      scopeId: baseline.scopeId,
+      restoreFiles: true,
+      expectedLatestRunId: turn1.run.id,
+    });
+    yield* waitRolledBack(turn1.run.id);
+    assert.equal(readFileSync(note, "utf8"), "v1");
+
+    // Omitting expectedLatestRunId still rolls back (backwards compatibility for older clients).
+    const turn3 = yield* send(undefined);
+    const baselineAfterTurn3 = turn3.projection.checkpoints.find(
+      (c) => (c.appRunOrdinal ?? c.ordinalWithinScope) === 0,
+    )!;
+    yield* orchestrator.dispatch({
+      type: "checkpoint.rollback",
+      commandId: CommandId.make("rewind-omitted"),
+      threadId,
+      checkpointId: baselineAfterTurn3.id,
+      scopeId: baselineAfterTurn3.scopeId,
+      restoreFiles: false,
+    });
+    yield* waitRolledBack(turn3.run.id);
+  }).pipe(
+    Effect.ensuring(Effect.sync(() => rmSync(root, { recursive: true, force: true }))),
+    Effect.provide(layer),
+  );
 });

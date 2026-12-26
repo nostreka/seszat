@@ -2,6 +2,7 @@ import {
   AuthEnvironmentMaintainScope,
   AuthDiagnosticsReadScope,
   AuthFilesystemReadScope,
+  AuthFilesystemWriteScope,
   AuthProvidersManageScope,
   AuthSettingsWriteScope,
   AuthAccessWriteScope,
@@ -16,6 +17,8 @@ import {
   TurnItemId,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
+  AuthPreviewOperateScope,
+  clientRpcRequiredScopes,
   AuthPersonClientScopes,
   AuthSourceControlWriteScope,
   AuthTerminalReadScope,
@@ -420,6 +423,78 @@ it.effect("hands out a link code or a guest link only within what the session it
     expect(handled).toBe(1);
     yield* supervisor[WS_METHODS.guestShareCreate]({ threadId }).pipe(Effect.exit);
     expect(handled).toBe(2);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("lets a conversation grant decline a link request but not make the link", () =>
+  Effect.gen(function* () {
+    const group = WsRpcGroup.omit(
+      ...[...WsRpcGroup.requests.keys()].filter(
+        (
+          tag,
+        ): tag is Exclude<
+          keyof typeof RPC_REQUIRED_SCOPES,
+          typeof WS_METHODS.peerLinksAnswerRequest
+        > => tag !== WS_METHODS.peerLinksAnswerRequest,
+      ),
+    );
+    const handled: string[] = [];
+    const handler = group.toLayerHandler(WS_METHODS.peerLinksAnswerRequest, ({ answer }) =>
+      Effect.sync(() => {
+        handled.push(answer.type);
+      }),
+    );
+    const clientWith = (...args: Parameters<typeof RpcAuthorization.layer>) =>
+      RpcTest.makeClient(group).pipe(
+        Effect.provide(Layer.merge(handler, RpcAuthorization.layer(...args))),
+      );
+    const conversation = [
+      AuthOrchestrationReadScope,
+      AuthOrchestrationOperateScope,
+      AuthPreviewOperateScope,
+    ];
+    const environmentId = EnvironmentId.make("environment-box");
+    const request = { threadId: ThreadId.make("thread"), turnItemId: TurnItemId.make("item") };
+    const decline = { ...request, answer: { type: "decline" as const } };
+    const link = {
+      ...request,
+      answer: {
+        type: "link" as const,
+        urls: ["https://box.example"] as const,
+        access: "read-only" as const,
+        pairingCode: "code",
+      },
+    };
+
+    const client = yield* clientWith(conversation);
+    yield* client[WS_METHODS.peerLinksAnswerRequest](decline);
+    yield* client[WS_METHODS.peerLinksAnswerRequest]({
+      ...request,
+      answer: { type: "use-existing", environmentId },
+    });
+    expect(yield* client[WS_METHODS.peerLinksAnswerRequest](link).pipe(Effect.flip)).toMatchObject({
+      requiredPermission: AuthAccessWriteScope,
+    });
+    expect(handled).toEqual(["decline", "use-existing"]);
+
+    // Linked machines stay the environment owner's, even in a person's own thread.
+    const person = yield* clientWith(conversation, {
+      checkAccess: () => Effect.succeed({ sees: true, owns: true }),
+    });
+    expect(
+      yield* person[WS_METHODS.peerLinksAnswerRequest](decline).pipe(Effect.flip),
+    ).toMatchObject({ message: "This belongs to the environment's owner." });
+    expect(handled).toHaveLength(2);
+
+    for (const input of [
+      undefined,
+      { ...request, answer: { type: "later" } },
+      { answer: { type: "decline" } },
+      { ...request, answer: "decline" },
+    ])
+      expect(clientRpcRequiredScopes(WS_METHODS.peerLinksAnswerRequest, input)).toEqual([
+        AuthAccessWriteScope,
+      ]);
   }).pipe(Effect.scoped),
 );
 
@@ -975,6 +1050,13 @@ it.effect("keeps a person who is not the environment owner to their own conversa
 
     expect(yield* call(WS_METHODS.subscribeVcsStatus, { cwd: "/home/owner" })).toBe(ownerOnly);
     expect(yield* call(WS_METHODS.conversationLocationsChange, { threadId: mine })).not.toBe("ran");
+    expect(
+      yield* call(WS_METHODS.conversationLocationsChange, {
+        threadId: mine,
+        change: { type: "prepare", sourceLocationId: "loc-1" },
+      }),
+    ).toBe(ownerOnly);
+    expect(yield* call(WS_METHODS.conversationLocationsRetry, { threadId: mine })).toBe(ownerOnly);
     expect(yield* call(WS_METHODS.conversationLocationsRead, { threadId: shared })).toBe(
       threadOwnerOnly,
     );
@@ -1016,4 +1098,83 @@ it.effect("keeps a person who is not the environment owner to their own conversa
     ).toBe("ran");
     expect(yield* command("thread.create", mine, { workspaceRoot: "/home/owner" })).toBe(ownerOnly);
   }),
+);
+
+it.effect(
+  "requires orchestration:operate for prepare by sourceLocationId and retry, and filesystem:write for other location changes",
+  () =>
+    Effect.gen(function* () {
+      const callWith = (
+        scopes: ReadonlyArray<Parameters<typeof RpcAuthorization.layer>[0][number]>,
+        method: string,
+        payload: unknown,
+      ) =>
+        Effect.gen(function* () {
+          const authorize = yield* RpcScopeAuthorization;
+          return yield* authorize(Effect.succeed("ran" as never), {
+            rpc: { _tag: method },
+            payload,
+          } as never).pipe(
+            Effect.match({
+              onFailure: (error) => (error as { readonly requiredScope?: string }).requiredScope,
+              onSuccess: () => "ran",
+            }),
+          );
+        }).pipe(Effect.provide(RpcAuthorization.layer(scopes)));
+
+      const threadId = ThreadId.make("thread-loc-auth");
+      const prepareById = {
+        threadId,
+        change: { type: "prepare", sourceLocationId: "loc-expired" },
+      };
+      const prepareByPath = {
+        threadId,
+        change: { type: "prepare", source: { type: "path", cwd: "/tmp/repo" } },
+      };
+      const attach = {
+        threadId,
+        change: { type: "attach", role: "working", source: { type: "path", cwd: "/tmp/repo" } },
+      };
+
+      expect(
+        yield* callWith(
+          [AuthOrchestrationReadScope],
+          WS_METHODS.conversationLocationsChange,
+          prepareById,
+        ),
+      ).toBe(AuthOrchestrationOperateScope);
+      expect(
+        yield* callWith(
+          [AuthOrchestrationOperateScope],
+          WS_METHODS.conversationLocationsChange,
+          prepareById,
+        ),
+      ).toBe("ran");
+      expect(
+        yield* callWith(
+          [AuthOrchestrationOperateScope],
+          WS_METHODS.conversationLocationsChange,
+          prepareByPath,
+        ),
+      ).toBe(AuthFilesystemWriteScope);
+      expect(
+        yield* callWith(
+          [AuthOrchestrationOperateScope],
+          WS_METHODS.conversationLocationsChange,
+          attach,
+        ),
+      ).toBe(AuthFilesystemWriteScope);
+      expect(
+        yield* callWith([AuthOrchestrationReadScope], WS_METHODS.conversationLocationsRetry, {
+          threadId,
+          commandId: "op-1",
+        }),
+      ).toBe(AuthOrchestrationOperateScope);
+      expect(
+        yield* callWith([AuthOrchestrationOperateScope], WS_METHODS.conversationLocationsRetry, {
+          threadId,
+          commandId: "op-1",
+        }),
+      ).toBe("ran");
+    }),
 );

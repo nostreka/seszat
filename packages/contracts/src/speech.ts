@@ -11,6 +11,9 @@ export const CloudSpeechApiKey = TrimmedNonEmptyString.check(
 
 export const CloudSpeechProvider = Schema.Literals(["openai", "xai", "openrouter", "elevenlabs"]);
 export type CloudSpeechProvider = typeof CloudSpeechProvider.Type;
+/** One choice per environment, so every client dictates with the same engine. */
+export const DictationEngine = Schema.Literals(["local", ...CloudSpeechProvider.literals]);
+export type DictationEngine = typeof DictationEngine.Type;
 export const CLOUD_SPEECH_LABELS = {
   openai: "OpenAI",
   xai: "Grok Voice Transcribe",

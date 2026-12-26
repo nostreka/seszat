@@ -13,9 +13,11 @@ import {
   type OrchestrationV2PreparedWorkspace,
   type ProjectId,
   type ProviderInstanceId,
+  type RepositoryIdentity,
   type ThreadId,
 } from "@seszat/contracts";
 import { formatConversationContext } from "@seszat/shared/conversationContext";
+import * as HostProcess from "@seszat/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -34,7 +36,10 @@ import { EffectOutboxV2 } from "../orchestration-v2/EffectOutbox.ts";
 import { ProviderAdapterRegistryV2 } from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingErrors.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
-import { SourceLocationRegistry } from "../sourceRecording/SourceLocationRegistry.ts";
+import {
+  sameGitCommonDirectory,
+  SourceLocationRegistry,
+} from "../sourceRecording/SourceLocationRegistry.ts";
 import { SourceLocationStore } from "../sourceRecording/SourceLocationStore.ts";
 import { SourceRecordingService } from "../sourceRecording/SourceRecordingService.ts";
 import {
@@ -48,9 +53,10 @@ import {
 } from "../workspace/WorkingLocationPreparationDelegatedState.ts";
 import { RepositoryIdentityResolver } from "../project/RepositoryIdentityResolver.ts";
 import { GitVcsDriver } from "../vcs/GitVcsDriver.ts";
-import { continueAsRepository } from "./ConversationContextService.ts";
+import { continueAsRepository, readOrExplain } from "./ConversationContextService.ts";
 import { ConversationLocationStore } from "./ConversationLocationStore.ts";
 import { LocationInstructions } from "./LocationInstructions.ts";
+import { RepositoryCheckouts } from "./RepositoryCheckouts.ts";
 
 const isLocationError = Schema.is(ConversationLocationError);
 
@@ -93,6 +99,14 @@ export class ConversationLocationService extends Context.Service<
     readonly read: (
       threadId: ThreadId,
     ) => Effect.Effect<ConversationLocationsResult, ConversationLocationError>;
+    /**
+     * Whether `sourceLocationId` is an expired working location of `threadId` or an active
+     * reference for the same repository, so re-preparing it stays within this conversation.
+     */
+    readonly isExpiredLocationPrepare: (
+      threadId: ThreadId,
+      sourceLocationId: LocationId,
+    ) => Effect.Effect<boolean, ConversationLocationError>;
     /**
      * Validate a delegated worktree request from SQLite metadata before model allocation,
      * without fetching or creating a worktree on disk.
@@ -160,10 +174,21 @@ export const layer = Layer.effect(
     const scratch = yield* ManagedProjectFolders;
     const git = yield* GitVcsDriver;
     const repositories = yield* RepositoryIdentityResolver;
+    const checkouts = yield* RepositoryCheckouts;
+    const platform = yield* HostProcess.Platform;
+    const sameRepository = (
+      a: { readonly location: SourceLocation; readonly repository?: RepositoryIdentity | null },
+      b: { readonly location: SourceLocation; readonly repository?: RepositoryIdentity | null },
+    ): boolean =>
+      a.location.id === b.location.id ||
+      sameGitCommonDirectory(platform, a.location, b.location) ||
+      (a.repository?.canonicalKey !== undefined &&
+        b.repository?.canonicalKey !== undefined &&
+        a.repository.canonicalKey.toLowerCase() === b.repository.canonicalKey.toLowerCase());
     const delegatedState = makeDelegatedWorkspacePreparationStore({ config, fs, path });
     // A base the repository has locally (branch, tag or commit) is used as Git reads it, so a
-    // parent's unpushed branch works. Only an omitted base, `<remote>/<branch>` or a name the
-    // repository lacks starts from the fetched remote branch.
+    // parent's unpushed branch works. An omitted base, `<remote>/<branch>`, a name the repository
+    // lacks and a default branch without commits of its own start from the fetched remote branch.
     const baseRemoteName = Effect.fn("ConversationLocationService.baseRemoteName")(function* (
       cwd: string,
       baseRef: string | undefined,
@@ -182,7 +207,26 @@ export const layer = Layer.effect(
         args: ["rev-parse", "--verify", "--quiet", "--end-of-options", `${baseRef}^{commit}`],
         allowNonZeroExit: true,
       });
-      return local.exitCode === 0 ? undefined : yield* git.resolvePrimaryRemoteName(cwd);
+      if (local.exitCode !== 0) return yield* git.resolvePrimaryRemoteName(cwd);
+      const remoteName = yield* git
+        .resolvePrimaryRemoteName(cwd)
+        .pipe(Effect.orElseSucceed(() => undefined));
+      if (
+        remoteName === undefined ||
+        baseRef !== (yield* git.resolveDefaultBranchName(cwd, remoteName))
+      )
+        return undefined;
+      const own = yield* git.execute({
+        operation: "ConversationLocationService.baseRemoteName",
+        cwd,
+        args: [
+          "rev-list",
+          "--count",
+          `refs/remotes/${remoteName}/${baseRef}..refs/heads/${baseRef}`,
+        ],
+        allowNonZeroExit: true,
+      });
+      return own.exitCode === 0 && own.stdout.trim() === "0" ? remoteName : undefined;
     });
     const waiters = new Map<
       CommandId,
@@ -494,6 +538,7 @@ export const layer = Layer.effect(
             }
 
             const change = operation.change;
+            const requestedAttachments = new Set<CommandId>();
             if (change.type === "detach") {
               const target = attachments.find((entry) => entry.id === change.attachmentId);
               if (!target)
@@ -511,6 +556,7 @@ export const layer = Layer.effect(
                   change.source.type === "location"
                     ? yield* locationById(change.source.locationId)
                     : yield* registry.adopt({ cwd: change.source.cwd, mode: change.role });
+                if (role === "reference") yield* checkouts.refresh(sourceLocation);
                 source = {
                   type: role === "working" ? "directory" : "reference",
                   path: sourceLocation.cwd,
@@ -527,13 +573,61 @@ export const layer = Layer.effect(
                         entry.locationId === sourceLocation.id && entry.detachedAt === null,
                     )?.projectId ?? null;
                 } else {
-                  const reference = attachments.find(
-                    (entry) => entry.locationId === change.sourceLocationId,
+                  const activeSource = attachments.find(
+                    (entry) =>
+                      entry.detachedAt === null && entry.locationId === change.sourceLocationId,
                   );
-                  if (!reference)
-                    return yield* fail("Select a repository attached to this conversation.");
-                  projectId = reference.projectId;
-                  sourceLocation = yield* locationById(change.sourceLocationId);
+                  if (activeSource) {
+                    projectId = activeSource.projectId;
+                    sourceLocation = yield* locationById(change.sourceLocationId);
+                  } else {
+                    const history = yield* store.attachments(threadId, true);
+                    const expired = [...history]
+                      .reverse()
+                      .find(
+                        (entry) =>
+                          entry.locationId === change.sourceLocationId && entry.role === "working",
+                      );
+                    if (!expired)
+                      return yield* fail("Select a repository attached to this conversation.");
+                    const expiredRow = yield* sourceStore.get(expired.locationId);
+                    if (
+                      expiredRow === null ||
+                      expiredRow.releasePending ||
+                      !(yield* registry.isRetainedMissing(expiredRow.location))
+                    )
+                      return yield* fail("Select a repository attached to this conversation.");
+                    const expiredLocation = expiredRow.location;
+                    projectId = expired.projectId;
+                    // Prefer an attached reference for the same repository when available.
+                    const matchingReference = attachments.find((entry) => {
+                      if (entry.detachedAt !== null || entry.role !== "reference") return false;
+                      const loc = locations.get(entry.locationId);
+                      if (!loc || loc.gitDirectory === null) return false;
+                      return sameRepository({ location: loc }, { location: expiredLocation });
+                    });
+                    if (matchingReference) {
+                      projectId = matchingReference.projectId ?? expired.projectId;
+                      sourceLocation = locations.get(matchingReference.locationId)!;
+                    } else {
+                      // No attached reference: validate the retained repository identity so
+                      // same-path replacement validation stays intact before preparing fresh.
+                      yield* registry.validateRepository(expiredLocation);
+                      const common = expiredLocation.gitCommonDirectory;
+                      const mainCheckout =
+                        common !== null && path.basename(common) === ".git"
+                          ? path.dirname(common)
+                          : null;
+                      if (mainCheckout === null || !(yield* fs.exists(mainCheckout)))
+                        return yield* fail(
+                          "No local repository checkout is available to prepare a fresh workspace from this expired location.",
+                        );
+                      sourceLocation = yield* registry.adopt({
+                        cwd: mainCheckout,
+                        mode: "reference",
+                      });
+                    }
+                  }
                 }
                 if (sourceLocation.gitDirectory === null)
                   return yield* fail(
@@ -590,7 +684,7 @@ export const layer = Layer.effect(
                 return yield* fail(
                   "Only a prepared working directory can include other checkouts.",
                 );
-              const checkouts = yield* Effect.forEach(
+              const preparedCheckouts = yield* Effect.forEach(
                 [source, ...extra.map((path) => ({ type: "directory" as const, path }))],
                 (checkout, index) =>
                   Effect.gen(function* () {
@@ -602,7 +696,9 @@ export const layer = Layer.effect(
                       operationId: id,
                       threadId,
                       source: checkout,
-                      ...(preparedWorktree ? { runSetup: false } : {}),
+                      ...(preparedWorktree || (change.type === "prepare" && change.sourceOnly)
+                        ? { runSetup: false }
+                        : {}),
                       ...(projectId === null ? {} : { projectId }),
                       ...(index === 0
                         ? { onResolved: (resolved) => update({ preparation: resolved }) }
@@ -619,7 +715,7 @@ export const layer = Layer.effect(
                   }),
                 { concurrency: 4 },
               );
-              for (const { id, prepared, location } of checkouts) {
+              for (const { id, prepared, location } of preparedCheckouts) {
                 const existing = attachments.find(
                   (entry) =>
                     entry.locationId === location.id &&
@@ -652,6 +748,7 @@ export const layer = Layer.effect(
                   detachedAt: null,
                 };
                 if (!existing) attachments.push(attachment);
+                requestedAttachments.add(attachment.id);
                 locations.set(location.id, location);
                 if (id === operationId) yield* update({ attachmentId: attachment.id });
               }
@@ -666,16 +763,26 @@ export const layer = Layer.effect(
                 (entry) =>
                   Effect.gen(function* () {
                     const location = locations.get(entry.locationId)!;
-                    return {
+                    const next = {
                       attachmentId: entry.id,
                       location,
                       role: entry.role,
                       baselineId: entry.baselineId,
-                      instructions:
-                        (change.type === "detach"
-                          ? current?.locations.find((item) => item.attachmentId === entry.id)
-                              ?.instructions
-                          : undefined) ?? (yield* instructions.read(location)),
+                    };
+                    // Other locations keep their recorded instructions until the next run
+                    // reads them again, so an oversized folder cannot block this change.
+                    const recorded =
+                      change.type === "refresh" || requestedAttachments.has(entry.id)
+                        ? undefined
+                        : current?.locations.find((item) => item.attachmentId === entry.id);
+                    if (recorded) return { ...recorded, ...next };
+                    const read = instructions.read(location);
+                    return {
+                      ...next,
+                      ...(yield* requestedAttachments.size > 0 &&
+                      !requestedAttachments.has(entry.id)
+                        ? readOrExplain(read)
+                        : Effect.map(read, (instructions) => ({ instructions }))),
                     };
                   }),
                 { concurrency: 4 },
@@ -1045,13 +1152,120 @@ export const layer = Layer.effect(
                 appliedAt: DateTime.formatIso(yield* DateTime.now),
               });
             }
+            const attached = snapshot.locations.find(
+              (entry) =>
+                entry.attachmentId === operation.attachmentId && entry.role === "reference",
+            );
+            const notice = attached ? yield* checkouts.notice(attached.location) : null;
+            const context = formatConversationContext(snapshot);
             return {
               ...operation,
-              context: formatConversationContext(snapshot),
+              context: notice === null ? context : `${notice}\n\n${context}`,
               contextRevision: snapshot.revision,
             };
           }),
         ),
+    );
+
+    const readLocations = Effect.fn("ConversationLocationService.read")((threadId: ThreadId) =>
+      wrap(
+        Effect.gen(function* () {
+          yield* threads.getThreadRecords(threadId, []);
+          const snapshot = yield* sql.withTransaction(
+            Effect.gen(function* () {
+              return {
+                entries: yield* store.list(threadId, true),
+                desiredRevision: yield* store.latestRevision(threadId),
+                appliedRevision: yield* store.appliedRevision(threadId),
+                operations: yield* store.operations(threadId),
+              };
+            }),
+          );
+          const active: Array<ConversationLocationsResult["attachments"][number]> = [];
+          const expiredCandidates: Array<ConversationLocationsResult["attachments"][number]> = [];
+          for (const entry of snapshot.entries) {
+            const isExpiredWorking =
+              entry.attachment.role === "working" &&
+              (yield* registry
+                .isRetainedMissing(entry.location)
+                .pipe(Effect.catch(() => Effect.succeed(false))));
+            if (isExpiredWorking) {
+              const stored =
+                entry.attachment.detachedAt === null
+                  ? yield* sourceStore.get(entry.location.id)
+                  : null;
+              expiredCandidates.push({
+                ...entry,
+                attachment:
+                  entry.attachment.detachedAt === null
+                    ? {
+                        ...entry.attachment,
+                        detachedAt: stored?.health.checkedAt ?? entry.attachment.attachedAt,
+                      }
+                    : entry.attachment,
+              });
+              continue;
+            }
+            if (entry.attachment.detachedAt === null) {
+              active.push(entry);
+            }
+          }
+          const activeWorking = active.filter((entry) => entry.attachment.role === "working");
+          const sameExpiredGroup = (
+            a: ConversationLocationsResult["attachments"][number],
+            b: ConversationLocationsResult["attachments"][number],
+          ): boolean =>
+            a.location.id === b.location.id ||
+            sameGitCommonDirectory(platform, a.location, b.location) ||
+            (a.location.gitCommonDirectoryIdentity === null &&
+              b.location.gitCommonDirectoryIdentity === null &&
+              a.repository?.canonicalKey !== undefined &&
+              b.repository?.canonicalKey !== undefined &&
+              a.repository.canonicalKey.toLowerCase() === b.repository.canonicalKey.toLowerCase());
+          const latestExpired: Array<ConversationLocationsResult["attachments"][number]> = [];
+          for (const entry of expiredCandidates) {
+            if (activeWorking.some((working) => sameRepository(working, entry))) continue;
+            const existingIndex = latestExpired.findIndex((existing) =>
+              sameExpiredGroup(existing, entry),
+            );
+            if (existingIndex === -1) {
+              latestExpired.push(entry);
+            } else {
+              latestExpired[existingIndex] = entry;
+            }
+          }
+          return {
+            threadId,
+            attachments: [...active, ...latestExpired],
+            desiredRevision: snapshot.desiredRevision,
+            appliedRevision: snapshot.appliedRevision,
+            operations: snapshot.operations,
+          };
+        }),
+      ),
+    );
+
+    const isExpiredLocationPrepare = Effect.fn(
+      "ConversationLocationService.isExpiredLocationPrepare",
+    )((threadId: ThreadId, sourceLocationId: LocationId) =>
+      Effect.gen(function* () {
+        const { attachments } = yield* readLocations(threadId);
+        const expiredWorking = attachments.filter(
+          (entry) => entry.attachment.detachedAt !== null && entry.attachment.role === "working",
+        );
+        if (expiredWorking.length === 0) return false;
+        if (expiredWorking.some((entry) => entry.location.id === sourceLocationId)) return true;
+        const activeRef = attachments.find(
+          (entry) =>
+            entry.attachment.detachedAt === null &&
+            entry.attachment.role === "reference" &&
+            entry.location.id === sourceLocationId,
+        );
+        return (
+          activeRef !== undefined &&
+          expiredWorking.some((expired) => sameRepository(activeRef, expired))
+        );
+      }),
     );
 
     return ConversationLocationService.of({
@@ -1088,24 +1302,8 @@ export const layer = Layer.effect(
             return operation?.threadId === threadId ? operation : null;
           }),
         ),
-      read: Effect.fn("ConversationLocationService.read")((threadId) =>
-        wrap(
-          Effect.gen(function* () {
-            yield* threads.getThreadRecords(threadId, []);
-            return yield* sql.withTransaction(
-              Effect.gen(function* () {
-                return {
-                  threadId,
-                  attachments: yield* store.list(threadId),
-                  desiredRevision: yield* store.latestRevision(threadId),
-                  appliedRevision: yield* store.appliedRevision(threadId),
-                  operations: yield* store.operations(threadId),
-                };
-              }),
-            );
-          }),
-        ),
-      ),
+      read: readLocations,
+      isExpiredLocationPrepare,
     });
   }),
 );

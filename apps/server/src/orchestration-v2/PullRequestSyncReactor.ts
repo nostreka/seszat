@@ -2,7 +2,6 @@ import {
   CommandId,
   isOrchestrationV2WorkActive,
   type OrchestrationV2TurnItem,
-  type ProjectId,
   type PullRequestSummary,
   type ThreadId,
   type ThreadPullRequestKey,
@@ -319,22 +318,13 @@ const isPullRequestProviderError = Schema.is(PullRequestProviderError);
 
 type SnapshotFields = Omit<ThreadPullRequestSnapshot, "syncedAt">;
 
-type ProjectThreadPullRequests = ProjectionStore.ProjectionThreadPullRequests & {
-  readonly projectId: ProjectId;
-};
-
 interface LinkEntry {
-  readonly thread: ProjectThreadPullRequests;
+  readonly thread: ProjectionStore.ProjectionThreadPullRequests;
   readonly link: ThreadPullRequestLink;
 }
 
-// Pull request reads go through a project's checkout and credentials.
-const hasProject = (
-  thread: ProjectionStore.ProjectionThreadPullRequests,
-): thread is ProjectThreadPullRequests => thread.projectId !== null;
-
 const referenceOf = ({ thread, link }: LinkEntry) => ({
-  projectId: thread.projectId,
+  projectId: thread.projectId ?? PullRequestService.HOST_PULL_REQUESTS_PROJECT_ID,
   host: normalizeThreadPullRequestKey(link).host,
   repository: link.repository,
   number: link.number,
@@ -580,7 +570,6 @@ export const make = Effect.gen(function* () {
 
     const groups = new Map<string, Array<LinkEntry>>();
     for (const thread of threads) {
-      if (!hasProject(thread)) continue;
       for (const link of visibleThreadPullRequests(thread.pullRequests ?? [])) {
         // Reads depend on the project's checkout and credentials, including their failures.
         const key = `${thread.projectId}\0${threadPullRequestKeyOf(link)}`;

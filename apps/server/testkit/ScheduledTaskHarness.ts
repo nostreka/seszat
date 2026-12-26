@@ -22,6 +22,7 @@ import * as CheckpointStore from "../src/checkpointing/CheckpointStore.ts";
 import * as ServerConfig from "../src/config.ts";
 import { ModelRoutingService } from "../src/orchestration-v2/ModelRoutingService.ts";
 import { AutomaticWorkAdmission } from "../src/maintenance/AutomaticWorkAdmission.ts";
+import { WorkspaceStorageReservations } from "../src/maintenance/WorkspaceStorageReservations.ts";
 import * as GitWorkflow from "../src/git/GitWorkflowService.ts";
 import { CodexProviderCapabilities } from "../src/orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import * as CommandReceiptStore from "../src/orchestration-v2/CommandReceiptStore.ts";
@@ -310,7 +311,11 @@ function makeScheduledTaskDepsLayer(options: ScheduledTaskDepsOptions = {}) {
   const layerNoScriptRunner = Layer.succeed(ProjectSetupScriptRunner.ProjectSetupScriptRunner, {
     runForThread: () => Effect.succeed({ status: "no-script" as const }),
   });
+  const layerStorageReservations = Layer.mock(WorkspaceStorageReservations)({
+    reserve: () => Effect.void,
+  });
   const layerWorkingLocations = WorkingLocationPreparation.layer.pipe(
+    Layer.provide(layerStorageReservations),
     Layer.provide(
       Layer.mergeAll(
         layerGit,
@@ -415,6 +420,7 @@ function makeScheduledTaskDepsLayer(options: ScheduledTaskDepsOptions = {}) {
     layerProjectService,
     Layer.succeed(ScheduledTaskService.ScheduledTaskWebhookOrigin, options.origin ?? null),
   ).pipe(
+    Layer.provide(layerStorageReservations),
     Layer.provideMerge(
       Layer.succeed(AutomaticWorkAdmission, {
         blockedReason: options.blockedReason ?? Effect.succeed(null),

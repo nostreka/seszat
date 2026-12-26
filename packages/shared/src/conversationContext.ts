@@ -103,6 +103,13 @@ export function formatConversationContext(
     blocks.push(
       `Location ${entry.location.id}: ${JSON.stringify(entry.location.cwd)} (${entry.role}).`,
     );
+    if (entry.instructionsError !== undefined) {
+      blocks.push(
+        entry.instructions.length === 0
+          ? `The instructions of this location are unknown: ${entry.instructionsError} Before working there, look for AGENTS.md and CLAUDE.md files that govern the exact path.`
+          : `The instructions of this location could not be read again for this turn, so the text recorded earlier is given and may be out of date. Before working there, check it against the AGENTS.md and CLAUDE.md files on disk. For this location they take precedence over the recorded text. The turn itself is not blocked. Reason: ${entry.instructionsError}`,
+      );
+    }
     const deferredScopes = new Set<string>();
     for (const instruction of entry.instructions) {
       if (!withinScope(entry.location.cwd, instruction.scopePath)) {

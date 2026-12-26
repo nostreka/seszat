@@ -49,6 +49,7 @@ import {
 import {
   applyShellStreamItem,
   applyThreadStreamItem,
+  coalesceThreadStreamItems,
   initialShellStreamState,
   initialThreadStreamState,
   type ShellStreamState,
@@ -150,6 +151,7 @@ export interface ResyncingThreadSubscriptionOptions {
   readonly acceptDedupedBodies?: boolean;
   readonly acceptCompactIds?: boolean;
   readonly acceptTextDeltas?: boolean;
+  readonly acceptCompactItemBodies?: boolean;
   readonly acceptPrunedOffWindowMessages?: boolean;
 }
 
@@ -287,6 +289,12 @@ export const makeDirectConnection = Effect.fn("SeszatSdk.makeDirectConnection")(
 
   const setState = (patch: Partial<ConnectionState>) =>
     SubscriptionRef.update(state, (current) => ({ ...current, ...patch }));
+
+  const clearTerminalErrorForConnect = SubscriptionRef.update(state, (current): ConnectionState =>
+    current.phase === "disconnected" || current.phase === "blocked"
+      ? { ...current, phase: "disconnected", lastError: null, retryAtEpochMs: null }
+      : current,
+  );
 
   const clearSession = SubscriptionRef.set(sessionRef, Option.none());
 
@@ -614,7 +622,11 @@ export const makeDirectConnection = Effect.fn("SeszatSdk.makeDirectConnection")(
             ),
           );
         }
-        if (current.phase === "blocked" || current.phase === "closed") {
+        if (
+          current.phase === "blocked" ||
+          current.phase === "closed" ||
+          (!reconnectEnabled && current.phase === "disconnected" && current.lastError !== null)
+        ) {
           return Effect.succeed<WaitEntry | null>({ _tag: "Terminal", state: current });
         }
         return Effect.succeed<WaitEntry | null>(null);
@@ -637,7 +649,12 @@ export const makeDirectConnection = Effect.fn("SeszatSdk.makeDirectConnection")(
             return Effect.fail(
               entry.state.lastError ??
                 new SeszatConnectionError({
-                  reason: entry.state.phase === "closed" ? "closed" : "authentication",
+                  reason:
+                    entry.state.phase === "closed"
+                      ? "closed"
+                      : entry.state.phase === "blocked"
+                        ? "authentication"
+                        : "transport",
                   detail: `Connection to ${label} entered ${entry.state.phase} state.`,
                 }),
             );
@@ -931,6 +948,9 @@ export const makeDirectConnection = Effect.fn("SeszatSdk.makeDirectConnection")(
             ...(threadOptions.acceptTextDeltas === true && mismatches < TEXT_DELTA_MISMATCH_LIMIT
               ? { acceptTextDeltas: true }
               : {}),
+            ...(threadOptions.acceptCompactItemBodies === true
+              ? { acceptCompactItemBodies: true }
+              : {}),
             ...(threadOptions.acceptPrunedOffWindowMessages === true
               ? { acceptPrunedOffWindowMessages: true }
               : {}),
@@ -938,6 +958,13 @@ export const makeDirectConnection = Effect.fn("SeszatSdk.makeDirectConnection")(
         });
 
       return subscribeDynamic(ORCHESTRATION_V2_WS_METHODS.subscribeThread, makeInput).pipe(
+        Stream.mapArray(
+          (chunk) =>
+            coalesceThreadStreamItems(chunk, state.sequence) as [
+              OrchestrationV2ThreadStreamItem,
+              ...Array<OrchestrationV2ThreadStreamItem>,
+            ],
+        ),
         Stream.mapEffect((item) =>
           Effect.sync(() => {
             if (item.kind === "snapshot") needsSnapshot = false;
@@ -972,9 +999,9 @@ export const makeDirectConnection = Effect.fn("SeszatSdk.makeDirectConnection")(
     authState,
     state,
     session: sessionRef,
-    connect: sendSignal("connect"),
+    connect: clearTerminalErrorForConnect.pipe(Effect.andThen(sendSignal("connect"))),
     disconnect: sendSignal("disconnect"),
-    reconnect: sendSignal("reconnect"),
+    reconnect: clearTerminalErrorForConnect.pipe(Effect.andThen(sendSignal("reconnect"))),
     close: Ref.set(closedRef, true).pipe(Effect.andThen(sendSignal("close"))),
     probe,
     waitUntilConnected,

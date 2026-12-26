@@ -38,6 +38,8 @@ import {
 export const SettingsSyncConnection = Schema.Struct({
   url: Schema.String,
   tokenFile: Schema.String,
+  /** False shares preferences only: this server keeps its own model policy and allocations. */
+  modelRouting: Schema.optionalKey(Schema.Boolean),
 });
 export function isSafeSettingsSyncUrl(value: string): boolean {
   try {

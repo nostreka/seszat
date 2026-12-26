@@ -1,4 +1,8 @@
 import { AutomaticWorkAdmission } from "../maintenance/AutomaticWorkAdmission.ts";
+import {
+  type WorkspaceStorageReservationError,
+  WorkspaceStorageReservations,
+} from "../maintenance/WorkspaceStorageReservations.ts";
 import { WorkingLocationPreparation } from "../workspace/WorkingLocationPreparation.ts";
 import { SourceRecordingService } from "../sourceRecording/SourceRecordingService.ts";
 import { SourceLocationRegistry } from "../sourceRecording/SourceLocationRegistry.ts";
@@ -133,7 +137,7 @@ export interface ThreadLaunchInput {
   /** The caller chose `title`, so a first message keeps it. */
   readonly titleRenamed?: boolean;
   readonly modelSelection: NewThreadModelSelection;
-  /** Client picks are checked as given. Scheduled jobs still require a routing allocation. */
+  /** Check concrete picks as given. Scheduled runs also respect account limits. */
   readonly admission?: "client" | "scheduled";
   readonly runtimeMode: RuntimeMode;
   readonly interactionMode: ProviderInteractionMode;
@@ -404,6 +408,7 @@ const make = Effect.gen(function* () {
   const projectCommands = yield* ProjectCommandExecutor;
   const fs = yield* FileSystem.FileSystem;
   const admission = yield* AutomaticWorkAdmission;
+  const reservations = yield* WorkspaceStorageReservations;
   const terminals = yield* TerminalManager.TerminalManager;
   const eventSink = yield* EventSink.EventSinkV2;
   const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
@@ -757,10 +762,45 @@ const make = Effect.gen(function* () {
     releaseWorkspace: Effect.Effect<void>,
     attachWorktree?: (cwd: string) => Effect.Effect<void, ConversationLocationError>,
   ) {
-    if (input.createdBy !== "user" || input.initialMessage?.scheduledTaskId !== undefined) {
+    const automatic =
+      input.createdBy !== "user" || input.initialMessage?.scheduledTaskId !== undefined;
+    const projectCommandsNow = projectCommandsFor(input, threadId);
+    const reservesStorage =
+      input.workspaceStrategy.type === "worktree" && (yield* projectCommandsNow) === "permitted";
+    let storageShortage: WorkspaceStorageReservationError | null = null;
+    // A project that tracks repositories moves into a task folder: its own folder, which need
+    // not be a repository, and a worktree of each tracked one.
+    const planTaskFolder =
+      input.workspaceStrategy.type === "worktree"
+        ? taskFolders.plan({
+            projectId: input.projectId,
+            repositories: input.workspaceStrategy.repositories,
+            // Nobody is there to choose repositories for a scheduled run.
+            uncapped: input.initialMessage?.scheduledTaskId !== undefined,
+            discoveredOptional: input.workspaceStrategy.discoveredOptional,
+          })
+        : Effect.succeed(null);
+    let plannedTaskFolder = planTaskFolder;
+    if (automatic || reservesStorage) {
       let waiting = false;
       while (true) {
-        const reason = yield* admission.blockedReason;
+        let reason = automatic ? yield* admission.blockedReason : null;
+        if (reason === null && reservesStorage) {
+          // Task folders can go to another volume. A plan that fails is reported where it is used.
+          plannedTaskFolder = yield* Effect.cached(planTaskFolder);
+          const plan = yield* plannedTaskFolder.pipe(Effect.orElseSucceed(() => null));
+          const directory =
+            plan === null ? undefined : ((yield* taskFolders.parentDirectory) ?? undefined);
+          const refused = yield* reservations
+            .reserve({ operationId: input.commandId, directory })
+            .pipe(
+              Effect.as(null),
+              Effect.catch((error) => Effect.succeed(error)),
+            );
+          // A person's launch waits its turn, but one that cannot fit fails instead of hanging.
+          if (refused !== null && !automatic && !refused.waitsForOthers) storageShortage = refused;
+          else reason = refused?.message ?? null;
+        }
         if (reason === null && !waiting) break;
         if (runId !== null)
           yield* threads
@@ -818,8 +858,9 @@ const make = Effect.gen(function* () {
         fiber: yield* Effect.fiber,
       });
     }
-    const projectCommandsNow = projectCommandsFor(input, threadId);
     yield* Effect.gen(function* () {
+      if (storageShortage !== null)
+        return yield* mapError(input, "provision-worktree", threadId)(storageShortage);
       const initialMessage = input.initialMessage;
       const generateBranchNameFor = Effect.fn("ThreadLaunchService.generateBranchNameFor")(
         function* (cwd: string, message: ThreadLaunchInitialMessage) {
@@ -884,20 +925,9 @@ const make = Effect.gen(function* () {
           })
           .pipe(Effect.mapError(mapError(input, "update-thread", threadId)));
       }
-      // A project that tracks repositories moves into a task folder: its own folder, which need
-      // not be a repository, and a worktree of each tracked one.
-      const taskPlan =
-        strategy.type === "worktree"
-          ? yield* taskFolders
-              .plan({
-                projectId: project.id,
-                repositories: strategy.repositories,
-                // Nobody is there to choose repositories for a scheduled run.
-                uncapped: input.initialMessage?.scheduledTaskId !== undefined,
-                discoveredOptional: strategy.discoveredOptional,
-              })
-              .pipe(Effect.mapError(mapError(input, "provision-worktree", threadId)))
-          : null;
+      const taskPlan = yield* plannedTaskFolder.pipe(
+        Effect.mapError(mapError(input, "provision-worktree", threadId)),
+      );
       const generatedTemporaryBranch =
         strategy.type === "worktree" && strategy.branch === undefined;
       let requestedBranch = generatedTemporaryBranch
@@ -1342,6 +1372,9 @@ const make = Effect.gen(function* () {
               .runForThread({
                 threadId,
                 waitForCompletion: true,
+                beforeRun: reservations
+                  .reserve({ operationId: input.commandId, directory: cwd })
+                  .pipe(Scope.provide(yield* Effect.scope)),
                 projectId: project.id,
                 projectCwd: project.workspaceRoot,
                 worktreePath: cwd,
@@ -1504,7 +1537,7 @@ const make = Effect.gen(function* () {
         }),
       ),
     );
-  });
+  }, Effect.scoped);
 
   const failPreparedRun = (
     input: Pick<PreparationInput, "commandId">,
@@ -1741,21 +1774,19 @@ const make = Effect.gen(function* () {
                 applicationAgent: input.applicationAgent !== undefined,
                 runtimeMode: input.runtimeMode,
                 context: {
-                  repositoryFree: input.projectId === null,
+                  repositoryFree: input.projectId === null && input.applicationAgent === undefined,
                   locationContext: !!input.attachLocation,
+                  ...(input.admission === "scheduled"
+                    ? { budgetCheckAt: yield* Clock.currentTimeMillis }
+                    : {}),
                 },
               };
               const selection =
-                input.admission === "client" && !("complexity" in choice)
-                  ? routing.checkThreadModel({ ...job, pin: choice })
-                  : routing
-                      .independent({
-                        ...job,
-                        ...("complexity" in choice
-                          ? choice
-                          : { complexity: "standard" as const, pin: choice }),
-                      })
-                      .pipe(Effect.map((decision) => decision.selection));
+                "complexity" in choice
+                  ? routing
+                      .independent({ ...job, ...choice })
+                      .pipe(Effect.map((decision) => decision.selection))
+                  : routing.checkThreadModel({ ...job, pin: choice });
               return yield* selection.pipe(
                 Effect.mapError((error) => mapError(input, "select-model")(error.message)),
               );

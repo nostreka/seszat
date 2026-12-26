@@ -47,6 +47,10 @@ export class SourceLocationRegistry extends Context.Service<
     readonly isRetainedMissing: (
       location: SourceLocation,
     ) => Effect.Effect<boolean, SourceLocationRegistryError>;
+    /** Whether the location's Git storage is gone, or another repository took its path. */
+    readonly isRepositoryGone: (
+      location: SourceLocation,
+    ) => Effect.Effect<boolean, SourceLocationRegistryError>;
     /**
      * Validate a registered location, or adopt the Git repository its ordinary folder became
      * in place. The folder's own registration stays as history; any other change fails.
@@ -78,6 +82,66 @@ const BTRFS_SUPER_MAGIC = 0x9123683e;
 const BTRFS_VOLUME_CACHE_TTL_MS = 15_000;
 // Linux encodes the major number in bits 8–19 and 44–63 of dev_t.
 const isAnonymousLinuxDevice = (dev: bigint) => (dev & 0xfffff000000fff00n) === 0n;
+
+// Darwin assigns st_dev at mount time; an APFS reboot can renumber the same
+// volume. Keep persisted markers intact, but compare its inode and birthtime
+// within the same environment and canonical path instead of the device number.
+export const directoryIdentityKey = (platform: NodeJS.Platform, identity: string | null) =>
+  platform === "darwin" && identity !== null
+    ? identity.replace(/^\d+:(\d+:-?\d+)$/, "$1")
+    : identity;
+
+const matchesLegacyBtrfsIdentity = (recorded: string, observed: string) => {
+  const legacy = /^(\d+):(\d+:-?\d+)$/u.exec(recorded);
+  return (
+    legacy !== null &&
+    isAnonymousLinuxDevice(BigInt(legacy[1]!)) &&
+    /^btrfs-[0-9a-f]+:(\d+:-?\d+)$/u.exec(observed)?.[1] === legacy[2]
+  );
+};
+
+export const sameDirectoryIdentity = (
+  platform: NodeJS.Platform,
+  recorded: string | null,
+  observed: string | null,
+) => {
+  if (directoryIdentityKey(platform, recorded) === directoryIdentityKey(platform, observed))
+    return true;
+  if (platform !== "linux" || recorded === null || observed === null) return false;
+  // Older records have only the anonymous device number, inode and birth time.
+  return matchesLegacyBtrfsIdentity(recorded, observed);
+};
+
+export const sameRecordedDirectoryIdentity = (
+  platform: NodeJS.Platform,
+  left: string | null,
+  right: string | null,
+) =>
+  sameDirectoryIdentity(platform, left, right) ||
+  (platform === "linux" &&
+    left !== null &&
+    right !== null &&
+    matchesLegacyBtrfsIdentity(right, left));
+
+export const sameGitCommonDirectory = (
+  platform: NodeJS.Platform,
+  left: Pick<SourceLocation, "environmentId" | "gitCommonDirectory" | "gitCommonDirectoryIdentity">,
+  right: Pick<
+    SourceLocation,
+    "environmentId" | "gitCommonDirectory" | "gitCommonDirectoryIdentity"
+  >,
+) =>
+  left.gitCommonDirectory !== null &&
+  left.gitCommonDirectoryIdentity !== null &&
+  right.gitCommonDirectory !== null &&
+  right.gitCommonDirectoryIdentity !== null &&
+  left.environmentId === right.environmentId &&
+  left.gitCommonDirectory === right.gitCommonDirectory &&
+  sameRecordedDirectoryIdentity(
+    platform,
+    left.gitCommonDirectoryIdentity,
+    right.gitCommonDirectoryIdentity,
+  );
 
 const defaultBtrfsVolumeId = Effect.fnUntraced(function* (cwd: string) {
   const unavailable = (cause: unknown) =>
@@ -127,24 +191,9 @@ export const layer = Layer.effect(
     const btrfsVolumeId = yield* BtrfsVolumeId;
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
 
-    // Darwin assigns st_dev at mount time; an APFS reboot can renumber the same
-    // volume. Keep persisted markers intact, but compare its inode and birthtime
-    // within the same environment and canonical path instead of the device number.
-    const identityKey = (identity: string | null) =>
-      platform === "darwin" && identity !== null
-        ? identity.replace(/^\d+:(\d+:-?\d+)$/, "$1")
-        : identity;
-    const sameDirectoryIdentity = (recorded: string | null, observed: string | null) => {
-      if (identityKey(recorded) === identityKey(observed)) return true;
-      if (platform !== "linux" || recorded === null || observed === null) return false;
-      // Older records have only the anonymous device number, inode and birth time.
-      const legacy = /^(\d+):(\d+:-?\d+)$/u.exec(recorded);
-      return (
-        legacy !== null &&
-        isAnonymousLinuxDevice(BigInt(legacy[1]!)) &&
-        /^btrfs-[0-9a-f]+:(\d+:-?\d+)$/u.exec(observed)?.[1] === legacy[2]
-      );
-    };
+    const identityKey = (identity: string | null) => directoryIdentityKey(platform, identity);
+    const matchesDirectoryIdentity = (recorded: string | null, observed: string | null) =>
+      sameDirectoryIdentity(platform, recorded, observed);
 
     const fail = (operation: string, cwd: string, cause: unknown) =>
       new SourceLocationRegistryError({
@@ -289,34 +338,35 @@ export const layer = Layer.effect(
       location.environmentId === physical.environmentId &&
       location.cwd === physical.cwd &&
       location.kind === physical.kind &&
-      sameDirectoryIdentity(location.directoryIdentity, physical.directoryIdentity) &&
+      matchesDirectoryIdentity(location.directoryIdentity, physical.directoryIdentity) &&
       location.gitDirectory === physical.gitDirectory &&
       location.gitCommonDirectory === physical.gitCommonDirectory &&
-      sameDirectoryIdentity(
+      matchesDirectoryIdentity(
         location.gitCommonDirectoryIdentity,
         physical.gitCommonDirectoryIdentity,
       );
-    // Ordinary folders are often synchronized between machines, so each environment
-    // publishes its own folder marker. Git keeps its marker inside the Git directory.
-    const markerPath = (location: Pick<SourceLocation, "cwd" | "gitDirectory" | "environmentId">) =>
+    // Ordinary folders are often synchronized between machines, and a development server can
+    // open a worktree the installed one registered, so each environment publishes its own marker.
+    const markerDirectory = (location: Pick<SourceLocation, "cwd" | "gitDirectory">) =>
       location.gitDirectory === null
-        ? path.join(
-            location.cwd,
-            ".seszat-source-recording",
-            `location-${encodeURIComponent(location.environmentId)}.json`,
-          )
-        : path.join(location.gitDirectory, "seszat-source-recording", "location.json");
+        ? path.join(location.cwd, ".seszat-source-recording")
+        : path.join(location.gitDirectory, "seszat-source-recording");
+    const markerPath = (location: Pick<SourceLocation, "cwd" | "gitDirectory" | "environmentId">) =>
+      path.join(
+        markerDirectory(location),
+        `location-${encodeURIComponent(location.environmentId)}.json`,
+      );
     const readMarker = (marker: string) =>
       fs.readFileString(marker).pipe(Effect.flatMap(decodeLocation));
-    // Folder markers were once shared by all environments. Such a marker still identifies
-    // its writer; a copy synchronized from another environment is no marker here.
+    // Markers were once shared by all environments. Such a marker still identifies its
+    // writer; one written by another environment is no marker here.
     const ownMarker = Effect.fn("SourceLocationRegistry.ownMarker")(function* (
       location: Pick<SourceLocation, "cwd" | "gitDirectory" | "environmentId">,
     ) {
       const own = markerPath(location);
       if (yield* fs.exists(own)) return { path: own, location: yield* readMarker(own) };
-      const shared = path.join(location.cwd, ".seszat-source-recording", "location.json");
-      if (location.gitDirectory !== null || !(yield* fs.exists(shared))) return null;
+      const shared = path.join(markerDirectory(location), "location.json");
+      if (!(yield* fs.exists(shared))) return null;
       const marked = yield* readMarker(shared);
       return marked.environmentId === location.environmentId
         ? { path: shared, location: marked }
@@ -491,7 +541,7 @@ export const layer = Layer.effect(
         physical.kind === "git-worktree" &&
         physical.environmentId === location.environmentId &&
         physical.cwd === location.cwd &&
-        sameDirectoryIdentity(location.directoryIdentity, physical.directoryIdentity);
+        matchesDirectoryIdentity(location.directoryIdentity, physical.directoryIdentity);
       if (!current && !becameRepository)
         return yield* fail("validate", location.cwd, "Physical directory identity changed.");
       const stored = yield* store.get(location.id);
@@ -558,7 +608,7 @@ export const layer = Layer.effect(
             common === null ||
             location.gitCommonDirectoryIdentity === null ||
             (yield* fs.realPath(common)) !== common ||
-            !sameDirectoryIdentity(
+            !matchesDirectoryIdentity(
               location.gitCommonDirectoryIdentity,
               yield* directoryIdentity(common),
             )
@@ -580,19 +630,41 @@ export const layer = Layer.effect(
       validate,
       resolveCurrent,
       validateRepository,
+      isRepositoryGone: Effect.fn("SourceLocationRegistry.isRepositoryGone")((location) =>
+        wrap(
+          "validateRepository",
+          location.cwd,
+          Effect.gen(function* () {
+            const common = location.gitCommonDirectory;
+            if (common === null) return false;
+            if (!(yield* fs.exists(common))) return true;
+            return !matchesDirectoryIdentity(
+              location.gitCommonDirectoryIdentity,
+              yield* directoryIdentity(common),
+            );
+          }),
+        ),
+      ),
       isRetainedMissing: Effect.fn("SourceLocationRegistry.isRetainedMissing")((location) =>
         wrap(
           "validate",
           location.cwd,
           Effect.gen(function* () {
             const stored = yield* store.get(location.id);
+            if (
+              stored === null ||
+              stored.releasePending ||
+              !sameLocation(stored.location, location) ||
+              stored.health.state !== "retained"
+            )
+              return false;
+            // Resuming recreates a thread's own folder, which is then another directory.
             return (
-              location.kind === "git-worktree" &&
-              stored !== null &&
-              !stored.releasePending &&
-              sameLocation(stored.location, location) &&
-              stored.health.state === "retained" &&
-              !(yield* fs.exists(location.cwd))
+              !(yield* fs.exists(location.cwd)) ||
+              !matchesDirectoryIdentity(
+                location.directoryIdentity,
+                yield* directoryIdentity(location.cwd),
+              )
             );
           }),
         ),

@@ -39,6 +39,13 @@ export interface OwnerUser {
 /** Where an owner with their own Linux user keeps the folders of threads without a project. */
 export const ownerScratchRoot = (owner: OwnerUser) => `${owner.home}/.local/share/seszat/scratch`;
 
+/** `threadTempRoot` for an owner with their own Linux user, whose agents can't use the server's. */
+export const ownerTempRoot = (owner: OwnerUser) => `${owner.home}/.local/share/seszat/tmp`;
+
+// Only the folder itself is private: the parents also hold scratch folders the server reads.
+const PRIVATE_FOLDER_SCRIPT =
+  'mkdir -p -- "$1" && [ ! -L "$1" ] && { mkdir -m 700 -- "$2" 2>/dev/null || [ -d "$2" ]; } && [ ! -L "$2" ] && [ "$(stat -c %u:%a -- "$2")" = "$(id -u):700" ]';
+
 // mkdir's own exit status does not tell an existing folder from a failure.
 const CLAIM_FOLDER_SCRIPT =
   'mkdir -p -- "$1" && { mkdir -- "$2" 2>/dev/null || { [ -d "$2" ] && exit 17; mkdir -- "$2"; }; }';
@@ -70,6 +77,12 @@ export class OwnerUsers extends Context.Service<
       root: string,
       folder: string,
     ) => Effect.Effect<boolean, OwnerFolderError>;
+    /** Creates `folder` in `root` as the owner's user, closed to everyone else, unless it exists. */
+    readonly ensurePrivateFolder: (
+      owner: OwnerUser,
+      root: string,
+      folder: string,
+    ) => Effect.Effect<void, OwnerFolderError>;
   }
 >()("@seszat/server/orchestration-v2/OwnerUsers") {}
 
@@ -110,30 +123,31 @@ const make = Effect.fn("OwnerUsers.make")(function* () {
     },
   );
 
+  const runFolderScript = (owner: OwnerUser, script: string, root: string, folder: string) =>
+    runner
+      .run({
+        command: "sudo",
+        args: [
+          "--non-interactive",
+          `--user=${owner.user}`,
+          "--",
+          RUN_AS_LAUNCHER,
+          "sh",
+          "-c",
+          script,
+          "sh",
+          root,
+          folder,
+        ],
+        // The server's own directory may be closed to the other user.
+        cwd: "/",
+        timeout: "15 seconds",
+      })
+      .pipe(Effect.mapError((cause) => new OwnerFolderError({ user: owner.user, folder, cause })));
+
   const claimFolder: OwnerUsers["Service"]["claimFolder"] = Effect.fn("OwnerUsers.claimFolder")(
     function* (owner, root, folder) {
-      const result = yield* runner
-        .run({
-          command: "sudo",
-          args: [
-            "--non-interactive",
-            `--user=${owner.user}`,
-            "--",
-            RUN_AS_LAUNCHER,
-            "sh",
-            "-c",
-            CLAIM_FOLDER_SCRIPT,
-            "sh",
-            root,
-            folder,
-          ],
-          // The server's own directory may be closed to the other user.
-          cwd: "/",
-          timeout: "15 seconds",
-        })
-        .pipe(
-          Effect.mapError((cause) => new OwnerFolderError({ user: owner.user, folder, cause })),
-        );
+      const result = yield* runFolderScript(owner, CLAIM_FOLDER_SCRIPT, root, folder);
       if (result.code === 0) return true;
       if (result.code === FOLDER_EXISTS) return false;
       return yield* new OwnerFolderError({
@@ -144,7 +158,19 @@ const make = Effect.fn("OwnerUsers.make")(function* () {
     },
   );
 
-  return OwnerUsers.of({ configured, forOwner, claimFolder });
+  const ensurePrivateFolder: OwnerUsers["Service"]["ensurePrivateFolder"] = Effect.fn(
+    "OwnerUsers.ensurePrivateFolder",
+  )(function* (owner, root, folder) {
+    const result = yield* runFolderScript(owner, PRIVATE_FOLDER_SCRIPT, root, folder);
+    if (result.code === 0) return;
+    return yield* new OwnerFolderError({
+      user: owner.user,
+      folder,
+      cause: result.stderr.trim() || `exit ${result.code}`,
+    });
+  });
+
+  return OwnerUsers.of({ configured, forOwner, claimFolder, ensurePrivateFolder });
 });
 
 export const layer = Layer.effect(OwnerUsers, make());

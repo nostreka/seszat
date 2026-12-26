@@ -711,11 +711,13 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
         const time = yield* DateTime.now;
         const status = terminal ?? itemStatus(item);
         if (item.kind === "subagent" || item.kind === "workflow") {
-          const wasRunning = observedChildren.has(item.itemId);
+          const launchedBy = observedChildren.get(item.itemId);
+          const wasRunning = launchedBy !== undefined;
           if (status === "running") observedChildren.set(item.itemId, turn);
           else if (observedChildren.delete(item.itemId) && active !== turn)
             finishedBackground.push({
               kind: item.kind === "subagent" ? "subagent" : "background_task",
+              runIds: [launchedBy?.input.runId],
               label: item.objective ?? item.entryId ?? item.fallbackText,
               outcome:
                 status === "completed"

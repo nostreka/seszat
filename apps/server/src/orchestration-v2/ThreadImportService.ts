@@ -57,7 +57,7 @@ export class ThreadImportOtherLinkError extends Schema.TaggedError<ThreadImportO
   { threadId: ThreadId },
 ) {
   override get message(): string {
-    return "This handoff was already imported over another link.";
+    return "This thread already belongs to a different move or link.";
   }
 }
 
@@ -165,7 +165,14 @@ const make = Effect.gen(function* () {
             ...(workspace && input.subagentBranches?.length
               ? { movedSubagentBranches: input.subagentBranches.map(({ branch }) => branch) }
               : {}),
-            ...(input.linkOrigin === undefined ? {} : { linkOrigin: input.linkOrigin }),
+            ...(input.linkOrigin === undefined
+              ? {}
+              : {
+                  linkOrigin: {
+                    ...input.linkOrigin,
+                    ...(input.importId ? { importId: input.importId } : {}),
+                  },
+                }),
             lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
             forkedFrom: null,
             createdAt: now,
@@ -176,7 +183,7 @@ const make = Effect.gen(function* () {
             unsettledAt: null,
             snoozedUntil: null,
             snoozedAt: null,
-            pinnedAt: null,
+            pinnedAt: input.pinned ? now : null,
             pinOrderKey: null,
             activeOrderKey: null,
             lastVisitedAt: null,
@@ -231,7 +238,10 @@ const make = Effect.gen(function* () {
               existingProjectId: landed.projectId,
             });
           }
-          if (landed.linkOrigin?.sessionId !== input.linkOrigin?.sessionId) {
+          if (
+            landed.linkOrigin?.sessionId !== input.linkOrigin?.sessionId ||
+            landed.linkOrigin?.importId !== input.importId
+          ) {
             return yield* new ThreadImportOtherLinkError({ threadId });
           }
         }
@@ -262,6 +272,15 @@ const make = Effect.gen(function* () {
               title: input.title,
             },
             text: input.continuationPrompt,
+            ...(input.excludePersonalGuidance
+              ? {
+                  context: {
+                    version: 1 as const,
+                    records: [],
+                    excludePersonalGuidance: true as const,
+                  },
+                }
+              : {}),
             attachments: [],
             modelSelection: input.modelSelection,
             dispatchMode: { type: "start_immediately" },

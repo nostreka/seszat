@@ -162,6 +162,11 @@ const readQuestion = Effect.fn("mcp.readQuestion")(function* (input: {
       code: "invalid_request",
       message: "The pending user-input request was not found.",
     });
+  if (request.userOnly)
+    return yield* new OrchestratorMcpFailure({
+      code: "capability_denied",
+      message: "Only the person can answer this request.",
+    });
   if (request.status !== "pending")
     return yield* new OrchestratorMcpFailure({
       code: "invalid_request",
@@ -410,7 +415,12 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
           const { projection } = yield* readThread(input.threadId, ["runtimeRequests"]);
           return {
             requestIds: projection.runtimeRequests
-              .filter((request) => request.kind === "user_input" && request.status === "pending")
+              .filter(
+                (request) =>
+                  !request.userOnly &&
+                  request.kind === "user_input" &&
+                  request.status === "pending",
+              )
               .map((request) => request.id),
           };
         }
@@ -423,7 +433,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
       Effect.gen(function* () {
         const requestId = yield* required(input.requestId, "requestId");
         const answers = yield* required(input.answers, "answers");
-        const { threads, projection, item } = yield* readQuestion({
+        const { threads, projection, item, caller, scope, request } = yield* readQuestion({
           threadId: input.threadId,
           requestId,
         });
@@ -435,6 +445,9 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
             commandId: yield* newCommandId(),
             requestId,
             answers: normalizeAnswerKeys(answers, questionIds),
+            ...(request.responseCapability.type === "message"
+              ? McpInvocationContext.messageSender(scope, caller, projection.thread)
+              : {}),
             createdBy: "agent",
             creationSource: "mcp",
           })

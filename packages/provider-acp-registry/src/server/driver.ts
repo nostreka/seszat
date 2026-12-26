@@ -861,6 +861,7 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
         learned: yield* learnedModelOptions.get,
       });
     });
+    let browserSignIn = false;
     const enrichProvider = Effect.fn("AcpRegistryDriver.enrichProvider")(function* (
       publishProbed: (
         provider: ServerProvider,
@@ -895,7 +896,15 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
         (input) =>
           loadProbe("probe_failed").pipe(
             Effect.flatMap(({ probeAcpRegistryConfiguration }) =>
-              probeAcpRegistryConfiguration(input),
+              probeAcpRegistryConfiguration(input, () => {
+                browserSignIn = true;
+              }).pipe(
+                Effect.ensuring(
+                  Effect.sync(() => {
+                    browserSignIn = false;
+                  }),
+                ),
+              ),
             ),
             Effect.tap((result) =>
               Ref.set(modelsFromSelectRef, result.modelsFromModelSelect === true),
@@ -1057,6 +1066,7 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
       // Inspection may fetch the registry when its disk cache is missing; creation must not wait on that.
       initialSnapshot: () => buildInitialAcpRegistrySnapshot(readinessInput),
       checkProvider,
+      refreshOnInterval: () => !browserSignIn,
       enrichSnapshot: Effect.fn("enrichSnapshot")(function* ({
         snapshot,
         getSnapshot,
@@ -1206,11 +1216,19 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
           (action) =>
             liveSnapshotSemaphore.withPermit(
               getSnapshot.pipe(
-                Effect.flatMap((current) =>
-                  publishSnapshot(
-                    applyAcpRegistryUrlAuthAction(current, Option.fromNullishOr(action)),
-                  ),
-                ),
+                Effect.flatMap((current) => {
+                  const updated = applyAcpRegistryUrlAuthAction(
+                    current,
+                    Option.fromNullishOr(action),
+                  );
+                  // A registry entry advertises generic login until discovery finishes. After
+                  // hand-off that would look like a second sign-in is already available.
+                  return publishSnapshot(
+                    browserSignIn && !action && updated.setup?.canAuthenticate
+                      ? { ...updated, setup: { ...updated.setup, canAuthenticate: false } }
+                      : updated,
+                  );
+                }),
               ),
             ),
         );
@@ -1311,20 +1329,29 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
       auth,
       snapshot: {
         ...snapshot,
-        refresh: snapshot.refresh.pipe(Effect.tap(() => controller.refreshMethods ?? Effect.void)),
+        // Older clients refresh all providers immediately after accepting the link.
+        refresh: Effect.suspend(() =>
+          browserSignIn
+            ? snapshot.getSnapshot
+            : snapshot.refresh.pipe(Effect.tap(() => controller.refreshMethods ?? Effect.void)),
+        ),
       },
-      invalidateCaches: liveSnapshotSemaphore
-        .withPermit(
-          (Option.isSome(runtimeCoordinator)
-            ? runtimeCoordinator.value.clearLiveConfiguration(instanceId)
-            : Effect.void
-          ).pipe(
-            Effect.andThen(clearLearnedModels),
-            Effect.andThen(Ref.set(lastAcceptedCatalog, null)),
-            Effect.andThen(invalidateEnrichmentCache),
-          ),
-        )
-        .pipe(Effect.andThen(hasRegistryAgent ? catalog.invalidateIndex() : Effect.void)),
+      invalidateCaches: Effect.suspend(() =>
+        browserSignIn
+          ? Effect.void
+          : liveSnapshotSemaphore
+              .withPermit(
+                (Option.isSome(runtimeCoordinator)
+                  ? runtimeCoordinator.value.clearLiveConfiguration(instanceId)
+                  : Effect.void
+                ).pipe(
+                  Effect.andThen(clearLearnedModels),
+                  Effect.andThen(Ref.set(lastAcceptedCatalog, null)),
+                  Effect.andThen(invalidateEnrichmentCache),
+                ),
+              )
+              .pipe(Effect.andThen(hasRegistryAgent ? catalog.invalidateIndex() : Effect.void)),
+      ),
       orchestrationAdapter,
       textGeneration: yield* makeLazyProviderTextGeneration({
         driver: DRIVER_KIND,

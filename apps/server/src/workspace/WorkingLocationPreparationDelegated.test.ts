@@ -8,12 +8,14 @@ import {
   ProviderInstanceId,
   ThreadId,
 } from "@seszat/contracts";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 
-import { layerTest as configLayer } from "../config.ts";
+import { layerTest as configLayer, type ServerConfig } from "../config.ts";
 import {
   ConversationLocationService,
   layer as conversationLocationServiceLayer,
@@ -24,6 +26,7 @@ import {
 } from "../conversationLocations/ConversationLocationStore.ts";
 import { inheritConversationLocations } from "../conversationLocations/InheritConversationLocations.ts";
 import { LocationInstructions } from "../conversationLocations/LocationInstructions.ts";
+import { RepositoryCheckouts } from "../conversationLocations/RepositoryCheckouts.ts";
 import { ServerEnvironmentIdentity } from "../environment/ServerEnvironment.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
 import { CodexProviderCapabilities } from "../orchestration-v2/Adapters/CodexAdapterSupport.ts";
@@ -31,10 +34,16 @@ import { layer as outboxLayer } from "../orchestration-v2/EffectOutbox.ts";
 import { layerFromAdapters } from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import {
+  make as makeReservations,
+  WorkspaceStorageReservations,
+} from "../maintenance/WorkspaceStorageReservations.ts";
 import { ManagedProjectFolders } from "../project/ManagedProjectFolders.ts";
 import {
   ProjectSetupScriptExecutionError,
   ProjectSetupScriptRunner,
+  type ProjectSetupScriptRunnerError,
+  type ProjectSetupScriptRunnerInput,
   type ProjectSetupScriptRunnerResult,
 } from "../project/ProjectSetupScriptRunner.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
@@ -55,7 +64,13 @@ import type * as ProviderAdapter from "@seszat/provider-core/server/ProviderAdap
 const makeTestLayer = (
   runSetup: (input: {
     readonly worktreePath: string;
-  }) => Effect.Effect<ProjectSetupScriptRunnerResult, ProjectSetupScriptExecutionError>,
+    readonly beforeRun?: ProjectSetupScriptRunnerInput["beforeRun"];
+  }) => Effect.Effect<ProjectSetupScriptRunnerResult, ProjectSetupScriptRunnerError>,
+  reservations: Layer.Layer<
+    WorkspaceStorageReservations,
+    never,
+    ServerConfig | Path.Path
+  > = Layer.mock(WorkspaceStorageReservations)({ reserve: () => Effect.void }),
 ) => {
   const git = GitVcsDriver.layer;
   const workflow = Layer.effect(
@@ -85,10 +100,10 @@ const makeTestLayer = (
   });
   const recording = SourceRecordingLive.pipe(Layer.provide(env));
   const setupRunner = Layer.succeed(ProjectSetupScriptRunner, {
-    runForThread: (input) => runSetup({ worktreePath: input.worktreePath }),
+    runForThread: runSetup,
   });
   const preparation = workingLocationPreparationLayer.pipe(
-    Layer.provide(Layer.mergeAll(git, workflow, recording, setupRunner)),
+    Layer.provide(Layer.mergeAll(git, workflow, recording, setupRunner, reservations)),
   );
   const adapter = {
     instanceId: ProviderInstanceId.make("codex"),
@@ -105,6 +120,7 @@ const makeTestLayer = (
         recording,
         preparation,
         Layer.mock(LocationInstructions)({ read: () => Effect.succeed([]) }),
+        Layer.mock(RepositoryCheckouts)({}),
         Layer.mock(ThreadManagementService)({}),
         layerFromAdapters([adapter]),
         outboxLayer,
@@ -304,6 +320,45 @@ it.effect("prepares a delegated worktree from the parent's unpushed branch", () 
   ).pipe(Effect.provide(layer));
 });
 
+// Catches a worktree cut from an outdated local default branch, which quietly reverts landed work.
+it.effect("prepares a named default branch from the remote unless it has its own commits", () => {
+  const layer = makeTestLayer(() => Effect.succeed({ status: "no-script" as const }));
+  return Effect.scoped(
+    Effect.gen(function* () {
+      const service = yield* ConversationLocationService;
+      const git = yield* GitVcsDriver.GitVcsDriver;
+      const store = yield* SourceLocationStore;
+      const parentThreadId = ThreadId.make("thread:default-branch");
+      const { repo, sourceLocation } = yield* setupSourceRepoAndAttachment(
+        parentThreadId,
+        "default-branch",
+      );
+      const run = (...args: string[]) =>
+        git
+          .execute({ cwd: repo, operation: "test.git", args })
+          .pipe(Effect.map((r) => r.stdout.trim()));
+      yield* run("commit", "--allow-empty", "-m", "landed");
+      const landed = yield* run("rev-parse", "HEAD");
+      yield* run("push", "origin", "main");
+      yield* run("reset", "--hard", "HEAD~1");
+      yield* run("update-ref", "refs/remotes/origin/main", "HEAD");
+      const baseCommit = Effect.fn(function* (branch: string) {
+        const prepared = yield* service.prepareDelegatedWorkspace({
+          operationId: CommandId.make(`delegate-workspace:node:${branch}`),
+          parentThreadId,
+          sourceLocationId: sourceLocation.id,
+          baseRef: "main",
+          branch,
+        });
+        return (yield* store.baseline(prepared.baselineId!))?.baseCommit;
+      });
+      assert.equal(yield* baseCommit("from-remote"), landed);
+      yield* run("commit", "--allow-empty", "-m", "unpushed");
+      assert.equal(yield* baseCommit("from-local"), yield* run("rev-parse", "HEAD"));
+    }),
+  ).pipe(Effect.provide(layer));
+});
+
 // Catches a missing commit ID silently starting the worktree from the default branch.
 it.effect("refuses a missing commit instead of falling back to the default branch", () => {
   const layer = makeTestLayer(() => Effect.succeed({ status: "no-script" as const }));
@@ -328,6 +383,71 @@ it.effect("refuses a missing commit instead of falling back to the default branc
           .pipe(Effect.flip);
         assert.equal(failure.reason, "ref_not_found");
       }
+    }),
+  ).pipe(Effect.provide(layer));
+});
+
+// Catches concurrent setups sharing the same free space, and refusing work that needs none of it.
+it.effect("reserves space for setup but not for source-only or read-only locations", () => {
+  const GiB = 1024 ** 3;
+  const setupEntered = Deferred.makeUnsafe<void>();
+  let hasScript = true;
+  const layer = makeTestLayer(
+    ({ beforeRun }) =>
+      hasScript
+        ? (beforeRun ?? Effect.void).pipe(
+            Effect.andThen(Deferred.succeed(setupEntered, undefined)),
+            Effect.andThen(Effect.never),
+          )
+        : Effect.succeed({ status: "no-script" }),
+    Layer.effect(
+      WorkspaceStorageReservations,
+      makeReservations({
+        setupBytes: Effect.succeed(10 * GiB),
+        disk: () => Effect.succeed({ freeBytes: 26 * GiB, totalBytes: 100 * GiB, used: 0 }),
+      }),
+    ),
+  );
+  return Effect.scoped(
+    Effect.gen(function* () {
+      const preparation = yield* WorkingLocationPreparation;
+      const fs = yield* FileSystem.FileSystem;
+      const threadId = ThreadId.make("thread:storage");
+      const { repo } = yield* setupSourceRepoAndAttachment(threadId, "storage");
+      const worktree = (operationId: string, runSetup?: false) =>
+        preparation.prepare({
+          operationId,
+          threadId,
+          source: {
+            type: "worktree",
+            repositoryRoot: repo,
+            baseRef: "main",
+            startFromOrigin: false,
+          },
+          ...(runSetup === undefined ? {} : { runSetup }),
+        });
+      const running = yield* worktree("running").pipe(Effect.forkChild);
+      yield* Deferred.await(setupEntered);
+
+      assert.include((yield* worktree("refused").pipe(Effect.flip)).message, "other preparations");
+      const source = yield* worktree("source", false);
+      yield* preparation.prepare({
+        operationId: "read",
+        threadId,
+        source: { type: "reference", path: repo },
+      });
+      const attach = preparation.prepare({
+        operationId: "attach",
+        threadId,
+        source: { type: "directory", path: source.cwd },
+      });
+      assert.include((yield* Effect.flip(attach)).message, "other preparations");
+      hasScript = false;
+      yield* attach;
+
+      yield* Fiber.interrupt(running);
+      const next = yield* worktree("refused");
+      assert.isTrue(yield* fs.exists(next.cwd));
     }),
   ).pipe(Effect.provide(layer));
 });
@@ -522,6 +642,89 @@ it.effect(
         assert.strictEqual(
           (yield* sourceStore.baseline(owned.baselineId!))?.threadId,
           childThreadId,
+        );
+      }),
+    ).pipe(Effect.provide(layer));
+  },
+);
+
+// Catches a worktree prepared from a non-primary remote (explicit remoteName or Forge mirror)
+// dropping its recorded merge base when origin lacks that branch.
+it.effect(
+  "records the remote branch base when preparing from a non-primary remote or Forge mirror",
+  () => {
+    const layer = makeTestLayer(() => Effect.succeed({ status: "no-script" as const }));
+    return Effect.scoped(
+      Effect.gen(function* () {
+        const preparation = yield* WorkingLocationPreparation;
+        const git = yield* GitVcsDriver.GitVcsDriver;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const threadId = ThreadId.make("thread:two-remotes");
+        const { repo } = yield* setupSourceRepoAndAttachment(threadId, "two-remotes");
+        const upstreamBare = path.join(path.dirname(repo), "upstream.git");
+        yield* fs.makeDirectory(upstreamBare, { recursive: true });
+        const run = (cwd: string, ...args: string[]) =>
+          git
+            .execute({ cwd, operation: "test.git", args })
+            .pipe(Effect.map((r) => r.stdout.trim()));
+
+        yield* run(upstreamBare, "init", "--bare", "-b", "release");
+        yield* run(repo, "remote", "add", "upstream", upstreamBare);
+        yield* run(repo, "checkout", "-b", "stable");
+        yield* run(repo, "commit", "--allow-empty", "-m", "upstream release");
+        const releaseCommit = yield* run(repo, "rev-parse", "HEAD");
+        yield* run(repo, "push", "-u", "upstream", "stable:release");
+        yield* run(repo, "checkout", "main");
+
+        // 1. Explicit remoteName on a repository with both origin and upstream (origin lacks release).
+        const fromExplicitRemote = yield* preparation.prepare({
+          operationId: "two-remotes:explicit",
+          threadId,
+          source: {
+            type: "worktree",
+            repositoryRoot: repo,
+            baseRef: "release",
+            remoteName: "upstream",
+          },
+          runSetup: false,
+        });
+        assert.equal(fromExplicitRemote.baseCommit, releaseCommit);
+        assert.equal(
+          yield* git.readBranchBase(fromExplicitRemote.cwd, fromExplicitRemote.branch!),
+          "release",
+        );
+        assert.equal(
+          yield* git.readConfigValue(
+            fromExplicitRemote.cwd,
+            `branch.${fromExplicitRemote.branch!}.t3-merge-base-ref`,
+          ),
+          "refs/remotes/upstream/release",
+        );
+
+        // 2. Forge mirror where local branch `stable` tracks `upstream/release` (origin lacks release).
+        yield* fs.writeFileString(path.join(repo, ".git", "seszat-forge.json"), "{}\n");
+        const fromForgeMirror = yield* preparation.prepare({
+          operationId: "two-remotes:forge",
+          threadId,
+          source: {
+            type: "worktree",
+            repositoryRoot: repo,
+            baseRef: "stable",
+          },
+          runSetup: false,
+        });
+        assert.equal(fromForgeMirror.baseCommit, releaseCommit);
+        assert.equal(
+          yield* git.readBranchBase(fromForgeMirror.cwd, fromForgeMirror.branch!),
+          "release",
+        );
+        assert.equal(
+          yield* git.readConfigValue(
+            fromForgeMirror.cwd,
+            `branch.${fromForgeMirror.branch!}.t3-merge-base-ref`,
+          ),
+          "refs/remotes/upstream/release",
         );
       }),
     ).pipe(Effect.provide(layer));

@@ -8,8 +8,10 @@ import {
   ProjectId,
   ProviderInstanceId,
   RunId,
+  RuntimeRequestId,
   ScheduledTaskId,
   ThreadId,
+  TurnItemId,
   type OrchestrationV2DomainEvent,
   IssueTrackerKind,
   type ThreadIssueLink,
@@ -208,13 +210,16 @@ it.layer(layerTest)("ThreadSearch", (it) => {
   it.effect("reads the newest hits without sorting all of them", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
-      const scoped = yield* sql<{
+      const scopedScan = yield* sql<{
         readonly detail: string;
-      }>`EXPLAIN QUERY PLAN ${ThreadSearch.messageHitsQuery(sql, { match: '"needle"', cjkMatch: null, substrings: "[]", shortSpellings: "[]", hitLimit: 2000, projectIds: null, threadIds: ["scope"], person: "reader" })}`;
-      const details = scoped.map((row) => row.detail).join("\n");
-      assert.match(
-        details,
-        /SEARCH messages USING INDEX orchestration_v2_projection_messages_thread_created_idx.*orchestration_v2_message_search VIRTUAL TABLE INDEX [^\n]*=/s,
+      }>`EXPLAIN QUERY PLAN ${ThreadSearch.messageHitsQuery(sql, { match: null, cjkMatch: null, substrings: "[]", shortSpellings: "[]", hitLimit: 2000, projectIds: null, threadIds: ["scope"], person: "reader" })}`;
+      assert.isTrue(
+        scopedScan.some((row) =>
+          row.detail.includes(
+            "SEARCH messages USING INDEX orchestration_v2_projection_messages_thread_created_idx",
+          ),
+        ),
+        scopedScan.map((row) => row.detail).join("\n"),
       );
       for (const [match, cjkMatch] of [
         ['"needle"', null],
@@ -222,31 +227,37 @@ it.layer(layerTest)("ThreadSearch", (it) => {
         [null, null],
       ] as const) {
         for (const person of [null, "reader"]) {
-          const plan = yield* sql<{
-            readonly detail: string;
-          }>`EXPLAIN QUERY PLAN ${ThreadSearch.messageHitsQuery(sql, { match, cjkMatch, substrings: "[]", shortSpellings: "[]", hitLimit: 2000, projectIds: null, person })}`;
-          assert.isFalse(
-            plan.some((row) => row.detail.includes("TEMP B-TREE")),
-            plan.map((row) => row.detail).join("\n"),
-          );
-          if (match !== null || cjkMatch !== null) {
-            assert.lengthOf(
-              plan.filter((row) =>
-                row.detail.startsWith("SEARCH messages USING INTEGER PRIMARY KEY"),
+          for (const threadIds of [undefined, ["scope"]] as const) {
+            if (match === null && cjkMatch === null && threadIds !== undefined) continue;
+            const plan = yield* sql<{
+              readonly detail: string;
+            }>`EXPLAIN QUERY PLAN ${ThreadSearch.messageHitsQuery(sql, { match, cjkMatch, substrings: "[]", shortSpellings: "[]", hitLimit: 2000, projectIds: null, ...(threadIds === undefined ? {} : { threadIds }), person })}`;
+            const details = plan.map((row) => row.detail).join("\n");
+            assert.isFalse(
+              plan.some((row) => row.detail.includes("TEMP B-TREE")),
+              details,
+            );
+            if (match !== null || cjkMatch !== null) {
+              assert.lengthOf(
+                plan.filter((row) =>
+                  row.detail.startsWith("SEARCH messages USING INTEGER PRIMARY KEY"),
+                ),
+                1,
+                details,
+              );
+              // Probing FTS5 by rowid with MATCH runs a virtual-table scan per message.
+              assert.notMatch(details, /VIRTUAL TABLE INDEX [^\n]*=/);
+            }
+            // A cancelled run can hold tens of thousands of items; scanning them per hit took 50 s.
+            assert.isTrue(
+              plan.some(
+                (row) =>
+                  row.detail.includes("orchestration_v2_projection_turn_items_message_ordinal_idx") &&
+                  row.detail.includes("<expr>=?"),
               ),
-              1,
-              plan.map((row) => row.detail).join("\n"),
+              details,
             );
           }
-          // A cancelled run can hold tens of thousands of items; scanning them per hit took 50 s.
-          assert.isTrue(
-            plan.some(
-              (row) =>
-                row.detail.includes("orchestration_v2_projection_turn_items_message_ordinal_idx") &&
-                row.detail.includes("<expr>=?"),
-            ),
-            plan.map((row) => row.detail).join("\n"),
-          );
         }
       }
     }),
@@ -721,6 +732,38 @@ it.layer(layerTest)("ThreadSearch filters before it ranks", (it) => {
           .pipe(Effect.map(({ matches }) => matches.map((m) => m.threadId)));
       assert.deepEqual(yield* threadIds("needle"), [parent]);
       assert.deepEqual(yield* threadIds("pnpm 12"), [parent]);
+    }),
+  );
+
+  // Catches one thread's repeated hits filling a scoped search and hiding every other thread.
+  it.effect("returns each scoped thread's best passage before repeating a thread", () =>
+    Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const search = yield* ThreadSearch.ThreadSearch;
+      const project = ProjectId.make("project:osprey");
+      const busy = ThreadId.make("thread:osprey-busy");
+      const quiet = ThreadId.make("thread:osprey-quiet");
+      yield* createProject(project);
+      yield* Effect.forEach(
+        [
+          thread(busy, project),
+          ...Array.from({ length: 5 }, (_, index) =>
+            message(busy, `osprey-busy-${index}`, "user", "osprey release"),
+          ),
+          thread(quiet, project),
+          message(quiet, "osprey-quiet", "assistant", "osprey release"),
+        ],
+        projections.apply,
+        { discard: true },
+      );
+      const { matches } = yield* search.search(
+        { query: "osprey release", limit: 3, threadIds: [busy, quiet] },
+        null,
+      );
+      assert.deepEqual(
+        matches.map((match) => match.threadId),
+        [busy, quiet, busy],
+      );
     }),
   );
 
@@ -1410,4 +1453,433 @@ it("keeps bracketed source text intact and still resolves a trailing inline link
   assert.equal(plainSearchText(code), code);
   assert.isNull(readableSearchText(code));
   assert.equal(plainSearchText(code + " [docs](./guide.md)"), code + " docs");
+});
+
+it.layer(layerTest)("ThreadSearch question-card answers", (it) => {
+  const questionCard = (
+    threadId: ThreadId,
+    itemId: string,
+    requestId: string,
+    options: {
+      readonly minute: number;
+      readonly runId?: RunId;
+      readonly status?: "completed" | "cancelled";
+      readonly question?: string;
+      readonly answerValue: string;
+      readonly optionValue?: string;
+      readonly optionLabel?: string;
+      readonly attachments?: ReadonlyArray<{
+        readonly id: string;
+        readonly name: string;
+        readonly mimeType: string;
+        readonly sizeBytes: number;
+      }>;
+      readonly eventSuffix?: string;
+    },
+  ): OrchestrationV2DomainEvent => ({
+    id: EventId.make(`card:${itemId}:${options.eventSuffix ?? options.minute}`),
+    type: "turn-item.updated",
+    threadId,
+    providerInstanceId,
+    occurredAt: at(options.minute),
+    payload: {
+      id: TurnItemId.make(itemId),
+      threadId,
+      runId: options.runId ?? null,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: options.minute,
+      type: "user_input_request",
+      title: "Question",
+      status: options.status ?? "completed",
+      requestId: RuntimeRequestId.make(requestId),
+      questions: [
+        {
+          id: "choice",
+          header: "Choice",
+          question: options.question ?? "Which option should we pick?",
+          options:
+            options.optionValue !== undefined && options.optionLabel !== undefined
+              ? [{ label: options.optionLabel, value: options.optionValue, description: "Option" }]
+              : [],
+        },
+      ],
+      questionAnswer: {
+        requestId: RuntimeRequestId.make(requestId),
+        answers: { choice: options.answerValue },
+        attachmentsByQuestionId: options.attachments
+          ? {
+              choice: options.attachments.map((file) => ({
+                type: "file" as const,
+                id: file.id,
+                name: file.name,
+                mimeType: file.mimeType,
+                sizeBytes: file.sizeBytes,
+              })),
+            }
+          : {},
+        questionTextById: { choice: options.question ?? "Which option should we pick?" },
+      },
+      startedAt: at(options.minute),
+      completedAt: at(options.minute),
+      updatedAt: at(options.minute),
+    },
+  });
+
+  const runEvent = (
+    threadId: ThreadId,
+    runId: RunId,
+    status: "completed" | "cancelled" | "rolled_back",
+    minute: number,
+  ): OrchestrationV2DomainEvent => ({
+    id: EventId.make(`run:${runId}:${status}:${minute}`),
+    type: "run.updated",
+    threadId,
+    providerInstanceId,
+    occurredAt: at(minute),
+    payload: {
+      id: runId,
+      threadId,
+      ordinal: minute,
+      providerInstanceId,
+      modelSelection: { instanceId: providerInstanceId, model: "gpt-5" },
+      providerThreadId: null,
+      userMessageId: MessageId.make(`msg:${runId}`),
+      rootNodeId: null,
+      activeAttemptId: null,
+      status,
+      requestedAt: at(minute),
+      startedAt: at(minute),
+      completedAt: at(minute),
+      checkpointId: null,
+      contextHandoffId: null,
+    },
+  });
+
+  it.effect(
+    "opts into visible question-card answers without duplicates, preserves attachments, and omits unrecorded author",
+    () =>
+      Effect.gen(function* () {
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const search = yield* ThreadSearch.ThreadSearch;
+        const project = ProjectId.make("project:qa");
+        const threadId = ThreadId.make("thread:qa-7msg");
+        const cardItemId = TurnItemId.make("item:card-only");
+        const liveReqId = "req-live";
+        const cardOnlyReqId = "req-card-only";
+        const liveAnswerId = MessageId.make(`async-answer:${liveReqId}`);
+        const liveAttachment = {
+          id: "att-live-1",
+          name: "plan.pdf",
+          mimeType: "application/pdf",
+          sizeBytes: 128,
+        };
+        const cardAttachment = {
+          id: "att-card-1",
+          name: "diagram.png",
+          mimeType: "image/png",
+          sizeBytes: 256,
+        };
+
+        yield* createProject(project);
+        yield* Effect.forEach(
+          [
+            thread(threadId, project, { ownerSubject: "alice" }),
+            message(threadId, "m1", "user", "Let us choose the rollout track.", { minute: 1 }),
+            message(threadId, "m2", "assistant", "Please choose on the card below.", { minute: 2 }),
+            // Live answer stored BOTH on the card (with attachments) and as async-answer:<reqId> (empty attachments).
+            questionCard(threadId, "item:live-card", liveReqId, {
+              minute: 3,
+              answerValue: "canary_blue",
+              optionValue: "canary_blue",
+              optionLabel: "Canary Indigo",
+              attachments: [liveAttachment],
+            }),
+            message(
+              threadId,
+              liveAnswerId,
+              "user",
+              'Which option should we pick?\nCanary Indigo\nAttached file "plan.pdf": "/var/data/attachments/att-live-1"',
+              { minute: 3 },
+            ),
+            message(threadId, "m4", "assistant", "Acknowledged, continuing now.", { minute: 4 }),
+            // Card-only answer (no async-answer message row, no stamped author).
+            questionCard(threadId, cardItemId, cardOnlyReqId, {
+              minute: 5,
+              question: "Which fallback storage?",
+              answerValue: "vault_amber",
+              optionValue: "vault_amber",
+              optionLabel: "Amber Vault",
+              attachments: [cardAttachment],
+            }),
+            message(threadId, "m6", "user", "Actually switch fallback to Obsidian Vault instead.", {
+              minute: 6,
+            }),
+            message(threadId, "m7", "assistant", "Updated the fallback note.", { minute: 7 }),
+          ],
+          projections.apply,
+          { discard: true },
+        );
+
+        // Default behavior unchanged: neither message-backed nor card-only answers appear.
+        const defaultLive = yield* search.search(
+          { query: "Canary Indigo", threadIds: [threadId] },
+          "alice",
+        );
+        assert.deepEqual(defaultLive.matches, []);
+        const defaultCard = yield* search.search(
+          { query: "Amber Vault", threadIds: [threadId] },
+          "alice",
+        );
+        assert.deepEqual(defaultCard.matches, []);
+        assert.isNull(
+          yield* search.getMessageContext({ threadId, messageId: liveAnswerId }, "alice"),
+        );
+        assert.isNull(
+          yield* search.getMessageContext(
+            { threadId, messageId: MessageId.make(cardItemId) },
+            "alice",
+          ),
+        );
+
+        // Opt-in search finds the live answer ONCE (no duplicate from card + message).
+        const liveHits = yield* search.search(
+          { query: "Canary Indigo", threadIds: [threadId], includeQuestionAnswers: true },
+          "alice",
+        );
+        assert.deepEqual(
+          liveHits.matches.map((m) => m.messageId),
+          [liveAnswerId],
+        );
+        assert.notInclude(liveHits.matches[0]!.snippet ?? "", "/var/data/attachments/");
+
+        // Provider attachment path is never matched or leaked.
+        const pathHits = yield* search.search(
+          { query: "/var/data/attachments/", threadIds: [threadId], includeQuestionAnswers: true },
+          "alice",
+        );
+        assert.deepEqual(pathHits.matches, []);
+
+        // Context for message-backed live answer includes card attachments and sanitized text.
+        const liveCtx = yield* search.getMessageContext(
+          { threadId, messageId: liveAnswerId, before: 1, after: 1, includeQuestionAnswers: true },
+          "alice",
+        );
+        assert.isNotNull(liveCtx);
+        assert.equal(liveCtx!.messageId, liveAnswerId);
+        const liveTarget = liveCtx!.messages.find((m) => m.messageId === liveAnswerId)!;
+        assert.deepEqual(liveTarget.attachments, [
+          { id: "att-live-1", name: "plan.pdf", mimeType: "application/pdf" },
+        ]);
+        assert.notInclude(liveTarget.text, "/var/data/attachments/");
+        assert.equal(liveTarget.author, "You");
+
+        // Opt-in search finds the card-only answer by its resolved option label.
+        const cardHits = yield* search.search(
+          { query: "Amber Vault", threadIds: [threadId], includeQuestionAnswers: true },
+          "alice",
+        );
+        assert.deepEqual(
+          cardHits.matches.map((m) => m.messageId),
+          [MessageId.make(cardItemId)],
+        );
+
+        // Context for card-only answer works by messageId or turnItemId, includes files, omits author,
+        // and includes the later correction message in `after`.
+        const cardCtx = yield* search.getMessageContext(
+          {
+            threadId,
+            messageId: MessageId.make(cardItemId),
+            before: 1,
+            after: 1,
+            includeQuestionAnswers: true,
+          },
+          "alice",
+        );
+        assert.isNotNull(cardCtx);
+        assert.equal(cardCtx!.messageId, MessageId.make(cardItemId));
+        assert.equal(cardCtx!.totalMessages, 7);
+        assert.equal(cardCtx!.targetIndex, 4);
+        assert.deepEqual(
+          cardCtx!.messages.map((m) => m.messageId),
+          [MessageId.make("m4"), MessageId.make(cardItemId), MessageId.make("m6")],
+        );
+        const cardTarget = cardCtx!.messages[1]!;
+        assert.equal(cardTarget.turnItemId, cardItemId);
+        assert.isUndefined(cardTarget.author);
+        assert.deepEqual(cardTarget.attachments, [
+          { id: "att-card-1", name: "diagram.png", mimeType: "image/png" },
+        ]);
+        assert.include(cardTarget.text, "Amber Vault");
+
+        const cardCtxByTurnItem = yield* search.getMessageContext(
+          { threadId, turnItemId: cardItemId, before: 0, after: 0, includeQuestionAnswers: true },
+          "alice",
+        );
+        assert.isNotNull(cardCtxByTurnItem);
+        assert.equal(cardCtxByTurnItem!.messages.length, 1);
+        assert.equal(cardCtxByTurnItem!.messageId, MessageId.make(cardItemId));
+
+        // Later card update replaces the searchable value.
+        yield* projections.apply(
+          questionCard(threadId, cardItemId, cardOnlyReqId, {
+            minute: 5,
+            question: "Which fallback storage?",
+            answerValue: "vault_cobalt",
+            optionValue: "vault_cobalt",
+            optionLabel: "Cobalt Vault",
+            attachments: [cardAttachment],
+            eventSuffix: "corrected",
+          }),
+        );
+        assert.deepEqual(
+          (
+            yield* search.search(
+              { query: "Amber Vault", threadIds: [threadId], includeQuestionAnswers: true },
+              "alice",
+            )
+          ).matches,
+          [],
+        );
+        assert.deepEqual(
+          (
+            yield* search.search(
+              { query: "Cobalt Vault", threadIds: [threadId], includeQuestionAnswers: true },
+              "alice",
+            )
+          ).matches.map((m) => m.messageId),
+          [MessageId.make(cardItemId)],
+        );
+      }),
+  );
+
+  it.effect(
+    "enforces deletions, rollbacks, permission loss, and multi-owner isolation for question-card answers",
+    () =>
+      Effect.gen(function* () {
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const search = yield* ThreadSearch.ThreadSearch;
+        const project = ProjectId.make("project:qa-isolation");
+        const aliceThread = ThreadId.make("thread:qa-alice");
+        const bobThread = ThreadId.make("thread:qa-bob");
+        const rolledBackRun = RunId.make("run:rolled-back");
+
+        yield* createProject(project);
+        yield* Effect.forEach(
+          [
+            thread(aliceThread, project, { ownerSubject: "alice", sharedWith: ["bob"] }),
+            thread(bobThread, project, { ownerSubject: "bob" }),
+            questionCard(aliceThread, "item:alice-card", "req-alice", {
+              minute: 1,
+              answerValue: "Shared Phrase Quartz",
+            }),
+            questionCard(bobThread, "item:bob-card", "req-bob", {
+              minute: 2,
+              answerValue: "Shared Phrase Quartz",
+            }),
+            runEvent(aliceThread, rolledBackRun, "rolled_back", 3),
+            questionCard(aliceThread, "item:alice-rb", "req-alice-rb", {
+              minute: 3,
+              runId: rolledBackRun,
+              answerValue: "Rolled Back Token",
+            }),
+            questionCard(aliceThread, "item:alice-cancelled", "req-alice-cancel", {
+              minute: 4,
+              status: "cancelled",
+              answerValue: "Cancelled Card Token",
+            }),
+          ],
+          projections.apply,
+          { discard: true },
+        );
+
+        // Rolled-back and cancelled cards are hidden.
+        assert.deepEqual(
+          (
+            yield* search.search(
+              { query: "Rolled Back Token", includeQuestionAnswers: true },
+              "alice",
+            )
+          ).matches,
+          [],
+        );
+        assert.deepEqual(
+          (
+            yield* search.search(
+              { query: "Cancelled Card Token", includeQuestionAnswers: true },
+              "alice",
+            )
+          ).matches,
+          [],
+        );
+
+        // Alice sees only her own thread; Bob sees both his own and Alice's shared thread.
+        const aliceHits = yield* search.search(
+          { query: "Shared Phrase Quartz", includeQuestionAnswers: true },
+          "alice",
+        );
+        assert.deepEqual(
+          aliceHits.matches.map((m) => m.threadId),
+          [aliceThread],
+        );
+        const bobSharedHits = yield* search.search(
+          { query: "Shared Phrase Quartz", includeQuestionAnswers: true },
+          "bob",
+        );
+        assert.deepEqual(
+          new Set(bobSharedHits.matches.map((m) => m.threadId)),
+          new Set([aliceThread, bobThread]),
+        );
+
+        // Revoking share removes Alice's thread from Bob's search and context immediately.
+        yield* projections.apply(
+          thread(aliceThread, project, { ownerSubject: "alice", sharedWith: [] }),
+        );
+        const bobAfterRevoke = yield* search.search(
+          { query: "Shared Phrase Quartz", includeQuestionAnswers: true },
+          "bob",
+        );
+        assert.deepEqual(
+          bobAfterRevoke.matches.map((m) => m.threadId),
+          [bobThread],
+        );
+        assert.isNull(
+          yield* search.getMessageContext(
+            {
+              threadId: aliceThread,
+              messageId: MessageId.make("item:alice-card"),
+              includeQuestionAnswers: true,
+            },
+            "bob",
+          ),
+        );
+
+        // Deleting Alice's thread removes her card-only answer from search and context.
+        yield* projections.apply(
+          thread(aliceThread, project, { ownerSubject: "alice", deletedAt: at(10) }),
+        );
+        assert.deepEqual(
+          (
+            yield* search.search(
+              { query: "Shared Phrase Quartz", includeQuestionAnswers: true },
+              "alice",
+            )
+          ).matches,
+          [],
+        );
+        assert.isNull(
+          yield* search.getMessageContext(
+            {
+              threadId: aliceThread,
+              messageId: MessageId.make("item:alice-card"),
+              includeQuestionAnswers: true,
+            },
+            "alice",
+          ),
+        );
+      }),
+  );
 });

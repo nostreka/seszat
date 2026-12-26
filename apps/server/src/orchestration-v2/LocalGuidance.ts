@@ -79,8 +79,9 @@ export function sessionOwner(
  * session and access after the user adopts its thread and can still send there, so its work,
  * adopted or not, never gets the owner's library.
  */
-const ownerLink = (thread: Pick<OrchestrationV2AppThread, "linkOrigin">) =>
-  thread.linkOrigin?.access === "full-access";
+const ownerLink = (thread: Pick<OrchestrationV2AppThread, "linkOrigin">, sessionId?: string) =>
+  thread.linkOrigin?.access === "full-access" &&
+  (sessionId === undefined || sessionId === thread.linkOrigin.sessionId);
 
 /**
  * Eligible for the owner's unified Rules & Skills library (ordinary turns, wakes, schedules,
@@ -152,6 +153,7 @@ export const eligibleSenderThread = Effect.fnUntraced(function* (input: {
   readonly targetThread: OrchestrationV2AppThread;
   readonly senderThreadId: ThreadId;
   readonly environmentId: string | undefined;
+  readonly forAuthority?: true;
   readonly path?: string | undefined;
 }) {
   if (input.senderThreadId === input.targetThread.id) return true;
@@ -171,6 +173,9 @@ export const eligibleSenderThread = Effect.fnUntraced(function* (input: {
         ? input.targetThread
         : yield* input.getThread(senderParentId);
   }
+  if (input.forAuthority) {
+    return eligibleForOwnerLibrary(sender) && eligibleParentForOwnerLibrary(sender, senderParent);
+  }
   return eligibleOwnerThread(sender, input.environmentId, senderParent, input.path);
 });
 
@@ -187,36 +192,71 @@ export function messageExcludesOwnerLibrary(
     | "notification"
     | "workContext"
     | "context"
-  >,
+  > &
+    Partial<Pick<OrchestrationV2ConversationMessage, "creationSource">>,
 ): boolean {
-  if (message.workContext !== undefined || message.context?.excludePersonalGuidance === true) {
+  if (
+    message.context?.guest !== undefined ||
+    message.workContext !== undefined ||
+    message.context?.excludePersonalGuidance === true
+  ) {
     return true;
   }
+  const sender = message.context?.sourceSender;
+  if (sender) return sender !== "owner" && !sender.startsWith("owner-link:");
   // A local sender thread is gated by `eligibleSenderThread`. Without one, the message came from
   // a linked environment, which speaks for this user only in a full-access link's work.
   if (
-    message.linkedSender !== undefined &&
+    (message.linkedSender !== undefined || message.context?.senderLinkId !== undefined) &&
     message.senderThreadId === undefined &&
-    !ownerLink(thread)
+    !ownerLink(thread, message.context?.senderLinkId)
   ) {
     return true;
   }
   if (message.senderSubject !== undefined && message.senderSubject !== thread.ownerSubject) {
     return true;
   }
-  // On an OIDC person's thread, a direct human message from the environment owner carries no
-  // senderSubject; never pull another person's library for a message they didn't send.
+  // On an OIDC person's thread, a direct human, MCP, or scheduled message from the environment
+  // owner carries no senderSubject; never pull another person's library for a message they didn't send.
   if (
     thread.ownerSubject != null &&
-    message.createdBy === "user" &&
+    (message.createdBy === "user" ||
+      message.creationSource === "mcp" ||
+      message.scheduledTaskId !== undefined) &&
     message.senderThreadId === undefined &&
-    message.scheduledTaskId === undefined &&
     message.notification === undefined &&
     message.senderSubject !== thread.ownerSubject
   ) {
     return true;
   }
   return false;
+}
+
+/** The sender is relative to the thread owner. A link's display name is not an identity. */
+export function turnSender(
+  thread: Pick<OrchestrationV2AppThread, "ownerSubject" | "linkOrigin">,
+  message: Parameters<typeof messageExcludesOwnerLibrary>[1],
+): string {
+  const { context, senderThreadId, linkedSender, senderSubject, workContext } = message;
+  if (context?.guest) {
+    return JSON.stringify(["guest", context.guest.shareId ?? context.guest.guestMessageId]);
+  }
+  if (workContext) return JSON.stringify(["work", workContext.agentId, workContext.sessionId]);
+  if (context?.sourceSender) return context.sourceSender;
+  if (senderThreadId) return JSON.stringify(["thread", senderThreadId]);
+  if (context?.senderLinkId || linkedSender) {
+    const link = JSON.stringify([
+      "link",
+      context?.senderLinkId,
+      linkedSender?.environmentId,
+      linkedSender?.threadId,
+    ]);
+    // Preserve a full-access link's library on its own descendants without making it the owner.
+    return ownerLink(thread, context?.senderLinkId) ? `owner-link:${link}` : link;
+  }
+  return (senderSubject ?? null) === (thread.ownerSubject ?? null)
+    ? "owner"
+    : JSON.stringify(["person", senderSubject]);
 }
 
 export const privateConversation = (thread: OrchestrationV2AppThread) =>

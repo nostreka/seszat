@@ -3,6 +3,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
   CommandId,
+  type ConversationContextSnapshot,
   ConversationLocationError,
   ConversationLocationChange,
   EnvironmentId,
@@ -43,6 +44,8 @@ import {
 } from "../orchestration-v2/ThreadManagementService.ts";
 import { ModelRoutingService } from "../orchestration-v2/ModelRoutingService.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
+import { formatConversationContext } from "@seszat/shared/conversationContext";
+import * as HostProcess from "@seszat/shared/HostProcess";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
@@ -69,6 +72,7 @@ import {
 import { ConversationLocationStore, layer as storeLayer } from "./ConversationLocationStore.ts";
 import { ConversationLocationService, layer } from "./ConversationLocationService.ts";
 import { LocationInstructions } from "./LocationInstructions.ts";
+import { RepositoryCheckouts } from "./RepositoryCheckouts.ts";
 import { McpInvocationContext } from "../mcp/McpInvocationContext.ts";
 import { ConversationLocationsHandlersLive } from "../mcp/toolkits/conversationLocations/handlers.ts";
 import { ConversationLocationsToolkit } from "../mcp/toolkits/conversationLocations/tools.ts";
@@ -94,6 +98,7 @@ function makeHarness(
   options: {
     readonly preparedPaths?: ReadonlyMap<string, string>;
     readonly recordSources?: boolean;
+    readonly gitCommonDirectoryIdentities?: ReadonlyMap<string, string>;
   } = {},
 ) {
   const preparations: WorkingLocationPreparationInput[] = [];
@@ -104,6 +109,8 @@ function makeHarness(
   let failSetup = options.preparedPaths === undefined;
   let instructionText = "First instruction";
   const missingLocations = new Set<LocationId>();
+  const invalidRepositories = new Set<LocationId>();
+  const commonRepositoryRoots = new Map<string, string>();
   // Folders whose Git repository was initialized after their attachment.
   const repositoryFolders = new Set<string>();
   const locationIdFor = (cwd: string) =>
@@ -150,6 +157,7 @@ function makeHarness(
             const stored = yield* sources.get(location.id);
             return stored?.health.state === "retained" && missingLocations.has(location.id);
           }).pipe(Effect.orDie),
+        isRepositoryGone: () => Effect.succeed(false),
         validate: (location) =>
           missingLocations.has(location.id)
             ? Effect.fail(
@@ -161,7 +169,17 @@ function makeHarness(
                 }),
               )
             : Effect.void,
-        validateRepository: () => Effect.void,
+        validateRepository: (location) =>
+          invalidRepositories.has(location.id)
+            ? Effect.fail(
+                new SourceLocationRegistryError({
+                  operation: "validateRepository",
+                  cwd: location.cwd,
+                  message: "Retained Git repository identity is unavailable or changed.",
+                  cause: "Fixture repository replaced",
+                }),
+              )
+            : Effect.void,
         resolveCurrent: (location, mode) =>
           location.id === locationIdFor(location.cwd)
             ? registry.validate(location).pipe(Effect.as(location))
@@ -169,6 +187,7 @@ function makeHarness(
         adopt: (input) =>
           Effect.gen(function* () {
             const cwd = canonicalPaths.get(input.cwd) ?? input.cwd;
+            const commonRoot = commonRepositoryRoots.get(cwd) ?? cwd;
             const location: SourceLocation = {
               id: locationIdFor(cwd),
               cwd,
@@ -176,8 +195,9 @@ function makeHarness(
               directoryIdentity: cwd,
               kind: "git-worktree",
               gitDirectory: `${cwd}/.git`,
-              gitCommonDirectory: `${cwd}/.git`,
-              gitCommonDirectoryIdentity: cwd,
+              gitCommonDirectory: `${commonRoot}/.git`,
+              gitCommonDirectoryIdentity:
+                options.gitCommonDirectoryIdentities?.get(cwd) ?? commonRoot,
               registeredAt: "2026-09-21T00:00:00.000Z",
             };
             yield* sources
@@ -322,6 +342,10 @@ function makeHarness(
           },
         }),
     }),
+    Layer.mock(RepositoryCheckouts)({
+      refresh: () => Effect.void,
+      notice: () => Effect.succeed(null),
+    }),
     Layer.mock(GitVcsDriver)({
       execute: () =>
         Effect.succeed({
@@ -350,6 +374,13 @@ function makeHarness(
     },
     setMissingLocation: (id: LocationId) => {
       missingLocations.add(id);
+    },
+    setInvalidRepository: (id: LocationId, invalid = true) => {
+      if (invalid) invalidRepositories.add(id);
+      else invalidRepositories.delete(id);
+    },
+    setCommonRepositoryRoot: (cwd: string, root: string) => {
+      commonRepositoryRoots.set(cwd, root);
     },
     setInstruction: (text: string) => {
       instructionText = text;
@@ -474,7 +505,7 @@ it.effect("keeps recorded neutral directories when their first location is attac
   }).pipe(Effect.provide(harness.layer));
 });
 
-// Catches: detaching an unreadable location failing after a turn stops before native startup.
+// Catches: detaching an unavailable location failing after a turn stops before native startup.
 it.effect("detaches context after a turn fails before creating a native thread", () => {
   const harness = makeHarness();
   return Effect.gen(function* () {
@@ -521,7 +552,7 @@ it.effect("detaches context after a turn fails before creating a native thread",
     const projection = yield* threads.getThreadProjection(threadId);
     const run = projection.runs[0]!;
     const now = yield* DateTime.now;
-    harness.setUnreadableInstructions("/reference");
+    harness.setMissingLocation(attachment.locationId);
     assert.isTrue(
       Result.isFailure(yield* Effect.result(context.captureForRun({ threadId, runId: run.id }))),
     );
@@ -585,11 +616,11 @@ it.effect("exposes the existing binding after failed discovery so it can be deta
       creationSource: "web",
     });
     harness.setUnreadableInstructions(cwd);
-    const commandId = CommandId.make("attach-narrow-reference");
+    const commandId = CommandId.make("convert-oversized-legacy");
     yield* service.request({
       commandId,
       threadId,
-      change: { type: "attach", role: "reference", source: { type: "path", cwd: "/reference" } },
+      change: { type: "refresh" },
     });
     const failure = yield* Effect.flip(service.execute(commandId));
     assert.include(failure.message, "exceeded the folder limit");
@@ -635,8 +666,13 @@ it.effect("exposes the existing binding after failed discovery so it can be deta
     assert.lengthOf(history, 1);
     assert.isNotNull(history[0]?.detachedAt);
     assert.deepEqual({ ...history[0]!, detachedAt: null }, existing.attachment);
-    yield* service.retry({ threadId, commandId });
-    yield* service.execute(commandId);
+    const attach = CommandId.make("attach-narrow-reference");
+    yield* service.request({
+      commandId: attach,
+      threadId,
+      change: { type: "attach", role: "reference", source: { type: "path", cwd: "/reference" } },
+    });
+    yield* service.execute(attach);
     const next = yield* context.captureForRun({ threadId, runId: RunId.make("after-narrowing") });
     assert.deepEqual(
       next?.locations.map((entry) => entry.location.cwd),
@@ -679,11 +715,11 @@ it.effect("preserves a legacy handoff made after failed location conversion", ()
       creationSource: "web",
     });
     harness.setUnreadableInstructions(oldCwd);
-    const commandId = CommandId.make("attach-before-handoff");
+    const commandId = CommandId.make("convert-before-handoff");
     yield* service.request({
       commandId,
       threadId,
-      change: { type: "attach", role: "reference", source: { type: "path", cwd: "/reference" } },
+      change: { type: "refresh" },
     });
     yield* Effect.flip(service.execute(commandId));
     const original = (yield* service.read(threadId)).attachments[0]!;
@@ -755,6 +791,97 @@ it.effect("preserves a legacy handoff made after failed location conversion", ()
     );
     for (const cwd of [oldCwd, worktree])
       assert.equal(yield* fs.readFileString(path.join(cwd, "source.txt")), cwd);
+  }).pipe(Effect.provide(harness.layer));
+});
+
+// Catches: a folder attached earlier, whose instructions cannot be read, blocking a narrow attach
+// or prepare, being passed off as a folder without rules, or failing the thread's next turn.
+it.effect("attaches and prepares beside a location whose instructions cannot be read", () => {
+  const harness = makeHarness({ preparedPaths: new Map([["topic", "/prepared"]]) });
+  return Effect.gen(function* () {
+    const oversized = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+    const threads = yield* ThreadManagementService;
+    const service = yield* ConversationLocationService;
+    const store = yield* ConversationLocationStore;
+    const context = yield* ConversationContextService;
+    yield* threads.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create-beside-oversized"),
+      threadId,
+      projectId: ProjectId.make("project:existing-folder"),
+      workspaceRoot: oversized,
+      title: "Oversized folder",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    const apply = Effect.fnUntraced(function* (id: string, change: ConversationLocationChange) {
+      const commandId = CommandId.make(id);
+      yield* service.request({ commandId, threadId, change });
+      yield* service.execute(commandId);
+      return (yield* store.current(threadId))!;
+    });
+    const summary = (snapshot: ConversationContextSnapshot | null) =>
+      snapshot?.locations.map((entry) => [
+        entry.location.cwd,
+        entry.instructions.map(({ content }) => content),
+        entry.instructionsError !== undefined,
+      ]);
+
+    harness.setUnreadableInstructions(oversized);
+    const attached = yield* apply("attach-narrow", {
+      type: "attach",
+      role: "reference",
+      source: { type: "path", cwd: "/reference" },
+    });
+    assert.deepEqual(summary(attached), [
+      [oversized, [], true],
+      ["/reference", ["First instruction"], false],
+    ]);
+    assert.include(formatConversationContext(attached), "exceeded the folder limit");
+    const prepared = yield* apply("prepare-narrow", {
+      type: "prepare",
+      sourceLocationId: LocationId.make("/reference"),
+      branch: "topic",
+    });
+    assert.deepEqual(summary(prepared)?.at(-1), ["/prepared", ["First instruction"], false]);
+    assert.deepEqual(
+      summary(yield* context.captureForRun({ threadId, runId: RunId.make("still-oversized") })),
+      summary(prepared),
+    );
+
+    harness.setReadableInstructions(oversized);
+    const recovered = yield* context.captureForRun({ threadId, runId: RunId.make("recovered") });
+    assert.deepEqual(summary(recovered)?.[0], [oversized, ["First instruction"], false]);
+
+    // A folder that outgrew the limits later keeps the instructions already recorded for it,
+    // however many turns start before it can be read again.
+    harness.setUnreadableInstructions(oversized);
+    for (const run of ["outgrown", "still-outgrown"]) {
+      const stale = yield* context.captureForRun({ threadId, runId: RunId.make(run) });
+      assert.deepEqual(summary(stale)?.[0], [oversized, ["First instruction"], true]);
+      assert.include(formatConversationContext(stale!), "may be out of date");
+    }
+    const second = yield* apply("attach-second", {
+      type: "attach",
+      role: "reference",
+      source: { type: "path", cwd: "/second" },
+    });
+    assert.deepEqual(summary(second)?.[0], [oversized, ["First instruction"], true]);
+
+    // The requested location itself must still be readable.
+    harness.setUnreadableInstructions("/third");
+    const failure = yield* apply("attach-unreadable", {
+      type: "attach",
+      role: "reference",
+      source: { type: "path", cwd: "/third" },
+    }).pipe(Effect.flip);
+    assert.include(failure.message, "exceeded the folder limit");
+    assert.equal((yield* store.current(threadId))?.revision, second.revision);
   }).pipe(Effect.provide(harness.layer));
 });
 
@@ -1124,17 +1251,27 @@ it.effect("attaches and prepares locations through MCP while the original run st
       const preparing = yield* Effect.forEach(
         [...preparedPaths],
         ([branch]) =>
-          submit(branch, { type: "prepare", source: { type: "path", cwd: repo }, branch }),
+          submit(branch, {
+            type: "prepare",
+            source: { type: "path", cwd: repo },
+            branch,
+            ...(branch === "one" ? { sourceOnly: true } : {}),
+          }),
         { concurrency: "unbounded" },
       );
       yield* applyNextLocation;
       yield* applyNextLocation;
       const prepared = yield* Effect.forEach(preparing, Fiber.join);
+      for (const input of harness.preparations) {
+        if (input.source.type !== "worktree") continue;
+        assert.equal(input.runSetup !== false, input.source.branch !== "one");
+      }
       // A replay is the same operation; its context is the one current when it replies.
       const replay = yield* change("one", {
         type: "prepare",
         source: { type: "path", cwd: repo },
         branch: "one",
+        sourceOnly: true,
       });
       assert.include(replay, { contextRevision: 3 });
       assert.deepEqual(
@@ -1243,6 +1380,20 @@ it.effect("attaches and prepares locations through MCP while the original run st
           ?.contextRevision,
         3,
       );
+
+      // Reattaching the prepared path runs setup once even if two callers retry the same request.
+      const cwd = preparedPaths.get("one")!;
+      const finish = { type: "attach", role: "working", source: { type: "path", cwd } } as const;
+      const before = harness.preparations.length;
+      const first = yield* submit("setup-one", finish);
+      const retry = yield* submit("setup-one", finish);
+      yield* applyNextLocation;
+      for (const result of [yield* Fiber.join(first), yield* Fiber.join(retry)]) {
+        assert.include(result, { status: "ready" });
+      }
+      assert.equal(harness.preparations.length, before + 1);
+      assert.deepEqual(harness.preparations.at(-1)?.source, { type: "directory", path: cwd });
+      assert.notEqual(harness.preparations.at(-1)?.runSetup, false);
     }).pipe(Effect.provide(harness.layer));
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
@@ -1382,3 +1533,385 @@ it.effect("continues a folder attachment as the repository initialized in it", (
     );
   }).pipe(Effect.provide(harness.layer));
 });
+
+// Catches: expired worktrees disappearing from read() or failing to re-prepare with or without a reference.
+it.effect(
+  "lists expired working locations and prepares a fresh workspace while preserving history",
+  () => {
+    const harness = makeHarness({
+      preparedPaths: new Map([
+        ["first", "/prepared/first"],
+        ["", "/prepared/fresh"],
+      ]),
+    });
+    return Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const neutralDir = yield* fs.makeTempDirectoryScoped();
+      const repoRoot = yield* fs.makeTempDirectoryScoped();
+      harness.setCommonRepositoryRoot("/prepared/first", repoRoot);
+      harness.setCommonRepositoryRoot("/prepared/fresh", repoRoot);
+      const threads = yield* ThreadManagementService;
+      const service = yield* ConversationLocationService;
+      const store = yield* ConversationLocationStore;
+      const sources = yield* SourceLocationStore;
+      const context = yield* ConversationContextService;
+      yield* threads.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-expired-reprepare"),
+        threadId,
+        projectId: null,
+        workspaceRoot: neutralDir,
+        title: "Expired worktree re-prepare",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const attachRef = CommandId.make("attach-ref-reprepare");
+      yield* service.request({
+        commandId: attachRef,
+        threadId,
+        change: { type: "attach", role: "reference", source: { type: "path", cwd: repoRoot } },
+      });
+      yield* service.execute(attachRef);
+      const prepFirst = CommandId.make("prep-first-worktree");
+      yield* service.request({
+        commandId: prepFirst,
+        threadId,
+        change: {
+          type: "prepare",
+          sourceLocationId: LocationId.make(repoRoot),
+          branch: "first",
+        },
+      });
+      yield* service.execute(prepFirst);
+
+      // Simulate retention expiry: source history is retained and the worktree directory is gone.
+      const firstId = LocationId.make("/prepared/first");
+      const firstStored = (yield* sources.get(firstId))!;
+      yield* sources.setHealth({
+        ...firstStored.health,
+        state: "retained",
+        checkedAt: "2026-12-25T10:00:00.000Z",
+      });
+      harness.setMissingLocation(firstId);
+
+      // Even before a turn runs, read() classifies the expired working location as detached/expired.
+      const beforeResume = yield* service.read(threadId);
+      assert.deepEqual(
+        beforeResume.attachments.map((entry) => [
+          entry.location.id,
+          entry.attachment.role,
+          entry.attachment.detachedAt !== null,
+        ]),
+        [
+          [LocationId.make(repoRoot), "reference", false],
+          [firstId, "working", true],
+        ],
+      );
+
+      // Resuming the conversation detaches the expired worktree from active context without error.
+      const resumed = yield* context.captureForRun({ threadId, runId: RunId.make("resume-1") });
+      assert.deepEqual(
+        resumed?.locations.map((entry) => entry.location.id),
+        [LocationId.make(repoRoot)],
+      );
+      const afterResume = yield* service.read(threadId);
+      assert.deepEqual(
+        afterResume.attachments.map((entry) => [
+          entry.location.id,
+          entry.attachment.detachedAt !== null,
+        ]),
+        [
+          [LocationId.make(repoRoot), false],
+          [firstId, true],
+        ],
+      );
+
+      // Re-preparing by the expired location id prefers the attached reference and creates a fresh worktree.
+      const prepFresh = CommandId.make("prep-fresh-worktree");
+      yield* service.request({
+        commandId: prepFresh,
+        threadId,
+        change: { type: "prepare", sourceLocationId: firstId },
+      });
+      yield* service.execute(prepFresh);
+
+      const afterFresh = yield* service.read(threadId);
+      assert.deepEqual(
+        afterFresh.attachments.map((entry) => [
+          entry.location.id,
+          entry.attachment.role,
+          entry.attachment.detachedAt === null,
+        ]),
+        [
+          [LocationId.make(repoRoot), "reference", true],
+          [LocationId.make("/prepared/fresh"), "working", true],
+        ],
+      );
+      // Historical identity remains preserved in the attachment store.
+      const history = yield* store.attachments(threadId, true);
+      const historical = history.find((entry) => entry.locationId === firstId);
+      assert.isNotNull(historical?.detachedAt);
+    }).pipe(Effect.provide(harness.layer));
+  },
+);
+
+// Catches: failing to re-prepare an expired working location when no reference is attached,
+// or bypassing repository identity validation when the checkout path was replaced.
+it.effect(
+  "re-prepares an expired working location without a reference only when repository identity validates",
+  () => {
+    const harness = makeHarness({
+      preparedPaths: new Map([["", "/prepared/no-ref-fresh"]]),
+    });
+    return Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const neutralDir = yield* fs.makeTempDirectoryScoped();
+      const repoRoot = yield* fs.makeTempDirectoryScoped();
+      const oldWorktree = yield* fs.makeTempDirectoryScoped();
+      harness.setCommonRepositoryRoot(oldWorktree, repoRoot);
+      harness.setCommonRepositoryRoot("/prepared/no-ref-fresh", repoRoot);
+      const threads = yield* ThreadManagementService;
+      const service = yield* ConversationLocationService;
+      const sources = yield* SourceLocationStore;
+      yield* threads.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-no-ref-expired"),
+        threadId,
+        projectId: null,
+        workspaceRoot: neutralDir,
+        title: "Expired without reference",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const attachWork = CommandId.make("attach-only-working");
+      yield* service.request({
+        commandId: attachWork,
+        threadId,
+        change: { type: "attach", role: "working", source: { type: "path", cwd: oldWorktree } },
+      });
+      yield* service.execute(attachWork);
+
+      const oldId = LocationId.make(oldWorktree);
+      const stored = (yield* sources.get(oldId))!;
+      yield* sources.setHealth({
+        ...stored.health,
+        state: "retained",
+        checkedAt: "2026-12-25T10:00:00.000Z",
+      });
+      harness.setMissingLocation(oldId);
+
+      // Replaced repository at the same path must be rejected by validateRepository.
+      harness.setInvalidRepository(oldId);
+      const blocked = CommandId.make("prep-blocked-replaced");
+      yield* service.request({
+        commandId: blocked,
+        threadId,
+        change: { type: "prepare", sourceLocationId: oldId },
+      });
+      const error = yield* Effect.flip(service.execute(blocked));
+      assert.include(error.message, "Fixture repository replaced");
+
+      // When repository identity validates, re-preparing without a reference succeeds from repoRoot.
+      harness.setInvalidRepository(oldId, false);
+      const reprepare = CommandId.make("prep-no-ref-valid");
+      yield* service.request({
+        commandId: reprepare,
+        threadId,
+        change: { type: "prepare", sourceLocationId: oldId },
+      });
+      yield* service.execute(reprepare);
+
+      const after = yield* service.read(threadId);
+      assert.deepEqual(
+        after.attachments.map((entry) => [
+          entry.location.id,
+          entry.attachment.role,
+          entry.attachment.detachedAt === null,
+        ]),
+        [[LocationId.make("/prepared/no-ref-fresh"), "working", true]],
+      );
+    }).pipe(Effect.provide(harness.layer));
+  },
+);
+
+it.effect(
+  "matches a reference and expired worktree without forge identity across Btrfs identity transition",
+  () => {
+    const repoRoot = "/repos/local-only";
+    const oldWorktree = "/worktrees/local-only-old";
+    const freshWorktree = "/prepared/local-only-fresh";
+    const harness = makeHarness({
+      preparedPaths: new Map([["", freshWorktree]]),
+      gitCommonDirectoryIdentities: new Map([
+        [repoRoot, "42:12345:1700000000000"],
+        [oldWorktree, "btrfs-9f8e7d6c:12345:1700000000000"],
+        [freshWorktree, "btrfs-9f8e7d6c:12345:1700000000000"],
+      ]),
+    });
+    harness.setCommonRepositoryRoot(oldWorktree, repoRoot);
+    harness.setCommonRepositoryRoot(freshWorktree, repoRoot);
+    return Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const neutralDir = yield* fs.makeTempDirectoryScoped();
+      const threads = yield* ThreadManagementService;
+      const service = yield* ConversationLocationService;
+      const sources = yield* SourceLocationStore;
+      yield* threads.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-btrfs-expired"),
+        threadId,
+        projectId: null,
+        workspaceRoot: neutralDir,
+        title: "Expired across Btrfs transition",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const attachRef = CommandId.make("attach-btrfs-ref");
+      yield* service.request({
+        commandId: attachRef,
+        threadId,
+        change: { type: "attach", role: "reference", source: { type: "path", cwd: repoRoot } },
+      });
+      yield* service.execute(attachRef);
+
+      const attachWork = CommandId.make("attach-btrfs-work");
+      yield* service.request({
+        commandId: attachWork,
+        threadId,
+        change: { type: "attach", role: "working", source: { type: "path", cwd: oldWorktree } },
+      });
+      yield* service.execute(attachWork);
+
+      const oldId = LocationId.make(oldWorktree);
+      const stored = (yield* sources.get(oldId))!;
+      yield* sources.setHealth({
+        ...stored.health,
+        state: "retained",
+        checkedAt: "2026-12-25T10:00:00.000Z",
+      });
+      harness.setMissingLocation(oldId);
+
+      assert.equal(yield* service.isExpiredLocationPrepare(threadId, oldId), true);
+      assert.equal(
+        yield* service.isExpiredLocationPrepare(threadId, LocationId.make(repoRoot)),
+        true,
+      );
+      assert.equal(
+        yield* service.isExpiredLocationPrepare(threadId, LocationId.make("/repos/unrelated")),
+        false,
+      );
+
+      // Re-preparing from the expired worktree finds the legacy reference instead of calling
+      // validateRepository on the expired location.
+      harness.setInvalidRepository(oldId);
+      const reprepare = CommandId.make("reprepare-btrfs-from-expired");
+      yield* service.request({
+        commandId: reprepare,
+        threadId,
+        change: { type: "prepare", sourceLocationId: oldId },
+      });
+      yield* service.execute(reprepare);
+
+      // Once a fresh working location is active for the repository, it is no longer an expired re-prepare.
+      assert.equal(yield* service.isExpiredLocationPrepare(threadId, oldId), false);
+      assert.equal(
+        yield* service.isExpiredLocationPrepare(threadId, LocationId.make(repoRoot)),
+        false,
+      );
+
+      const after = yield* service.read(threadId);
+      assert.deepEqual(
+        after.attachments.map((entry) => [
+          entry.location.id,
+          entry.attachment.role,
+          entry.attachment.detachedAt === null,
+        ]),
+        [
+          [LocationId.make(repoRoot), "reference", true],
+          [LocationId.make(freshWorktree), "working", true],
+        ],
+      );
+    }).pipe(Effect.provide(harness.layer), Effect.provideService(HostProcess.Platform, "linux"));
+  },
+);
+
+it.effect(
+  "deduplicates expired worktrees across Btrfs identity transition while keeping separate clones of one remote distinct",
+  () => {
+    const cloneA = "/repos/clone-a";
+    const cloneB = "/repos/clone-b";
+    const worktreeALegacy = "/worktrees/clone-a-legacy";
+    const worktreeABtrfs = "/worktrees/clone-a-btrfs";
+    const worktreeB = "/worktrees/clone-b-wt";
+    const harness = makeHarness({
+      gitCommonDirectoryIdentities: new Map([
+        [worktreeALegacy, "42:12345:1700000000000"],
+        [worktreeABtrfs, "btrfs-9f8e7d6c:12345:1700000000000"],
+        [worktreeB, "btrfs-9f8e7d6c:67890:1700000050000"],
+      ]),
+    });
+    harness.setCommonRepositoryRoot(worktreeALegacy, cloneA);
+    harness.setCommonRepositoryRoot(worktreeABtrfs, cloneA);
+    harness.setCommonRepositoryRoot(worktreeB, cloneB);
+    return Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const neutralDir = yield* fs.makeTempDirectoryScoped();
+      const threads = yield* ThreadManagementService;
+      const service = yield* ConversationLocationService;
+      const sources = yield* SourceLocationStore;
+      yield* threads.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-expired-dedupe"),
+        threadId,
+        projectId: null,
+        workspaceRoot: neutralDir,
+        title: "Expired clone dedupe",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      for (const [index, cwd] of [worktreeALegacy, worktreeABtrfs, worktreeB].entries()) {
+        const commandId = CommandId.make(`attach-exp-${index}`);
+        yield* service.request({
+          commandId,
+          threadId,
+          change: { type: "attach", role: "working", source: { type: "path", cwd } },
+        });
+        yield* service.execute(commandId);
+        const locationId = LocationId.make(cwd);
+        const stored = (yield* sources.get(locationId))!;
+        yield* sources.setHealth({
+          ...stored.health,
+          state: "retained",
+          checkedAt: `2026-12-25T10:0${index}:00.000Z`,
+        });
+        harness.setMissingLocation(locationId);
+      }
+
+      const result = yield* service.read(threadId);
+      assert.deepEqual(
+        result.attachments.map((entry) => entry.location.id),
+        [LocationId.make(worktreeABtrfs), LocationId.make(worktreeB)],
+      );
+    }).pipe(Effect.provide(harness.layer), Effect.provideService(HostProcess.Platform, "linux"));
+  },
+);

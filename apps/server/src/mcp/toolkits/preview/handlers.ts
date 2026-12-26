@@ -1,4 +1,5 @@
 import * as HostProcess from "@seszat/shared/HostProcess";
+import { isLoopbackUrl, normalizePreviewUrl } from "@seszat/shared/preview";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Record from "effect/Record";
@@ -13,6 +14,7 @@ import {
   OrchestratorMcpFailure,
   type ToolActivityIcon,
   type ThreadId,
+  type EnvironmentPortTarget,
   type PreviewAutomationOperation,
   type PreviewAutomationOpenInput,
   type PreviewAutomationRecordingStatus,
@@ -21,6 +23,8 @@ import {
   type PreviewAutomationSnapshot,
   type PreviewAutomationSnapshotMetadata,
   type PreviewAutomationStatus,
+  type PreviewAutomationTabTargetInput,
+  type PreviewAutomationUploadInput,
   type PreviewTabId,
 } from "@seszat/contracts";
 
@@ -33,6 +37,8 @@ import {
 import { resolveAttachmentRelativePath } from "../../../attachmentPaths.ts";
 import * as ServerConfig from "../../../config.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
+import type { Command, Scene } from "@seszat/sdk/gecko";
+import { answerPicker } from "../../../preview/GeckoUpload.ts";
 import { geckoSocket } from "../../../preview/PreviewBrowserHost.ts";
 import { resolveSharedPreviewThreadId } from "../../../preview/SharedThreadScope.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
@@ -54,11 +60,36 @@ function normalizePreviewOpenInput(input: PreviewAutomationOpenInput): PreviewAu
   };
 }
 
+const loopbackPage = (url: string | undefined): URL | undefined => {
+  try {
+    const page = url === undefined ? undefined : new URL(normalizePreviewUrl(url));
+    return page && isLoopbackUrl(page) ? page : undefined;
+  } catch {
+    return undefined; // The browser reports what is wrong with the URL.
+  }
+};
+
+// On a desktop `localhost` is another computer, so the page goes through the port tunnel. A name
+// under .localhost can be the address of such a tunnel, or matter to the server itself.
+const devServerTarget = (page: URL | undefined): EnvironmentPortTarget | undefined =>
+  page && !page.hostname.endsWith(".localhost")
+    ? {
+        kind: "environment-port",
+        port: Number(page.port) || (page.protocol === "https:" ? 443 : 80),
+        protocol: page.protocol === "https:" ? "https" : "http",
+        path: page.pathname + page.search + page.hash,
+      }
+    : undefined;
+
 const invoke = Effect.fn("PreviewToolkit.invoke")(function* <A>(
   operation: PreviewAutomationOperation,
   input: unknown,
   timeoutMs?: number,
   tabId?: PreviewTabId,
+  routing?: Pick<
+    PreviewAutomationBroker.PreviewAutomationInvokeInput,
+    "loopbackInput" | "desktop" | "onDesktop"
+  >,
 ): Effect.fn.Return<
   { result: A; toolIcon?: ToolActivityIcon },
   import("@seszat/contracts").PreviewAutomationError,
@@ -83,10 +114,16 @@ const invoke = Effect.fn("PreviewToolkit.invoke")(function* <A>(
     sharedThreadId,
     operation,
     input,
+    ...routing,
     ...(timeoutMs === undefined ? {} : { timeoutMs }),
     ...(tabId === undefined ? {} : { tabId }),
   });
-  if (["status", "open", "navigate", "snapshot", "close"].includes(operation)) return { result };
+  if (
+    ["status", "open", "navigate", "snapshot", "close", "command", "requestTakeover"].includes(
+      operation,
+    )
+  )
+    return { result };
   const statusTabId =
     (operation !== "evaluate" && typeof result === "object" && result !== null
       ? (result as { tabId?: PreviewTabId }).tabId
@@ -117,15 +154,89 @@ const invokeTargeted = <A extends object>(
     readonly [key: string]: unknown;
   },
   timeoutMs?: number,
+  routing?: Parameters<typeof invoke>[4],
 ) => {
   const { tabId, ...operationInput } = input;
-  return invoke<A>(operation, operationInput, timeoutMs, tabId).pipe(
+  return invoke<A>(operation, operationInput, timeoutMs, tabId, routing).pipe(
     Effect.map(({ result, toolIcon }) => ({
       ...result,
       ...(toolIcon ? { toolIcon } : {}),
     })),
   );
 };
+
+/**
+ * One step of a file transfer with a desktop tab. The desktop answers like a remote Firefox, so
+ * both share the code that splits files and picks up an interrupted transfer.
+ */
+const desktopStep = Effect.fn("PreviewToolkit.desktopStep")(function* (tabId: PreviewTabId) {
+  const run = Effect.runPromiseWith(
+    yield* Effect.context<Effect.Services<ReturnType<typeof invoke<Partial<Scene>>>>>(),
+  );
+  return async (command: Command) => {
+    const { result: meta } = await run(
+      invoke<Partial<Scene> & { data?: string }>("command", command, undefined, tabId),
+    );
+    if (meta.refused) throw new Error(`The desktop refused the file (${meta.refused}).`);
+    return { meta };
+  };
+});
+
+const transferFailure = (cause: unknown) =>
+  new OrchestratorMcpFailure({
+    code: "orchestration_error",
+    message: cause instanceof Error ? cause.message : String(cause),
+  });
+
+const uploadFiles = Effect.fn("PreviewToolkit.upload")(function* (
+  input: PreviewAutomationUploadInput,
+) {
+  const deadline = performance.now() + (input.timeoutMs ?? 15_000);
+  const { picker, tabId, ...result } = yield* invokeTargeted<{
+    picker?: { id: number; multiple: boolean };
+    tabId?: PreviewTabId;
+  }>("upload", input, input.timeoutMs);
+  if (!picker || !tabId) return result;
+  // Only a desktop leaves the files to this host, because it cannot read them.
+  const send = yield* desktopStep(tabId);
+  yield* Effect.tryPromise({
+    try: () => answerPicker(picker, [...input.paths], deadline, send),
+    catch: transferFailure,
+  });
+  return result;
+});
+
+const statusWithFiles = Effect.fn("PreviewToolkit.status")(function* (
+  input: PreviewAutomationTabTargetInput,
+) {
+  const { transfers, ...status } = yield* invokeTargeted<
+    PreviewAutomationStatus & { transfers?: unknown }
+  >("status", input);
+  const tabId = input.tabId ?? status.tabId;
+  if (transfers === undefined || !tabId) return status;
+  const { thread } = yield* McpInvocationContext.requireThreadMcpCapability("preview");
+  const downloads = yield* (yield* PreviewAutomationBroker.PreviewAutomationBroker).downloads;
+  const send = yield* desktopStep(tabId);
+  const saved = yield* Effect.tryPromise({
+    try: () =>
+      downloads.sync(
+        // Tabs get new IDs with every turn. The files stay with the thread.
+        toSafeThreadAttachmentSegment(thread.threadId) ?? "thread",
+        transfers,
+        performance.now() + 14_000,
+        async (download, offset) => {
+          const { meta } = await send({ op: "download", download, offset });
+          return Buffer.from(meta.data ?? "", "base64");
+        },
+      ),
+    catch: transferFailure,
+  }).pipe(
+    // A file that cannot be copied now must not hide the page or its question. The next status tries again.
+    Effect.tapError((error) => Effect.logWarning("Could not copy a download", error.message)),
+    Effect.orElseSucceed(() => undefined),
+  );
+  return { ...status, ...(saved && { downloads: saved }) };
+});
 
 const decodeActInput = Record.map(PreviewAutomationActInputs, (schema) =>
   Schema.decodeUnknownEffect(schema),
@@ -205,15 +316,66 @@ export const claimPreviewRecording = Effect.fn("PreviewToolkit.claimRecording")(
 
 const handlers = {
   preview_close: McpToolAccess.actsAsCaller((input) => invokeTargeted<object>("close", input)),
+  preview_request_takeover: McpToolAccess.actsAsCaller(({ tabId, ...input }) =>
+    invoke("requestTakeover", input, undefined, tabId).pipe(
+      Effect.mapError((error) =>
+        error._tag === "PreviewAutomationControlInterruptedError"
+          ? error
+          : new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message:
+                "Use a public HTTPS tab you control in this thread's Browser (remote Firefox). Check preview_status and preview_snapshot, or ask the person directly for other tabs.",
+            }),
+      ),
+      Effect.as({
+        message:
+          "The person has been asked. End your turn now. After their answer, take a fresh preview_snapshot to check the page before continuing.",
+      }),
+    ),
+  ),
   preview_dialog: McpToolAccess.actsAsCaller((input) =>
     invokeTargeted<PreviewAutomationStatus>("dialog", input),
   ),
-  preview_status: McpToolAccess.readsAsCaller((input) =>
-    invokeTargeted<PreviewAutomationStatus>("status", input ?? {}),
-  ),
+  preview_status: McpToolAccess.readsAsCaller((input) => statusWithFiles(input ?? {})),
   // Models often pass a dev server as both `url` and `target`; the target knows the environment.
   preview_open: McpToolAccess.actsAsCaller(({ target, url, ...input }) =>
     Effect.gen(function* () {
+      const page = loopbackPage(url);
+      const port = target ?? devServerTarget(page);
+      let onDesktop = false;
+      const { tabId, ...desktopInput } = input;
+      const routing = {
+        // One call opens the page there. A name under .localhost only means something on the host.
+        ...((input.profileId === undefined || input.profileId === "agent") &&
+        (port || (!page && tabId === undefined))
+          ? {
+              desktop: {
+                website: port === undefined,
+                input: {
+                  ...normalizePreviewOpenInput(desktopInput),
+                  profileId: "agent",
+                  ...(port ? { target: port } : url === undefined ? {} : { url }),
+                },
+              },
+              onDesktop: () => {
+                onDesktop = true;
+              },
+            }
+          : {}),
+      };
+      const loopbackInput =
+        input.profileId === undefined &&
+        (target !== undefined || page !== undefined) &&
+        (yield* (yield* PreviewAutomationBroker.PreviewAutomationBroker).usesBrowserService)
+          ? normalizePreviewOpenInput(target === undefined ? { ...input, url } : input)
+          : undefined;
+      // On a desktop, a development server uses a separate isolated tab and its existing port tunnel.
+      if (loopbackInput && target)
+        input = {
+          ...input,
+          profileId: "agent",
+          ...(input.tabId === undefined ? { reuseExistingTab: false } : {}),
+        };
       // Gecko must reject a dev-server target before creating a blank catalog entry.
       if (
         target &&
@@ -221,10 +383,12 @@ const handlers = {
         input.profileId !== "shared" &&
         geckoSocket(yield* HostProcess.Environment) !== undefined
       ) {
-        return yield* invokeTargeted<PreviewAutomationStatus>("open", {
-          ...normalizePreviewOpenInput(input),
-          target,
-        });
+        return yield* invokeTargeted<PreviewAutomationStatus>(
+          "open",
+          { ...normalizePreviewOpenInput(input), target },
+          undefined,
+          routing,
+        );
       }
       const opened = yield* invokeTargeted<PreviewAutomationStatus>(
         "open",
@@ -232,42 +396,60 @@ const handlers = {
           target === undefined && url !== undefined ? { ...input, url } : input,
         ),
         input.profileId === "shared" ? 60_000 : undefined,
+        { ...routing, ...(loopbackInput === undefined ? {} : { loopbackInput }) },
       );
-      if (target === undefined || opened.tabId === null) return opened;
+      if (onDesktop || target === undefined || opened.tabId === null) return opened;
       return yield* invokeTargeted<PreviewAutomationStatus>("navigate", {
         target,
         tabId: opened.tabId,
       });
     }),
   ),
-  preview_navigate: McpToolAccess.actsAsCaller((input) =>
-    invokeTargeted<PreviewAutomationStatus>("navigate", input, input.timeoutMs),
-  ),
+  preview_navigate: McpToolAccess.actsAsCaller((input) => {
+    const { url, tabId: _tabId, ...rest } = input;
+    const target = devServerTarget(
+      loopbackPage(input.target?.kind === "url" ? input.target.url : url),
+    );
+    return invokeTargeted<PreviewAutomationStatus>(
+      "navigate",
+      input,
+      input.timeoutMs,
+      target && { desktop: { website: false, input: { ...rest, target } } },
+    );
+  }),
   preview_resize: McpToolAccess.actsAsCaller((input) =>
     invokeTargeted<PreviewAutomationResizeResult>("resize", input, input.timeoutMs),
   ),
   preview_set_appearance: McpToolAccess.actsAsCaller((input) =>
     invokeTargeted<PreviewAutomationSetColorSchemeResult>("setColorScheme", input),
   ),
-  preview_snapshot: McpToolAccess.readsAsCaller((input) => {
-    const { includeImage, save, ...operationInput } = input ?? {};
-    // The saved file is for people, so it keeps the resolution the agent's image is capped below.
-    return invokeTargeted<PreviewAutomationSnapshot | PreviewAutomationSnapshotMetadata>(
-      "snapshot",
-      {
-        ...operationInput,
-        ...(save === true ? { fullScreenshot: true } : {}),
-        ...(includeImage === true || save === true ? {} : { pixelsRequired: false }),
-      },
-    );
-  }),
+  preview_snapshot: McpToolAccess.readsAsCaller((input) =>
+    Effect.gen(function* () {
+      const { includeImage, save, ...operationInput } = input ?? {};
+      // The saved file is for people, so it keeps the resolution the agent's image is capped below.
+      const service = yield* (yield* PreviewAutomationBroker.PreviewAutomationBroker)
+        .usesBrowserService;
+      return yield* invokeTargeted<PreviewAutomationSnapshot | PreviewAutomationSnapshotMetadata>(
+        "snapshot",
+        {
+          ...operationInput,
+          ...(save === true ? { fullScreenshot: true } : {}),
+          ...(includeImage === true || save === true
+            ? service
+              ? { pixelsRequired: true }
+              : {}
+            : { pixelsRequired: false }),
+        },
+      );
+    }),
+  ),
   preview_act: McpToolAccess.actsAsCaller(({ action, ...input }) =>
     // The flat schema offers modifiers to every action; decoding would silently drop them.
     (input.modifiers !== undefined && !("modifiers" in PreviewAutomationActInputs[action].fields)
       ? Effect.fail(
           new OrchestratorMcpFailure({
             code: "invalid_request",
-            message: `${action} does not take modifiers; only press does.`,
+            message: `${action} does not take modifiers; only click and press do.`,
           }),
         )
       : decodeActInput[action](input).pipe(
@@ -278,11 +460,13 @@ const handlers = {
         )
     ).pipe(
       Effect.flatMap((decoded) =>
-        invokeTargeted<object>(
-          action,
-          decoded,
-          "timeoutMs" in decoded ? decoded.timeoutMs : undefined,
-        ),
+        "paths" in decoded
+          ? uploadFiles(decoded)
+          : invokeTargeted<object>(
+              action,
+              decoded,
+              "timeoutMs" in decoded ? decoded.timeoutMs : undefined,
+            ),
       ),
     ),
   ),

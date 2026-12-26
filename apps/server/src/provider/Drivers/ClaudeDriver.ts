@@ -10,6 +10,7 @@ import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { HttpClient } from "effect/http";
 import { ChildProcessSpawner } from "effect/process";
@@ -34,12 +35,15 @@ import { makeClaudeScopedLimitNames, recordClaudeUsageResponse } from "../claude
 import { readClaudeAccountIds } from "./ClaudeAccount.ts";
 import {
   checkClaudeProviderStatus,
+  ClaudeCredentialsUnavailableError,
+  isClaudeCredentialsUnavailableError,
   makePendingClaudeProvider,
   probeClaudeCapabilities,
   probeClaudeWorkspaceSnapshot,
   type ClaudeCapabilitiesProbe,
 } from "../ClaudeProvider.ts";
 import { makeManagedServerProvider } from "@seszat/provider-core/server/managedProvider";
+import type { ManagedServerProvider } from "@seszat/provider-core/server/snapshot";
 import * as ModelCatalog from "@seszat/provider-core/server/ModelCatalog";
 import {
   resolveClaudeModelCatalog,
@@ -116,6 +120,8 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const host = yield* ProviderHost.ProviderHost;
+    const driverScope = yield* Scope.Scope;
+    const platform = yield* HostProcess.Platform;
     // The server cwd is $HOME in packaged desktop builds, and `claude`
     // wrappers that scope themselves to their cwd refuse to run there.
     const { stateDir } = yield* ServerConfig.ServerConfig;
@@ -206,7 +212,14 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
           {
             scopedLimitNames,
             onUsageLimits: (update) => snapshot.applyUsageLimits(update),
-            onSessionInit: (cwd) => Queue.offer(workspaceRescans, cwd).pipe(Effect.asVoid),
+            onSessionInit: (cwd) =>
+              Effect.suspend(() =>
+                credentialsUnavailable
+                  ? resumeBackgroundCredentialProbes.pipe(
+                      Effect.andThen(publishDegradedSnapshot.pipe(Effect.forkIn(driverScope))),
+                    )
+                  : Effect.void,
+              ).pipe(Effect.andThen(Queue.offer(workspaceRescans, cwd)), Effect.asVoid),
             modelCatalog,
             routeModelCatalog: modelRoutes.route,
           },
@@ -233,41 +246,57 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     // account-specific probes never share auth metadata across instances.
     // A transient miss may reuse the last account once, but its usage windows keep their age.
     const lastGoodCapabilities = yield* Ref.make<ClaudeCapabilitiesProbe | undefined>(undefined);
+    let credentialsUnavailable = false;
+    let credentialEpoch = 0;
+    let publishDegradedSnapshot: Effect.Effect<void> = Effect.void;
     const capabilitiesProbeCache = yield* Cache.makeWith(
       () =>
-        probeClaudeCapabilities(effectiveConfig, processEnv, stateDir).pipe(
-          Effect.zipWith(readOrganizationId, (capabilities, workspaceId) => ({
-            _tag: "fresh" as const,
-            capabilities:
-              workspaceId === undefined ? capabilities : { ...capabilities, workspaceId },
-          })),
-          Effect.tap(({ capabilities }) =>
-            Ref.set(lastGoodCapabilities, capabilities).pipe(
-              Effect.andThen(modelRoutes.record(capabilities.models ?? [])),
-            ),
-          ),
-          Effect.ensuring(modelRoutes.settle),
-          Effect.catch((error) =>
-            Ref.getAndSet(lastGoodCapabilities, undefined).pipe(
-              Effect.flatMap((capabilities) =>
-                capabilities === undefined
-                  ? Effect.fail(error)
-                  : readOrganizationId.pipe(
-                      Effect.flatMap((workspaceId) =>
-                        workspaceId === capabilities.workspaceId
-                          ? Effect.succeed({
-                              _tag: "fallback" as const,
-                              capabilities: withoutUsage(capabilities),
-                            })
-                          : Effect.fail(error),
-                      ),
-                    ),
+        Effect.suspend(() => {
+          const probeEpoch = credentialEpoch;
+          if (credentialsUnavailable) {
+            return Effect.fail(
+              new ClaudeCredentialsUnavailableError({ reason: "missingKeychainCredentials" }),
+            );
+          }
+          return probeClaudeCapabilities(effectiveConfig, processEnv, stateDir).pipe(
+            Effect.zipWith(readOrganizationId, (capabilities, workspaceId) => ({
+              _tag: "fresh" as const,
+              capabilities:
+                workspaceId === undefined ? capabilities : { ...capabilities, workspaceId },
+            })),
+            Effect.tap(({ capabilities }) =>
+              Ref.set(lastGoodCapabilities, capabilities).pipe(
+                Effect.andThen(modelRoutes.record(capabilities.models ?? [])),
               ),
             ),
-          ),
-          Effect.provideService(FileSystem.FileSystem, fileSystem),
-          Effect.provideService(Path.Path, path),
-        ),
+            Effect.ensuring(modelRoutes.settle),
+            Effect.catch((error) =>
+              Effect.gen(function* () {
+                if (isClaudeCredentialsUnavailableError(error)) {
+                  if (probeEpoch === credentialEpoch) {
+                    credentialsUnavailable = true;
+                    yield* Ref.set(lastGoodCapabilities, undefined);
+                  }
+                  return yield* Effect.fail(error);
+                }
+                const capabilities = yield* Ref.getAndSet(lastGoodCapabilities, undefined);
+                if (capabilities === undefined) {
+                  return yield* Effect.fail(error);
+                }
+                const workspaceId = yield* readOrganizationId;
+                if (workspaceId === capabilities.workspaceId) {
+                  return {
+                    _tag: "fallback" as const,
+                    capabilities: withoutUsage(capabilities),
+                  };
+                }
+                return yield* Effect.fail(error);
+              }),
+            ),
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
+          );
+        }),
       {
         capacity: 1,
         timeToLive: (exit) =>
@@ -279,6 +308,28 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
             : Duration.zero,
       },
     );
+    const pauseBackgroundCredentialProbes = (
+      probeEpoch: number,
+      options?: { readonly publishDegraded?: boolean },
+    ) =>
+      Effect.gen(function* () {
+        if (probeEpoch !== credentialEpoch) return;
+        const becamePaused = !credentialsUnavailable;
+        credentialsUnavailable = true;
+        yield* Ref.set(lastGoodCapabilities, undefined);
+        yield* Cache.invalidateAll(capabilitiesProbeCache);
+        if (becamePaused && options?.publishDegraded) {
+          yield* publishDegradedSnapshot.pipe(Effect.forkIn(driverScope));
+        }
+      });
+    const resumeBackgroundCredentialProbes = Effect.gen(function* () {
+      // Advance the epoch so an older in-flight probe cannot re-pause after a deliberate refresh.
+      credentialEpoch += 1;
+      if (!credentialsUnavailable) return;
+      credentialsUnavailable = false;
+      yield* Ref.set(lastGoodCapabilities, undefined);
+      yield* Cache.invalidateAll(capabilitiesProbeCache);
+    });
     const capabilitiesCacheKey = yield* makeClaudeCapabilitiesCacheKey(
       effectiveConfig,
       stateDir,
@@ -314,13 +365,19 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(Path.Path, path),
+      Effect.provideService(HostProcess.Platform, platform),
+      Effect.provideService(HostProcess.HomeDirectory, homeDirectory),
     );
 
     let readCurrentSnapshot: Effect.Effect<ServerProvider | undefined> = Effect.undefined;
     const checkUsageLimits = Effect.gen(function* () {
       if (!effectiveConfig.enabled) return undefined;
-      const current = yield* readCurrentSnapshot;
       const checkedAt = DateTime.formatIso(yield* DateTime.now);
+      if (credentialsUnavailable) {
+        return makeUnavailableUsageLimits({ checkedAt, reason: "probeFailed" });
+      }
+      const probeEpoch = credentialEpoch;
+      const current = yield* readCurrentSnapshot;
       const probed = yield* probeClaudeCapabilities(
         effectiveConfig,
         processEnv,
@@ -328,6 +385,9 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
         "usageOnly",
       ).pipe(Effect.result);
       if (probed._tag === "Failure") {
+        if (isClaudeCredentialsUnavailableError(probed.failure)) {
+          yield* pauseBackgroundCredentialProbes(probeEpoch, { publishDegraded: true });
+        }
         return makeUnavailableUsageLimits({ checkedAt, reason: "probeFailed" });
       }
       const capabilities = probed.success;
@@ -369,14 +429,19 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(Path.Path, path),
+      Effect.provideService(HostProcess.Platform, platform),
+      Effect.provideService(HostProcess.HomeDirectory, homeDirectory),
     );
 
     const snapshotSettings = yield* makeProviderSnapshotSettingsSource(effectiveConfig);
-    const snapshot = yield* makeManagedServerProvider<ProviderSnapshotSettings<ClaudeSettings>>({
+    const managedSnapshot = yield* makeManagedServerProvider<
+      ProviderSnapshotSettings<ClaudeSettings>
+    >({
       resolveMaintenance,
       getSettings: snapshotSettings.getSettings,
       streamSettings: snapshotSettings.streamSettings,
       haveSettingsChanged: haveProviderSnapshotSettingsChanged,
+      refreshOnInterval: () => !credentialsUnavailable,
       initialSnapshot: (settings) =>
         modelCatalog.pipe(
           Effect.flatMap((catalog) => makePendingClaudeProvider(settings.provider, catalog)),
@@ -411,6 +476,31 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
           }),
       ),
     );
+    publishDegradedSnapshot = managedSnapshot.refresh.pipe(
+      Effect.asVoid,
+      Effect.ignoreCause({ log: true }),
+    );
+    const snapshot: ManagedServerProvider = {
+      ...managedSnapshot,
+      refresh: resumeBackgroundCredentialProbes.pipe(Effect.andThen(managedSnapshot.refresh)),
+      refreshBackground: Effect.suspend(() =>
+        credentialsUnavailable ? managedSnapshot.getSnapshot : managedSnapshot.refresh,
+      ),
+      refreshUsage: (options) => {
+        if (options?.fresh === true) {
+          return resumeBackgroundCredentialProbes.pipe(
+            Effect.andThen(managedSnapshot.getSnapshot),
+            Effect.flatMap((current) =>
+              current.auth.status !== "authenticated"
+                ? managedSnapshot.refresh.pipe(Effect.asVoid)
+                : (managedSnapshot.refreshUsage?.(options) ?? Effect.void),
+            ),
+          );
+        }
+        if (credentialsUnavailable) return Effect.void;
+        return managedSnapshot.refreshUsage?.(options) ?? Effect.void;
+      },
+    };
     readCurrentSnapshot = snapshot.getSnapshot;
 
     const auth = yield* makeClaudeAuth({
@@ -506,15 +596,22 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
         ),
       snapshotForCwd: (cwd: string) =>
         snapshot.getSnapshot.pipe(
-          Effect.flatMap((machineSnapshot) =>
-            probeClaudeWorkspaceSnapshot(effectiveConfig, machineSnapshot, cwd, processEnv),
-          ),
+          Effect.flatMap((machineSnapshot) => {
+            const probeEpoch = credentialEpoch;
+            return probeClaudeWorkspaceSnapshot(effectiveConfig, machineSnapshot, cwd, processEnv, {
+              skipProbe: credentialsUnavailable,
+              onCredentialsUnavailable: pauseBackgroundCredentialProbes(probeEpoch, {
+                publishDegraded: true,
+              }),
+            });
+          }),
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
           Effect.provideService(FileSystem.FileSystem, fileSystem),
           Effect.provideService(Path.Path, path),
         ),
       orchestrationAdapter,
       textGeneration,
+      generateEphemeral: textGeneration.generateEphemeral,
       investigatesCheckout: true,
       auth,
     } satisfies ProviderInstance;

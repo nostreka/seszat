@@ -65,6 +65,7 @@ import {
 import { PullRequestMergeMethod } from "./pullRequest.ts";
 import {
   CloudSpeechModelId,
+  DictationEngine,
   SpeechAcceleration,
   SpeechCorrectionCue,
   SpeechCustomWords,
@@ -1425,7 +1426,128 @@ export const StorageCleanupReport = Schema.Struct({
 });
 export type StorageCleanupReport = typeof StorageCleanupReport.Type;
 
+const StorageCleanupPreviewCounts = {
+  remove: Schema.Number,
+  keep: Schema.Number,
+  unknown: Schema.Number,
+};
+/** `bytes` is what was counted so far: "at least this much" while `bytesComplete` is false. */
+const StorageCleanupPreviewSize = { bytes: Schema.Number, bytesComplete: Schema.Boolean };
+export const StorageCleanupPreviewEntry = Schema.Struct({
+  kind: StorageCleanupReportEntry.fields.kind,
+  /** `unknown`: the preview could not tell what a cleanup would do; `reason` says why. */
+  outcome: Schema.Literals(["remove", "keep", "unknown"]),
+  reason: Schema.String,
+  path: Schema.NullOr(Schema.String),
+  projectPath: Schema.NullOr(Schema.String),
+  threadId: Schema.NullOr(ThreadId),
+  threadTitle: Schema.NullOr(Schema.String),
+  /** How many files the entry stands for; null for worktrees. */
+  files: Schema.NullOr(Schema.Number),
+  ...StorageCleanupPreviewSize,
+});
+export type StorageCleanupPreviewEntry = typeof StorageCleanupPreviewEntry.Type;
+export const ManagedStoragePreview = Schema.Struct({
+  volumes: Schema.Array(
+    Schema.Struct({
+      volume: Schema.String,
+      active: Schema.Number,
+      reservedBytes: Schema.Number,
+    }),
+  ),
+  idleLogicalBytes: Schema.Number,
+  expiredBuildBytes: Schema.Number,
+  expiredDependencyBytes: Schema.Number,
+  protectedCount: Schema.Number,
+  complete: Schema.Boolean,
+  largest: Schema.Array(
+    Schema.Struct({
+      threadId: Schema.String,
+      logicalBytes: Schema.Number,
+      reclaimableBytes: Schema.NullOr(Schema.Number),
+      reason: Schema.String,
+    }),
+  ),
+  /**
+   * Everything a sweep would delete under these settings, largest first. Absent from older
+   * servers, and when the check did not finish.
+   */
+  removals: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        /** `generated` is dependencies and build output only; the rest of the folder stays. */
+        kind: Schema.Literals(["worktree", "scratch", "generated"]),
+        path: Schema.String,
+        reason: Schema.String,
+        inactiveSince: Schema.NullOr(Schema.String),
+        threads: Schema.Array(
+          Schema.Struct({
+            threadId: Schema.String,
+            title: Schema.NullOr(Schema.String),
+            /** The person the thread belongs to; null is the environment owner. */
+            ownerSubject: Schema.NullOr(Schema.String),
+          }),
+        ),
+        /** Disk space this frees, or as much as was measured in time. Null: not measured. */
+        bytes: Schema.NullOr(Schema.Number),
+        bytesComplete: Schema.Boolean,
+      }),
+    ),
+  ),
+});
+export type ManagedStoragePreview = typeof ManagedStoragePreview.Type;
+
+export const StorageCleanupPreview = Schema.Struct({
+  managedStorage: Schema.optionalKey(ManagedStoragePreview),
+  startedAt: Schema.String,
+  finishedAt: Schema.String,
+  /** One per kind, over every entry, including those `omittedCount` leaves out. */
+  categories: Schema.Array(
+    Schema.Struct({
+      kind: StorageCleanupReportEntry.fields.kind,
+      /** The space it takes now. */
+      ...StorageCleanupPreviewSize,
+      /** The part a cleanup would free, with the same meaning of complete. */
+      removable: Schema.Struct(StorageCleanupPreviewSize),
+      /** Worktrees, or files for the other kinds. */
+      counts: Schema.Struct(StorageCleanupPreviewCounts),
+    }),
+  ),
+  entries: Schema.Array(StorageCleanupPreviewEntry),
+  omittedCount: Schema.Number,
+});
+export type StorageCleanupPreview = typeof StorageCleanupPreview.Type;
+
+const RetentionHours = Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 8760 }));
+export const ManagedRetention = Schema.Struct({
+  childTempMinutes: Schema.optionalKey(
+    Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 525600 })),
+  ),
+  tempHours: Schema.optionalKey(RetentionHours),
+  buildHours: Schema.optionalKey(RetentionHours),
+  dependencyHours: Schema.optionalKey(RetentionHours),
+  /** Worktrees of threads that are settled, archived or deleted. Open threads keep theirs. */
+  finishedHours: Schema.optionalKey(RetentionHours),
+  /** Worktrees another tool registered, which only `seszat maintenance` removes. */
+  inactiveHours: Schema.optionalKey(RetentionHours),
+  /** Uncommitted, untracked and ignored files no longer keep a managed worktree past its limit. */
+  discardLocalChanges: Schema.optionalKey(Schema.Boolean),
+  /** Deletes a whole scratch folder this long after its threads are closed and idle. Null or absent: never. */
+  scratchHours: Schema.optionalKey(Schema.NullOr(RetentionHours)),
+});
+export type ManagedRetention = typeof ManagedRetention.Type;
+
+export const ManagedStorageSettings = Schema.Struct({
+  managedBudgetGiB: Schema.optionalKey(
+    Schema.NullOr(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 1048576 }))),
+  ),
+  setupReserveGiB: Schema.optionalKey(
+    Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 1048576 })),
+  ),
+  managedRetention: Schema.optionalKey(ManagedRetention),
+});
 export const StorageCleanupSettings = Schema.Struct({
+  ...ManagedStorageSettings.fields,
   worktreeKeepWhen: WorktreeKeepWhen.pipe(
     Schema.withDecodingDefault(Effect.succeed("uncommitted-changes")),
   ),
@@ -1517,6 +1639,11 @@ export const ServerSettings = Schema.Struct({
   speechModelId: Schema.String.pipe(
     Schema.withDecodingDefault(Effect.succeed("handy-computer/parakeet-unified-en-0.6b-gguf")),
   ),
+  /** What this computer transcribes dictation with; null until its owner chooses. */
+  dictationEngine: Schema.NullOr(DictationEngine).pipe(
+    Schema.withDecodingDefault(Effect.succeed(null)),
+  ),
+  dictationLanguage: SpeechLanguage.pipe(Schema.withDecodingDefault(Effect.succeed("auto"))),
   speechAcceleration: SpeechAcceleration.pipe(Schema.withDecodingDefault(Effect.succeed("auto"))),
   speechModelUnloadTimeout: SpeechModelUnloadTimeout.pipe(
     Schema.withDecodingDefault(Effect.succeed("min_15")),
@@ -2326,6 +2453,7 @@ export const ServerSettingsPatch = Schema.Struct({
   ),
   storageCleanup: Schema.optionalKey(
     Schema.Struct({
+      ...ManagedStorageSettings.fields,
       worktreeKeepWhen: Schema.optionalKey(WorktreeKeepWhen),
       worktreeAfterDays: Schema.optionalKey(StorageRetentionDays),
       worktreeSettledAfterDays: Schema.optionalKey(SettledWorktreeRetentionDays),
@@ -2354,6 +2482,8 @@ export const ServerSettingsPatch = Schema.Struct({
     }),
   ),
   speechModelId: Schema.optionalKey(Schema.String),
+  dictationEngine: Schema.optionalKey(Schema.NullOr(DictationEngine)),
+  dictationLanguage: Schema.optionalKey(SpeechLanguage),
   speechAcceleration: Schema.optionalKey(SpeechAcceleration),
   speechModelUnloadTimeout: Schema.optionalKey(SpeechModelUnloadTimeout),
   speechProjectCustomWords: Schema.optionalKey(SpeechCustomWords),
@@ -2503,6 +2633,14 @@ export const ServerSettingsPatch = Schema.Struct({
   disabledSkills: Schema.optionalKey(DisabledSkills),
 });
 export type ServerSettingsPatch = typeof ServerSettingsPatch.Type;
+
+/** The cleanup settings a client is about to save, as it would patch them. Empty: the saved ones. */
+export const StorageCleanupPreviewInput = Schema.Struct({
+  includeManagedStorage: Schema.optionalKey(Schema.Boolean),
+  storageCleanup: ServerSettingsPatch.fields.storageCleanup,
+  worktreeCleanup: ServerSettingsPatch.fields.worktreeCleanup,
+});
+export type StorageCleanupPreviewInput = typeof StorageCleanupPreviewInput.Type;
 
 /** Clients choose approvals through the request that offered them. Theme tools validate their defaults. */
 export const ClientServerSettingsPatch = ServerSettingsPatch.mapFields(

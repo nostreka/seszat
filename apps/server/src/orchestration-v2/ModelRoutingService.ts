@@ -24,6 +24,7 @@ import {
   ModelRoutingAllocationResponse,
   ModelRoutingErrorResponse,
   ModelRoutingPolicyResult,
+  ModelRoutingPoolBudgetsPayload,
   ModelRoutingConfirmResult,
   ModelRoutingActivityResult,
   type ModelRoutingSettlement,
@@ -65,12 +66,15 @@ import {
   ModelRoutingRequestError,
   openModelRoutingStore,
   policyRevision,
+  windowKind,
   type ModelRoutingStore,
   type ModelRoutingStorePreviewCandidate,
   type ModelRoutingStorePreviewResult,
 } from "@seszat/shared/modelRoutingStore";
-import { modelSelectionsEqual } from "@seszat/shared/model";
+import { codexModelFamily, modelSelectionsEqual } from "@seszat/shared/model";
+import { fallbackTextGenerationModelSelection } from "@seszat/shared/serverSettings";
 import { exhaustedUsageWindow } from "@seszat/shared/usageLimits";
+import * as Cache from "effect/Cache";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Context from "effect/Context";
@@ -135,7 +139,7 @@ export function isModelRoutingWaiting(error: unknown): boolean {
 }
 
 const applicationUnavailable =
-  "No application Codex instance is available. Enable one with a clean Codex home and an eligible model.";
+  "No provider reserved for application agents is available. Enable one that is signed in and has an eligible model.";
 
 interface IndependentJob {
   readonly settings: ServerSettings;
@@ -169,6 +173,8 @@ interface AllocationRow {
 
 const wireId = (id: string) => NodeCrypto.createHash("sha256").update(id).digest("hex");
 export const REMOTE_DELEGATE_PREFIX = "thread:remote-delegate:";
+/** Followed by the child's thread id; its receipt is this host's record that the parent closed it. */
+export const REMOTE_CLOSE_COMMAND_PREFIX = "command:remote-close:";
 export const isModelRoutingError = Schema.is(ModelRoutingError);
 const decodeFamilies = Schema.decodeUnknownEffect(Schema.Array(ModelFamily));
 const encodeAllocation = Schema.encodeEffect(Schema.fromJsonString(ModelRoutingAllocation));
@@ -220,11 +226,65 @@ function localBudgetForModel(
   if (exhausted) return { checkedAt: limits.checkedAt, windows: [exhausted] };
   const applicable = windows.filter(
     (window) =>
-      window.usedPercent < 100 &&
+      (window.exhausted === false || window.usedPercent < 100) &&
       (!window.modelIds || window.modelIds.includes(model)) &&
       (!window.providerIds || window.providerIds.includes(model.split("/")[0]!)),
   );
   return applicable.length ? { checkedAt: limits.checkedAt, windows: applicable } : undefined;
+}
+
+/** What the proxy's pools serving this model still have left, read as one account's budget. */
+function poolBudgetForModel(
+  { pools }: ModelRoutingPoolBudgetsPayload,
+  model: string,
+  now: number,
+): ModelRoutingLocalBudget | undefined {
+  const readings = pools.flatMap((pool) => {
+    const served = modelRoutingPoolModel(pool.models, model);
+    if (served === null) return [];
+    return pool.windows.filter(
+      (window) =>
+        window.state !== "unknown" &&
+        (window.scope === "account" || window.models?.includes(served) === true),
+    );
+  });
+  if (readings.length === 0) return;
+  return {
+    // One stale reading makes the whole budget unknown rather than overstated.
+    checkedAt: DateTime.formatIso(
+      DateTime.makeUnsafe(
+        Math.min(
+          ...readings.map(({ observed_at }) => (observed_at ? Date.parse(observed_at) || 0 : now)),
+        ),
+      ),
+    ),
+    windows: readings.map((window) => ({
+      kind: windowKind(window.kind),
+      usedPercent: window.state === "exhausted" ? 100 : 100 - (window.remaining_percent ?? 100),
+      exhausted: window.state === "exhausted",
+      resetsAt: window.resets_at,
+      headroom: window.headroom,
+      capacityShare: window.capacity_share,
+    })),
+  };
+}
+
+// Names an outdated Codex that would otherwise serve the application agent, so the refusal says
+// what to update instead of that no model is available.
+function outdatedCodex(
+  { settings, projectId }: IndependentJob,
+  snapshots: readonly ServerProvider[],
+) {
+  for (const { driver, instanceId, version } of snapshots) {
+    if (
+      ApplicationAgents.supportsApplications(driver) &&
+      resolveProjectProviderInstanceEnabled(settings, projectId, instanceId, true)
+    ) {
+      const problem = ApplicationAgents.versionProblem(driver, version);
+      if (problem) return problem;
+    }
+  }
+  return undefined;
 }
 
 // Resolve a portable harness name only among eligible local accounts. An
@@ -239,17 +299,25 @@ function jobProviders(
   const allowed: ServerProvider[] = [];
   for (const snapshot of snapshots) {
     const id = snapshot.instanceId;
-    if (job.applicationAgent && !ApplicationAgents.supportsIsolation(snapshot.driver)) continue;
+    if (
+      job.applicationAgent &&
+      (!ApplicationAgents.supportsApplications(snapshot.driver) ||
+        ApplicationAgents.versionProblem(snapshot.driver, snapshot.version))
+    )
+      continue;
     if (pin && !options?.includeUnpinned && pin.instanceId !== id) continue;
     if (
       (snapshot.applicationOnly === true) !==
       (settings.providerInstances[id]?.applicationOnly === true)
     )
       continue;
-    if (!resolveProjectProviderInstanceEnabled(settings, projectId, id, job.applicationAgent))
-      continue;
+    // A tool-free run carries no coding profile, so an instance reserved for applications serves it.
+    const applicationRole = job.applicationAgent || (job.ephemeral && snapshot.applicationOnly);
+    if (!resolveProjectProviderInstanceEnabled(settings, projectId, id, applicationRole)) continue;
+    // The SDK fills in the host's default mode, which an application neither chooses nor shows.
     if (
       runtimeMode &&
+      !job.applicationAgent &&
       snapshot.supportedRuntimeModes &&
       !snapshot.supportedRuntimeModes.includes(runtimeMode)
     )
@@ -317,6 +385,37 @@ function jobProviders(
   return allowed;
 }
 
+// The owner's choice for tool-free runs, or the text model. When nobody chose and the text model
+// cannot run here, such as with only Claude signed in, the first provider that can takes over.
+function ephemeralSelection(settings: ServerSettings, snapshots: readonly ServerProvider[]) {
+  const chosen = resolveEphemeralModelSelection(settings);
+  if (settings.ephemeralModelSelection || textGeneratorForSelection(settings, chosen.instanceId))
+    return chosen;
+  const usable = (id: ProviderInstanceId) =>
+    snapshots.find(
+      ({ instanceId, status, auth, models }) =>
+        instanceId === id &&
+        status !== "error" &&
+        auth.status !== "unauthenticated" &&
+        models.length > 0,
+    );
+  const selection = usable(chosen.instanceId)
+    ? chosen
+    : (fallbackTextGenerationModelSelection(settings.providerInstances, (id) => !!usable(id)) ??
+      chosen);
+  // The default can be a model this account does not list.
+  const models = usable(selection.instanceId)?.models ?? [];
+  const family = codexModelFamily(selection.model);
+  const model =
+    models.find(({ slug }) => slug === selection.model) ??
+    models.find(({ slug }) => codexModelFamily(slug) === family) ??
+    models.find(({ isDefault }) => isDefault) ??
+    models[0];
+  return !model || model.slug === selection.model
+    ? selection
+    : { instanceId: selection.instanceId, model: model.slug };
+}
+
 const JOB_PREFIX = "independent:";
 
 const make = Effect.gen(function* () {
@@ -333,7 +432,14 @@ const make = Effect.gen(function* () {
 
   // Keep the coordinator fixed for the lifetime of the service, including when a
   // configured endpoint or its credentials become unavailable.
-  const local = (yield* fs.exists(connectionPath).pipe(Effect.orDie))
+  const shared =
+    (yield* fs.exists(connectionPath).pipe(Effect.orDie)) &&
+    (yield* fs.readFileString(connectionPath).pipe(
+      Effect.flatMap(decodeConnection),
+      Effect.map((connection) => connection.modelRouting !== false),
+      Effect.orElseSucceed(() => true),
+    ));
+  const local = shared
     ? null
     : yield* Effect.acquireRelease(
         Effect.promise(() =>
@@ -344,6 +450,33 @@ const make = Effect.gen(function* () {
         ),
         (store) => Effect.sync(() => store.close()),
       );
+
+  // A proxied provider cannot report the subscriptions behind its endpoint, but CLIProxyAPI
+  // publishes what its account pools have left. Other endpoints lack the route and stay unknown.
+  const poolBudgets = yield* Cache.make({
+    capacity: 16,
+    timeToLive: "1 minute",
+    lookup: (endpoint: string) =>
+      http.get(`${endpoint}/v0/usage/pools`).pipe(
+        Effect.flatMap(HttpClientResponse.filterStatusOk),
+        Effect.flatMap(HttpClientResponse.schemaBodyJson(ModelRoutingPoolBudgetsPayload)),
+        Effect.timeout("3 seconds"),
+      ),
+  });
+  const budgetForModel = Effect.fn("ModelRoutingService.budgetForModel")(function* (
+    provider: ServerProvider | undefined,
+    model: string,
+    now: number,
+  ) {
+    const reported = localBudgetForModel(provider, model, now);
+    const endpoint = provider?.auth.endpoint;
+    // A shared coordinator reads the proxy's pools itself.
+    if (reported || local === null || !endpoint) return reported;
+    return yield* Cache.get(poolBudgets, endpoint).pipe(
+      Effect.map((payload) => poolBudgetForModel(payload, model, now)),
+      Effect.orElseSucceed(() => undefined),
+    );
+  });
 
   // One-shot admissions never resume after a host restart.
   yield* sql`UPDATE model_routing_allocations SET release_requested = 1, settlement = 'cancelled'
@@ -356,6 +489,25 @@ const make = Effect.gen(function* () {
       AND allocation_json IS NOT NULL AND NOT EXISTS (
         SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id = execution_id
       )`.pipe(Effect.orDie);
+
+  // Earlier versions also gave up a child's model when a start failed, such as the first one after
+  // its host moved to another coordinator. Its task is still open, so a follow-up can use it again.
+  // `startFailed` never stands for a cancel or a close, and nothing here starts work.
+  yield* sql`UPDATE model_routing_allocations AS allocation
+    SET release_requested = 0, settlement = 'cancelled'
+    WHERE release_requested <> 0 AND settlement = 'startFailed' AND allocation_json IS NOT NULL
+      AND (EXISTS (
+        SELECT 1 FROM orchestration_v2_projection_subagents AS subagent
+        WHERE subagent.subagent_id = COALESCE(allocation.task_id, allocation.execution_id)
+          AND json_extract(subagent.payload_json, '$.closedAt') IS NULL
+          AND json_extract(subagent.payload_json, '$.childThreadId') IS NOT NULL
+      ) OR (execution_id LIKE ${REMOTE_DELEGATE_PREFIX + "%"} AND EXISTS (
+        SELECT 1 FROM orchestration_v2_projection_threads
+        WHERE thread_id = execution_id AND deleted_at IS NULL
+      ) AND NOT EXISTS (
+        SELECT 1 FROM orchestration_command_receipts
+        WHERE command_id = ${REMOTE_CLOSE_COMMAND_PREFIX} || execution_id
+      )))`.pipe(Effect.orDie);
 
   const request = Effect.fn("ModelRoutingService.request")(
     function* <A, I, Body>(
@@ -445,7 +597,7 @@ const make = Effect.gen(function* () {
     (store) => store.readState(environmentId),
     "GET",
   );
-  // A person chose the account, model and options. Check that exact offer without
+  // The caller chose the account, model and options. Check that exact offer without
   // consulting a task tier or advancing the coordinator's rotation.
   const checkThreadModel = Effect.fn("ModelRoutingService.checkThreadModel")(function* (
     job: IndependentJob & {
@@ -457,11 +609,7 @@ const make = Effect.gen(function* () {
     const { offer, skipped } = buildDefaultModelRoutingOffer({
       providers: jobProviders(job, yield* providers.getProviders, now),
       parentSelection: job.pin,
-      // Only automatic allocation consults usage. A manual selection may use credits.
-      context: {
-        repositoryFree: job.context.repositoryFree,
-        locationContext: job.context.locationContext,
-      },
+      context: job.context,
     });
     if (offer.length === 0)
       return yield* routingError(
@@ -491,6 +639,9 @@ const make = Effect.gen(function* () {
     const dedicated = job?.applicationAgent && hasApplicationProviders(job.settings);
     const keepUnpinned = Boolean(local && job?.pin && !job.applicationAgent && !job.ephemeral);
     let snapshots = yield* providers.getProviders;
+    const applicationProblem = job?.applicationAgent
+      ? (outdatedCodex(job, snapshots) ?? (dedicated ? applicationUnavailable : undefined))
+      : undefined;
     if (job) {
       snapshots = jobProviders(job, snapshots, now, { includeUnpinned: keepUnpinned });
       if (
@@ -536,7 +687,7 @@ const make = Effect.gen(function* () {
       parentSelection =
         job.pin ??
         (job.ephemeral
-          ? resolveEphemeralModelSelection(job.settings)
+          ? ephemeralSelection(job.settings, snapshots)
           : (resolveInitialThreadModel(
               job.settings,
               snapshots,
@@ -546,7 +697,7 @@ const make = Effect.gen(function* () {
             ).modelSelection ?? undefined));
       if (!parentSelection)
         return yield* routingError(
-          dedicated ? applicationUnavailable : "No eligible model is available for this job.",
+          applicationProblem ?? "No eligible model is available for this job.",
         );
     }
     const requirements = {
@@ -588,7 +739,7 @@ const make = Effect.gen(function* () {
     ) {
       return yield* exhaustedError("The eligible local models are temporarily exhausted.");
     }
-    if (eligible.length === 0 && dedicated) return yield* routingError(applicationUnavailable);
+    if (eligible.length === 0 && applicationProblem) return yield* routingError(applicationProblem);
     if (eligible.length === 0)
       return yield* routingError(
         (exclusions.size === 0
@@ -616,14 +767,21 @@ const make = Effect.gen(function* () {
       document?.revision ?? ModelRoutingPolicyRevision.make(policyRevision(defaultPolicy!));
     if (input.policyRevision !== undefined && input.policyRevision !== revision)
       return yield* routingError("The routing policy changed. Refresh the prepared request.");
-    const offer = eligible.map(
-      ({ candidateId, modelFamily, localTargetRef, localBudget, selection }) => {
+    const offer = yield* Effect.forEach(
+      eligible,
+      Effect.fnUntraced(function* ({
+        candidateId,
+        modelFamily,
+        localTargetRef,
+        localBudget,
+        selection,
+      }) {
         if (local && !localBudget) {
           const provider = snapshots.find((entry) => entry.instanceId === localTargetRef);
-          localBudget = localBudgetForModel(provider, selection.model, now);
+          localBudget = yield* budgetForModel(provider, selection.model, now);
         }
         return { candidateId, modelFamily, localTargetRef, localBudget };
-      },
+      }),
     );
     return { policyRevision: revision, defaultPolicy, offer, pinCandidateId };
   });
@@ -820,6 +978,9 @@ const make = Effect.gen(function* () {
       return yield* routingError("The child's model allocation is not available.");
     yield* sql`INSERT INTO model_routing_runs (run_id, execution_id, thread_id)
       VALUES (${input.runId}, ${row.execution_id}, ${input.threadId}) ON CONFLICT DO NOTHING`;
+    // A coordinator keeps every allocation it made, so one it does not know was made by another: this
+    // host moved between the shared and the local coordinator when it restarted. The row here still
+    // owns the child, and only a release here ends it.
     if (!row.ever_started) {
       const confirmed = yield* request(
         MODEL_ROUTING_PATHS.confirmations,
@@ -827,7 +988,8 @@ const make = Effect.gen(function* () {
         { environmentId, executionId: ModelRoutingExecutionId.make(row.wire_execution_id) },
         (store, body) => store.confirm(body),
       );
-      if (!confirmed.confirmed) return yield* routingError(confirmed.reason);
+      if (!confirmed.confirmed && confirmed.reasonCode !== "unknown-allocation")
+        return yield* routingError(confirmed.reason);
     }
     const started = request(
       MODEL_ROUTING_PATHS.activity,
@@ -841,7 +1003,7 @@ const make = Effect.gen(function* () {
       (store, body) => store.reportActivity(body),
     ).pipe(
       Effect.flatMap((result) =>
-        result.allocation === null || result.allocation.state === "settled"
+        result.allocation?.state === "settled"
           ? routingError("The child allocation has been settled; create a new delegated task.")
           : Effect.void,
       ),
@@ -858,8 +1020,9 @@ const make = Effect.gen(function* () {
   });
 
   const reconcileUnlocked = Effect.gen(function* () {
-    // Closing a task releases the collaboration. Idle open tasks retain their
-    // allocation, while only canonical non-terminal runs contribute load.
+    // Closing a task or deleting its thread releases the collaboration. Idle open tasks, and
+    // those whose start failed, retain their allocation, while only canonical non-terminal
+    // runs contribute load.
     // The explicit <> 2 predicate selects the partial index of open allocations.
     yield* sql`
       UPDATE model_routing_allocations AS allocation
@@ -869,6 +1032,8 @@ const make = Effect.gen(function* () {
       WHERE allocation.release_requested <> 2 AND allocation.release_requested = 0
         AND subagent.subagent_id = COALESCE(allocation.task_id, allocation.execution_id)
         AND (json_extract(subagent.payload_json, '$.closedAt') IS NOT NULL
+          OR EXISTS (SELECT 1 FROM orchestration_v2_projection_threads AS child
+            WHERE child.thread_id = subagent.child_thread_id AND child.deleted_at IS NOT NULL)
           OR (json_extract(subagent.payload_json, '$.childThreadId') IS NULL AND subagent.status IN ('cancelled', 'failed')))
     `;
     yield* sql`UPDATE model_routing_allocations SET release_requested = 1, settlement = 'cancelled'
@@ -1156,16 +1321,19 @@ const make = Effect.gen(function* () {
           locationContext: input.locationContext === true,
         },
       });
-      const enriched = offer.map((entry) => {
-        if ((local !== null || !modelRoutingUsesProxyPool(entry.harness)) && !entry.localBudget) {
-          const provider = snapshots.find((p) => p.instanceId === entry.localTargetRef);
-          return {
-            ...entry,
-            localBudget: localBudgetForModel(provider, entry.selection.model, now),
-          };
-        }
-        return entry;
-      });
+      const enriched = yield* Effect.forEach(
+        offer,
+        Effect.fnUntraced(function* (entry) {
+          if ((local !== null || !modelRoutingUsesProxyPool(entry.harness)) && !entry.localBudget) {
+            const provider = snapshots.find((p) => p.instanceId === entry.localTargetRef);
+            return {
+              ...entry,
+              localBudget: yield* budgetForModel(provider, entry.selection.model, now),
+            };
+          }
+          return entry;
+        }),
+      );
       const offerById = new Map(enriched.map((entry) => [entry.candidateId as string, entry]));
       const evaluation =
         local !== null

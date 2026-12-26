@@ -42,6 +42,8 @@ export interface McpThreadCaller {
   readonly providerInstanceId: ProviderInstanceId;
   /** A delegated child task; its parent owns the work it hands back. */
   readonly subagent?: boolean;
+  /** An application agent's session. It sees its application's tools and none of Seszat's. */
+  readonly application?: boolean;
   /** Captured at authentication. A provider can reuse its MCP connection across turns. */
   readonly previewExecutor?: {
     readonly id: string;
@@ -193,6 +195,8 @@ export interface McpInvocationScope {
   readonly origin?: string | undefined;
   /** False when the calling thread's project is on no forge Seszat reads; `/mcp` reads it per request. */
   readonly forge?: boolean;
+  /** This thread belongs to the owner and can discover remote Firefox tools even while offline. */
+  readonly ownerBrowser?: boolean;
   /** Set from `seszat-tool-exposure` when an ACP client defers optional Seszat MCP tools. */
   readonly toolExposure?: McpToolExposureMode | undefined;
 }
@@ -207,7 +211,7 @@ export const withPeerSenderNote = (scope: McpInvocationScope, text: string): str
     : `[Seszat: ${JSON.stringify(scope.client.label)}, your owner's assistant, sent this through its standing Seszat grant. It is your owner's peer and speaks for them.]\n\n${text}`;
 
 export function messageSender(
-  scope: McpInvocationScope,
+  scope: Pick<McpInvocationScope, "environmentId" | "client">,
   caller: Pick<OrchestrationV2ThreadShell, "id" | "title" | "ownerSubject"> | undefined,
   target?: Pick<OrchestrationV2ThreadShell, "ownerSubject" | "sharedWith">,
 ) {
@@ -227,9 +231,14 @@ export function messageSender(
       },
     };
   }
-  return scope.client?.senderThread === undefined
-    ? {}
-    : { linkedSender: scope.client.senderThread };
+  const client = scope.client;
+  return {
+    ...(client?.senderThread === undefined ? {} : { linkedSender: client.senderThread }),
+    ...(client?.linked
+      ? { context: { version: 1 as const, records: [], senderLinkId: client.sessionId } }
+      : {}),
+    ...(client?.personSubject == null ? {} : { personSubject: client.personSubject }),
+  };
 }
 
 export const threadLinkFor = (
@@ -279,6 +288,12 @@ export const hiddenWithoutBackgroundWait = (): boolean => {
   return (
     scope === undefined || (scope.thread !== undefined && scope.capabilities.has("background-wait"))
   );
+};
+
+export const hiddenWithoutOwnerBrowser = (): boolean => {
+  const fiber = Fiber.getCurrent();
+  const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
+  return scope?.thread !== undefined && scope.ownerBrowser === true;
 };
 
 /** `McpSchema.EnabledWhen` for tools only a client outside a thread drives, such as the CLI. */

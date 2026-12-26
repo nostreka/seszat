@@ -104,6 +104,11 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   sharedSettingsSync: Schema.optionalKey(Schema.Boolean),
   storageCleanup: Schema.optionalKey(Schema.Boolean),
   storageCleanupRun: Schema.optionalKey(Schema.Boolean),
+  /** Serves `server.previewStorageCleanup`. */
+  storageCleanupPreview: Schema.optionalKey(Schema.Boolean),
+  managedStorage: Schema.optionalKey(Schema.Boolean),
+  /** Honors `managedRetention.discardLocalChanges` and `managedRetention.scratchHours`. */
+  disposableRetention: Schema.optionalKey(Schema.Boolean),
   databaseStorage: Schema.optionalKey(Schema.Boolean),
   /** Settings patches take `{ update }` text generator entries; older servers reject them. */
   textGeneratorUpdates: Schema.optionalKey(Schema.Boolean),
@@ -121,6 +126,7 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   /** Hide the switch when absent; older servers silently drop per-project provider patches. */
   projectProviderInstanceOverrides: Schema.optionalKey(Schema.Boolean),
   threadSnooze: Schema.optionalKey(Schema.Boolean),
+  backgroundCommand: Schema.optionalKey(Schema.Boolean),
   /** Serves `orchestration.forceStopThread`; hide Force stop where it is absent. */
   threadForceStop: Schema.optionalKey(Schema.Boolean),
   /** Sends `hostPressureUpdated` to config subscribers that ask for it. */
@@ -173,6 +179,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   /** Thread shells carry `handoffBlocked`. Older servers hide held runs from the shell and never
       send it, so its absence there does not mean a move would be accepted. */
   threadHandoffBlocked: Schema.optionalKey(Schema.Boolean),
+  /** A client can reserve the import's thread ID before its first turn starts. */
+  threadHandoffReservation: Schema.optionalKey(Schema.Boolean),
   /** Server has the Thread groups beta and its `threadGroupsEnabled` setting. */
   threadGroups: Schema.optionalKey(Schema.Boolean),
   /** Server's `/mcp` narrows an OAuth client's modes from `Seszat-Mode-Limit`, so
@@ -216,6 +224,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   cloudVoiceTranscription: Schema.optionalKey(Schema.Boolean),
   /** Server reads 16-bit PCM voice uploads; older servers read only Float32 and reject them. */
   voicePcm16: Schema.optionalKey(Schema.Boolean),
+  /** Server keeps `dictationEngine` and `dictationLanguage` in its settings. */
+  dictationChoice: Schema.optionalKey(Schema.Boolean),
   /**
    * The server config's flags of the same names. A server that names them here lets a client
    * load the shell snapshot before the socket opens, and answers its `resumeFrom`.
@@ -226,10 +236,18 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   threadModelRouting: Schema.optionalKey(Schema.Boolean),
   scopedGuidance: Schema.optionalKey(Schema.Boolean),
   browserTabs: Schema.optionalKey(Schema.Boolean),
+  /** Accepts `standing` on `preview.subscribeBrowserTabs`. Without it two desktops replace each other. */
+  standingBrowserTabs: Schema.optionalKey(Schema.Boolean),
   scopedThreadSearch: Schema.optionalKey(Schema.Boolean),
+  /** Supports `includeQuestionAnswers` on `orchestration.searchThreads` and `orchestration.getMessageContext`. */
+  questionAnswerSearch: Schema.optionalKey(Schema.Boolean),
   ephemeralGeneration: Schema.optionalKey(Schema.Boolean),
   scheduledSignals: Schema.optionalKey(Schema.Boolean),
   htmlPreviewTheme: Schema.optionalKey(Schema.Boolean),
+  /** Answers `thread.readResource` with `kind: "search"`; older servers reject the request. */
+  threadFileSearch: Schema.optionalKey(Schema.Boolean),
+  /** Answers `thread.readResource` with `kind: "list"`; older servers reject the request. */
+  threadFileList: Schema.optionalKey(Schema.Boolean),
   /** Publishes a pull request refresh when linked-thread answers change; older servers need polling. */
   linkedThreadRefreshes: Schema.optionalKey(Schema.Boolean),
   /** Answers `issues.linkedThreads`, the threads an issue is linked to. */

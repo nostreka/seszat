@@ -128,6 +128,41 @@ export const isApplicationCodexHome = Effect.fn("isApplicationCodexHome")(
   Effect.orElseSucceed(() => false),
 );
 
+// What a Codex home holds for reaching the person's provider: sign-in, settings and identity.
+const APPLICATION_HOME_ENTRIES = [
+  "auth.json",
+  "auth.lock",
+  "config.toml",
+  "managed_config.toml",
+  ".env",
+  "installation_id",
+];
+
+/**
+ * Codex has no switch for the global AGENTS files, which are written for coding. A home that has
+ * them gets a stand-in for an application agent, with links to the entries above, so both share
+ * one sign-in. Codex writes auth.json in place, through the link. Undefined keeps the home as is.
+ */
+export const linkApplicationCodexHome = Effect.fn("linkApplicationCodexHome")(function* (
+  configuredHomePath: string | undefined,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const homePath = resolveHomePath(path, yield* HostProcess.HomeDirectory, configuredHomePath);
+  const instructions = yield* Effect.filter(["AGENTS.md", "AGENTS.override.md"], (name) =>
+    fs.exists(path.join(homePath, name)),
+  );
+  if (instructions.length === 0) return undefined;
+  const directory = yield* fs.makeTempDirectoryScoped({ prefix: "seszat-application-home-" });
+  yield* Effect.forEach(
+    APPLICATION_HOME_ENTRIES,
+    // A missing sign-in is linked too: signing in later creates it.
+    (name) => fs.symlink(path.join(homePath, name), path.join(directory, name)),
+    { discard: true },
+  );
+  return directory;
+});
+
 // Codex accepts bundled plugins only from this path under CODEX_HOME. The shared
 // config names the original home, so shadow homes must override it through their .tmp link.
 const BUNDLED_MARKETPLACE = "openai-bundled";

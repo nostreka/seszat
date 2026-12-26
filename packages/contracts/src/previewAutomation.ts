@@ -24,7 +24,7 @@ const BoundedUrl = Schema.String.check(Schema.isTrimmed())
   .check(Schema.isMaxLength(2048));
 const URL_GUIDANCE = "Absolute http(s) URL, or a bare host (https; http for loopback).";
 const PROFILE_GUIDANCE =
-  "Omit for an isolated server tab. Choose a saved server profile from preview_status only when requested. For a trusted desktop browser use agent for its isolated container or shared with a URL to request a personal tab. Never retry a declined request.";
+  "Omit to let Seszat choose the browser. Use agent only for an isolated tab in a desktop Nostreka that the user allowed for this turn. A desktop that shares only personal tabs refuses it, so omit profileId then. Use shared with a URL to request a personal tab there. Choose a saved server profile from preview_status only when requested. Never retry a declined request.";
 const OptionalTimeoutMs = Schema.optional(
   Schema.Int.check(Schema.isGreaterThan(0)).check(Schema.isLessThanOrEqualTo(60_000)),
 ).annotate({ description: "Default 15000." });
@@ -59,7 +59,15 @@ export const PREVIEW_AUTOMATION_SERVER_OPERATIONS = [
   "select",
   "drag",
 ] as const;
-export const PreviewAutomationOperation = Schema.Literals(PREVIEW_AUTOMATION_SERVER_OPERATIONS);
+/** A desktop has a disk of its own, so files travel to and from it in single `command` steps. */
+export const PREVIEW_AUTOMATION_DESKTOP_OPERATIONS = [
+  ...PREVIEW_AUTOMATION_SERVER_OPERATIONS,
+  "command",
+] as const;
+export const PreviewAutomationOperation = Schema.Literals([
+  ...PREVIEW_AUTOMATION_DESKTOP_OPERATIONS,
+  "requestTakeover",
+]);
 export type PreviewAutomationOperation = typeof PreviewAutomationOperation.Type;
 
 const PreviewAutomationTabTargetFields = {
@@ -68,6 +76,20 @@ const PreviewAutomationTabTargetFields = {
 
 export const PreviewAutomationTabTargetInput = Schema.Struct(PreviewAutomationTabTargetFields);
 export type PreviewAutomationTabTargetInput = typeof PreviewAutomationTabTargetInput.Type;
+
+export const PreviewRequestTakeoverInput = Schema.Struct({
+  ...PreviewAutomationTabTargetFields,
+  instruction: TrimmedNonEmptyString.check(Schema.isMaxLength(500)),
+  locator: Schema.optional(Schema.String.check(Schema.isPattern(/^aria-ref=\S+$/))),
+  kind: Schema.optional(Schema.Literals(["code", "password", "card"])),
+  private: Schema.optional(Schema.Boolean),
+}).check(
+  Schema.makeFilter(
+    ({ locator, kind }) =>
+      locator === undefined || kind === undefined || "Choose either locator or kind.",
+  ),
+);
+export type PreviewRequestTakeoverInput = typeof PreviewRequestTakeoverInput.Type;
 
 export const PreviewAutomationTabOwner = Schema.Literals(["agent", "human", "unclaimed"]);
 const BrowserAccess = Schema.Literals(["watch", "control"]);
@@ -92,8 +114,19 @@ export type PreviewAutomationLoadError = typeof PreviewAutomationLoadError.Type;
 
 export const PreviewAutomationStatus = Schema.Struct({
   available: Schema.Boolean,
-  browser: Schema.optional(TrimmedNonEmptyString),
+  browser: Schema.optional(TrimmedNonEmptyString).annotate({
+    description: "Where this page runs.",
+  }),
   browserAccess: Schema.optional(BrowserAccess),
+  unsupported: Schema.optional(Schema.Array(PreviewAutomationOperation)).annotate({
+    description: "Operations this page's browser cannot do.",
+  }),
+  opensIn: Schema.optional(
+    Schema.Struct({
+      website: Schema.optional(Schema.String),
+      devServer: Schema.optional(Schema.String),
+    }),
+  ).annotate({ description: "Where preview_open without a profileId opens a new page now." }),
   visible: Schema.Boolean.annotate({ description: VISIBLE_DESCRIPTION }),
   /** Set when `visible` is false for an open tab, so an agent can tell the user where to find it. */
   notVisibleReason: Schema.optional(Schema.String),
@@ -126,6 +159,10 @@ export const PreviewAutomationStatus = Schema.Struct({
   fileChooser: Schema.optional(
     Schema.NullOr(Schema.Struct({ multiple: Schema.Boolean, accept: Schema.String })),
   ),
+  /** A page waits for a passkey or a security key. Only the owner's device can answer. */
+  passkey: Schema.optional(
+    Schema.NullOr(Schema.Struct({ url: Schema.String, message: Schema.String })),
+  ),
   downloads: Schema.optional(
     Schema.Array(
       Schema.Struct({
@@ -142,6 +179,7 @@ export const PreviewAutomationStatus = Schema.Struct({
     Schema.Array(
       Schema.Struct({
         tabId: PreviewTabId,
+        browser: Schema.optional(Schema.String),
         url: Schema.NullOr(Schema.String),
         openerTabId: Schema.optional(PreviewTabId),
         owner: Schema.optional(PreviewAutomationTabOwner),
@@ -321,6 +359,10 @@ const singlePointerTarget = Schema.makeFilter(
   },
 );
 
+const Modifiers = Schema.optional(
+  Schema.Array(Schema.Literals(["Alt", "Control", "Meta", "Shift"])),
+);
+
 export const PreviewAutomationClickInput = Schema.Struct({
   ...PointerTargetFields,
   button: Schema.optional(
@@ -333,6 +375,7 @@ export const PreviewAutomationClickInput = Schema.Struct({
       description: "1 click, 2 double, 3 triple. Default 1.",
     }),
   ),
+  modifiers: Modifiers,
 }).check(singlePointerTarget);
 export type PreviewAutomationClickInput = typeof PreviewAutomationClickInput.Type;
 
@@ -364,10 +407,12 @@ export const PreviewAutomationSelectResult = Schema.Struct({
 });
 export type PreviewAutomationSelectResult = typeof PreviewAutomationSelectResult.Type;
 
+const DragEndpoint = Schema.Union([Locator, Schema.Struct({ x: Schema.Finite, y: Schema.Finite })]);
+
 export const PreviewAutomationDragInput = Schema.Struct({
   ...PreviewAutomationTabTargetFields,
-  source: Locator,
-  target: Locator,
+  source: DragEndpoint,
+  target: DragEndpoint,
   timeoutMs: OptionalTimeoutMs,
 });
 export type PreviewAutomationDragInput = typeof PreviewAutomationDragInput.Type;
@@ -415,7 +460,7 @@ export const PreviewAutomationPressInput = Schema.Struct({
     Schema.Literal(" "),
     Schema.String.check(Schema.isTrimmed()).check(Schema.isNonEmpty()),
   ]),
-  modifiers: Schema.optional(Schema.Array(Schema.Literals(["Alt", "Control", "Meta", "Shift"]))),
+  modifiers: Modifiers,
 });
 export type PreviewAutomationPressInput = typeof PreviewAutomationPressInput.Type;
 
@@ -470,8 +515,8 @@ export const PreviewAutomationActInput = Schema.Struct({
   text: Schema.optional(Schema.String),
   clear: Schema.optional(Schema.Boolean),
   values: Schema.optional(Schema.Array(Schema.String)),
-  source: Schema.optional(Locator),
-  target: Schema.optional(Locator),
+  source: Schema.optional(DragEndpoint),
+  target: Schema.optional(DragEndpoint),
   paths: Schema.optional(Schema.Array(Schema.String)),
   key: Schema.optional(Schema.String),
   modifiers: PreviewAutomationPressInput.fields.modifiers,
@@ -553,6 +598,7 @@ export const PreviewAutomationSnapshot = Schema.Struct({
   consoleEntries: Schema.Array(PreviewAutomationConsoleEntry),
   networkEntries: Schema.Array(PreviewAutomationNetworkEntry),
   actionTimeline: Schema.Array(PreviewAutomationActionEvent),
+  viewport: Schema.optional(PreviewRenderedViewportSize),
   screenshot: Schema.Struct({
     mimeType: Schema.Literal("image/png"),
     data: Schema.String,
@@ -758,7 +804,7 @@ export class PreviewAutomationNoAvailableHostError extends Schema.TaggedError<Pr
   {
     ...PreviewAutomationScopeErrorFields,
     browserReason: Schema.optional(
-      Schema.Literals(["disconnected", "unsupported", "unauthorized"]),
+      Schema.Literals(["disconnected", "unsupported", "unauthorized", "undecided"]),
     ),
     clientId: Schema.optional(TrimmedNonEmptyString),
     connectionId: Schema.optional(PreviewAutomationConnectionId),
@@ -770,9 +816,11 @@ export class PreviewAutomationNoAvailableHostError extends Schema.TaggedError<Pr
 ) {
   override get message(): string {
     if (this.browserReason === "disconnected")
-      return "The selected browser disconnected. Authorize it again to continue.";
+      return "The desktop browser or tab this request needs is not connected. Call preview_status for current tabs. preview_open with only a url or target opens a new tab that does not need it. To use a desktop tab, ask the user to open Nostreka and share it again.";
     if (this.browserReason === "unsupported")
-      return `The selected browser does not allow ${this.operation} with its current access.`;
+      return `The selected browser does not allow ${this.operation}. If preview_status shows browserAccess "watch", ask the user to choose Give control. Otherwise this browser cannot do it.`;
+    if (this.browserReason === "undecided")
+      return "Nothing was opened. Seszat cannot tell which of the user's Nostreka browsers should open this page. Ask the user to choose Open new tabs here in one of them, then try again.";
     if (this.browserReason === "unauthorized")
       return "The selected browser is no longer authorized for this run.";
     return `No preview automation host is available for ${this.operation} in environment ${this.environmentId}. The server-owned browser may be starting or reconnecting. Retry preview_status, then call preview_open if no tab is available. If it remains unavailable, report the browser connection failure.`;
@@ -784,10 +832,13 @@ export class PreviewAutomationUnsupportedClientError extends Schema.TaggedError<
   {
     ...PreviewAutomationRequestErrorFields,
     ...PreviewAutomationRemoteDiagnosticFields,
+    reason: Schema.optional(Schema.String),
   },
 ) {
   override get message(): string {
-    return `Preview automation client ${this.clientId} does not support ${this.operation}.`;
+    return this.reason === undefined
+      ? `Preview automation client ${this.clientId} does not support ${this.operation}.`
+      : `Preview automation ${this.operation} is not supported: ${this.reason}`;
   }
 }
 
@@ -830,7 +881,7 @@ export class PreviewAutomationTimeoutError extends Schema.TaggedError<PreviewAut
   override get message(): string {
     // Without a remote tag the host never answered; its own timeout says what did not happen.
     if (this.remoteTag === undefined) {
-      return `Preview automation ${this.operation} got no answer from desktop client ${this.clientId} within ${this.timeoutMs}ms. Check preview_status before retrying.`;
+      return `Preview automation ${this.operation} got no answer from desktop client ${this.clientId} within ${this.timeoutMs}ms. It may still have run. Check preview_status before repeating it.`;
     }
     const remoteMessage =
       typeof this.cause === "object" &&
@@ -871,6 +922,8 @@ export class PreviewAutomationControlInterruptedError extends Schema.TaggedError
   },
 ) {
   override get message(): string {
+    if (this.reason === "targetChanged")
+      return "The browser target changed. Take a fresh snapshot with preview_snapshot.";
     if (this.reason === "agentMismatch")
       return "This browser tab belongs to another agent session or a human. Open your own tab.";
     if (this.reason === "unclaimedTab")

@@ -18,6 +18,7 @@ import { unsentManualContinuationSource } from "@seszat/shared/orchestrationV2Ma
 import { truncatedCommandNotificationPrefix } from "@seszat/shared/toolActivity";
 import type {
   OrchestrationV2ThreadLinkMetadata,
+  OrchestrationV2GetThreadTurnUsageInput,
   OrchestrationV2SearchThreadInput,
   OrchestrationV2SearchThreadResult,
   OrchestrationV2ThreadHistoryPage,
@@ -68,6 +69,7 @@ import type {
   RunAttemptId,
 } from "@seszat/contracts";
 import {
+  OrchestrationV2ThreadTurnUsage,
   IDLE_COMPACTION_TEXT,
   idleCompactionOf,
   isProviderNativeSubagentThread,
@@ -767,6 +769,9 @@ const ThreadAccessMeta = Schema.Struct({
   sharedWith: Schema.fromJsonString(Schema.Array(TrimmedNonEmptyString)),
 });
 const decodeThreadAccess = Schema.decodeUnknownEffect(Schema.Array(ThreadAccessMeta));
+const decodeThreadTurnUsage = Schema.decodeUnknownEffect(
+  Schema.Record(ThreadId, OrchestrationV2ThreadTurnUsage),
+);
 
 export interface ProjectionStoreV2Shape {
   readonly searchThreadStream: (
@@ -969,6 +974,10 @@ export interface ProjectionStoreV2Shape {
   readonly getThreadLinkMetadata: (
     threadIds: ReadonlyArray<ThreadId>,
   ) => Effect.Effect<Record<ThreadId, OrchestrationV2ThreadLinkMetadata>, ProjectionStoreV2Error>;
+  /** Threads without a turn in the period are absent, unless they delegated a review to another environment. */
+  readonly getThreadTurnUsage: (
+    input: OrchestrationV2GetThreadTurnUsageInput,
+  ) => Effect.Effect<Record<ThreadId, OrchestrationV2ThreadTurnUsage>, ProjectionStoreV2Error>;
   readonly getThreadTitles: (
     threadIds: ReadonlyArray<ThreadId>,
   ) => Effect.Effect<Record<ThreadId, string>, ProjectionStoreV2Error>;
@@ -2280,6 +2289,7 @@ function pendingRuntimeRequestSummary(
     kind: request.kind,
     createdAt: request.createdAt,
     blocking: request.responseCapability.type !== "message",
+    ...(request.userOnly && { userOnly: true }),
   };
 }
 
@@ -7521,7 +7531,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             const messageIds = [run, unsentSource].flatMap((source) =>
               source === undefined ? [] : [source.userMessageId],
             );
-            // Earlier slash command turns defer context too; isSlashCommandMessage narrows the match.
+            // Earlier slash command and provider continuation turns defer context too;
+            // ProviderTurnStartService narrows the match.
             const messages = yield* sql<PayloadRow>`
               SELECT payload_json FROM (
                 SELECT payload_json, created_at, message_id FROM orchestration_v2_projection_messages
@@ -7529,6 +7540,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 UNION
                 SELECT payload_json, created_at, message_id FROM orchestration_v2_projection_messages
                 WHERE thread_id = ${threadId} AND ${sql.literal(DEFERRED_COMMAND_MESSAGE_CONDITION)}
+                UNION
+                SELECT payload_json, created_at, message_id FROM orchestration_v2_projection_messages
+                WHERE thread_id = ${threadId}
+                  AND json_extract(payload_json, '$.createdBy') = 'agent'
+                  AND json_extract(payload_json, '$.creationSource') = 'provider'
               ) ORDER BY created_at ASC, message_id ASC
             `.pipe(Effect.flatMap(decodeRows(decodeMessagePayload, threadId)));
             const conversation = yield* sql<{ present: number }>`
@@ -9008,8 +9024,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               {
                 messageRoles: ["user"],
                 delegatedTaskMessagesOnly: true,
-                turnItemTypes: ["user_message"],
-                turnItemStatuses: ["pending"],
+                turnItemTypes: ["user_message", "user_input_request"],
+                turnItemStatuses: ["pending", "waiting"],
               },
             );
             // Spells migration 84's order and predicate so the window walks that index.
@@ -13409,6 +13425,60 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       );
     }, Effect.mapError(shellSnapshotReadError));
 
+    const getThreadTurnUsage = Effect.fn("ProjectionStore.getThreadTurnUsage")(function* ({
+      threadIds,
+      since,
+      until,
+    }: OrchestrationV2GetThreadTurnUsageInput) {
+      const ids = encodeIdList(threadIds);
+      const roles = yield* sql<{ readonly thread_id: string; readonly role: string }>`
+        SELECT child_thread_id AS thread_id,
+          json_extract(payload_json, '$.routing.requirements.role') AS role
+        FROM orchestration_v2_projection_subagents
+        WHERE child_thread_id IN (SELECT value FROM json_each(${ids}))
+      `;
+      // A follow-up has its own row. The first that names a role says what the thread is for.
+      const roleOf = new Map<string, string>();
+      for (const { thread_id, role } of roles) {
+        if (role !== null && !roleOf.has(thread_id)) roleOf.set(thread_id, role);
+      }
+      const remote = yield* sql<{ readonly thread_id: string; readonly child: string }>`
+        SELECT DISTINCT thread_id, json_extract(payload_json, '$.remoteChild.threadId') AS child
+        FROM orchestration_v2_projection_subagents
+        WHERE thread_id IN (SELECT value FROM json_each(${ids})) AND child_thread_id IS NULL
+          AND json_extract(payload_json, '$.routing.requirements.role') = 'reviewer'
+          AND json_extract(payload_json, '$.remoteChild.threadId') IS NOT NULL
+      `;
+      const rows = yield* sql<{ readonly thread_id: string; readonly turn: string }>`
+        SELECT thread_id, json_object(
+          'status', status, 'startedAt', started_at, 'completedAt', completed_at,
+          'model', json_extract(payload_json, '$.model'),
+          'usage', json_extract(payload_json, '$.turnTokenUsage')) AS turn
+        FROM orchestration_v2_projection_provider_turns
+        WHERE thread_id IN (SELECT value FROM json_each(${ids}))
+          AND julianday(started_at) < julianday(${until})
+          AND (completed_at IS NULL OR julianday(completed_at) > julianday(${since}))
+        ORDER BY started_at
+      `;
+      const found: Record<
+        string,
+        { role?: string; remoteReviewThreadIds?: Array<string>; turns: Array<unknown> }
+      > = {};
+      const entry = (threadId: string) => {
+        const role = roleOf.get(threadId);
+        return (found[threadId] ??= { ...(role !== undefined && { role }), turns: [] });
+      };
+      for (const { thread_id, child } of remote) {
+        (entry(thread_id).remoteReviewThreadIds ??= []).push(child);
+      }
+      for (const { thread_id, turn } of rows) {
+        // SQL gives null for what the turn did not record.
+        const { model, usage, ...rest } = JSON.parse(turn);
+        entry(thread_id).turns.push({ ...rest, ...(model && { model }), ...(usage && { usage }) });
+      }
+      return yield* decodeThreadTurnUsage(found);
+    }, Effect.mapError(shellSnapshotReadError));
+
     const getThreadAccessMeta = Effect.fn("ProjectionStore.getThreadAccessMeta")(function* (
       threadIds: ReadonlyArray<ThreadId>,
     ) {
@@ -13591,6 +13661,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       getThreadsWithPullRequests: readOnReader(getThreadsWithPullRequests),
       getThreadTitles: readOnReader(getThreadTitles),
       getThreadLinkMetadata: readOnReader(getThreadLinkMetadata),
+      getThreadTurnUsage: readOnReader(getThreadTurnUsage),
       getThreadWorktreePaths: readOnReader(getThreadWorktreePaths),
       getOpenRemoteDelegatedTasks: getOpenRemoteDelegatedTasks.pipe(NodeSqliteClient.readOnly),
       getThreadProjection: readOnReader(getThreadProjection),

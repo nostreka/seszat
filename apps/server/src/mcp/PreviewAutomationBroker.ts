@@ -1,4 +1,5 @@
 import {
+  PREVIEW_AUTOMATION_SERVER_OPERATIONS,
   PREVIEW_AUTOMATION_V1_OPERATIONS,
   PreviewAutomationClientDisconnectedError,
   PreviewAutomationControlInterruptedError,
@@ -45,11 +46,14 @@ import * as Stream from "effect/Stream";
 import * as SynchronizedRef from "effect/SynchronizedRef";
 
 import * as McpInvocationContext from "./McpInvocationContext.ts";
+import { browserDownloads } from "../preview/BrowserDownloads.ts";
 import { sharedServerBrowserAgentId } from "../preview/SharedThreadScope.ts";
 
 const HOST_RESPONSE_GRACE_MS = 1_000;
 const STATUS_MERGE_TIMEOUT_MS = 1_500;
 const MAX_STALE_ROUTES = 512;
+/** Host Chromium beside a paired Browser. It takes only loopback servers, never a default route. */
+export const HOST_CHROMIUM_CLIENT_ID = "host-chromium";
 
 export interface PreviewAutomationInvokeInput {
   readonly scope: McpInvocationContext.McpThreadInvocationScope;
@@ -57,6 +61,18 @@ export interface PreviewAutomationInvokeInput {
   readonly sharedThreadId?: PreviewAutomationRequest["threadId"];
   readonly operation: PreviewAutomationOperation;
   readonly input: unknown;
+  /**
+   * Set when opening a loopback server on a host paired with Browser: the input for a tab on the
+   * host, where `input` may ask for a desktop tab. Host Chromium opens it if no desktop is connected.
+   */
+  readonly loopbackInput?: unknown;
+  /**
+   * The input for a desktop with a standing choice, set while the agent leaves the browser to
+   * Seszat. A website stays in remote Firefox where the host has one.
+   */
+  readonly desktop?: { readonly input: unknown; readonly website: boolean };
+  /** The input went to that desktop as `desktop.input`. */
+  readonly onDesktop?: () => void;
   readonly pageGuard?: PreviewAutomationRequest["pageGuard"];
   readonly tabId?: PreviewTabId;
   readonly timeoutMs?: number;
@@ -66,7 +82,15 @@ export interface PreviewAutomationInvokeInput {
 }
 
 export interface PreviewAutomationConnectOptions {
+  /** Keep Browser authority on the authenticated caller, never the display group. */
+  readonly personalBrowser?: boolean;
   readonly preferred?: boolean;
+  /** It opens public pages only, and the owner chose it for them. */
+  readonly remoteFirefox?: boolean;
+  /** The person lets agents open tabs in this desktop. The latest claim gets a thread's new tabs. */
+  readonly standing?: { readonly claimedAt: number };
+  /** The host refuses input it cannot honor, and its messages tell the agent why. */
+  readonly explainsRefusals?: boolean;
   readonly threadId?: PreviewAutomationRequest["threadId"];
   readonly runId?: RunId;
   readonly isScopeActive?: () => Effect.Effect<boolean>;
@@ -78,6 +102,10 @@ export interface PreviewAutomationConnectOptions {
 export class PreviewAutomationBroker extends Context.Service<
   PreviewAutomationBroker,
   {
+    readonly isBrowserRequestCurrent: (id: string) => Effect.Effect<boolean>;
+    readonly usesBrowserService: Effect.Effect<boolean>;
+    /** Files that agents downloaded in desktop tabs, kept on this host by thread. */
+    readonly downloads: Effect.Effect<Effect.Success<typeof browserDownloads>>;
     readonly connect: (
       host: PreviewAutomationHost,
       options?: PreviewAutomationConnectOptions,
@@ -101,6 +129,10 @@ export class PreviewAutomationBroker extends Context.Service<
 >()("@seszat/server/mcp/PreviewAutomationBroker") {}
 
 interface ClientConnection {
+  readonly personalBrowser: boolean;
+  readonly remoteFirefox: boolean;
+  readonly standing: boolean;
+  readonly explainsRefusals: boolean;
   readonly tabChanges: ReadonlyMap<ThreadId, RunId>;
   readonly threadId: PreviewAutomationConnectOptions["threadId"];
   readonly isScopeActive: PreviewAutomationConnectOptions["isScopeActive"];
@@ -129,6 +161,7 @@ interface TabRoute {
 }
 
 interface PendingRequest {
+  readonly scope: McpInvocationContext.McpThreadInvocationScope;
   readonly queue: ClientConnection["queue"];
   readonly deferred: Deferred.Deferred<unknown, PreviewAutomationError>;
   readonly context: PreviewAutomationRequestErrorContext;
@@ -160,6 +193,10 @@ interface BrokerState {
   readonly clients: ReadonlyMap<string, ClientConnection>;
   // An explicit choice belongs to the thread even before its first tool call.
   readonly threadHosts: ReadonlyMap<string, ThreadHostEntry>;
+  // The desktop where the person last used a thread gets its new tabs, also after it was away.
+  readonly claims: ReadonlyMap<string, { readonly clientId: string; readonly claimedAt: number }>;
+  // The last claim that each desktop sent, as it sent it. A reconnect repeats it.
+  readonly reportedClaims: ReadonlyMap<string, number>;
   // Server tabs key by canonical root thread; desktop tabs key by exact caller thread.
   readonly tabRoutes: ReadonlyMap<string, TabRoute>;
   readonly assignments: ReadonlyMap<string, HostAssignment>;
@@ -169,7 +206,7 @@ interface BrokerState {
 }
 
 const isServerClient = (clientId: string): boolean =>
-  clientId === SERVER_BROWSER_AUTOMATION_CLIENT_ID;
+  clientId === SERVER_BROWSER_AUTOMATION_CLIENT_ID || clientId === HOST_CHROMIUM_CLIENT_ID;
 
 const removeConnectionFromState = (
   current: BrokerState,
@@ -243,6 +280,9 @@ const isDesktopOpen = (input: unknown): boolean =>
   input !== null &&
   "profileId" in input &&
   (input.profileId === "shared" || input.profileId === "agent");
+
+const isSharedOpen = (input: unknown): boolean =>
+  isDesktopOpen(input) && (input as { profileId: string }).profileId === "shared";
 
 const isReuseDisabled = (input: unknown): boolean =>
   typeof input === "object" &&
@@ -348,6 +388,29 @@ const mergeStatusResults = (primary: StatusRecord, secondary: StatusRecord): Sta
   };
 };
 
+const DESKTOP_NAME = "Nostreka on the user's computer";
+const UNDECIDED_NAME = "The user must first choose Open new tabs here in one Nostreka";
+const CHROMIUM_NAME = "Host Chromium";
+const FIREFOX_NAME = "Remote Firefox";
+
+/** Say where a page runs and what that browser lacks, whichever host answered. */
+const describeStatus = (host: ClientConnection, status: StatusRecord): StatusRecord => {
+  const browser =
+    status.browser ??
+    (host.remoteFirefox ? FIREFOX_NAME : isServerClient(host.clientId) ? undefined : DESKTOP_NAME);
+  const unsupported = PREVIEW_AUTOMATION_SERVER_OPERATIONS.filter(
+    (operation) => !host.supportedOperations.has(operation),
+  );
+  return {
+    ...status,
+    ...(browser !== undefined && status.tabId !== null ? { browser } : {}),
+    ...(unsupported.length > 0 && status.tabId !== null ? { unsupported } : {}),
+    ...(status.tabs && browser !== undefined
+      ? { tabs: status.tabs.map((tab) => ({ browser, ...tab })) }
+      : {}),
+  };
+};
+
 const supportsOperation = (
   connection: ClientConnection,
   operation: PreviewAutomationOperation,
@@ -399,6 +462,7 @@ const decodeTimeoutDetail = Schema.decodeUnknownOption(PreviewAutomationTimeoutD
 const classifyResponseError = (
   context: PreviewAutomationRequestErrorContext,
   error: NonNullable<PreviewAutomationResponse["error"]>,
+  explained: boolean,
 ): PreviewAutomationError => {
   const remoteDiagnostics = {
     remoteTag: error._tag,
@@ -436,6 +500,7 @@ const classifyResponseError = (
       return new PreviewAutomationUnsupportedClientError({
         ...context,
         ...remoteDiagnostics,
+        ...(explained ? { reason: truncateReason(error.message) } : {}),
       });
     case "PreviewAutomationTabNotFoundError":
       return new PreviewAutomationTabNotFoundError({
@@ -449,7 +514,7 @@ const classifyResponseError = (
       return new PreviewAutomationTimeoutError({
         ...context,
         ...remoteDiagnostics,
-        ...(context.clientId === SERVER_BROWSER_AUTOMATION_CLIENT_ID && remoteReason !== undefined
+        ...(explained && remoteReason !== undefined
           ? { reason: truncateReason(remoteReason) }
           : {}),
         ...(remoteTimeoutMs === undefined
@@ -534,18 +599,19 @@ const classifyResponseError = (
       return new PreviewAutomationExecutionError({
         ...context,
         ...remoteDiagnostics,
-        ...(context.clientId === SERVER_BROWSER_AUTOMATION_CLIENT_ID
-          ? { reason: truncateReason(error.message) }
-          : {}),
+        ...(explained ? { reason: truncateReason(error.message) } : {}),
       });
   }
 };
 
 export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
   const random = yield* SecureRandom.SecureRandom;
+  const downloads = yield* browserDownloads;
   const state = yield* SynchronizedRef.make<BrokerState>({
     clients: new Map(),
     threadHosts: new Map(),
+    claims: new Map(),
+    reportedClaims: new Map(),
     tabRoutes: new Map(),
     assignments: new Map(),
     pending: new Map(),
@@ -600,8 +666,15 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
     yield* Queue.offer(queue, { type: "connected", connectionId });
     const connection: ClientConnection = {
       clientId,
+      personalBrowser: options?.personalBrowser === true,
+      remoteFirefox: options?.remoteFirefox === true,
+      standing: options?.standing !== undefined,
+      explainsRefusals: isServerClient(clientId) || options?.explainsRefusals === true,
+      // A standing desktop joins every run, mostly without a tab. It reports its tabs itself.
       tabChanges: new Map(
-        options?.threadId && options.runId ? [[options.threadId, options.runId]] : [],
+        options?.threadId && options.runId && !options.standing
+          ? [[options.threadId, options.runId]]
+          : [],
       ),
       connectionId,
       environmentId: host.environmentId,
@@ -615,6 +688,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
       focusOrder: 0,
       queue,
     };
+    const now = Date.now();
     const registration = yield* SynchronizedRef.modify(state, (current) => {
       const previousConnection = current.clients.get(clientId);
       const removed = previousConnection
@@ -625,19 +699,34 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
       const registeredConnection = { ...connection, focusOrder: focusSequence };
       clients.set(clientId, registeredConnection);
       const threadHosts =
-        connection.threadId === undefined
+        connection.threadId === undefined || connection.standing
           ? removed.state.threadHosts
           : new Map(removed.state.threadHosts).set(
               threadKey(host.environmentId, connection.threadId),
               { clientId, isScopeActive: connection.isScopeActive },
             );
+      let { claims, reportedClaims } = removed.state;
+      const reported = options?.standing?.claimedAt;
+      if (
+        connection.threadId !== undefined &&
+        reported !== undefined &&
+        reported !== reportedClaims.get(clientId)
+      ) {
+        reportedClaims = new Map(reportedClaims).set(clientId, reported);
+        // A desktop clock that runs ahead must not hold the thread, nor win it back by reconnecting.
+        const claimedAt = Math.min(reported, now);
+        const key = threadKey(host.environmentId, connection.threadId);
+        const holder = claims.get(key);
+        if (claimedAt > (holder?.claimedAt ?? 0))
+          claims = new Map(claims).set(key, { clientId, claimedAt });
+      }
       return [
         {
           previousConnection,
           disconnected: removed.disconnected,
           registeredConnection,
         },
-        { ...removed.state, clients, threadHosts, focusSequence },
+        { ...removed.state, clients, threadHosts, claims, reportedClaims, focusSequence },
       ] as const;
     });
     if (registration.previousConnection) {
@@ -741,16 +830,18 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
       }
       const next = new Map(current.pending);
       next.delete(response.requestId);
-      return [entry, { ...current, pending: next }] as const;
+      const explained = current.clients.get(response.clientId)?.explainsRefusals === true;
+      return [{ ...entry, explained }, { ...current, pending: next }] as const;
     });
     if (!pending) return false;
+    const { explained } = pending;
     if (response.ok) {
       return yield* Deferred.succeed(pending.deferred, response.result);
     } else {
       return yield* Deferred.fail(
         pending.deferred,
         response.error
-          ? classifyResponseError(pending.context, response.error)
+          ? classifyResponseError(pending.context, response.error, explained)
           : new PreviewAutomationMalformedResponseError(pending.context),
       );
     }
@@ -823,7 +914,8 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
   }): Effect.fn.Return<A, PreviewAutomationError> {
     const callerThreadId = args.scope.thread.threadId;
     const targetIsServer = isServerClient(args.connection.clientId);
-    const effectiveThreadId = targetIsServer ? args.sharedThreadId : callerThreadId;
+    const effectiveThreadId =
+      targetIsServer && !args.connection.personalBrowser ? args.sharedThreadId : callerThreadId;
     const executor = args.scope.thread.previewExecutor;
     const effectiveAgentSessionId = targetIsServer
       ? sharedServerBrowserAgentId(args.scope.environmentId, callerThreadId)
@@ -853,7 +945,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
           ...selectorDiagnosticsFromInput(args.input),
         };
         const pending = new Map(current.pending);
-        pending.set(id, { queue: args.connection.queue, deferred, context });
+        pending.set(id, { queue: args.connection.queue, deferred, context, scope: args.scope });
         return [
           { requestId: id, requestSequence: seq, requestContext: context },
           { ...current, pending, requestSequence: seq + 1 },
@@ -909,7 +1001,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
             requestId: finalRequestId,
             ...(!targetIsServer && args.connection.authorize && { sequence: finalRequestSequence }),
             threadId: effectiveThreadId,
-            ...(!targetIsServer && executor && { runId: executor.runId }),
+            ...(executor && { runId: executor.runId }),
             tabId: finalRequestContext.tabId,
             tabIdExplicit: args.tabIdExplicit,
             agentSessionId: effectiveAgentSessionId,
@@ -936,10 +1028,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
         onNone: Effect.fnUntraced(function* () {
           // Never replay possibly applied actions; slow metadata reads must not evict the host.
           // The in-process server browser is shared by every thread and cannot hang its stream.
-          if (
-            args.updateCurrentTab !== false &&
-            args.connection.clientId !== SERVER_BROWSER_AUTOMATION_CLIENT_ID
-          ) {
+          if (args.updateCurrentTab !== false && !targetIsServer) {
             yield* disconnect(args.connection.clientId, args.connection.queue, true);
           }
           return yield* new PreviewAutomationTimeoutError(finalRequestContext);
@@ -987,7 +1076,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
     if (
       executor &&
       (!(yield* executor.isCurrent) ||
-        (!targetIsServer &&
+        ((!targetIsServer || args.connection.personalBrowser) &&
           args.connection.authorize &&
           !(yield* args.connection.authorize(args.scope))))
     ) {
@@ -1044,7 +1133,6 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
     const callerThreadId = input.scope.thread.threadId;
     const executor = input.scope.thread.previewExecutor;
     const inventory = input.operation === "status" && input.tabId === undefined;
-    const sharedThreadId = input.sharedThreadId ?? callerThreadId;
     const threadHostKey = threadKey(input.scope.environmentId, callerThreadId);
     const currentThreadHost = (yield* SynchronizedRef.get(state)).threadHosts.get(threadHostKey);
     if (currentThreadHost?.isScopeActive) {
@@ -1059,26 +1147,66 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
       }
     }
 
+    // Each standing desktop that this caller may use now. Being connected first decides nothing.
+    const candidates = yield* Effect.filter(
+      [...(yield* SynchronizedRef.get(state)).clients.values()].filter(
+        (host) =>
+          host.standing &&
+          host.threadId === callerThreadId &&
+          host.environmentId === input.scope.environmentId,
+      ),
+      (host) => host.authorize?.(input.scope) ?? Effect.succeed(true),
+    );
+
     const deferred = yield* Deferred.make<unknown, PreviewAutomationError>();
     let browserReason: PreviewAutomationNoAvailableHostError["browserReason"];
+    let desktopRefusal:
+      | { context: PreviewAutomationRequestErrorContext; reason: string }
+      | undefined;
     const wantsDesktop = input.operation === "open" && isDesktopOpen(input.input);
     const reuseDisabled = input.operation === "open" && isReuseDisabled(input.input);
     const route = yield* SynchronizedRef.modify(state, (current) => {
       const assignmentKey = hostAssignmentKey(input.scope);
       const previous = current.assignments.get(assignmentKey);
       const assigned = previous?.executorId === executor?.id ? previous : undefined;
-      const selectedEntry = current.threadHosts.get(threadHostKey);
+      const chosenEntry = current.threadHosts.get(threadHostKey);
       const selected =
-        selectedEntry === undefined ? undefined : current.clients.get(selectedEntry.clientId);
+        chosenEntry === undefined ? undefined : current.clients.get(chosenEntry.clientId);
       const selectedLive =
         selected !== undefined &&
         selected.threadId === callerThreadId &&
         selected.environmentId === input.scope.environmentId;
+      const desktops = candidates.filter(
+        (host) => current.clients.get(host.clientId)?.queue === host.queue,
+      );
+      // Without the desktop that has the thread a page opens on the host, never on another
+      // desktop. Until one has it, the agent's own page decides, or else the person.
+      const claim = current.claims.get(threadHostKey);
+      const standing = claim
+        ? desktops.find((host) => host.clientId === claim.clientId)
+        : desktops.length === 1
+          ? desktops[0]
+          : desktops.find(
+              (host) => previous?.tabId !== undefined && host.clientId === previous.clientId,
+            );
+      const undecided = !claim && !standing && desktops.length > 1;
+      // A share that ended does not hold the thread while its desktop takes agent tabs.
+      const selectedEntry = desktops.length > 0 && !selectedLive ? undefined : chosenEntry;
       const serverCandidate = current.clients.get(SERVER_BROWSER_AUTOMATION_CLIENT_ID);
       const serverConnection =
         serverCandidate?.environmentId === input.scope.environmentId ? serverCandidate : undefined;
+      const sharedThreadId = serverConnection?.personalBrowser
+        ? callerThreadId
+        : (input.sharedThreadId ?? callerThreadId);
+      const chromiumCandidate = current.clients.get(HOST_CHROMIUM_CLIENT_ID);
+      const hostChromium =
+        chromiumCandidate?.environmentId === input.scope.environmentId
+          ? chromiumCandidate
+          : undefined;
+      const chromiumThreadId = input.sharedThreadId ?? callerThreadId;
       const supportsRequest = (host: ClientConnection) =>
-        (input.pageGuard === undefined || host.clientId === SERVER_BROWSER_AUTOMATION_CLIENT_ID) &&
+        (input.operation !== "requestTakeover" || host.personalBrowser) &&
+        (input.pageGuard === undefined || isServerClient(host.clientId)) &&
         supportsOperation(host, input.operation);
       const ownsTargetTab = (host: ClientConnection, visibleOnly = false) => {
         const expectedThreadId = isServerClient(host.clientId) ? sharedThreadId : callerThreadId;
@@ -1101,7 +1229,10 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
             right.focusOrder - left.focusOrder,
         );
       const envHosts = Array.from(current.clients.values()).filter(
-        (host) => host.threadId === undefined && host.environmentId === input.scope.environmentId,
+        (host) =>
+          host.threadId === undefined &&
+          host.environmentId === input.scope.environmentId &&
+          host !== hostChromium,
       );
       const desktopEnvHost = sortHosts(
         envHosts.filter((host) => !isServerClient(host.clientId)),
@@ -1121,6 +1252,22 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
         return [undefined, current] as const;
       };
 
+      const lastHost = previous && current.clients.get(previous.clientId);
+      // The handler asks for a desktop itself when it sends a development server.
+      const asksForDesktop = wantsDesktop && input.loopbackInput === undefined;
+      const asksForPersonal = isSharedOpen(input.input);
+      const byHand = selectedLive ? selected : asksForPersonal ? undefined : desktopEnvHost;
+      const opensOnStanding =
+        (standing !== undefined || undecided) &&
+        input.operation === "open" &&
+        input.tabId === undefined &&
+        // A personal tab is asked for where the person uses the thread. An isolated tab that they
+        // allowed by hand stays available, whoever has the thread.
+        (asksForDesktop
+          ? (asksForPersonal && standing !== undefined) || !(byHand && supportsRequest(byHand))
+          : input.desktop !== undefined &&
+            !(input.desktop.website && serverConnection?.remoteFirefox));
+
       let connection: ClientConnection | undefined;
       let explicitTabRoute = false;
       let allowAssignedTab = false;
@@ -1137,7 +1284,19 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
           serverConnection.liveTabs.some(
             (tab) => tab.threadId === sharedThreadId && tab.tabId === input.tabId,
           );
-        if (desktopRoute && !isServerClient(desktopRoute.clientId)) {
+        const chromiumOwnsTab =
+          hostChromium !== undefined &&
+          (current.tabRoutes.get(
+            tabRouteKey(input.scope.environmentId, chromiumThreadId, input.tabId),
+          )?.queue === hostChromium.queue ||
+            hostChromium.liveTabs.some(
+              (tab) => tab.threadId === chromiumThreadId && tab.tabId === input.tabId,
+            ));
+        if (chromiumOwnsTab) {
+          explicitTabRoute = true;
+          if (!supportsRequest(hostChromium)) return reject("unsupported");
+          connection = hostChromium;
+        } else if (desktopRoute && !isServerClient(desktopRoute.clientId)) {
           explicitTabRoute = true;
           const host = current.clients.get(desktopRoute.clientId);
           if (
@@ -1168,6 +1327,28 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
             connection = defaultEnvHost;
           }
         }
+      } else if (opensOnStanding) {
+        if (!standing) return reject("undecided");
+        if (!supportsRequest(standing)) return reject("unsupported");
+        connection = standing;
+        allowAssignedTab = !isReuseDisabled(input.desktop?.input ?? input.input);
+      } else if (
+        input.operation !== "open" &&
+        lastHost?.standing &&
+        (hasLiveAssignment || previous?.executorId !== executor?.id)
+      ) {
+        // Work stays with the desktop that holds the page, also when a new turn reconnects it.
+        if (!supportsRequest(lastHost)) return reject("unsupported");
+        connection = lastHost;
+        allowAssignedTab = true;
+      } else if (
+        input.loopbackInput !== undefined &&
+        hostChromium &&
+        !selectedLive &&
+        desktopEnvHost === undefined
+      ) {
+        connection = hostChromium;
+        allowAssignedTab = !isReuseDisabled(input.loopbackInput);
       } else if (wantsDesktop) {
         if (selectedEntry !== undefined) {
           if (!selectedLive) return reject("disconnected");
@@ -1201,27 +1382,48 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
       ) {
         connection = serverConnection;
       } else if (
+        input.operation !== "open" &&
+        !selectedLive &&
+        hostChromium &&
+        previous?.queue === hostChromium.queue
+      ) {
+        // A new turn continues on the loopback page the agent last used.
+        if (!supportsRequest(hostChromium)) return reject("unsupported");
+        connection = hostChromium;
+      } else if (
+        selectedEntry !== undefined &&
+        !selectedLive &&
+        serverConnection &&
+        previous?.queue === serverConnection.queue
+      ) {
+        // The agent last used the server browser, so a share that ended since then was not its target.
+        if (!supportsRequest(serverConnection)) return reject("unsupported");
+        connection = serverConnection;
+      } else if (
         !inventory &&
         input.operation !== "open" &&
         previous &&
         !isServerClient(previous.clientId) &&
-        !hasLiveAssignment
+        !hasLiveAssignment &&
+        // A share renewed for this turn is a new choice, not the tab an earlier turn lost.
+        !(selectedLive && previous.executorId !== executor?.id)
       ) {
         return reject("disconnected");
       } else if (selectedEntry !== undefined) {
-        if (!selectedLive) return reject("disconnected");
+        // An ordinary open wants the server browser, so its absence is not a lost native tab.
+        if (!selectedLive) return reject(input.operation === "open" ? undefined : "disconnected");
         if (!supportsRequest(selected)) return reject("unsupported");
         connection = selected;
         allowAssignedTab = true;
       } else if (input.operation === "open") {
-        if (reuseDisabled) {
+        // The rules above chose no standing desktop, so working on one now is no reason to use it.
+        if (reuseDisabled || !hasLiveAssignment || assignedConnection.standing) {
           connection = defaultEnvHost;
-        } else if (hasLiveAssignment && supportsRequest(assignedConnection)) {
+        } else if (supportsRequest(assignedConnection)) {
           connection = assignedConnection;
           allowAssignedTab = true;
-        } else if (!hasLiveAssignment) {
-          connection = defaultEnvHost;
         }
+        if (!connection && desktops.length > 0 && input.desktop) return reject("undecided");
       } else if (hasLiveAssignment) {
         if (!supportsRequest(assignedConnection)) {
           return reject(!isServerClient(assignedConnection.clientId) ? "unsupported" : undefined);
@@ -1229,11 +1431,12 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
         connection = assignedConnection;
         allowAssignedTab = true;
       } else {
-        connection = defaultEnvHost;
+        connection = defaultEnvHost ?? standing ?? (inventory ? desktops[0] : undefined);
         allowAssignedTab = true;
       }
 
-      if (connection && wantsDesktop && isServerClient(connection.clientId))
+      const onServer = connection !== undefined && isServerClient(connection.clientId);
+      if (wantsDesktop && onServer && input.loopbackInput === undefined)
         return reject("unsupported");
       if (!connection) {
         return reject(selected ? "unsupported" : undefined);
@@ -1264,29 +1467,99 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
         timeoutMs,
         ...selectorDiagnostics,
       };
+      const hasClickModifiers =
+        input.operation === "click" &&
+        typeof input.input === "object" &&
+        input.input !== null &&
+        "modifiers" in input.input &&
+        Array.isArray(input.input.modifiers) &&
+        input.input.modifiers.length > 0;
+      const pointClick =
+        input.operation === "click" &&
+        typeof input.input === "object" &&
+        input.input !== null &&
+        ("x" in input.input || ("clickCount" in input.input && input.input.clickCount !== 1));
+      if (
+        !connection.explainsRefusals &&
+        (hasClickModifiers || pointClick || input.operation === "drag")
+      ) {
+        desktopRefusal = {
+          context,
+          reason: hasClickModifiers
+            ? "Connected desktop tabs do not support click modifiers. Use a plain click there, or open the page in the server browser."
+            : "Use a single locator click on a shared desktop tab. For coordinates, multiple clicks or drags, open the page in the server browser, or ask the user to update Nostreka.",
+        };
+        return [undefined, current] as const;
+      }
       const pending = new Map(current.pending);
-      pending.set(requestId, { queue: connection.queue, deferred, context });
-      const secondaryStatusHost = inventory
-        ? isServerClient(connection.clientId)
-          ? secondaryDesktop && supportsOperation(secondaryDesktop, "status")
-            ? secondaryDesktop
-            : undefined
-          : serverConnection && supportsOperation(serverConnection, "status")
-            ? serverConnection
-            : undefined
-        : undefined;
+      pending.set(requestId, { queue: connection.queue, deferred, context, scope: input.scope });
+      const secondaryStatusHosts = inventory
+        ? [
+            onServer || connection.standing ? secondaryDesktop : undefined,
+            // A tab stays with its desktop after the conversation moves to another one.
+            ...desktops,
+            serverConnection,
+            hostChromium?.liveTabs.some((tab) => tab.threadId === chromiumThreadId)
+              ? hostChromium
+              : undefined,
+          ].filter(
+            (host, index, all): host is ClientConnection =>
+              host !== undefined &&
+              host !== connection &&
+              all.indexOf(host) === index &&
+              supportsOperation(host, "status"),
+          )
+        : [];
+      const onDesktop = connection.standing && input.desktop !== undefined;
+      // Tell the agent before it opens anything.
+      const usesDesktop =
+        standing !== undefined ||
+        (serverConnection?.personalBrowser === true && secondaryDesktop !== undefined);
+      const chromium = serverConnection?.remoteFirefox ? hostChromium : serverConnection;
+      // Also when the desktop that has the thread is away and this host has no browser instead.
+      const mustChoose =
+        undecided || (desktops.length > 0 && !standing && !selectedLive && !defaultEnvHost);
+      const website = serverConnection?.remoteFirefox
+        ? FIREFOX_NAME
+        : mustChoose
+          ? UNDECIDED_NAME
+          : standing
+            ? DESKTOP_NAME
+            : serverConnection && CHROMIUM_NAME;
+      const devServer = mustChoose
+        ? UNDECIDED_NAME
+        : usesDesktop
+          ? DESKTOP_NAME
+          : chromium && CHROMIUM_NAME;
       return [
         {
           connection,
+          onDesktop,
+          opensIn: { ...(website && { website }), ...(devServer && { devServer }) },
           requestId,
           requestContext: context,
           requestSequence,
           explicitTabRoute,
-          secondaryStatusHost,
+          input: onDesktop
+            ? input.desktop?.input
+            : onServer
+              ? (input.loopbackInput ?? input.input)
+              : input.input,
+          secondaryStatusHosts,
         },
         { ...current, pending, requestSequence: current.requestSequence + 1 },
       ] as const;
     });
+    if (desktopRefusal) {
+      const { context, reason } = desktopRefusal;
+      return yield* new PreviewAutomationUnsupportedClientError({
+        ...context,
+        remoteTag: "PreviewAutomationUnsupportedClientError",
+        remoteMessageLength: reason.length,
+        reason,
+        cause: reason,
+      });
+    }
     if (!route) {
       return yield* new PreviewAutomationNoAvailableHostError({
         browserReason,
@@ -1297,12 +1570,14 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
         providerInstanceId: input.scope.thread.providerInstanceId,
       });
     }
+    if (route.onDesktop) input.onDesktop?.();
+    const sharedThreadId = input.sharedThreadId ?? callerThreadId;
     const request = dispatchToConnection<A>({
       scope: input.scope,
       sharedThreadId,
       connection: route.connection,
       operation: input.operation,
-      input: input.input,
+      input: route.input,
       pageGuard: input.pageGuard,
       tabId: route.requestContext.tabId,
       tabIdExplicit: input.tabId !== undefined,
@@ -1316,34 +1591,56 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
       requestContext: route.requestContext,
       deferred,
     });
-    if (!route.secondaryStatusHost) return yield* request;
-    // Only an untargeted inventory fans out. One unavailable host must not hide the other.
-    const other = dispatchToConnection<unknown>({
-      scope: input.scope,
-      sharedThreadId,
-      connection: route.secondaryStatusHost,
-      operation: "status",
-      input: input.input,
-      pageGuard: input.pageGuard,
-      tabId: undefined,
-      tabIdExplicit: false,
-      timeoutMs: Math.min(route.requestContext.timeoutMs, STATUS_MERGE_TIMEOUT_MS),
-      updateCurrentTab: false,
-      unauthorizedReason: false,
-    }).pipe(Effect.orElseSucceed(() => null));
-    const [outcome, secondary] = yield* Effect.all([Effect.result(request), other], {
+    const described = (status: StatusRecord) => ({
+      ...status,
+      ...(inventory ? { opensIn: route.opensIn } : {}),
+    });
+    if (route.secondaryStatusHosts.length === 0) {
+      const result = yield* request;
+      return input.operation === "status" && isStatusRecord(result)
+        ? (described(describeStatus(route.connection, result)) as A)
+        : result;
+    }
+    // Only an untargeted inventory fans out. One unavailable host must not hide the others.
+    const others = Effect.forEach(
+      route.secondaryStatusHosts,
+      (host) =>
+        dispatchToConnection<unknown>({
+          scope: input.scope,
+          sharedThreadId,
+          connection: host,
+          operation: "status",
+          input: input.input,
+          pageGuard: input.pageGuard,
+          tabId: undefined,
+          tabIdExplicit: false,
+          timeoutMs: Math.min(route.requestContext.timeoutMs, STATUS_MERGE_TIMEOUT_MS),
+          updateCurrentTab: false,
+          unauthorizedReason: false,
+        }).pipe(
+          Effect.map((status) =>
+            isStatusRecord(status) ? [{ host, status: describeStatus(host, status) }] : [],
+          ),
+          Effect.orElseSucceed(() => []),
+        ),
+      { concurrency: "unbounded" },
+    );
+    const [outcome, answers] = yield* Effect.all([Effect.result(request), others], {
       concurrency: 2,
     });
+    const secondaries = answers.flat();
+    const statuses = secondaries.map(({ status }) => status);
     if (Result.isFailure(outcome)) {
-      if (isStatusRecord(secondary)) return secondary as A;
+      if (statuses.length > 0) return described(statuses.reduce(mergeStatusResults)) as A;
       return yield* outcome.failure;
     }
-    const primary = outcome.success;
-    if (!isStatusRecord(primary) || !isStatusRecord(secondary)) return primary;
-    if (input.updateCurrentTab !== false && primary.tabId === null && secondary.tabId !== null) {
+    if (!isStatusRecord(outcome.success)) return outcome.success;
+    const primary = describeStatus(route.connection, outcome.success);
+    const secondary = secondaries.find(({ status }) => status.tabId !== null);
+    if (input.updateCurrentTab !== false && primary.tabId === null && secondary) {
       const assignmentKey = hostAssignmentKey(input.scope);
-      const secondaryHost = route.secondaryStatusHost;
-      const secondaryTabId = secondary.tabId;
+      const secondaryHost = secondary.host;
+      const secondaryTabId = secondary.status.tabId!;
       yield* SynchronizedRef.update(state, (current) => {
         if (
           current.clients.get(secondaryHost.clientId)?.queue !== secondaryHost.queue ||
@@ -1363,10 +1660,26 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
         return { ...current, assignments };
       });
     }
-    return mergeStatusResults(primary, secondary) as A;
+    return described(statuses.reduce<StatusRecord>(mergeStatusResults, primary)) as A;
   });
 
   return PreviewAutomationBroker.of({
+    isBrowserRequestCurrent: (id) =>
+      Effect.gen(function* () {
+        const current = yield* SynchronizedRef.get(state);
+        const pending = current.pending.get(id);
+        const host = current.clients.get(SERVER_BROWSER_AUTOMATION_CLIENT_ID);
+        if (!pending || !host?.personalBrowser || host.queue !== pending.queue || !host.authorize)
+          return false;
+        const executor = pending.scope.thread.previewExecutor;
+        return !!executor && (yield* host.authorize(pending.scope)) && (yield* executor.isCurrent);
+      }),
+    downloads: Effect.succeed(downloads),
+    usesBrowserService: SynchronizedRef.get(state).pipe(
+      Effect.map(
+        (s) => s.clients.get(SERVER_BROWSER_AUTOMATION_CLIENT_ID)?.personalBrowser === true,
+      ),
+    ),
     connect,
     checkpoint,
     focusHost,

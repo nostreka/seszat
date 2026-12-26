@@ -41,6 +41,7 @@ import {
   unbindGitRecordingHooks,
   gitRecordingRefPrefix,
   readGitRecordingLocation,
+  readGitRecordingOwner,
 } from "./GitRecordingHooks.ts";
 
 export class SourceRecordingError extends Schema.TaggedError<SourceRecordingError>()(
@@ -83,8 +84,13 @@ export class SourceRecordingService extends Context.Service<
       readonly locationId: LocationId;
       readonly key: string;
     }) => Effect.Effect<SourceRecordingEvent, SourceRecordingError>;
+    /**
+     * Take the final snapshot of every location in a folder that is about to be removed. With
+     * `snapshot: false` its unrecorded changes are disposable: keep only the existing history.
+     */
     readonly beforeRemove: (input: {
       readonly path: string;
+      readonly snapshot?: boolean;
     }) => Effect.Effect<void, SourceRecordingError>;
     readonly releaseThread: (threadId: ThreadId) => Effect.Effect<void, SourceRecordingError>;
     /**
@@ -317,6 +323,36 @@ export const layer = Layer.effect(
           result.exitCode === 0 && isOid(result.stdout.trim()) ? result.stdout.trim() : null,
         ),
       );
+    /** Update refs without the recorder's own hooks. */
+    const updateRefs = Effect.fn("SourceRecordingService.updateRefs")(function* (
+      operation: string,
+      gitCommonDirectory: string,
+      args: ReadonlyArray<string>,
+      stdin?: string,
+    ) {
+      const emptyHooks = NodePath.join(config.stateDir, "source-recording", "no-hooks");
+      yield* io(() => NodeFSP.mkdir(emptyHooks, { recursive: true }));
+      yield* git.execute({
+        operation,
+        cwd: gitCommonDirectory,
+        args: [`--git-dir=${gitCommonDirectory}`, "-c", `core.hooksPath=${emptyHooks}`, ...args],
+        ...(stdin === undefined ? {} : { stdin }),
+      });
+    });
+    // Recording leaves loose refs behind. Git's automatic maintenance packs them through the
+    // hooks, one ref at a time, which held repositories for many minutes. Git decides here
+    // whether packing is due; a Git without `--auto`, or a busy ref, leaves it for later.
+    const packRefs = (gitCommonDirectory: string) =>
+      updateRefs("SourceRecording.packRefs", gitCommonDirectory, [
+        "pack-refs",
+        "--all",
+        "--prune",
+        "--auto",
+      ]).pipe(
+        Effect.catch((cause) =>
+          Effect.logDebug("Source recording refs were not packed", { gitCommonDirectory, cause }),
+        ),
+      );
     const pin = Effect.fn("SourceRecordingService.pin")(function* (
       location: SourceLocation,
       key: string,
@@ -324,24 +360,19 @@ export const layer = Layer.effect(
     ) {
       const oids = [...new Set(values.filter(isOid))];
       if (!oids.length) return;
-      const emptyHooks = NodePath.join(config.stateDir, "source-recording", "no-hooks");
-      yield* io(() => NodeFSP.mkdir(emptyHooks, { recursive: true }));
       yield* registry.validateRepository(location);
-      yield* git.execute({
-        operation: "SourceRecording.pin",
-        cwd: location.gitCommonDirectory!,
-        args: [
-          `--git-dir=${location.gitCommonDirectory}`,
-          "-c",
-          `core.hooksPath=${emptyHooks}`,
-          "update-ref",
-          "--stdin",
-        ],
-        stdin:
-          oids.map((oid) => `update ${prefix(location)}${key}/${oid} ${oid}`).join("\n") + "\n",
-      });
+      yield* updateRefs(
+        "SourceRecording.pin",
+        location.gitCommonDirectory!,
+        ["update-ref", "--stdin"],
+        oids.map((oid) => `update ${prefix(location)}${key}/${oid} ${oid}`).join("\n") + "\n",
+      );
     });
-    const importSpool = (location: SourceLocation) =>
+    /**
+     * Import every finished callback. Returns whether some are unfinished: Git is still
+     * running them, so their evidence stays in the spool for the next import.
+     */
+    const importFinished = (location: SourceLocation) =>
       io(async () => {
         await NodeFSP.mkdir(spool(location), { recursive: true });
         const files = await NodeFSP.readdir(spool(location));
@@ -474,7 +505,7 @@ export const layer = Layer.effect(
               return result;
             });
             yield* store.append(recovered.map((item) => item.event));
-            const unresolved = yield* io(async () => {
+            return yield* io(async () => {
               for (const item of recovered)
                 for (const name of item.files)
                   await NodeFSP.rm(NodePath.join(spool(location), name), { force: true });
@@ -487,14 +518,22 @@ export const layer = Layer.effect(
                   file.startsWith("launch-"),
               );
             });
-            if (unresolved)
-              return yield* new SourceRecordingError({
-                message:
-                  "Git recorder has active or unidentified callback evidence. Retry when Git finishes.",
-              });
           }),
         ),
       );
+    const unfinishedCallbacks =
+      "Git recorder has active or unidentified callback evidence. Retry when Git finishes.";
+    const recorderElsewhere =
+      "Another Seszat environment records Git operations in this repository. This one records its own snapshots and the worktree's HEAD history.";
+    const recorderMissing =
+      "Git operations are not recorded here until the next turn starts in this location.";
+    /** Import a location whose recording must be complete before the caller goes on. */
+    const importSpool = Effect.fn("SourceRecordingService.importSpool")(function* (
+      location: SourceLocation,
+    ) {
+      if (yield* importFinished(location))
+        return yield* new SourceRecordingError({ message: unfinishedCallbacks });
+    });
     const reflogPath = (location: SourceLocation) =>
       NodePath.join(location.gitDirectory!, "logs", "HEAD");
     const reflogFastState = new Map<
@@ -781,9 +820,16 @@ export const layer = Layer.effect(
             cause,
           }),
       });
+    // Git runs one recorder per repository. When another environment owns it, such as the
+    // installed server while a development one opens the same worktree, leave its hooks alone:
+    // this environment records from the reflog and its own snapshots.
+    const recorderOwnedElsewhere = (location: SourceLocation) =>
+      io(() => readGitRecordingOwner(hookOptions(location))).pipe(
+        Effect.map((owner) => owner !== null && owner !== location.environmentId),
+      );
     // A sound binding costs no write. Wrappers name this process's interpreter, which a
-    // restart or update removes (an AppImage mounts it per launch). The caller's importSpool
-    // has proved the spool clear; repair only this location's existing binding.
+    // restart or update removes (an AppImage mounts it per launch). Repair only this
+    // location's existing binding.
     const ensureHooks = Effect.fn("SourceRecordingService.ensureHooks")(function* (
       location: SourceLocation,
     ) {
@@ -795,15 +841,37 @@ export const layer = Layer.effect(
         });
       yield* installHooks(location);
     });
-    /** Import what Git recorded for a validated location, then confirm its recorder covers it. */
-    const settle = Effect.fn("SourceRecordingService.settle")(function* (location: SourceLocation) {
+    /**
+     * Import what Git recorded for a validated location, then confirm its recorder covers it.
+     * With `whileGitRuns`, Git still working there, such as maintenance started by someone
+     * else's fetch, only leaves the recording incomplete until the next import.
+     */
+    const settle = Effect.fn("SourceRecordingService.settle")(function* (
+      location: SourceLocation,
+      options?: { readonly whileGitRuns: boolean },
+    ) {
       if (location.kind !== "git-worktree")
         return yield* health(location, location.kind === "forge-mirror" ? "read-only" : "not-git");
-      yield* importSpool(location);
+      const unfinished = yield* importFinished(location);
+      if (unfinished && !options?.whileGitRuns)
+        return yield* new SourceRecordingError({ message: unfinishedCallbacks });
       yield* importReflog(location);
+      if (yield* recorderOwnedElsewhere(location))
+        return yield* health(location, "incomplete", recorderElsewhere);
+      // The other environment has left. The next prepare installs this one's recorder.
+      if ((yield* io(() => readGitRecordingLocation(hookOptions(location)))) === null)
+        return yield* health(location, "incomplete", recorderMissing);
       yield* ensureHooks(location);
-      yield* health(location, "ready");
+      yield* unfinished
+        ? health(location, "incomplete", unfinishedCallbacks)
+        : health(location, "ready");
     });
+    // A clone removed with its folder took its recorded refs along: nothing is left to check,
+    // also when the thread has cloned to the same path again since.
+    const removedWithRepository = (
+      location: SourceLocation,
+      { state }: { readonly state: string },
+    ) => (state === "retained" ? registry.isRepositoryGone(location) : Effect.succeed(false));
     const reconcileLocation = (location: SourceLocation) =>
       failLocation(
         location,
@@ -813,6 +881,7 @@ export const layer = Layer.effect(
           // working adoption.
           if (previous === null || previous.releasePending || previous.health.state === "read-only")
             return;
+          if (yield* removedWithRepository(location, previous.health)) return;
           const available = yield* Effect.result(registry.validate(location));
           if (available._tag === "Failure") {
             if (
@@ -890,7 +959,7 @@ export const layer = Layer.effect(
               message:
                 "This source location is still being released. Retry after retention completes.",
             });
-          if (location.kind === "git-worktree") {
+          if (location.kind === "git-worktree" && !(yield* recorderOwnedElsewhere(location))) {
             const boundId = yield* io(() => readGitRecordingLocation(hookOptions(location)));
             // Binding a Git directory is the only installation; an existing binding is
             // checked, and repaired if needed, by settle below.
@@ -924,7 +993,8 @@ export const layer = Layer.effect(
               yield* installHooks(location);
             }
           }
-          yield* settle(location);
+          // A turn must not wait for, or fail on, Git it did not start.
+          yield* settle(location, { whileGitRuns: true });
           const prior = yield* store.baseline(id);
           if (prior) return prior;
           if (location.kind === "forge-mirror")
@@ -1156,22 +1226,15 @@ export const layer = Layer.effect(
           message: "Source reference list exceeded its output limit.",
         });
       const refs = listed.stdout.trim().split("\n").filter(Boolean);
-      const emptyHooks = NodePath.join(config.stateDir, "source-recording", "no-hooks");
-      yield* io(() => NodeFSP.mkdir(emptyHooks, { recursive: true }));
       if (refs.length)
-        yield* git.execute({
-          operation: "SourceRecording.expire",
-          cwd: location.gitCommonDirectory!,
-          args: [
-            `--git-dir=${location.gitCommonDirectory}`,
-            "-c",
-            `core.hooksPath=${emptyHooks}`,
-            "update-ref",
-            "--stdin",
-          ],
-          stdin: refs.map((ref) => `delete ${ref}`).join("\n") + "\n",
-        });
-      yield* io(() => unbindGitRecordingHooks(hookOptions(location)));
+        yield* updateRefs(
+          "SourceRecording.expire",
+          location.gitCommonDirectory!,
+          ["update-ref", "--stdin"],
+          refs.map((ref) => `delete ${ref}`).join("\n") + "\n",
+        );
+      if (!(yield* recorderOwnedElsewhere(location)))
+        yield* io(() => unbindGitRecordingHooks(hookOptions(location)));
       reflogFastState.delete(location.id);
     });
     return SourceRecordingService.of({
@@ -1260,6 +1323,12 @@ export const layer = Layer.effect(
                         Effect.as(null),
                         Effect.catch((error) => Effect.succeed(error)),
                       ),
+                    ).pipe(
+                      Effect.tap(() =>
+                        locations.some((location) => location.kind === "git-worktree")
+                          ? packRefs(root)
+                          : Effect.void,
+                      ),
                     ),
                     captureSlots,
                   ),
@@ -1290,6 +1359,10 @@ export const layer = Layer.effect(
             } of yield* store.list()) {
               if (!within(path, location.cwd)) continue;
               if (releasePending || previousHealth.state === "read-only") continue;
+              if (input.snapshot === false) {
+                yield* health(location, "retained");
+                continue;
+              }
               const validation = yield* Effect.result(registry.validate(location));
               if (validation._tag === "Failure") {
                 const missing = yield* io(() => pathMissing(location.cwd));
@@ -1310,7 +1383,7 @@ export const layer = Layer.effect(
                 return yield* validation.failure;
               }
               yield* captureLocation(location, null, `remove-${NodeCrypto.randomUUID()}`);
-              if (location.kind === "git-worktree") yield* health(location, "retained");
+              yield* health(location, "retained");
             }
           }),
         ),
@@ -1325,7 +1398,9 @@ export const layer = Layer.effect(
               // Reference-only adoption never installs a recorder. Recorded sources
               // keep their recording state after their last baseline is purged.
               const recorded =
-                location.kind === "git-worktree" && stored.health.state !== "read-only";
+                location.kind === "git-worktree" &&
+                stored.health.state !== "read-only" &&
+                !(yield* removedWithRepository(location, stored.health));
               if (!stored.releasePending) {
                 if (recorded) yield* reconcileLocation(location);
                 yield* store.beginRelease(location.id, threadId);

@@ -359,6 +359,11 @@ export interface EffectOutboxV2Shape {
     readonly effectTypes: ReadonlyArray<OrchestrationEffectRequestV2["type"]>;
     readonly effectIdPrefix?: string;
   }) => Effect.Effect<boolean, EffectOutboxError>;
+  /** Whether a Stop of these threads has not reached their delegated tasks, or gave up on it after `since`. */
+  readonly hasUndeliveredStop: (
+    threadIds: ReadonlyArray<ThreadId>,
+    since: DateTime.Utc,
+  ) => Effect.Effect<boolean, EffectOutboxError>;
   /** Each message's first steer effect: it records which runs were queued before the message. */
   readonly firstSteers: (
     threadId: ThreadId,
@@ -592,11 +597,17 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
               candidate.effect_type = 'provider-turn.interrupt'
               AND active.effect_type = 'provider-turn.steer'
             )
-            -- An allocation waiting out exhausted model capacity can back off for days and owns
-            -- no parent state, so it must not hold back the parent's capture, turns or Stop.
+            -- Capacity backoff can last days. A cancelled task can also still be waiting on
+            -- disk recovery, but its allocation can no longer start a child. Let the parent
+            -- proceed while the worker settles the allocation and releases any reservation.
             AND NOT (
               active.effect_type = 'model-routing.allocate'
-              AND active.status = 'pending'
+              AND (active.status = 'pending' OR EXISTS (
+                SELECT 1 FROM orchestration_v2_projection_subagents AS task
+                WHERE task.subagent_id = json_extract(active.payload_json, '$.taskId')
+                  AND task.thread_id = active.thread_id
+                  AND task.status = 'cancelled'
+              ))
             )
         )
       `;
@@ -772,6 +783,25 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           return rows.length > 0;
         },
         Effect.mapError((cause) => new EffectOutboxError({ operation: "has-unsettled", cause })),
+      ),
+      hasUndeliveredStop: Effect.fn("EffectOutbox.hasUndeliveredStop")(
+        function* (threadIds, since) {
+          const rows = yield* sql`
+            SELECT 1
+            FROM orchestration_v2_effect_outbox
+            WHERE thread_id IN ${sql.in(threadIds)}
+              AND effect_type = 'delegated-tasks.stop'
+              AND (
+                status IN ('pending', 'running')
+                OR (status = 'failed' AND created_at >= ${DateTime.formatIso(since)})
+              )
+            LIMIT 1
+          `;
+          return rows.length > 0;
+        },
+        Effect.mapError(
+          (cause) => new EffectOutboxError({ operation: "has-undelivered-stop", cause }),
+        ),
       ),
       firstSteers: (threadId, messageIds) =>
         (messageIds.length === 0

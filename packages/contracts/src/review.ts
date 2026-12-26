@@ -12,6 +12,7 @@ import {
 import { PROVIDER_SEND_TURN_SUPPORTED_IMAGE_MIME_TYPES } from "./chatAttachment.ts";
 import { RepositoryIdentity } from "./environment.ts";
 import { GitCommandError } from "./git.ts";
+import { ProjectEntry } from "./project.ts";
 import { SourceRecordingHealth } from "./sourceLocations.ts";
 import { VcsError } from "./vcs.ts";
 
@@ -268,6 +269,24 @@ export const ThreadReadResourceInput = Schema.Union([
     path: Schema.NonEmptyString.check(Schema.isMaxLength(4096)),
     inline: Schema.Boolean,
   }),
+  // Any file as a signed URL, for previews that need its bytes or exceed the inline limits.
+  Schema.Struct({
+    threadId: ThreadId,
+    kind: Schema.Literal("download"),
+    path: Schema.NonEmptyString.check(Schema.isMaxLength(4096)),
+  }),
+  // Files in the thread's own folder by name. Needs the `threadFileSearch` capability.
+  Schema.Struct({
+    threadId: ThreadId,
+    kind: Schema.Literal("search"),
+    query: Schema.String.check(Schema.isMaxLength(256)),
+  }),
+  // One folder in the thread's own workspace. Needs the `threadFileList` capability.
+  Schema.Struct({
+    threadId: ThreadId,
+    kind: Schema.Literal("list"),
+    directoryPath: Schema.String.check(Schema.isMaxLength(4096)),
+  }),
   Schema.Struct({ threadId: ThreadId, kind: Schema.Literal("changes") }),
   Schema.Struct({
     threadId: ThreadId,
@@ -291,6 +310,23 @@ export const ThreadReadResourceResult = Schema.Union([
     kind: Schema.Literal("file"),
     path: Schema.String,
     contents: Schema.String,
+    truncated: Schema.Boolean,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("download"),
+    path: Schema.String,
+    relativeUrl: Schema.String,
+    sizeBytes: NonNegativeInt,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("search"),
+    /** Best match first, relative to the thread's folder. */
+    files: Schema.Array(Schema.String),
+    truncated: Schema.Boolean,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("list"),
+    entries: Schema.Array(ProjectEntry),
     truncated: Schema.Boolean,
   }),
   Schema.Struct({

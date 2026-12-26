@@ -44,6 +44,10 @@ export const makeCapturingCodexAdapter = (
     readonly modelSelection: ModelSelection;
     /** Holds each turn open until this completes, so a test can act mid-turn. */
     readonly holdTurn?: Effect.Effect<void>;
+    /** Optionally rejects a turn start before the turn begins. */
+    readonly failStartTurn?: (
+      turnInput: ProviderAdapter.ProviderAdapterTurnInput,
+    ) => Effect.Effect<void, ProviderAdapter.ProviderAdapterError>;
   },
 ) =>
   ({
@@ -181,6 +185,9 @@ export const makeCapturingCodexAdapter = (
           resumeThread: ({ providerThread }) => Effect.succeed(providerThread),
           startTurn: (turnInput) =>
             Effect.gen(function* () {
+              if (options.failStartTurn !== undefined) {
+                yield* options.failStartTurn(turnInput);
+              }
               yield* Ref.update(capturedTurns, (turns) => [
                 ...turns,
                 {
@@ -230,7 +237,8 @@ export const makeCapturingCodexAdapter = (
             }),
           respondToRuntimeRequest: () => Effect.void,
           readThreadSnapshot: () => unimplemented("readThreadSnapshot unused in this test"),
-          rollbackThread: () => unimplemented("rollbackThread unused in this test"),
+          rollbackThread: ({ providerThread }) =>
+            Effect.succeed({ providerThread, messages: [], runtimeRequests: [] }),
           forkThread: () => unimplemented("forkThread unused in this test"),
         };
       }),

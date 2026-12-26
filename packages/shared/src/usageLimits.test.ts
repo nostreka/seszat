@@ -162,6 +162,21 @@ describe("new thread model fallback", () => {
       ),
     ).toBeDefined();
   });
+  it("keeps a credit-backed window with exhausted: false available at 100% used", () => {
+    const creditBacked = provider({
+      usageLimits: {
+        checkedAt: limited.checkedAt,
+        windows: [{ ...window, id: "secondary", kind: "weekly", usedPercent: 100, exhausted: false }],
+      },
+    });
+    expect(exhaustedUsageWindow(creditBacked, now)).toBeUndefined();
+    expect(
+      resolveNewThreadModelSelection({
+        ...defaults,
+        providers: [creditBacked, available],
+      }),
+    ).toEqual({ selection, fallback: null });
+  });
   it.each([
     ["cursor", ["autoPercentUsed"], "claude-opus-5-5", false, undefined, undefined],
     ["cursor", ["autoPercentUsed"], "composer-2.5", false, undefined, undefined],

@@ -4,7 +4,7 @@
 
 Seszat is an **unofficial fork of [T3 Code](https://github.com/pingdotgg/t3code)**, based on [v0.1.17](https://github.com/pingdotgg/t3code/tree/v0.1.17). It is developed independently by Nostreka. T3 Tools, Inc. is not affiliated with Seszat and does not maintain or endorse it.
 
-> **Seszat 1.2.33** · [Install from GitHub Releases](#install-from-github-releases) or [build from source](#build-from-source).
+> **Seszat 1.2.81** · [Install from GitHub Releases](#install-from-github-releases) or [build from source](#build-from-source).
 
 ## Why we forked T3 Code
 
@@ -26,14 +26,14 @@ We built Seszat to give developers that foundation as a standalone service. We�
 
 A single host stores history in SQLite and can run on its own. Seszat sends no product telemetry. Model providers and tools you authorize may still send data to their own services.
 
-Application agents require a clean Codex profile. Keep the official model catalog and instructions. If Codex reports instruction files, the host refuses the application turn.
+Application agents run on Codex, Claude Code, Antigravity, Kiro, fx and agents from the ACP registry. Codex needs CLI 0.177.4 or newer with the official model catalog and instructions. A global `AGENTS.md` stays with your coding threads: the agent's Codex runs in a temporary home linked to the same sign-in and settings. This needs the sign-in in `auth.json`, where Codex keeps it by default. If Codex still reports instruction files, the host refuses the application turn.
 
-Two optional fields on `client.applicationAgents.register` enable native Codex tools. Both default to `false`.
+Two optional fields on `client.applicationAgents.register` enable the provider's native tools. Both default to `false`.
 
-- `webSearch: true` allows live public searches and opening public URLs through the provider. Codex may send recent conversation text to the provider’s search endpoint as context. Instruct your agent to keep private details out of public queries and URLs. Seszat cannot filter them before the provider runs them.
+- `webSearch: true` allows live public searches and opening public URLs through the provider. The provider may send recent conversation text to its search endpoint as context. Instruct your agent to keep private details out of public queries and URLs. Seszat cannot filter them before the provider runs them.
 - `requestUserInput: true` permits choice questions in default mode. Match a pending `user_input` runtime request’s `id` to the `requestId` of a `user_input_request` turn item. Pass the selected label to `client.threads.respondToRequest(threadId, { requestId, answers: { [question.id]: option.label } })`.
 
-To reserve a profile, add a separate instance under `providerInstances` in the host's local settings. Point it at an existing, independently signed-in Codex home. Keep the ordinary instance and its settings unchanged.
+To reserve a Codex profile, add a separate instance under `providerInstances` in the host's local settings. Point it at an existing, independently signed-in Codex home. Keep the ordinary instance and its settings unchanged.
 
 ```json
 {
@@ -46,25 +46,33 @@ To reserve a profile, add a separate instance under `providerInstances` in the h
 }
 ```
 
-With no reserved instance, application agents use the usual eligible providers. Once any instance is marked, automatic selection for application agents stays within that pool, including the next new message in an existing conversation. If the pool is disabled or unavailable, the request fails. This setting does not move running turns or rewrite the queue. Ordinary threads, delegated work, personal guidance and text generation exclude reserved instances. Each instance has its own usage readings. Limits imposed by the same subscription can still be shared. Reserved instances stay local and require a separate home without a shadow directory.
+With no reserved instance, application agents use the usual eligible providers. Once any instance is marked, automatic selection for application agents stays within that pool, including the next new message in an existing conversation. If the pool is disabled or unavailable, the request fails. This setting does not move running turns or rewrite the queue. Ordinary threads, delegated work, personal guidance and text generation exclude reserved instances. Tool-free runs can use them. Each instance has its own usage readings. Limits imposed by the same subscription can still be shared. Reserved instances stay local and require a separate home without a shadow directory.
+
+`server.runEphemeral` answers one prompt without tools, personal instructions, hooks, MCP servers or a saved session. Codex, Claude Code and Antigravity run it on the person's own subscription through their official commands, and Pi and text generators support it too. The model is `ephemeralModelSelection`, or the text generation model when that is unset. If neither is set to something this host can run, the first signed-in provider that can takes over with its small default model. A published routing policy applies as it does to other work. A request that names a `modelSelection` runs on exactly that model, outside the policy, or fails. The answer includes the token usage Codex and Claude Code report.
 
 An application starts an ephemeral Codex thread in an empty working directory with no execution environment and a read-only sandbox. Its role and selected skills are developer instructions. The model still receives Codex's own policy and may see descriptions of native tools. For example, Codex 0.177.4 can advertise `apply_patch` even though it rejects the operation without an execution environment.
+
+On Claude Code the application's role replaces the coding prompt. The process starts in an empty directory, has no shell, file tools or subagents, and saves no transcript. It keeps the person's sign-in, and leaves out `CLAUDE.md` files, hooks, plugins, skills and other MCP servers. The application's tools reach it through Seszat's MCP server with a credential that opens nothing else. Seszat keeps the process for the application's idle time. After that, or after a restart, the application supplies the context again.
+
+On Antigravity the application becomes a custom agent of its own, defined in an empty directory with [`excludeDefaultComponents`](https://antigravity.google/docs/subagents/). It has no shell, file tools or subagents, and leaves out the person's rules, skills, hooks and MCP servers. With `webSearch` it can search but not open a page. Seszat removes the session Antigravity saved when the process ends.
+
+Kiro, fx and ACP registry agents get the role with the first message and the same private tools, web search and shell as in any other session. They have no setting Seszat could use to take the shell away. Seszat refuses the commands, file reads and edits they ask about, but an agent configured to work without asking can still run them as the account that runs Seszat, and may keep its own transcript. Choose one only if you trust it with that.
 
 If you want a ready-to-use app for working with agents today, we recommend [T3 Code](https://t3.codes).
 
 ## Install from GitHub Releases
 
-Use Node.js 24.13.1 or later. Each [GitHub Release](https://github.com/nostreka/seszat/releases) includes `@seszat/server` (with the `seszat` CLI), `@seszat/sdk`, `@seszat/contracts`, the source archive `seszat-1.2.33-source.tar.gz`, and `SHA256SUMS`. Install the three `.tgz` packages together. The packages are not published on npm.
+Use Node.js 24.13.1 or later. Each [GitHub Release](https://github.com/nostreka/seszat/releases) includes `@seszat/server` (with the `seszat` CLI), `@seszat/sdk`, `@seszat/contracts`, the source archive `seszat-1.2.81-source.tar.gz`, and `SHA256SUMS`. Install the three `.tgz` packages together. The packages are not published on npm.
 
 With a current, authenticated GitHub CLI and `sha256sum`, download the release into a new directory. Verify GitHub's signed build provenance for the checksum file and check the archives before installing.
 
 ```sh
 mkdir seszat-client && cd seszat-client &&
-  gh release download v1.2.33 --repo nostreka/seszat --pattern '*.tgz' --pattern '*-source.tar.gz' --pattern SHA256SUMS &&
+  gh release download v1.2.81 --repo nostreka/seszat --pattern '*.tgz' --pattern '*-source.tar.gz' --pattern SHA256SUMS &&
   gh attestation verify SHA256SUMS --repo nostreka/seszat \
     --signer-workflow nostreka/seszat/.github/workflows/ci.yml &&
   sha256sum --check SHA256SUMS &&
-  npm install ./seszat-server-1.2.33.tgz ./seszat-sdk-1.2.33.tgz ./seszat-contracts-1.2.33.tgz
+  npm install ./seszat-server-1.2.81.tgz ./seszat-sdk-1.2.81.tgz ./seszat-contracts-1.2.81.tgz
 ```
 
 ## Build from source
@@ -99,11 +107,13 @@ Leave the server running. In another terminal, open the same `seszat-client` dir
 
 The server exposes its descriptor at `/.well-known/seszat/environment`. It has no web page at `/`. In the examples below, use `./node_modules/.bin/seszat` for `seszat` when working from the local installation.
 
-Use `seszat thread show <thread-id>` to read a conversation and `seszat thread send <thread-id> 'Give me an example.' --wait` to continue it. With no `--project`, a new thread starts in its own scratch folder. Attach or detach locations later. A worktree needs a repository. Use `seszat thread start --help` for explicit model and workspace options.
+Use `seszat thread show <thread-id>` to read a conversation and `seszat thread send <thread-id> 'Give me an example.' --wait` to continue it. To read a conversation in a linked environment, add `--environment <environment-id>` to `thread show`, with an ID from `seszat environment list`. With no `--project`, a new thread starts in its own scratch folder. Attach or detach locations later. A worktree needs a repository. Use `seszat thread start --help` for explicit model and workspace options.
 
 State defaults to `~/.seszat`. Select another installation with `SESZAT_HOME` or pass the same `--base-dir` to each command. Keep the data directory private. A scratch folder sets the working directory. Isolation depends on the operating system and provider configuration. Review the agent's runtime permissions before granting access to files or commands.
 
-Every six hours, the server checks idle worktrees and provider histories under its own home. It can remove expired clean worktrees while keeping branches, and reclaim old generated files in ignored build directories. Keep personal files outside build outputs and installed dependency directories. Under disk pressure the oldest idle worktrees go first. New checkouts need 15 GiB free or 15% of the volume, whichever is smaller.
+Every six hours, the server checks idle worktrees and provider histories under its own home. It can remove expired clean worktrees while keeping branches, and reclaim old generated files in ignored build directories and directories tagged with [`CACHEDIR.TAG`](https://bford.info/cachedir/). Keep personal files outside build outputs and installed dependency directories. Under disk pressure the oldest idle worktrees go first. New checkouts need 15 GiB free or 15% of the volume, whichever is smaller.
+
+Worktrees that Seszat creates share one pnpm store, `.pnpm-store-<user>-<umask>` in the worktrees folder, for setup scripts and agents. Your own checkouts keep pnpm's usual store, and so does a worktree already installed from it. A `storeDir` in the project's `pnpm-workspace.yaml` or `pnpm_config_store_dir` in the server's or provider's environment takes precedence. A `storeDir` in pnpm's global configuration does not.
 
 ## Connect a client
 
@@ -196,7 +206,7 @@ An agent can use `delegate_task`, `task_status`, `task_cancel` and `task_close`.
 
 To link another host, generate a fresh pairing code there. Run `seszat environment link --from -` here and supply one line with the remote base URL, a space and the code, then end input. Check `seszat environment list`. Passing the linked `environmentId` to `delegate_task` lets that host select the model within the link's access limits. `seszat environment unlink <environment-id>` removes the link.
 
-An optional shared service can supply preferences and coordinate allocations. It must implement `/v1/preferences` and the `/v1/model-routing` protocol from `@seszat/contracts`. Configure it with `seszat settings-sync connect --url <https-url> --token-file <private-file>`, then restart the server. `seszat settings-sync status` checks the connection. `seszat settings-sync disconnect` restores local operation after restart.
+An optional shared service can supply preferences and coordinate allocations. It must implement `/v1/preferences` and the `/v1/model-routing` protocol from `@seszat/contracts`. Configure it with `seszat settings-sync connect --url <https-url> --token-file <private-file>`, then restart the server. Add `--preferences-only` to share preferences while this server keeps its own model policy and allocations. `seszat settings-sync status` checks the connection. `seszat settings-sync disconnect` restores local operation after restart.
 
 ## Personal Work for an assistant
 

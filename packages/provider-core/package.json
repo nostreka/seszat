@@ -1,6 +1,6 @@
 {
   "name": "@seszat/provider-core",
-  "version": "1.2.33",
+  "version": "1.2.81",
   "private": true,
   "type": "module",
   "license": "MIT",
@@ -12,6 +12,10 @@
     "./server/adapterDriver": {
       "types": "./src/server/adapterDriver.ts",
       "import": "./src/server/adapterDriver.ts"
+    },
+    "./server/applicationAgent": {
+      "types": "./src/server/applicationAgent.ts",
+      "import": "./src/server/applicationAgent.ts"
     },
     "./server/attachmentPrompt": {
       "types": "./src/server/attachmentPrompt.ts",

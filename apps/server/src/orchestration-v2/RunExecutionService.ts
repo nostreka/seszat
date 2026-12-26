@@ -57,6 +57,7 @@ import * as CheckpointService from "./CheckpointService.ts";
 import { ThreadViewers } from "./ThreadViewers.ts";
 import { makeTurnUsageCheckpoints } from "./turnUsageCheckpoints.ts";
 import { shouldPrepareBackgroundCompaction } from "./BackgroundCompaction.ts";
+import { refusedForBackgroundWork } from "./BackgroundWorkWait.ts";
 import * as DelegateLaunches from "./DelegateLaunches.ts";
 import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@seszat/provider-core/server/IdAllocator";
@@ -699,6 +700,7 @@ export const RunExecutionServiceV2Error = Schema.Union([
 export type RunExecutionServiceV2Error = typeof RunExecutionServiceV2Error.Type;
 
 export interface RunExecutionServiceV2StartRootRunInput {
+  readonly authority: string;
   readonly commandId: CommandId;
   readonly appThread: OrchestrationV2AppThread;
   readonly providerSessionId: ProviderSessionId;
@@ -750,6 +752,13 @@ export interface RunExecutionServiceV2StartRootRunInput {
     OrchestrationV2ProviderThread | undefined,
     ProviderAdapter.ProviderAdapterError
   >;
+  /**
+   * Queues the run again when its start would have ended background work. False when the run is no
+   * longer the caller's to queue, so the start fails instead.
+   */
+  readonly returnToQueue?: (
+    providerThread: OrchestrationV2ProviderThread,
+  ) => Effect.Effect<boolean, unknown>;
   readonly message: ProviderAdapter.ProviderAdapterTurnMessage;
   readonly modelSelection: ModelSelection;
   readonly application?: {
@@ -767,6 +776,7 @@ type RunBaselineInput = Pick<
 > & { readonly sourceOrdinalWithinScope?: number | undefined };
 
 export interface RunExecutionServiceV2Shape {
+  readonly authorityForAttempt: (id: RunAttemptId) => string | undefined;
   readonly startRootRun: (
     input: RunExecutionServiceV2StartRootRunInput,
   ) => Effect.Effect<void, RunExecutionServiceV2Error>;
@@ -1249,7 +1259,10 @@ export const layer: Layer.Layer<
         );
     });
 
+    // Bound to the provider event consumer, which outlives the startup worker.
+    const authorities = new Map<RunAttemptId, string>();
     return RunExecutionServiceV2.of({
+      authorityForAttempt: (id) => authorities.get(id),
       forkBaseline: (input) =>
         captureRunBaseline(input).pipe(
           Effect.forkChild({ startImmediately: true }),
@@ -2582,7 +2595,16 @@ export const layer: Layer.Layer<
         // Install the consumer's finalizers before Stop can interrupt startup. Once we
         // submit the turn, the consumer must outlive the startup worker.
         const prepared = yield* Effect.acquireUseRelease(
-          Effect.forkDetach(consumeEvents, { startImmediately: true }),
+          Effect.forkDetach(
+            Effect.acquireUseRelease(
+              Effect.sync(() => {
+                authorities.set(input.attemptId, input.authority);
+              }),
+              () => consumeEvents,
+              () => Effect.sync(() => authorities.delete(input.attemptId)),
+            ),
+            { startImmediately: true },
+          ),
           (providerEventFiber) =>
             Effect.gen(function* () {
               const executor = yield* touchMcpCredential(true);
@@ -2717,6 +2739,7 @@ export const layer: Layer.Layer<
                     ),
                   ),
                 );
+        let returnedToQueue = false;
         yield* Effect.andThen(shouldStart, prepareSource).pipe(
           Effect.andThen(startTurn),
           Effect.tap(() => launches.accepted(input.attempt.id)),
@@ -2736,36 +2759,45 @@ export const layer: Layer.Layer<
               Effect.andThen(launches.finish(input.attempt.id, false)),
               Effect.andThen(Fiber.interrupt(providerEventFiber)),
               Effect.andThen(Ref.get(latestProviderThread)),
+              Effect.tap((providerThread) =>
+                input.returnToQueue !== undefined && refusedForBackgroundWork(Cause.squash(cause))
+                  ? input
+                      .returnToQueue(providerThread)
+                      .pipe(Effect.tap((queued) => Effect.sync(() => (returnedToQueue = queued))))
+                  : Effect.void,
+              ),
               Effect.flatMap((providerThread) =>
-                Ref.get(latestTurnItemOrdinal).pipe(
-                  Effect.flatMap((latestItemOrdinal) =>
-                    Ref.get(openRunOwnedSubagents).pipe(
-                      Effect.flatMap((openSubagents) =>
-                        writeFinalRunEvents({
-                          run: input.run,
-                          rootNode: input.rootNode,
-                          checkpointScope: input.checkpointScope,
-                          providerThread,
-                          attempt: input.attempt,
-                          writeIfRunCurrent: {
-                            activeAttemptId: input.attempt.id,
-                            expectedStatus: "running",
-                          },
-                          openRunOwnedSubagents: openSubagents,
-                          terminal: makeFailedTerminalEvent(
-                            makeProviderFailure({
-                              cause: Cause.squash(cause),
-                              class: Exit.isFailure(shouldStart) ? "unknown" : "provider_error",
+                returnedToQueue
+                  ? Effect.void
+                  : Ref.get(latestTurnItemOrdinal).pipe(
+                      Effect.flatMap((latestItemOrdinal) =>
+                        Ref.get(openRunOwnedSubagents).pipe(
+                          Effect.flatMap((openSubagents) =>
+                            writeFinalRunEvents({
+                              run: input.run,
+                              rootNode: input.rootNode,
+                              checkpointScope: input.checkpointScope,
+                              providerThread,
+                              attempt: input.attempt,
+                              writeIfRunCurrent: {
+                                activeAttemptId: input.attempt.id,
+                                expectedStatus: "running",
+                              },
+                              openRunOwnedSubagents: openSubagents,
+                              terminal: makeFailedTerminalEvent(
+                                makeProviderFailure({
+                                  cause: Cause.squash(cause),
+                                  class: Exit.isFailure(shouldStart) ? "unknown" : "provider_error",
+                                }),
+                                latestItemOrdinal + 1,
+                              ),
+                              failureItemPersisted: false,
+                              refreshAfterTurn,
                             }),
-                            latestItemOrdinal + 1,
                           ),
-                          failureItemPersisted: false,
-                          refreshAfterTurn,
-                        }),
+                        ),
                       ),
                     ),
-                  ),
-                ),
               ),
               Effect.mapError(
                 (writeCause) =>

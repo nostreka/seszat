@@ -6,7 +6,9 @@ import * as NodePath from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   DEFAULT_SERVER_SETTINGS,
+  CheckpointScopeId,
   EnvironmentId,
+  MODEL_ROUTING_PATHS,
   ModelRoutingPolicy,
   type ServerSettings,
   ModelRoutingAllocationRequest,
@@ -224,24 +226,45 @@ it.effect("uses the palette for delegation but keeps the user's exact thread mod
       expect(yield* manual).toEqual(parentSelection);
       snapshots = limited;
       expect(yield* manual).toEqual(parentSelection);
+
+      // A schedule can name a model outside the palette even after the plan is spent.
+      const pin = { ...parentSelection, model: "outside-standard" };
+      const scheduled = routing.checkThreadModel({
+        ...threadChoice,
+        pin,
+        context: { ...threadChoice.context, budgetCheckAt: Date.parse(provider.checkedAt) },
+      });
+      const spentPlan = (exhausted: boolean) => ({
+        ...provider,
+        models: [{ ...provider.models[0]!, slug: pin.model }],
+        usageLimits: {
+          checkedAt: provider.checkedAt,
+          windows: [{ ...provider.usageLimits!.windows[0]!, usedPercent: 100, exhausted }],
+        },
+      });
+      snapshots = [spentPlan(true)];
+      expect((yield* scheduled.pipe(Effect.flip)).message).toContain("exhausted");
+      snapshots = [spentPlan(false)]; // Paid credits remain.
+      expect(yield* scheduled).toEqual(pin);
+
       snapshots = [other];
       expect((yield* manual.pipe(Effect.flip)).retryable).toBe(false);
 
-      // An application thread must reject a policy's only choice if it cannot isolate that agent.
-      const claude = { ...other, driver: ProviderDriverKind.make("claudeAgent") };
+      // An application thread must reject a policy's only choice if it cannot run that agent.
+      const unsupported = { ...other, driver: ProviderDriverKind.make("opencode") };
       const job = {
         projectId: null,
         settings: {
           ...threadChoice.settings,
           providerInstances: {
             ...threadChoice.settings.providerInstances,
-            [claude.instanceId]: { driver: claude.driver, enabled: true },
+            [unsupported.instanceId]: { driver: unsupported.driver, enabled: true },
           },
         },
         complexity: "standard",
       } as const;
       const targets = [
-        { harness: claude.driver, model: "test-model" },
+        { harness: unsupported.driver, model: "test-model" },
         ...policy.classes.standard.targets,
       ];
       yield* routing.publishPolicy({
@@ -251,16 +274,31 @@ it.effect("uses the palette for delegation but keeps the user's exact thread mod
           classes: { ...policy.classes, standard: { enabled: true, targets } },
         }),
       });
-      snapshots = [claude];
+      snapshots = [unsupported];
       const application = routing
         .independent({ ...job, applicationAgent: true })
         .pipe(Effect.scoped);
       yield* application.pipe(Effect.flip);
       expect((yield* routing.independent(job).pipe(Effect.scoped)).selection.instanceId).toBe(
-        claude.instanceId,
+        unsupported.instanceId,
       );
-      snapshots = [claude, provider];
+      snapshots = [unsupported, provider];
       expect((yield* application).selection.instanceId).toBe(provider.instanceId);
+
+      // Tet must start where the host's default permissions are ones its only provider lacks.
+      const auto = { ...job, runtimeMode: "auto" } as const;
+      snapshots = [{ ...provider, supportedRuntimeModes: ["approval-required", "full-access"] }];
+      expect(
+        (yield* routing.independent({ ...auto, applicationAgent: true }).pipe(Effect.scoped))
+          .selection.instanceId,
+      ).toBe(provider.instanceId);
+      yield* routing.independent(auto).pipe(Effect.scoped, Effect.flip);
+
+      // Tet must run on any current Codex, and an outdated one must say so before the first turn.
+      snapshots = [{ ...provider, version: "0.180.0" }];
+      expect((yield* application).selection.instanceId).toBe(provider.instanceId);
+      snapshots = [{ ...provider, version: "0.176.0" }];
+      expect((yield* application.pipe(Effect.flip)).message).toContain("Update it to 0.177.4");
 
       // A disabled application pool must never push a private request onto an ordinary account.
       const reserved = { ...other, applicationOnly: true };
@@ -282,7 +320,7 @@ it.effect("uses the palette for delegation but keeps the user's exact thread mod
       const refused = yield* routing
         .independent(applicationJob(false))
         .pipe(Effect.scoped, Effect.flip);
-      expect(refused.message).toContain("No application Codex instance");
+      expect(refused.message).toContain("No provider reserved for application agents");
       snapshots = [reserved];
       yield* routing.prepare(request).pipe(Effect.flip);
     }).pipe(
@@ -339,6 +377,24 @@ it.effect("admits a one-shot run only to the host's ephemeral text model", () =>
     yield* run({ pin: { instanceId: generator, model: "other" } }).pipe(Effect.flip);
     // Cleared, it follows the text model, which cannot run tool-free here.
     yield* run({ settings: { ...settings, ephemeralModelSelection: null } }).pipe(Effect.flip);
+    // With nothing chosen, one signed-in provider is enough even if the default names another.
+    const subscription = yield* run({
+      ephemeral: new Set([provider.instanceId]),
+      settings: {
+        ...settings,
+        ephemeralModelSelection: null,
+        textGenerationModelSelection: {
+          instanceId: ProviderInstanceId.make("absent"),
+          model: "absent-model",
+        },
+        providerInstances: { [provider.instanceId]: { driver: provider.driver, enabled: true } },
+      },
+    });
+    expect(subscription.selection).toEqual({
+      instanceId: provider.instanceId,
+      model: "test-model",
+      options: [],
+    });
 
     const targeting = (model: string) =>
       decodePolicy({
@@ -421,6 +477,213 @@ it.effect("consults the shared budget only for automatic allocation", () =>
       ).pipe(Layer.provideMerge(NodeServices.layer)),
     ),
   ),
+);
+
+// Catches a preferences-only connection still sending model choices to the shared service.
+it.effect("keeps the model policy local when only preferences are shared", () =>
+  Effect.gen(function* () {
+    const config = yield* ServerConfig;
+    yield* Effect.promise(() =>
+      NodeFSP.writeFile(
+        NodePath.join(config.stateDir, "settings-sync.json"),
+        json({ url: "http://127.0.0.1:1234", tokenFile: "/missing", modelRouting: false }),
+      ),
+    );
+    yield* Effect.gen(function* () {
+      const routing = yield* ModelRoutingService;
+      expect((yield* routing.getPolicy).document).toBeNull();
+    }).pipe(Effect.provide(layer));
+  }).pipe(
+    Effect.provide(
+      Layer.mergeAll(
+        SqlitePersistence.layerMemory,
+        configLayerTest("/test", { prefix: "seszat-preferences-only-" }),
+        Layer.mock(ServerEnvironmentIdentity)({
+          getEnvironmentId: Effect.succeed(EnvironmentId.make("preferences-only-test")),
+        }),
+        Layer.mock(ProviderRegistry)({ getProviders: Effect.succeed([provider]) }),
+        noHttp,
+      ).pipe(Layer.provideMerge(NodeServices.layer)),
+    ),
+  ),
+);
+
+/** A host whose restarts can move it between the shared coordinator and its own. */
+const movingHost = Effect.gen(function* () {
+  const directory = yield* Effect.acquireRelease(
+    Effect.promise(() =>
+      NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "seszat-routing-moved-")),
+    ),
+    (path) => Effect.promise(() => NodeFSP.rm(path, { recursive: true, force: true })),
+  );
+  const tokenFile = NodePath.join(directory, "token");
+  const sharedStore = yield* Effect.acquireRelease(
+    Effect.promise(() =>
+      openModelRoutingStore({ dataDir: NodePath.join(directory, "shared") }),
+    ),
+    (store) => Effect.sync(() => store.close()),
+  );
+  sharedStore.writePolicy({
+    environmentId: EnvironmentId.make("moved-test"),
+    expectedRevision: null,
+    policy,
+  });
+  const answer = (path: string, body: never) => {
+    switch (path) {
+      case MODEL_ROUTING_PATHS.policy:
+        return sharedStore.readPolicy();
+      case MODEL_ROUTING_PATHS.state:
+        return sharedStore.readState(EnvironmentId.make("moved-test"));
+      case MODEL_ROUTING_PATHS.allocations:
+        return sharedStore.allocate(body);
+      case MODEL_ROUTING_PATHS.confirmations:
+        return sharedStore.confirm(body);
+      case MODEL_ROUTING_PATHS.activity:
+        return sharedStore.reportActivity(body);
+      case MODEL_ROUTING_PATHS.settlements:
+        return sharedStore.settle(body);
+      default:
+        return sharedStore.reconcile(body);
+    }
+  };
+  const coordinator = Layer.succeed(
+    HttpClient.HttpClient,
+    HttpClient.make((request) =>
+      Effect.sync(() => {
+        const body =
+          request.body._tag === "Uint8Array"
+            ? JSON.parse(new TextDecoder().decode(request.body.body))
+            : undefined;
+        return HttpClientResponse.fromWeb(
+          request,
+          Response.json(answer(new URL(request.url).pathname, body as never)),
+        );
+      }),
+    ),
+  );
+  const connect = (modelRouting: boolean) =>
+    Effect.gen(function* () {
+      const config = yield* ServerConfig;
+      yield* Effect.promise(async () => {
+        await NodeFSP.writeFile(tokenFile, "token");
+        await NodeFSP.writeFile(
+          NodePath.join(config.stateDir, "settings-sync.json"),
+          json({ url: "http://127.0.0.1:1234", tokenFile, modelRouting }),
+        );
+      });
+    });
+  const deps = Layer.mergeAll(
+    configLayerTest(directory, directory).pipe(Layer.provide(NodeServices.layer)),
+    Layer.mock(ServerEnvironmentIdentity)({
+      getEnvironmentId: Effect.succeed(EnvironmentId.make("moved-test")),
+    }),
+    Layer.mock(ProviderRegistry)({ getProviders: Effect.succeed([provider]) }),
+    coordinator,
+    NodeServices.layer,
+  );
+  const boot = () => Layer.fresh(layer.pipe(Layer.provide(deps)));
+  const threadId = ThreadId.make("moved-child");
+  const start = (allocationId: string, runId: string) =>
+    Effect.flatMap(ModelRoutingService, (routing) =>
+      routing.beforeStart({ allocationId, threadId, runId: RunId.make(runId) }),
+    );
+  /** One process of the host, on its durable state. */
+  const run = <A, E>(
+    coordinator: "shared" | "local",
+    work: Effect.Effect<A, E, ModelRoutingService | SqlClient.SqlClient>,
+  ) =>
+    connect(coordinator === "shared").pipe(
+      Effect.provide(deps),
+      Effect.andThen(work.pipe(Effect.provide(boot()))),
+    );
+  const allocate = Effect.flatMap(ModelRoutingService, (routing) =>
+    routing.allocate({ executionId: threadId, complexity: "standard", role: "implementer" }),
+  );
+  const open = Effect.flatMap(ModelRoutingService, (routing) =>
+    Effect.map(routing.getState, ({ allocations }) =>
+      allocations.map(({ allocationId, state }) => ({ allocationId, state })),
+    ),
+  );
+  return { threadId, start, run, allocate, open };
+});
+/** One database for every process of the host in a test. */
+const onOneDatabase = Effect.provide(
+  SqlitePersistence.layerMemory.pipe(Layer.provide(NodeServices.layer)),
+);
+
+// seszat#fp2w: a restart that moved to another coordinator ended every open child, since the new
+// coordinator had no record of the allocation and that read as settled.
+it.effect.each(
+  (["started", "admitted"] as const).flatMap((progress) => [
+    { progress, from: "shared", to: "local" } as const,
+    { progress, from: "local", to: "shared" } as const,
+  ]),
+)("keeps a child $progress under the $from coordinator when a restart moves it to the $to one", ({
+  progress,
+  from,
+  to,
+}) =>
+  Effect.gen(function* () {
+    const host = yield* movingHost;
+    const { allocationId } = yield* host.run(
+      from,
+      host.allocate.pipe(
+        Effect.tap((decision) =>
+          progress === "started" ? host.start(decision.allocationId, "before") : Effect.void,
+        ),
+      ),
+    );
+    yield* host.run(
+      to,
+      Effect.gen(function* () {
+        const routing = yield* ModelRoutingService;
+        yield* host.start(allocationId, "after");
+        yield* host.start(allocationId, "later");
+        // The coordinator that did not choose this model counts nothing for it.
+        expect(yield* host.open).toEqual([]);
+        yield* routing.reconcile;
+        // Closing it here is still final, whatever a coordinator knows.
+        yield* routing.releaseExecution(host.threadId);
+        expect((yield* host.start(allocationId, "late").pipe(Effect.flip)).message).toBe(
+          "The child's model allocation is not available.",
+        );
+      }),
+    );
+    // Back at the first one, which still held it: the close reaches it too, and nothing revives it.
+    yield* host.run(
+      from,
+      Effect.gen(function* () {
+        const routing = yield* ModelRoutingService;
+        expect(yield* host.open).toHaveLength(1);
+        yield* routing.reconcile;
+        expect(yield* host.open).toEqual([]);
+        expect(yield* Effect.isFailure(host.start(allocationId, "revived"))).toBe(true);
+      }),
+    );
+  }).pipe(onOneDatabase, Effect.scoped),
+);
+
+it.effect("counts a child once when its host moves away and back", () =>
+  Effect.gen(function* () {
+    const host = yield* movingHost;
+    const { allocationId } = yield* host.run(
+      "shared",
+      host.allocate.pipe(Effect.tap((decision) => host.start(decision.allocationId, "first"))),
+    );
+    yield* host.run("local", host.start(allocationId, "second"));
+    yield* host.run(
+      "shared",
+      Effect.gen(function* () {
+        const routing = yield* ModelRoutingService;
+        expect((yield* host.allocate).allocationId).toBe(allocationId);
+        yield* host.start(allocationId, "third");
+        expect(yield* host.open).toEqual([{ allocationId, state: "active" }]);
+        // None of these runs is open any more, so the share it held is free again.
+        yield* routing.reconcile;
+        expect(yield* host.open).toEqual([{ allocationId, state: "idle" }]);
+      }),
+    );
+  }).pipe(onOneDatabase, Effect.scoped),
 );
 
 it.effect("retains a durable selection across client restart and stops counting idle work", () =>
@@ -600,36 +863,87 @@ it.effect("waiting for model capacity does not spend the durable effect retry bu
   }),
 );
 
-// Catches a waiting model allocation in backoff blocking later effects on the same thread.
-it.effect("lets later thread effects pass an allocation waiting for model capacity", () =>
+const allocationTestLayer = outboxLayer.pipe(
+  Layer.provideMerge(SqlitePersistence.layerMemory.pipe(Layer.provide(NodeServices.layer))),
+);
+
+const claimAllocation = Effect.gen(function* () {
+  const outbox = yield* EffectOutboxV2;
+  const workerId = "allocation-wait-worker";
+  const threadId = ThreadId.make("thread:allocation-wait");
+  yield* outbox.enqueue([
+    {
+      id: "effect:allocation-wait:allocate",
+      commandId: CommandId.make("command:allocation-wait:delegate"),
+      threadId,
+      request: {
+        type: "model-routing.allocate",
+        parentRunId: RunId.make("run:allocation-wait"),
+        parentNodeId: NodeId.make("node:allocation-wait:parent"),
+        taskId: NodeId.make("node:allocation-wait:task"),
+        sourceCommandId: CommandId.make("command:allocation-wait:delegate"),
+        requirements: {
+          role: "implementer",
+          complexity: "complex",
+          excludeFamilies: ["anthropic", "google"],
+          differentFromTaskIds: [],
+        },
+        runtimeMode: "auto",
+        interactionMode: "default",
+      },
+    },
+  ]);
+  const allocate = yield* outbox.claimNext({ workerId });
+  expect(Option.getOrUndefined(allocate)?.id).toBe("effect:allocation-wait:allocate");
+  return { outbox, workerId, threadId };
+});
+
+it.effect("unblocks the parent when a task is cancelled during allocation", () =>
   Effect.gen(function* () {
-    const outbox = yield* EffectOutboxV2;
-    const workerId = "allocation-wait-worker";
-    const threadId = ThreadId.make("thread:allocation-wait");
+    const { outbox, workerId, threadId } = yield* claimAllocation;
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`INSERT INTO orchestration_v2_projection_subagents
+      (subagent_id, thread_id, parent_node_id, provider, origin, status, updated_at, payload_json)
+      VALUES ('node:allocation-wait:task', ${threadId}, 'node:allocation-wait:parent', 'codex',
+              'app_owned', 'pending', '2026-12-26T09:31:12Z', '{}')`;
     yield* outbox.enqueue([
       {
-        id: "effect:allocation-wait:allocate",
-        commandId: CommandId.make("command:allocation-wait:delegate"),
+        id: "effect:allocation-wait:location",
+        commandId: CommandId.make("command:allocation-wait:location"),
         threadId,
         request: {
-          type: "model-routing.allocate",
-          parentRunId: RunId.make("run:allocation-wait"),
-          parentNodeId: NodeId.make("node:allocation-wait:parent"),
-          taskId: NodeId.make("node:allocation-wait:task"),
-          sourceCommandId: CommandId.make("command:allocation-wait:delegate"),
-          requirements: {
-            role: "implementer",
-            complexity: "complex",
-            excludeFamilies: ["anthropic", "google"],
-            differentFromTaskIds: [],
-          },
-          runtimeMode: "auto",
-          interactionMode: "default",
+          type: "conversation.location.change",
+          operationId: CommandId.make("command:allocation-wait:location"),
+        },
+      },
+      {
+        id: "effect:allocation-wait:capture",
+        commandId: CommandId.make("command:allocation-wait:capture"),
+        threadId,
+        request: {
+          type: "checkpoint.capture",
+          runId: RunId.make("run:allocation-wait"),
+          scopeId: CheckpointScopeId.make("scope:allocation-wait"),
         },
       },
     ]);
-    const allocate = yield* outbox.claimNext({ workerId });
-    expect(Option.getOrUndefined(allocate)?.id).toBe("effect:allocation-wait:allocate");
+    expect(Option.isNone(yield* outbox.claimNext({ workerId }))).toBe(true);
+    yield* sql`UPDATE orchestration_v2_projection_subagents SET status = 'cancelled'
+      WHERE subagent_id = 'node:allocation-wait:task'`;
+    const location = yield* outbox.claimNext({ workerId, lane: "turns" });
+    expect(Option.getOrUndefined(location)?.id).toBe("effect:allocation-wait:location");
+    expect(Option.isNone(yield* outbox.claimNext({ workerId, lane: "housekeeping" }))).toBe(true);
+    yield* outbox.succeed({ effectId: "effect:allocation-wait:location", workerId });
+    const capture = yield* outbox.claimNext({ workerId, lane: "housekeeping" });
+    expect(Option.getOrUndefined(capture)?.id).toBe("effect:allocation-wait:capture");
+    yield* outbox.succeed({ effectId: "effect:allocation-wait:capture", workerId });
+  }).pipe(Effect.provide(allocationTestLayer)),
+);
+
+// Catches a waiting model allocation in backoff blocking later effects on the same thread.
+it.effect("lets later thread effects pass an allocation waiting for model capacity", () =>
+  Effect.gen(function* () {
+    const { outbox, workerId, threadId } = yield* claimAllocation;
     yield* outbox.retry({
       effectId: "effect:allocation-wait:allocate",
       workerId,
@@ -653,13 +967,7 @@ it.effect("lets later thread effects pass an allocation waiting for model capaci
       effectTypes: ["model-routing.allocate"],
       reason: "Test cleanup.",
     });
-  }).pipe(
-    Effect.provide(
-      outboxLayer.pipe(
-        Layer.provide(SqlitePersistence.layerMemory.pipe(Layer.provide(NodeServices.layer))),
-      ),
-    ),
-  ),
+  }).pipe(Effect.provide(allocationTestLayer)),
 );
 
 // Catches preview advancing rotation, zero-config default tiers missing effort scaling, or pinned auto-send failing to rotate or silently substituting an exhausted model.
@@ -820,6 +1128,172 @@ it.effect("previews default tiers read-only and commits pinned winners while adv
             Layer.mock(ProviderRegistry)({ getProviders: Effect.sync(() => snapshots) }),
           ),
           Layer.provide(noHttp),
+          Layer.provide(NodeServices.layer),
+        ),
+      ),
+    );
+  }),
+);
+
+// Catches Auto ignoring spent subscriptions behind CLIProxyAPI on a host without a coordinator,
+// and a proxy read taking models outside its pools, or on other endpoints, out of the choice.
+it.effect("ranks proxied providers by the budgets their proxy publishes", () =>
+  Effect.gen(function* () {
+    const now = Date.parse("2026-12-22T16:30:00.000Z");
+    yield* TestClock.setTime(now);
+    const at = (hours: number) => new Date(now + hours * 3_600_000).toISOString();
+    const proxied = (instanceId: string, driver: string, family: string, endpoint: string) =>
+      Schema.decodeSync(ServerProvider)({
+        ...provider,
+        instanceId,
+        driver,
+        supportsRepositoryFree: true,
+        auth: { status: "unknown", endpoint },
+        usageLimits: {
+          checkedAt: at(0),
+          windows: [],
+          unavailable: { reason: "unsupported" },
+        },
+        models: [
+          {
+            slug: `${family}-model`,
+            name: family,
+            isCustom: false,
+            isDefault: true,
+            capabilities: { modelFamily: family },
+          },
+        ],
+      });
+    const proxy = "https://proxy.test";
+    const snapshots = [
+      proxied("codex", "codex", "openai", proxy),
+      proxied("claude", "claudeAgent", "anthropic", proxy),
+      proxied("cursor", "cursor", "unpooled", proxy),
+      proxied("opencode", "opencode", "other", "https://elsewhere.test"),
+    ];
+    const settings: ServerSettings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      providerInstances: Object.fromEntries(
+        snapshots.map(({ instanceId, driver }) => [instanceId, { driver, enabled: true }]),
+      ),
+    };
+    const pool = (family: string, window: object) => ({
+      name: family,
+      declared_members: 2,
+      models: [`${family}-model`],
+      windows: [
+        {
+          id: "weekly",
+          kind: "weekly",
+          scope: "account",
+          capacity_share: 1,
+          members: 2,
+          observed_at: at(0),
+          resets_at: at(100),
+          ...window,
+        },
+      ],
+    });
+    let openai: object = { state: "known", headroom: 0.58, remaining_percent: 35 };
+    const requests: string[] = [];
+    const http = Layer.succeed(
+      HttpClient.HttpClient,
+      HttpClient.make((request) =>
+        Effect.sync(() => {
+          requests.push(request.url);
+          return HttpClientResponse.fromWeb(
+            request,
+            request.url === `${proxy}/v0/usage/pools`
+              ? Response.json({
+                  pools: [
+                    pool("openai", openai),
+                    pool("anthropic", { state: "known", headroom: 1.02, remaining_percent: 84 }),
+                  ],
+                })
+              : new Response("not found", { status: 404 }),
+          );
+        }),
+      ),
+    );
+    yield* Effect.gen(function* () {
+      const routing = yield* ModelRoutingService;
+      const preview = routing
+        .preview({ settings, projectId: null, tiers: ["standard"] })
+        .pipe(
+          Effect.map(({ tiers }) =>
+            Object.fromEntries(
+              tiers[0]!.alternatives.map(({ instanceId, available, headroom, availableAt }) => [
+                instanceId,
+                { available, headroom, availableAt },
+              ]),
+            ),
+          ),
+        );
+      const free = (headroom: number) => ({ available: true, headroom, availableAt: null });
+      expect(yield* preview).toEqual({
+        codex: free(0.58),
+        claude: free(1.02),
+        cursor: free(1),
+        opencode: free(1),
+      });
+      // Every model shares one read of its endpoint.
+      expect(requests.sort()).toEqual([
+        "https://elsewhere.test/v0/usage/pools",
+        "https://proxy.test/v0/usage/pools",
+      ]);
+
+      // A credit-backed pool reports state "known" at 0% remaining and zero headroom.
+      // It must stay available and selectable rather than turning into an exhaustion block.
+      openai = { state: "known", headroom: 0, remaining_percent: 0 };
+      yield* TestClock.adjust("2 minutes");
+      expect((yield* preview)["codex"]).toEqual(free(0));
+      const codexOnlySettings: ServerSettings = {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances: {
+          [ProviderInstanceId.make("codex")]: {
+            driver: ProviderDriverKind.make("codex"),
+            enabled: true,
+          },
+        },
+      };
+      const creditBacked = yield* routing
+        .independent({
+          settings: codexOnlySettings,
+          projectId: null,
+          complexity: "standard",
+        })
+        .pipe(Effect.scoped);
+      expect(creditBacked.selection.instanceId).toBe("codex");
+
+      openai = { state: "exhausted", remaining_percent: 0 };
+      yield* TestClock.adjust("2 minutes");
+      expect((yield* preview)["codex"]).toEqual({
+        available: false,
+        headroom: null,
+        availableAt: at(100),
+      });
+      const chosen = new Set<string>();
+      for (let run = 0; run < 6; run += 1) {
+        const { selection } = yield* routing
+          .independent({ settings, projectId: null, complexity: "standard" })
+          .pipe(Effect.scoped);
+        chosen.add(selection.instanceId);
+      }
+      expect([...chosen].sort()).toEqual(["claude", "cursor", "opencode"]);
+    }).pipe(
+      Effect.provide(
+        layer.pipe(
+          Layer.provide(SqlitePersistence.layerMemory),
+          Layer.provide(configLayerTest("/test", { prefix: "seszat-pool-budgets-" })),
+          Layer.provide(
+            Layer.mock(ServerEnvironmentIdentity)({
+              getEnvironmentId: Effect.succeed(EnvironmentId.make("local-pools")),
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(ProviderRegistry)({ getProviders: Effect.sync(() => snapshots) }),
+          ),
+          Layer.provide(http),
           Layer.provide(NodeServices.layer),
         ),
       ),

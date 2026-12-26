@@ -303,13 +303,8 @@ function projectForPullRequest(
 export const linkedPullRequestChecks = Effect.fn("PullRequestsToolkit.linkedChecks")(function* (
   thread: OrchestrationV2ThreadShell,
 ) {
-  const projects = yield* ProjectService.ProjectService;
   const pullRequests = yield* PullRequestService.PullRequestService;
   const links = visibleThreadPullRequests(threadPullRequestsOf(thread));
-  const known =
-    thread.projectId === null && links.length > 0
-      ? yield* projects.listShells().pipe(Effect.orElseSucceed(() => []))
-      : [];
   return yield* Effect.forEach(
     links,
     (link) =>
@@ -320,19 +315,15 @@ export const linkedPullRequestChecks = Effect.fn("PullRequestsToolkit.linkedChec
           url: link.url,
           host: normalizeThreadPullRequestKey(link).host,
         };
-        const projectId = thread.projectId ?? projectForPullRequest(known, identity, undefined)?.id;
-        const detail =
-          projectId === undefined
-            ? null
-            : yield* pullRequests
-                .detail({
-                  projectId,
-                  host: identity.host,
-                  repository: identity.repository,
-                  number: identity.number,
-                  allowStale: false,
-                })
-                .pipe(Effect.orElseSucceed(() => null));
+        const detail = yield* pullRequests
+          .detail({
+            projectId: thread.projectId ?? PullRequestService.HOST_PULL_REQUESTS_PROJECT_ID,
+            host: identity.host,
+            repository: identity.repository,
+            number: identity.number,
+            allowStale: false,
+          })
+          .pipe(Effect.orElseSucceed(() => null));
         return {
           ...identity,
           state: detail?.state ?? null,

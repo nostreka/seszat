@@ -3,6 +3,7 @@ import {
   layer as conversationLocationStoreLayer,
 } from "../conversationLocations/ConversationLocationStore.ts";
 import { makeSubagentChildThread } from "@seszat/provider-core/server/subagentProjection";
+import type { NotificationRuns } from "@seszat/provider-core/server/notification";
 import { sourceRecordingTestLayer } from "../testkit/SourceRecording.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
@@ -12,11 +13,13 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
   CommandId,
+  EnvironmentId,
   EventId,
   MessageId,
   type ModelSelection,
   NodeId,
   type OrchestrationV2Run,
+  type OrchestrationV2ThreadProjection,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -25,6 +28,17 @@ import {
   ThreadId,
   TurnItemId,
 } from "@seszat/contracts";
+import * as Queue from "effect/Queue";
+import * as Deferred from "effect/Deferred";
+import * as Ref from "effect/Ref";
+import * as Schedule from "effect/Schedule";
+import {
+  type CapturedTurn,
+  makeCapturingCodexAdapter,
+} from "../../testkit/CapturingCodexAdapter.ts";
+import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
+import { scratchFolders } from "../peer/RemoteDelegation.testkit.ts";
+import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -53,6 +67,15 @@ import * as RuntimeLayer from "./runtimeLayer.ts";
 import { ModelRoutingService } from "./ModelRoutingService.ts";
 import * as ProviderTurnStartServiceTestkit from "../../testkit/ProviderTurnStartFixtures.ts";
 import type * as ProviderAdapter from "@seszat/provider-core/server/ProviderAdapter";
+import * as OrchestratorMcp from "../mcp/OrchestratorMcpService.ts";
+import type { McpInvocationScope } from "../mcp/McpInvocationContext.ts";
+import { RemoteDelegation } from "../peer/RemoteDelegation.ts";
+import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
+import { ScheduledTaskService } from "../scheduledTasks/ScheduledTaskService.ts";
+import { SecretRequests } from "../secrets/SecretRequests.ts";
+import { GitVcsDriver } from "../vcs/GitVcsDriver.ts";
+import { ThreadLaunchService } from "./ThreadLaunchService.ts";
+import { ThreadManagementService } from "./ThreadManagementService.ts";
 import * as ProviderContinuationRequests from "@seszat/provider-core/server/ProviderContinuationRequests";
 
 const layerPlatformTest = Layer.merge(
@@ -818,4 +841,755 @@ it.layer(layerTest)("location changes", (it) => {
       assert.include(settled.runs[0]!.delegatedCompletion?.delivery?.taskIds ?? [], taskId);
     }),
   );
+
+  const taskMcpDeps = Layer.mergeAll(
+    NodeCrypto.layer,
+    ServerSettings.layerTest(),
+    Layer.mock(RemoteDelegation)({}),
+    Layer.mock(ProviderRegistry)({}),
+    Layer.mock(ScheduledTaskService)({}),
+    Layer.mock(SecretRequests)({}),
+    Layer.mock(GitVcsDriver)({}),
+    Layer.mock(ThreadLaunchService)({}),
+    Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({}),
+  );
+
+  const makeParentScope = (threadId: ThreadId): McpInvocationScope => ({
+    thread: {
+      threadId,
+      providerSessionId: "parent",
+      providerInstanceId: modelSelection.instanceId,
+    },
+    client: undefined,
+    environmentId: EnvironmentId.make("local"),
+    requestNamespace: "parent",
+    capabilities: new Set(["orchestration"]),
+    issuedAt: 1,
+  });
+
+  const seedCompletedLocalChild = (input: {
+    readonly parentId: ThreadId;
+    readonly childId: ThreadId;
+    readonly taskId: NodeId;
+    readonly childRunId: RunId;
+    readonly summary: string;
+    readonly now: DateTime.Utc;
+  }) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const parent = yield* orchestrator.getThreadProjection(input.parentId);
+      const childProviderThread = {
+        ...parent.providerThreads[0]!,
+        id: ProviderThreadId.make(`provider-thread:${input.childId}`),
+        appThreadId: input.childId,
+        ownerNodeId: null,
+        nativeThreadRef: {
+          driver,
+          nativeId: `native:${input.childId}`,
+          strength: "strong" as const,
+        },
+      };
+      const child = makeSubagentChildThread({
+        parentThread: parent.thread,
+        childThreadId: input.childId,
+        parentNodeId: input.taskId,
+        activeProviderThreadId: childProviderThread.id,
+        providerInstanceId: modelSelection.instanceId,
+        modelSelection,
+        title: "Completed child",
+        now: input.now,
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      const task = parent.subagents.find((candidate) => candidate.id === input.taskId)!;
+      const childRun = {
+        ...parent.runs[0]!,
+        id: input.childRunId,
+        threadId: input.childId,
+        rootNodeId: null,
+        providerThreadId: childProviderThread.id,
+        delegatedTaskId: input.taskId,
+        status: "completed" as const,
+        completedAt: input.now,
+      };
+      const assistantMessageId = MessageId.make(`message:${input.childId}:assistant`);
+      yield* sink.write({
+        commandId: CommandId.make(`command:seed-completed-child:${input.childId}`),
+        events: [
+          {
+            id: EventId.make(`event:${input.childId}:thread`),
+            type: "thread.created",
+            threadId: input.childId,
+            occurredAt: input.now,
+            payload: child,
+          },
+          {
+            id: EventId.make(`event:${input.childId}:provider-thread`),
+            type: "provider-thread.updated",
+            threadId: input.childId,
+            driver,
+            providerInstanceId: modelSelection.instanceId,
+            occurredAt: input.now,
+            payload: childProviderThread,
+          },
+          {
+            id: EventId.make(`event:${input.childId}:run`),
+            type: "run.updated",
+            threadId: input.childId,
+            runId: input.childRunId,
+            occurredAt: input.now,
+            payload: childRun,
+          },
+          {
+            id: EventId.make(`event:${input.childId}:assistant-message`),
+            type: "message.updated",
+            threadId: input.childId,
+            runId: input.childRunId,
+            providerInstanceId: modelSelection.instanceId,
+            occurredAt: input.now,
+            payload: {
+              id: assistantMessageId,
+              threadId: input.childId,
+              runId: input.childRunId,
+              nodeId: null,
+              role: "assistant",
+              streaming: false,
+              createdBy: "agent",
+              creationSource: "provider",
+              text: input.summary,
+              attachments: [],
+              createdAt: input.now,
+              updatedAt: input.now,
+            },
+          },
+          {
+            id: EventId.make(`event:${input.childId}:assistant-turn-item`),
+            type: "turn-item.updated",
+            threadId: input.childId,
+            runId: input.childRunId,
+            providerInstanceId: modelSelection.instanceId,
+            occurredAt: input.now,
+            payload: {
+              id: TurnItemId.make(`turn-item:${input.childId}:assistant`),
+              threadId: input.childId,
+              runId: input.childRunId,
+              nodeId: null,
+              providerThreadId: childProviderThread.id,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 1,
+              status: "completed",
+              title: null,
+              startedAt: input.now,
+              completedAt: input.now,
+              updatedAt: input.now,
+              type: "assistant_message",
+              messageId: assistantMessageId,
+              text: input.summary,
+              streaming: false,
+            },
+          },
+          {
+            id: EventId.make(`event:${input.parentId}:task-link:${input.taskId}`),
+            type: "subagent.updated",
+            threadId: input.parentId,
+            runId: task.runId ?? undefined,
+            nodeId: input.taskId,
+            driver,
+            providerInstanceId: modelSelection.instanceId,
+            occurredAt: input.now,
+            payload: {
+              ...task,
+              childThreadId: input.childId,
+              result: input.summary,
+            },
+          },
+        ],
+      });
+    });
+
+  // Covers task_status and seszat_thread_read acknowledging completed children after a parent location change and run transition.
+  it.effect(
+    "acknowledges a completed child after a parent location change and run transition",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const sink = yield* EventSink.EventSinkV2;
+        const locations = yield* ConversationLocationStore;
+        const mcp = yield* OrchestratorMcp.OrchestratorMcpService;
+        const now = yield* DateTime.now;
+        const parentId = ThreadId.make("thread:ack-after-location-parent");
+        const childId = ThreadId.make("thread:ack-after-location-child");
+        const readChildId = ThreadId.make("thread:ack-after-location-read-child");
+        const parentRun1Id = RunId.make("run:ack-after-location-parent-1");
+        const parentRun2Id = RunId.make("run:ack-after-location-parent-2");
+        const taskId = NodeId.make("node:ack-after-location-task");
+        const readTaskId = NodeId.make("node:ack-after-location-read-task");
+        const childRunId = RunId.make("run:ack-after-location-child-1");
+        const readChildRunId = RunId.make("run:ack-after-location-read-child-1");
+
+        yield* seedParentWithTerminalTask({
+          threadId: parentId,
+          projectId: ProjectId.make("project:ack-after-location"),
+          runId: parentRun1Id,
+          rootNodeId: NodeId.make("node:ack-after-location-parent-root"),
+          taskId,
+          deliveryState: "delivered",
+          deliveryTaskIds: [taskId, readTaskId],
+          siblingTasks: [{ id: readTaskId, deliveryState: "delivered" }],
+          parentRunStatus: "completed",
+          now,
+        });
+        yield* seedCompletedLocalChild({
+          parentId,
+          childId,
+          taskId,
+          childRunId,
+          summary: "child finished after location change",
+          now,
+        });
+        yield* seedCompletedLocalChild({
+          parentId,
+          childId: readChildId,
+          taskId: readTaskId,
+          childRunId: readChildRunId,
+          summary: "second child finished after location change",
+          now,
+        });
+
+        // Parent changes attached locations and transitions to a subsequent active run (e.g. wake/follow-up turn).
+        yield* locations.publish({
+          attachments: [],
+          snapshot: {
+            threadId: parentId,
+            revision: 1,
+            createdAt: DateTime.formatIso(now),
+            executionCwd: "/workspace/initial",
+            locations: [],
+          },
+        });
+        yield* locations.bindRun({ threadId: parentId, runId: parentRun1Id, revision: 1 });
+        yield* locations.publish({
+          attachments: [],
+          snapshot: {
+            threadId: parentId,
+            revision: 2,
+            createdAt: DateTime.formatIso(now),
+            executionCwd: "/workspace/updated",
+            locations: [],
+          },
+        });
+        yield* sink.write({
+          commandId: CommandId.make("command:ack-after-location-parent-run-2"),
+          events: [
+            runEvent({
+              threadId: parentId,
+              runId: parentRun2Id,
+              ordinal: 2,
+              status: "running",
+              now,
+            }),
+          ],
+        });
+        yield* locations.bindRun({ threadId: parentId, runId: parentRun2Id, revision: 2 });
+
+        const parentScope = makeParentScope(parentId);
+        const firstStatus = yield* mcp.taskStatus(parentScope, taskId);
+        assert.equal(firstStatus.status, "completed");
+        assert.equal(firstStatus.closed, false);
+        assert.equal(firstStatus.summary, "child finished after location change");
+
+        const afterFirst = yield* orchestrator.getThreadProjection(parentId);
+        assert.deepEqual(
+          afterFirst.subagents.find((task) => task.id === taskId)?.completionDelivery,
+          {
+            state: "acknowledged",
+            observedByRunId: parentRun2Id,
+          },
+        );
+
+        // Repeated task_status remains idempotent and keeps returning the result.
+        const secondStatus = yield* mcp.taskStatus(parentScope, taskId);
+        assert.equal(secondStatus.summary, "child finished after location change");
+
+        // seszat_thread_read as the first acknowledger after a location change and run transition.
+        const read = yield* mcp.readThread(parentScope, {
+          threadId: readChildId,
+          view: "messages",
+        });
+        assert.include(
+          read.items.map((item) => item.text),
+          "second child finished after location change",
+        );
+        const afterRead = yield* orchestrator.getThreadProjection(parentId);
+        assert.deepEqual(
+          afterRead.subagents.find((task) => task.id === readTaskId)?.completionDelivery,
+          {
+            state: "acknowledged",
+            observedByRunId: parentRun2Id,
+          },
+        );
+      }).pipe(Effect.provide(OrchestratorMcp.layer.pipe(Layer.provide(taskMcpDeps)))),
+  );
+
+  // Catches a transient completion-delivery.acknowledge failure hiding an already-stored result.
+  it.effect(
+    "preserves stored task results and delivery state when acknowledgement dispatch fails transiently",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const sink = yield* EventSink.EventSinkV2;
+        const baseThreadManagement = yield* ThreadManagementService;
+        const failAck = yield* Ref.make(true);
+        const ackAttempts = yield* Ref.make(0);
+
+        const flakyThreadManagementLayer = Layer.succeed(ThreadManagementService, {
+          ...baseThreadManagement,
+          dispatch: (command) =>
+            Effect.gen(function* () {
+              if (command.type === "delegated_task.completion-delivery.acknowledge") {
+                yield* Ref.update(ackAttempts, (count) => count + 1);
+                if (yield* Ref.get(failAck)) {
+                  return yield* new Orchestrator.OrchestratorDispatchError({
+                    commandId: command.commandId,
+                    commandType: command.type,
+                    cause: "Simulated transient acknowledgement failure",
+                  });
+                }
+              }
+              return yield* baseThreadManagement.dispatch(command);
+            }),
+        });
+
+        const mcpLayer = OrchestratorMcp.layer.pipe(
+          Layer.provide(Layer.merge(flakyThreadManagementLayer, taskMcpDeps)),
+        );
+
+        const now = yield* DateTime.now;
+        const parentId = ThreadId.make("thread:flaky-ack-parent");
+        const childId = ThreadId.make("thread:flaky-ack-child");
+        const parentRun1Id = RunId.make("run:flaky-ack-parent-1");
+        const parentRun2Id = RunId.make("run:flaky-ack-parent-2");
+        const localTaskId = NodeId.make("node:flaky-ack-local-task");
+        const remoteTaskId = NodeId.make("node:flaky-ack-remote-task");
+        const childRunId = RunId.make("run:flaky-ack-child-1");
+
+        yield* seedParentWithTerminalTask({
+          threadId: parentId,
+          projectId: ProjectId.make("project:flaky-ack"),
+          runId: parentRun1Id,
+          rootNodeId: NodeId.make("node:flaky-ack-parent-root"),
+          taskId: localTaskId,
+          deliveryState: "delivered",
+          deliveryTaskIds: [localTaskId, remoteTaskId],
+          parentRunStatus: "completed",
+          now,
+        });
+        yield* seedCompletedLocalChild({
+          parentId,
+          childId,
+          taskId: localTaskId,
+          childRunId,
+          summary: "local child finished",
+          now,
+        });
+        const parentBefore = yield* orchestrator.getThreadProjection(parentId);
+        const baseTask = parentBefore.subagents[0]!;
+        yield* sink.write({
+          commandId: CommandId.make("command:flaky-ack-seed-remote-and-run2"),
+          events: [
+            runEvent({
+              threadId: parentId,
+              runId: parentRun2Id,
+              ordinal: 2,
+              status: "running",
+              now,
+            }),
+            {
+              id: EventId.make("event:flaky-ack-remote-task"),
+              type: "subagent.updated",
+              threadId: parentId,
+              runId: parentRun1Id,
+              nodeId: remoteTaskId,
+              driver,
+              providerInstanceId: modelSelection.instanceId,
+              occurredAt: now,
+              payload: {
+                ...baseTask,
+                id: remoteTaskId,
+                childThreadId: null,
+                remoteChild: {
+                  environmentId: EnvironmentId.make("peer:remote"),
+                  threadId: ThreadId.make("thread:remote-child"),
+                  label: "Remote",
+                  runId: RunId.make("run:remote-child-1"),
+                  title: "Remote child",
+                },
+                completionDelivery: { state: "delivered", observedByRunId: null },
+                status: "completed",
+                result: "remote child finished",
+              },
+            },
+          ],
+        });
+
+        const parentScope = makeParentScope(parentId);
+        yield* Effect.gen(function* () {
+          const mcp = yield* OrchestratorMcp.OrchestratorMcpService;
+
+          const localStatus = yield* mcp.taskStatus(parentScope, localTaskId);
+          assert.equal(localStatus.status, "completed");
+          assert.equal(localStatus.closed, false);
+          assert.equal(localStatus.summary, "local child finished");
+
+          const threadRead = yield* mcp.readThread(parentScope, {
+            threadId: childId,
+            view: "messages",
+          });
+          assert.include(
+            threadRead.items.map((item) => item.text),
+            "local child finished",
+          );
+
+          const remoteStatus = yield* mcp.taskStatus(parentScope, remoteTaskId);
+          assert.equal(remoteStatus.status, "completed");
+          assert.equal(remoteStatus.closed, false);
+          assert.equal(remoteStatus.summary, "remote child finished");
+
+          assert.equal(yield* Ref.get(ackAttempts), 3);
+
+          // Delivery identity stays intact while acknowledgement failed.
+          const duringFailure = yield* orchestrator.getThreadProjection(parentId);
+          assert.deepEqual(
+            duringFailure.subagents.find((task) => task.id === localTaskId)?.completionDelivery,
+            { state: "delivered", observedByRunId: null },
+          );
+          assert.deepEqual(
+            duringFailure.subagents.find((task) => task.id === remoteTaskId)?.completionDelivery,
+            { state: "delivered", observedByRunId: null },
+          );
+
+          // Once the transient failure clears, the next read acknowledges normally.
+          yield* Ref.set(failAck, false);
+          const recovered = yield* mcp.taskStatus(parentScope, localTaskId);
+          assert.equal(recovered.summary, "local child finished");
+
+          const afterRecovery = yield* orchestrator.getThreadProjection(parentId);
+          assert.deepEqual(
+            afterRecovery.subagents.find((task) => task.id === localTaskId)?.completionDelivery,
+            { state: "acknowledged", observedByRunId: parentRun2Id },
+          );
+        }).pipe(Effect.provide(mcpLayer));
+      }),
+  );
 });
+
+// A child's reports and completion used to queue when the host withheld the owner's library.
+it.live.each(["isolated", "shared", "linked", "restart", "mixed"] as const)(
+  "keeps the delegating sender on reports and completions in %s threads",
+  (kind) =>
+    Effect.gen(function* () {
+      const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+      const finish = yield* Deferred.make<void>();
+      let started = 0;
+      const base = makeCapturingCodexAdapter(turns, {
+        response: "Done",
+        modelSelection,
+        holdTurn: Effect.suspend(() =>
+          ++started === 2 || (kind === "mixed" && started === 3)
+            ? Deferred.await(finish)
+            : Effect.never,
+        ),
+      });
+      // Retain the running event even if the fake starts the turn before the first subscriber.
+      const adapter: ProviderAdapter.ProviderAdapter["Service"] = {
+        ...base,
+        openSession: (input) =>
+          Effect.gen(function* () {
+            const session = yield* base.openSession(input);
+            const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
+            yield* session.events.pipe(
+              Stream.runForEach((e) => Queue.offer(events, e)),
+              Effect.forkScoped({ startImmediately: true }),
+            );
+            return { ...session, events: Stream.fromQueue(events) };
+          }),
+      };
+      yield* Effect.gen(function* () {
+        const o = yield* Orchestrator.OrchestratorV2;
+        const threadId = ThreadId.make("parent");
+        const context =
+          kind === "isolated"
+            ? { version: 1 as const, records: [], excludePersonalGuidance: true as const }
+            : undefined;
+        const send = (id: string, senderThreadId?: ThreadId) =>
+          o.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(id),
+            threadId,
+            messageId: MessageId.make(id),
+            text: id,
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            deliveryIntent: kind === "restart" && id === "owner correction" ? "restart" : "auto",
+            ...(senderThreadId
+              ? { createdBy: "agent", creationSource: "mcp", senderThreadId }
+              : (kind === "linked" || kind === "restart") && id === "start"
+                ? {
+                    createdBy: "agent",
+                    creationSource: "mcp",
+                    context: { version: 1, records: [], senderLinkId: "peer" },
+                  }
+                : { createdBy: "user", creationSource: "web", context }),
+          });
+        const wait = (id: ThreadId, ready: (p: OrchestrationV2ThreadProjection) => boolean) =>
+          o.getThreadProjection(id).pipe(
+            Effect.flatMap((p) =>
+              ready(p)
+                ? Effect.succeed(p)
+                : Effect.fail(
+                    `waiting for ${id} (${p.runs[0]?.status}, ${p.providerTurns[0]?.status}, ${p.subagents[0]?.status})`,
+                  ),
+            ),
+            Effect.retry({ times: 200, schedule: Schedule.spaced("25 millis") }),
+          );
+        const live = (id: ThreadId) =>
+          wait(id, (p) => p.providerTurns.some((t) => t.status === "running"));
+        yield* o.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("create"),
+          threadId,
+          createdBy: "user",
+          creationSource: "web",
+          projectId: null,
+          title: "Parent",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          workspaceRoot: null,
+          worktreePath: null,
+        });
+        if (kind === "shared")
+          yield* o.dispatch({
+            type: "thread.share",
+            commandId: CommandId.make("share"),
+            threadId,
+            subject: "bob",
+          });
+        yield* send("start");
+        const run = (yield* live(threadId)).runs[0]!;
+        yield* o.dispatch({
+          type: "delegated_task.request",
+          createdBy: "agent",
+          creationSource: "mcp",
+          commandId: CommandId.make("delegate"),
+          parentThreadId: threadId,
+          parentRunId: run.id,
+          parentNodeId: run.rootNodeId!,
+          task: "Child",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          completionWake: "always",
+        });
+        const child = (yield* o.getThreadProjection(threadId)).subagents[0]!.childThreadId!;
+        yield* live(child);
+        yield* send("owner correction");
+        // An owner restart replaces the trigger under the same run ID, but not the child's sender.
+        if (kind === "restart")
+          yield* wait(
+            threadId,
+            (p) =>
+              p.runs[0]?.userMessageId === "owner correction" &&
+              p.providerTurns.some(
+                (t) => t.status === "running" && t.runAttemptId === p.runs[0]?.activeAttemptId,
+              ),
+          );
+        yield* send("report", child);
+        // A queued follow-up from a link used to deliver the combined result as the owner.
+        if (kind === "mixed")
+          yield* o.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("follow-up"),
+            threadId: child,
+            messageId: MessageId.make("follow-up"),
+            text: "Follow up",
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "agent",
+            creationSource: "mcp",
+            context: { version: 1, records: [], senderLinkId: "peer" },
+          });
+        yield* Deferred.succeed(finish, undefined);
+        const result = yield* wait(threadId, (p) => p.messages.some((m) => m.delegatedCompletion));
+        const completion = result.messages.find((m) => m.delegatedCompletion)!;
+        assert.equal(result.messages.find((m) => m.id === "owner correction")?.runId, run.id);
+        if (kind === "mixed") {
+          assert.notEqual(completion.runId, run.id);
+          assert.equal(completion.context?.sourceSender, "unknown");
+          assert.isTrue(completion.context?.excludePersonalGuidance);
+          return;
+        }
+        for (const message of [result.messages.find((m) => m.id === "report")!, completion]) {
+          assert.equal(message.runId === run.id, kind !== "restart");
+          if (kind === "isolated") assert.isTrue(message.context?.excludePersonalGuidance);
+        }
+        // Either attempt may have started late work, with or without the run named.
+        if (kind === "restart")
+          for (const runs of [{ sourceRunId: run.id }, {}]) {
+            const messageId = MessageId.make(`late-${Object.keys(runs).length}`);
+            yield* o.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make(messageId),
+              threadId,
+              messageId,
+              text: "Command finished",
+              notification: {
+                source: { kind: "command" },
+                outcome: "completed",
+                summary: "Command finished",
+                ...runs,
+              },
+              attachments: [],
+              dispatchMode: { type: "queue_after_active" },
+              createdBy: "agent",
+              creationSource: "server",
+            });
+            const { messages } = yield* wait(threadId, (p) =>
+              p.messages.some((m) => m.id === messageId),
+            );
+            assert.equal(
+              messages.find((m) => m.id === messageId)?.context?.sourceSender,
+              "unknown",
+            );
+          }
+      }).pipe(
+        Effect.provide(
+          ProviderReplayHarness.layerWithRegistry(
+            { name: "delegated-sender" },
+            ProviderAdapterRegistry.layerFromAdapters([adapter]),
+            { managedFolders: scratchFolders, runContinuationWorker: true },
+          ),
+        ),
+      );
+    }).pipe(Effect.scoped),
+  20000,
+);
+
+it.live("a late notification acts for the sender of the run that started its work", () =>
+  Effect.gen(function* () {
+    const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+    const adapter = makeCapturingCodexAdapter(turns, { response: "Done", modelSelection });
+    yield* Effect.gen(function* () {
+      const o = yield* Orchestrator.OrchestratorV2;
+      const settled = (id: ThreadId, messageId: string) =>
+        o.getThreadProjection(id).pipe(
+          Effect.flatMap((p) => {
+            const run = p.runs.find((candidate) => candidate.userMessageId === messageId);
+            return run?.status === "completed"
+              ? Effect.succeed({ run, message: p.messages.find((m) => m.id === messageId)! })
+              : Effect.fail(`waiting for ${messageId} (${run?.status})`);
+          }),
+          Effect.retry({ times: 200, schedule: Schedule.spaced("25 millis") }),
+        );
+      const create = (id: string) =>
+        o
+          .dispatch({
+            type: "thread.create",
+            commandId: CommandId.make(`create-${id}`),
+            threadId: ThreadId.make(id),
+            createdBy: "user",
+            creationSource: "web",
+            projectId: null,
+            title: id,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            workspaceRoot: null,
+            worktreePath: null,
+          })
+          .pipe(Effect.as(ThreadId.make(id)));
+      const send = (threadId: ThreadId, id: string, from: "owner" | "link") =>
+        o
+          .dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(id),
+            threadId,
+            messageId: MessageId.make(id),
+            text: id,
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            ...(from === "owner"
+              ? { createdBy: "user", creationSource: "web" }
+              : {
+                  createdBy: "agent",
+                  creationSource: "mcp",
+                  context: { version: 1, records: [], senderLinkId: "peer" },
+                }),
+          })
+          .pipe(Effect.andThen(settled(threadId, id)));
+      const wake = (threadId: ThreadId, id: string, runs: NotificationRuns) =>
+        o
+          .dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(id),
+            threadId,
+            messageId: MessageId.make(id),
+            text: "Command finished",
+            notification: {
+              source: { kind: "command" },
+              outcome: "completed",
+              summary: "Command finished",
+              ...runs,
+            },
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "agent",
+            creationSource: "server",
+          })
+          .pipe(
+            Effect.andThen(settled(threadId, id)),
+            Effect.map(({ message }) => [
+              message.context?.sourceSender,
+              message.context?.excludePersonalGuidance === true,
+            ]),
+          );
+
+      const alone = yield* create("alone");
+      // A thread nobody has worked in yet, then one with a single sender.
+      assert.deepEqual(yield* wake(alone, "alone-first", {}), ["owner", false]);
+      yield* send(alone, "alone-message", "owner");
+      assert.deepEqual(yield* wake(alone, "alone-wake", {}), ["owner", false]);
+
+      const mixed = yield* create("mixed");
+      const linked = (yield* send(mixed, "from-link", "link")).run.id;
+      const owned = (yield* send(mixed, "from-owner", "owner")).run.id;
+      const [linkSender, linkExcluded] = yield* wake(mixed, "link-work", { sourceRunId: linked });
+      assert.match(String(linkSender), /^\["link","peer"/);
+      assert.isTrue(linkExcluded);
+      assert.deepEqual(yield* wake(mixed, "owner-work", { sourceRunId: owned }), ["owner", false]);
+      const unknown = ["unknown", true];
+      assert.deepEqual(yield* wake(mixed, "both-work", { sourceRunIds: [linked, owned] }), unknown);
+      assert.deepEqual(
+        yield* wake(mixed, "partly-known-work", {
+          sourceRunId: owned,
+          sourceRunsIncomplete: true,
+        }),
+        unknown,
+      );
+      assert.deepEqual(yield* wake(mixed, "unknown-work", {}), unknown);
+    }).pipe(
+      Effect.provide(
+        ProviderReplayHarness.layerWithRegistry(
+          { name: "late-notification-sender" },
+          ProviderAdapterRegistry.layerFromAdapters([adapter]),
+          { managedFolders: scratchFolders, runContinuationWorker: true },
+        ),
+      ),
+    );
+  }).pipe(Effect.scoped),
+);

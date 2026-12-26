@@ -1,6 +1,6 @@
 {
   "name": "@seszat/shared",
-  "version": "1.2.33",
+  "version": "1.2.81",
   "private": true,
   "type": "module",
   "license": "MIT",
@@ -299,10 +299,6 @@
       "types": "./src/preview.ts",
       "import": "./src/preview.ts"
     },
-    "./previewViewport": {
-      "types": "./src/previewViewport.ts",
-      "import": "./src/previewViewport.ts"
-    },
     "./mediaPreview": {
       "types": "./src/mediaPreview.ts",
       "import": "./src/mediaPreview.ts"
@@ -514,6 +510,10 @@
     "./atomicWrite": {
       "types": "./src/atomicWrite.ts",
       "import": "./src/atomicWrite.ts"
+    },
+    "./mcpRequestHeaders": {
+      "types": "./src/mcpRequestHeaders.ts",
+      "import": "./src/mcpRequestHeaders.ts"
     },
     "./mcpResponsePayloads": {
       "types": "./src/mcpResponsePayloads.ts",

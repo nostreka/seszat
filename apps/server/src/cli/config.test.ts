@@ -33,6 +33,10 @@ import { resolveServerConfig } from "./config.ts";
 const deriveExplicitServerPaths = (baseDir: string, devUrl: URL | undefined) =>
   deriveServerPaths(baseDir, devUrl, { baseDirIsExplicit: true });
 
+// Removed with the test scope, whether the test passes or fails.
+const makeTempDirectory = (prefix: string) =>
+  FileSystem.FileSystem.pipe(Effect.flatMap((fs) => fs.makeTempDirectoryScoped({ prefix })));
+
 const encodeDesktopBootstrap = Schema.encodeEffect(Schema.fromJsonString(DesktopBackendBootstrap));
 const encodeUnknownJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 
@@ -381,7 +385,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
   it.effect("falls back to effect/config values when flags are omitted", () =>
     Effect.gen(function* () {
       const { join } = yield* Path.Path;
-      const baseDir = join(NodeOS.tmpdir(), "t3-cli-config-env-base");
+      const baseDir = yield* makeTempDirectory("t3-cli-config-env-base-");
       const derivedPaths = yield* deriveExplicitServerPaths(
         baseDir,
         new URL("http://127.0.0.1:5173"),
@@ -451,7 +455,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
   it.effect("uses CLI flags when provided", () =>
     Effect.gen(function* () {
       const { join } = yield* Path.Path;
-      const baseDir = join(NodeOS.tmpdir(), "t3-cli-config-flags-base");
+      const baseDir = yield* makeTempDirectory("t3-cli-config-flags-base-");
       const derivedPaths = yield* deriveExplicitServerPaths(
         baseDir,
         new URL("http://127.0.0.1:5173"),
@@ -515,7 +519,8 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
 
   it.effect("keeps trailing whitespace in the startup directory", () =>
     Effect.gen(function* () {
-      const startupDir = NodePath.join(NodeOS.tmpdir(), "t3-cli-config-trailing-space ");
+      const root = yield* makeTempDirectory("t3-cli-config-trailing-");
+      const startupDir = NodePath.join(root, "startup ");
       const cwdSpy = vi.spyOn(process, "cwd").mockReturnValue(startupDir);
       yield* Effect.addFinalizer(() => Effect.sync(() => cwdSpy.mockRestore()));
 
@@ -524,7 +529,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
           mode: Option.some("web"),
           port: Option.some(3773),
           host: Option.none(),
-          baseDir: Option.some(NodePath.join(NodeOS.tmpdir(), "t3-cli-config-trailing-base")),
+          baseDir: Option.some(NodePath.join(root, "base")),
           cwd: Option.none(),
           bootstrapFd: Option.none(),
           autoBootstrapProjectFromCwd: Option.none(),
@@ -549,8 +554,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
 
   it.effect("preserves explicit false CLI boolean flags over env and bootstrap values", () =>
     Effect.gen(function* () {
-      const { join } = yield* Path.Path;
-      const baseDir = join(NodeOS.tmpdir(), "t3-cli-config-false-flags");
+      const baseDir = yield* makeTempDirectory("t3-cli-config-false-flags-");
       const fd = yield* openBootstrapFd(
         makeDesktopBootstrap({
           tailscaleServeEnabled: true,
@@ -613,8 +617,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
 
   it.effect("applies flag then env precedence over bootstrap envelope values", () =>
     Effect.gen(function* () {
-      const { join } = yield* Path.Path;
-      const baseDir = join(NodeOS.tmpdir(), "t3-cli-config-env-wins");
+      const baseDir = yield* makeTempDirectory("t3-cli-config-env-wins-");
       const fd = yield* openBootstrapFd(
         makeDesktopBootstrap({
           port: 4888,
@@ -794,8 +797,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
 
   it.effect("listens on private networks only when requested and no host is set", () =>
     Effect.gen(function* () {
-      const { join } = yield* Path.Path;
-      const baseDir = join(NodeOS.tmpdir(), "t3-cli-config-lan");
+      const baseDir = yield* makeTempDirectory("t3-cli-config-lan-");
       const resolveHost = (env: Record<string, string>) =>
         resolveServerConfig(minimalWebFlags(baseDir), Option.none()).pipe(
           Effect.map(({ host, privateNetworkOnly }) => ({ host, privateNetworkOnly })),

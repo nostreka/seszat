@@ -8,6 +8,7 @@ import {
   PreviewAutomationEvaluateInput,
   PreviewAutomationNavigateInput,
   PreviewAutomationOpenInput,
+  PreviewRequestTakeoverInput,
   PreviewAutomationRecordingArtifact,
   PreviewAutomationRecordingStatus,
   PreviewAutomationResizeInput,
@@ -59,7 +60,7 @@ const readonlyBrowserTool = <T extends Tool.Any>(tool: T): T =>
 
 const PreviewStatusTool = Tool.make("preview_status", {
   description:
-    "Omit tabId to refresh all attached native and server tabs, including tabs shared during this turn. Use each tab's browserAccess and ownedByCaller. Watch allows only preview_status, preview_snapshot and preview_wait_for. After a handover or reconnect, refresh the list and take a new snapshot before acting.",
+    "Omit tabId to refresh all of this conversation's tabs, in the user's desktop Nostreka, in remote Firefox and on this host, including tabs shared during this turn. `browser` names where a page runs, `unsupported` lists what that browser cannot do, and `opensIn` says where preview_open puts a new page. Use each tab's browserAccess and ownedByCaller. Watch allows only preview_status, preview_snapshot and preview_wait_for. After a handover or reconnect, refresh the list and take a new snapshot before acting. After downloading on a server tab, pass its tabId to get completed files and their local paths in downloads. Repeat for large transfers.",
   parameters: PreviewAutomationTabTargetInput,
   success: PreviewAutomationStatus,
   failure: PreviewToolFailure,
@@ -77,7 +78,7 @@ const EnvironmentPortTarget = BrowserNavigationTarget.members[1];
 const PreviewOpenTool = browserTool(
   Tool.make("preview_open", {
     description:
-      "Open a tab under this conversation. The default browser runs on the server. Use `profileId:'agent'` for an authorized isolated desktop tab or `profileId:'shared'` to ask for a personal tab. For an HTTP dev server on the agent host, pass `target:{kind:'environment-port',port}` and keep the server on loopback. Use `url` for a website. Omit `open` for a normal non-intrusive reveal, `open=false` to work in the background without requesting attention, or `open=true` to request attention. Reuses your current tab unless `tabId` or `reuseExistingTab=false` says otherwise. Parallel calls in one session must each use `reuseExistingTab=false`, then their own returned `tabId`.",
+      "Open a tab under this conversation. Omit `profileId` for automatic placement. Public HTTPS sites open in remote Firefox when connected. Development servers open in the conversation's authorized desktop Nostreka, or in Chromium on this host when no desktop is available. `browser` in the reply names the place. The page stays there, and an action that browser cannot do fails instead of running elsewhere. For an HTTP dev server on the agent host, pass `target:{kind:'environment-port',port}` and keep the server on loopback. Use `url` for a website. Use `profileId:'shared'` to ask for a personal tab. After a timeout the page may have opened, so check preview_status before calling again. Omit `open` for a normal non-intrusive reveal, `open=false` to work in the background without requesting attention, or `open=true` to request attention. Reuses your current tab unless `tabId` or `reuseExistingTab=false` says otherwise. Parallel calls in one session must each use `reuseExistingTab=false`, then their own returned `tabId`.",
     parameters: PreviewAutomationOpenInput.mapFields(
       (fields) => ({ ...fields, target: Schema.optional(EnvironmentPortTarget) }),
       { unsafePreserveChecks: true },
@@ -89,6 +90,17 @@ const PreviewOpenTool = browserTool(
     .annotate(Tool.Title, "Open browser preview")
     .annotate(Tool.Destructive, false),
 );
+
+const PreviewRequestTakeoverTool = safeBrowserTool(
+  Tool.make("preview_request_takeover", {
+    description:
+      "Ask the person to take over your current tab in the owner's Browser (remote Firefox). Give a short plain instruction. Choose a locator from the latest snapshot or a kind for a protected field, or omit both for a whole-page step. Private sign-in defaults on for kind and off otherwise. End your turn after asking. After the answer take a fresh preview_snapshot before continuing.",
+    parameters: PreviewRequestTakeoverInput,
+    success: Schema.Struct({ message: Schema.String }),
+    failure: PreviewToolFailure,
+    dependencies,
+  }).annotate(Tool.Title, "Ask for help on a page"),
+).annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenWithoutOwnerBrowser);
 
 const PreviewDialogTool = browserTool(
   Tool.make("preview_dialog", {
@@ -145,7 +157,7 @@ const PreviewSetAppearanceTool = safeBrowserTool(
 export const PreviewSnapshotTool = safeBrowserTool(
   Tool.make("preview_snapshot", {
     description:
-      "Use it only when the current request asks for browser work, including checking an edit in the browser. Never use it unasked to verify your own edit, or to repeat a snapshot from an earlier turn. Returns page state, elements, diagnostics and screenshot size. A native browser only supplies images and page errors for isolated agent tabs under your control. Target one element with `locator='aria-ref=<ref>'` from `accessibilityTree`. Native tabs expose the top-level page. Refs die on navigation, a new snapshot, or handoff. Text caps near 20 KB; where permitted, `preview_evaluate` reads more. To show a screenshot when asked: `save=true`, then embed ![alt](screenshotPath).",
+      "Use it only when the current request asks for browser work, including checking an edit in the browser. Never use it unasked to verify your own edit, or to repeat a snapshot from an earlier turn. Returns page state, elements, diagnostics, viewport size in CSS pixels when available and screenshot size in image pixels. In Firefox tabs the text and controls are those in view, so scroll for the rest. Target one element with `locator='aria-ref=<ref>'` from `accessibilityTree`. Refs die on navigation, a new snapshot, or handoff. Text caps near 20 KB; where permitted, `preview_evaluate` reads more. To show a screenshot when asked: `save=true`, then embed ![alt](screenshotPath).",
     parameters: Schema.Struct({
       ...PreviewAutomationTabTargetInput.fields,
       includeImage: Schema.optional(
@@ -168,7 +180,7 @@ export const PreviewSnapshotTool = safeBrowserTool(
 const PreviewActTool = browserTool(
   Tool.make("preview_act", {
     description:
-      "Act on the chosen tab. Target with `locator='aria-ref=<ref>'` from `preview_snapshot`; `x` and `y` go together. `timeoutMs` defaults to 15000. click: `button`, `clickCount` 1 to 3. type: literal `text`, `clear=true` replaces it. hover: shows menus or tooltips. select: `values` in one native <select>, by value or label; for a custom dropdown, click it open, then click the option. drag: `source` onto `target`. upload: absolute `paths` answer the file picker `preview_status` reports, [] cancels it, or a `locator` sets an <input type=file>. press: one `key`, such as 'Enter', with `modifiers`, to the focused element; click a field first to focus it. scroll: the tab, or one container with a locator; positive `deltaY` scrolls down, positive `deltaX` right.",
+      "Act on the chosen tab. Use `locator='aria-ref=<ref>'` from `preview_snapshot`. You can also click or drag at integer `x` and `y` in CSS pixels from the top left of `viewport` in `preview_snapshot` or `preview_status`. Multiply image x by viewport width / image width and y by viewport height / image height. On a 2560×1600 screenshot of a 1280×800 viewport, click image point (600,400) with `x=300,y=200`. In Firefox tabs, take a fresh snapshot this turn and after any change of page, scroll position or viewport. `timeoutMs` defaults to 15000. click: `button`, `clickCount` 1 to 3, optional `modifiers` (e.g. `Control`, `Meta`, `Shift`). type: literal `text`, `clear=true` replaces it. hover: shows menus or tooltips. select: `values` in one native <select>, by value or label; for a custom dropdown, click it open, then click the option. drag: `source` and `target` each take a locator string or `{x,y}`. Firefox tabs support mouse drags within one frame. Native HTML drag and drop and wheel zoom are unsupported. upload: absolute `paths` answer the file picker `preview_status` reports, [] cancels it, or a `locator` sets an <input type=file>. press: one `key`, such as 'Enter', with `modifiers`, to the focused element; click a field first to focus it. scroll: the tab, or one container with a locator; positive `deltaY` scrolls down, positive `deltaX` right.",
     parameters: PreviewAutomationActInput,
     success: Schema.Union([
       Schema.Struct({ ...PreviewAutomationSelectResult.fields, ...presentationFields }),
@@ -246,6 +258,7 @@ const PreviewCloseTool = browserTool(
 
 export const PreviewToolkit = Toolkit.make(
   PreviewCloseTool,
+  PreviewRequestTakeoverTool,
   PreviewDialogTool,
   PreviewStatusTool,
   PreviewOpenTool,
@@ -262,6 +275,7 @@ export const PreviewToolkit = Toolkit.make(
 
 export const PreviewStandardToolkit = Toolkit.make(
   PreviewCloseTool,
+  PreviewRequestTakeoverTool,
   PreviewDialogTool,
   PreviewStatusTool,
   PreviewOpenTool,

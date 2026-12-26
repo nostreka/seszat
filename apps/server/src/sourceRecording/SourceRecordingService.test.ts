@@ -37,7 +37,7 @@ type Hold = {
  * The real recorder over synthetic repositories. A hold parks the next working-tree
  * snapshot, or the next lookup of a run's baselines, until the test releases it.
  */
-function makeHarness() {
+function makeHarness(environmentId = "source-recording-test") {
   const holds: { capture: Hold | null; lookup: Hold | null } = { capture: null, lookup: null };
   const park = (step: keyof typeof holds) =>
     Effect.suspend(() => {
@@ -89,7 +89,7 @@ function makeHarness() {
     ),
     Layer.provide(
       Layer.succeed(ServerEnvironmentIdentity, {
-        getEnvironmentId: Effect.succeed(EnvironmentId.make("source-recording-test")),
+        getEnvironmentId: Effect.succeed(EnvironmentId.make(environmentId)),
       }),
     ),
     Layer.provide(SqlitePersistence.layerMemory),
@@ -430,6 +430,93 @@ it.live(
   },
 );
 
+// Catches Git maintenance in one attached repository refusing every turn until it finishes.
+it.live("starts a turn while Git still runs in its location", () => {
+  const harness = makeHarness();
+  return Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const registry = yield* SourceLocationRegistry.SourceLocationRegistry;
+    const recording = yield* SourceRecordingService.SourceRecordingService;
+    const store = yield* SourceLocationStore.SourceLocationStore;
+    const cwd = yield* makeRepository(yield* temporaryRoot, "busy");
+    const location = yield* registry.adopt({ cwd, mode: "working" });
+    const runId = RunId.make("run:busy");
+    const prepare = (baselineKey: string) =>
+      recording.prepare({ threadId, runId, cwd, baselineKey, location });
+    const state = store.get(location.id).pipe(Effect.map((stored) => stored?.health.state));
+    yield* prepare("idle");
+
+    // The launch file of a hook shell that is still alive: this process stands in for it.
+    const { spool } = gitRecordingHookPaths({
+      gitDirectory: location.gitDirectory!,
+      gitCommonDirectory: location.gitCommonDirectory!,
+    });
+    const launch = path.join(spool, `launch-${process.pid}-running0`);
+    yield* fs.writeFileString(launch, "");
+    const started = yield* prepare("running");
+    assert.strictEqual(started.headCommit, yield* git(cwd, ["rev-parse", "HEAD"]));
+    assert.strictEqual(yield* state, "incomplete");
+    assert.isTrue(yield* fs.exists(launch));
+    // The end of a turn and removal still wait for complete evidence.
+    assert.isTrue(
+      Result.isFailure(yield* recording.capture({ threadId, runId }).pipe(Effect.result)),
+    );
+    assert.isTrue(
+      Result.isFailure(yield* recording.beforeRemove({ path: cwd }).pipe(Effect.result)),
+    );
+
+    yield* fs.remove(launch);
+    yield* prepare("finished");
+    assert.strictEqual(yield* state, "ready");
+  }).pipe(Effect.scoped, Effect.provide(harness.layer));
+});
+
+// Catches loose refs piling up until Git packs them through the hooks, and that packing being
+// recorded as the deletion of every branch.
+it.live("packs refs at the end of a turn and tells packing from deletion", () => {
+  const harness = makeHarness();
+  return Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const registry = yield* SourceLocationRegistry.SourceLocationRegistry;
+    const recording = yield* SourceRecordingService.SourceRecordingService;
+    const cwd = yield* makeRepository(yield* temporaryRoot, "packed");
+    const location = yield* registry.adopt({ cwd, mode: "working" });
+    const runId = RunId.make("run:packed");
+    yield* recording.prepare({ threadId, runId, cwd, baselineKey: "packed", location });
+    const head = yield* git(cwd, ["rev-parse", "HEAD"]);
+    const loose = path.join(cwd, ".git", "refs", "seszat", "backlog");
+    yield* fs.makeDirectory(loose, { recursive: true });
+    yield* Effect.forEach(
+      Array.from({ length: 300 }, (_, index) => index),
+      (index) => fs.writeFileString(path.join(loose, `${index}`), `${head}\n`),
+    );
+    yield* recording.capture({ threadId, runId });
+    assert.isFalse(yield* fs.exists(path.join(loose, "0")));
+    assert.strictEqual(yield* git(cwd, ["rev-parse", "refs/seszat/backlog/0"]), head);
+
+    yield* git(cwd, ["branch", "kept"]);
+    yield* git(cwd, ["branch", "gone"]);
+    yield* git(cwd, ["pack-refs", "--all", "--prune"]);
+    yield* git(cwd, ["branch", "-D", "gone"]);
+    const { events } = yield* recording.read({ threadId, locationId: location.id });
+    const removals = (ref: string) =>
+      events.flatMap(({ payload }) =>
+        payload.type === "reference-transaction" && payload.phase === "committed"
+          ? payload.updates.filter(
+              (update) => update.ref === ref && /^0+$/.test(update.newOid),
+            )
+          : [],
+      );
+    assert.deepStrictEqual(
+      removals("refs/heads/kept").map((update) => update.resolvedOid),
+      [head],
+    );
+    assert.isNull(removals("refs/heads/gone").at(-1)?.resolvedOid);
+  }).pipe(Effect.scoped, Effect.provide(harness.layer));
+});
+
 // Catches dangling symlink cycles causing infinite recursion in ForgePathAccess.resolveTarget.
 it.live(
   "terminates on cyclic dangling symlinks and recognizes forge mirrors via single marker stat",
@@ -469,3 +556,113 @@ it.live(
       assert.isFalse(yield* access.isForgeMirror(worktree));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
+
+// Catches a development server being refused in, or taking over, a worktree the installed one records.
+it.live("records a worktree another environment already records without disturbing it", () => {
+  const installed = makeHarness("env:installed");
+  const development = makeHarness("env:development");
+  return Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const root = yield* temporaryRoot;
+    const repository = yield* makeRepository(root, "repo");
+    const cwd = path.join(root, "worktree");
+    yield* git(repository, ["worktree", "add", "-b", "feature", cwd]);
+
+    yield* Effect.gen(function* () {
+      const registry = yield* SourceLocationRegistry.SourceLocationRegistry;
+      const recording = yield* SourceRecordingService.SourceRecordingService;
+      const prepare = (baselineKey: string) =>
+        recording.prepare({ threadId, runId: null, cwd, baselineKey });
+      yield* prepare("first");
+      const location = yield* registry.adopt({ cwd, mode: "working" });
+      const paths = gitRecordingHookPaths({
+        gitDirectory: location.gitDirectory!,
+        gitCommonDirectory: location.gitCommonDirectory!,
+      });
+      // Released versions published one marker for every environment.
+      const markers = path.dirname(paths.binding);
+      const shared = path.join(markers, "location.json");
+      yield* fs.rename(path.join(markers, "location-env%3Ainstalled.json"), shared);
+      const files = [
+        shared,
+        paths.binding,
+        paths.manifest,
+        path.join(location.gitCommonDirectory!, "config"),
+      ];
+      const before = yield* Effect.forEach(files, (file) => fs.readFileString(file));
+
+      yield* Effect.gen(function* () {
+        const registry = yield* SourceLocationRegistry.SourceLocationRegistry;
+        const recording = yield* SourceRecordingService.SourceRecordingService;
+        const runId = RunId.make("run:development");
+        const baseline = yield* recording.prepare({ threadId, runId, cwd, baselineKey: "dev" });
+        assert.notStrictEqual(baseline.locationId, location.id);
+        yield* git(cwd, ["commit", "--allow-empty", "-m", "development"]);
+        yield* recording.capture({ threadId, runId });
+        const read = yield* recording.read({ threadId, locationId: baseline.locationId });
+        assert.strictEqual(read.health.state, "incomplete");
+        assert.include(read.health.error, "Another Seszat environment");
+        assert.includeMembers(
+          read.events.map((event) => event.payload.type),
+          ["reflog", "checkpoint"],
+        );
+
+        // A copied repository carries this environment's marker and stays refused.
+        yield* recording.prepare({ threadId, runId: null, cwd: repository, baselineKey: "main" });
+        const copy = path.join(root, "copy");
+        yield* fs.copy(repository, copy);
+        const copied = yield* Effect.result(registry.adopt({ cwd: copy, mode: "working" }));
+        assert.isTrue(Result.isFailure(copied));
+        if (Result.isFailure(copied))
+          assert.include(copied.failure.message, "different directory instance");
+
+        yield* recording.releaseThread(threadId);
+      }).pipe(Effect.provide(development.layer, { local: true }));
+
+      assert.deepStrictEqual(
+        yield* Effect.forEach(files, (file) => fs.readFileString(file)),
+        before,
+      );
+      yield* registry.validate(location);
+      const again = yield* prepare("second");
+      assert.strictEqual(again.locationId, location.id);
+      const read = yield* recording.read({ threadId, locationId: location.id });
+      assert.strictEqual(read.health.state, "ready");
+      assert.include(
+        read.events.map((event) => event.payload.type),
+        "reference-transaction",
+      );
+    }).pipe(Effect.provide(installed.layer));
+  }).pipe(Effect.provide(installed.layer), Effect.scoped);
+});
+
+// Catches captures and release failing for good once the environment that owned the recorder leaves.
+it.live("keeps recording when the other environment leaves and takes over on the next turn", () => {
+  const installed = makeHarness("env:installed");
+  const development = makeHarness("env:development");
+  return Effect.gen(function* () {
+    const cwd = yield* makeRepository(yield* temporaryRoot, "repo");
+    const owner = yield* SourceRecordingService.SourceRecordingService;
+    yield* owner.prepare({ threadId, runId: null, cwd, baselineKey: "installed" });
+    yield* Effect.gen(function* () {
+      const recording = yield* SourceRecordingService.SourceRecordingService;
+      const runId = RunId.make("run:development");
+      const { locationId } = yield* recording.prepare({
+        threadId,
+        runId,
+        cwd,
+        baselineKey: "first",
+      });
+      const health = recording
+        .read({ threadId, locationId })
+        .pipe(Effect.map((read) => read.health.state));
+      yield* owner.releaseThread(threadId);
+      yield* recording.capture({ threadId, runId });
+      assert.strictEqual(yield* health, "incomplete");
+      yield* recording.prepare({ threadId, runId: null, cwd, baselineKey: "second" });
+      assert.strictEqual(yield* health, "ready");
+      yield* recording.releaseThread(threadId);
+    }).pipe(Effect.provide(development.layer, { local: true }));
+  }).pipe(Effect.provide(installed.layer), Effect.scoped);
+});

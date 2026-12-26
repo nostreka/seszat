@@ -1,5 +1,8 @@
+import { ServerSettingsService } from "../serverSettings.ts";
+import * as Effect from "effect/Effect";
 import * as ApplicationAgents from "./ApplicationAgents.ts";
 import * as AutomaticWorkAdmission from "../maintenance/AutomaticWorkAdmission.ts";
+import * as WorkspaceStorageReservations from "../maintenance/WorkspaceStorageReservations.ts";
 import * as ThreadRetentionService from "./ThreadRetentionService.ts";
 import * as WorkspaceMaintenance from "../maintenance/WorkspaceMaintenanceService.ts";
 import { ProviderHistoryMaintenanceLive } from "../maintenance/ProviderHistoryRuntime.ts";
@@ -11,6 +14,7 @@ import {
 import { layer as sourceLocationRestoreQueueLayer } from "../sourceRecording/SourceLocationRestoreQueue.ts";
 import { layer as sourceLocationStoreLayer } from "../sourceRecording/SourceLocationStore.ts";
 import { layer as conversationLocationServiceLayer } from "../conversationLocations/ConversationLocationService.ts";
+import { layer as repositoryCheckoutsLayer } from "../conversationLocations/RepositoryCheckouts.ts";
 import { layer as workingLocationPreparationLayer } from "../workspace/WorkingLocationPreparation.ts";
 import { layer as gitVcsDriverLayer } from "../vcs/GitVcsDriver.ts";
 import { layer as projectFileLoaderLayer } from "../project/T3ProjectFileLoader.ts";
@@ -90,6 +94,8 @@ import * as ThreadForkService from "./ThreadForkService.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
+import * as ConversationLocationStore from "../conversationLocations/ConversationLocationStore.ts";
+import * as ManagedPnpmStore from "../workspace/ManagedPnpmStore.ts";
 import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
 import * as AgentSourceControlEnvironment from "../sourceControl/AgentSourceControlEnvironment.ts";
 import * as TaskFolderStore from "../workspace/TaskFolderStore.ts";
@@ -103,7 +109,12 @@ const layerWorkspaceFoldersProvided = WorkspaceFolders.layer.pipe(
   Layer.provide(Layer.mergeAll(ProjectStore.layer, TaskFolderStore.layer, GitVcsDriver.layer)),
 );
 
+export const layerManagedPnpmStore = ManagedPnpmStore.layer.pipe(
+  Layer.provide(ConversationLocationStore.layer),
+);
+
 const layerRuntimePolicyProvided = RuntimePolicy.layer.pipe(
+  Layer.provide(layerManagedPnpmStore),
   Layer.provide(layerWorkspaceFoldersProvided),
   Layer.provide(OwnerInstructions.layer),
   Layer.provide(ApplicationAgents.layer),
@@ -140,7 +151,7 @@ export const layerProjectService = ProjectService.layer.pipe(
   ),
 );
 
-const layerProviderEventIngestorProvided = ProviderEventIngestor.layer.pipe(
+export const layerProviderEventIngestorProvided = ProviderEventIngestor.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
       layerEventSink,
@@ -197,6 +208,7 @@ const layerProviderTurnStartServiceProvided = ProviderTurnStartService.layer.pip
   Layer.provide(
     Layer.mergeAll(
       DelegateLaunches.layer,
+      EffectOutbox.layer,
       BackgroundCompactionService.layer,
       layerContextHandoffServiceProvided,
       layerEventSink,
@@ -302,6 +314,7 @@ const layerThreadManagementProvided = ThreadManagementService.layerWithWorktreeR
   ),
 );
 export const layerProjectSetupScriptRunner = ProjectSetupScriptRunner.layer.pipe(
+  Layer.provide(layerManagedPnpmStore),
   Layer.provide(Layer.merge(layerProjectService, projectFileLoaderLayer)),
   // Whether a thread came from a linked environment, which skips setup.
   Layer.provide(ProjectionStore.layer),
@@ -366,6 +379,39 @@ export const layerProviderContinuationWorkerProvided = ProviderContinuationServi
 const layerThreadTitleRegenerationProvided = ThreadTitleRegenerationService.layer.pipe(
   Layer.provide(Layer.merge(layerThreadManagementProvided, ProjectStore.layer)),
 );
+const layerStorageReservations = Layer.effect(
+  WorkspaceStorageReservations.WorkspaceStorageReservations,
+  Effect.gen(function* () {
+    const settings = yield* ServerSettingsService;
+    const maintenance = yield* WorkspaceMaintenance.WorkspaceMaintenanceService;
+    return yield* WorkspaceStorageReservations.make({
+      setupBytes: settings.getSettings.pipe(
+        Effect.map(({ storageCleanup }) =>
+          storageCleanup.setupReserveGiB === undefined
+            ? WorkspaceStorageReservations.DEFAULT_WORKSPACE_SETUP_BYTES
+            : storageCleanup.setupReserveGiB * 1024 ** 3,
+        ),
+        Effect.orElseSucceed(() => WorkspaceStorageReservations.DEFAULT_WORKSPACE_SETUP_BYTES),
+      ),
+      recover: (preparing) =>
+        Effect.gen(function* () {
+          const { storageCleanup } = yield* settings.getSettings;
+          yield* maintenance.run({
+            apply: true,
+            managedOnly: true,
+            preparing,
+            ...(storageCleanup.managedRetention && { retention: storageCleanup.managedRetention }),
+            budgetGiB: storageCleanup.managedBudgetGiB,
+          });
+        }).pipe(
+          Effect.catch(() =>
+            Effect.logWarning("Unable to reclaim managed workspace storage before setup."),
+          ),
+        ),
+    });
+  }),
+);
+
 const layerThreadRetentionProvided = ThreadRetentionService.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
@@ -373,14 +419,17 @@ const layerThreadRetentionProvided = ThreadRetentionService.layer.pipe(
       layerThreadLifecycleProvided,
       layerCheckpointServiceProvided,
       ProjectStore.layer,
-      WorkspaceMaintenance.layer,
       ProviderHistoryMaintenanceLive,
     ),
   ),
 );
+const layerRepositoryCheckouts = repositoryCheckoutsLayer.pipe(
+  Layer.provide(Layer.mergeAll(ProjectStore.layer, sourceLocationStoreLayer, gitVcsDriverLayer)),
+);
 const layerConversationLocationsProvided = conversationLocationServiceLayer.pipe(
   Layer.provide(
     Layer.mergeAll(
+      layerRepositoryCheckouts,
       layerThreadManagementProvided,
       layerProviderTurnControlServiceProvided,
       layerWorkingLocationPreparation,
@@ -398,6 +447,7 @@ const layerModelRoutingProvided = modelRoutingLayer;
 const layerEffectExecutorProvided = EffectWorker.layerExecutor.pipe(
   Layer.provide(
     Layer.mergeAll(
+      EffectOutbox.layer,
       layerRunFinalizationServiceProvided,
       layerCheckpointRollbackServiceProvided,
       layerProviderSessionManagerProvided,
@@ -428,6 +478,7 @@ const layerProviderRuntimeRecoveryProvided = ProviderRuntimeRecoveryService.laye
 const layerLocationEffectExecutorProvided = EffectWorker.layerExecutorWithLocations.pipe(
   Layer.provide(
     Layer.mergeAll(
+      EffectOutbox.layer,
       layerRunFinalizationServiceProvided,
       layerCheckpointRollbackServiceProvided,
       layerProviderSessionManagerProvided,
@@ -575,6 +626,7 @@ export const layerProduction = Layer.mergeAll(
   ConversationChangesLive,
   layerSourceLocationRestoreQueueProvided,
   layerWorkingLocationPreparation,
+  layerRepositoryCheckouts,
   layerThreadImportProvided,
   layerScheduledTaskProvided,
   layerWorkflowsProvided,
@@ -589,7 +641,10 @@ export const layerProduction = Layer.mergeAll(
   EffectOutbox.layerPruneWorker.pipe(Layer.provide(EffectOutbox.layer)),
 ).pipe(
   Layer.provide(ResourceCleanupService.layer.pipe(Layer.provide(layerScheduledTaskProvided))),
-  Layer.provide(AutomaticWorkAdmission.layer),
+  Layer.provide(AutomaticWorkAdmission.layerRecovering),
+  // One instance: every preparation must see the storage the others hold.
+  Layer.provideMerge(layerStorageReservations),
+  Layer.provideMerge(WorkspaceMaintenance.layer),
   Layer.provideMerge(layerModelRoutingProvided),
   Layer.provideMerge(layerLeaves),
   Layer.provideMerge(layerProjectService),

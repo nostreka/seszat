@@ -8,6 +8,7 @@ import {
   AuthStandardClientScopes,
   EnvironmentId,
   ProviderInstanceId,
+  ScheduledTaskId,
   ThreadId,
   type OrchestrationV2AppThread,
 } from "@seszat/contracts";
@@ -446,12 +447,77 @@ it("enforces personal-threads DB membership for owner threads/subagents and bloc
         senderSubject: "krzysztof",
       }),
     );
-    // Scheduled/wake runs on Dad's thread have no senderSubject and remain eligible.
+    // A local MCP client without a caller thread acts for the environment owner.
+    const client = { createdBy: "agent", creationSource: "mcp" } as const;
+    assert.notEqual(Guidance.turnSender(dadsThread, client), "owner");
+    assert.isTrue(Guidance.messageExcludesOwnerLibrary(dadsThread, client));
+    // Wake runs on Dad's thread have no senderSubject and remain eligible.
     assert.isFalse(
       Guidance.messageExcludesOwnerLibrary(dadsThread, {
         createdBy: "agent",
         senderSubject: undefined,
       }),
+    );
+    // Scheduled tasks on another person's thread get that person's library only when they own the task.
+    const scheduledTaskId = ScheduledTaskId.make("scheduled-task:1");
+    assert.isTrue(
+      Guidance.messageExcludesOwnerLibrary(dadsThread, {
+        createdBy: "user",
+        creationSource: "web",
+        scheduledTaskId,
+        senderSubject: undefined,
+      }),
+    );
+    assert.isTrue(
+      Guidance.messageExcludesOwnerLibrary(dadsThread, {
+        createdBy: "agent",
+        creationSource: "web",
+        scheduledTaskId,
+        senderSubject: undefined,
+      }),
+    );
+    assert.isTrue(
+      Guidance.messageExcludesOwnerLibrary(dadsThread, {
+        createdBy: "agent",
+        creationSource: "mcp",
+        scheduledTaskId,
+        senderSubject: undefined,
+      }),
+    );
+    assert.isTrue(
+      Guidance.messageExcludesOwnerLibrary(dadsThread, {
+        createdBy: "user",
+        creationSource: "web",
+        scheduledTaskId,
+        senderSubject: "anna",
+      }),
+    );
+    assert.isFalse(
+      Guidance.messageExcludesOwnerLibrary(dadsThread, {
+        createdBy: "user",
+        creationSource: "web",
+        scheduledTaskId,
+        senderSubject: "krzysztof",
+      }),
+    );
+    assert.isFalse(
+      Guidance.messageExcludesOwnerLibrary(dadsThread, {
+        createdBy: "agent",
+        creationSource: "mcp",
+        scheduledTaskId,
+        senderSubject: "krzysztof",
+      }),
+    );
+    assert.isFalse(
+      Guidance.messageExcludesOwnerLibrary(
+        { ownerSubject: null },
+        {
+          createdBy: "user",
+          creationSource: "web",
+          scheduledTaskId,
+          senderSubject: undefined,
+        },
+      ),
     );
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -507,6 +573,50 @@ it("gives the owner library to full-access link work and same-owner thread sends
   });
   assert.isFalse(Guidance.eligibleOwnerThread(adopted, "draugr"));
   assert.isTrue(Guidance.messageExcludesOwnerLibrary(adopted, { createdBy: "agent", linkedSender }));
+});
+
+// A moved thread's continuation has no session stamp and used to lose the library on its next hop.
+it("keeps the library only on descendants of a full-access import", () => {
+  const continuation = {
+    createdBy: "agent",
+    linkedSender: {
+      environmentId: EnvironmentId.make("laptop"),
+      threadId: ThreadId.make("source"),
+      title: "Source",
+    },
+  } as const;
+  const excludes = (access: "full-access" | "auto", senderLinkId?: string) => {
+    const sourceSender = Guidance.turnSender(
+      { ownerSubject: null, linkOrigin: { access, sessionId: "link", label: "Laptop" } },
+      { ...continuation, context: { version: 1, records: [], senderLinkId } },
+    );
+    return Guidance.messageExcludesOwnerLibrary(
+      { ownerSubject: null },
+      { createdBy: "agent", context: { version: 1, records: [], sourceSender } },
+    );
+  };
+  assert.isFalse(excludes("full-access"));
+  assert.isTrue(excludes("full-access", "other"));
+  assert.isTrue(excludes("auto"));
+});
+
+// A fenced link may correct its own work, but another session or thread must wait.
+it("scopes linked steering to the authenticated session and sender thread", () => {
+  const target = { ownerSubject: null };
+  const from = (sessionId: string, id = "parent", title = "Remote") =>
+    Guidance.turnSender(target, {
+      createdBy: "agent",
+      linkedSender: {
+        environmentId: EnvironmentId.make("other"),
+        threadId: ThreadId.make(id),
+        title,
+      },
+      context: { version: 1, records: [], senderLinkId: sessionId },
+    });
+  const started = from("link");
+  assert.deepEqual(from("link", "parent", "Renamed"), started);
+  assert.notDeepEqual(from("other"), started);
+  assert.notDeepEqual(from("link", "other"), started);
 });
 
 // Owner library registration must require an authenticated owner session with no tools or installation key.

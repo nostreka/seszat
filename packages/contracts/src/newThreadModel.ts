@@ -1,7 +1,7 @@
 import type { ProjectId } from "./baseSchemas.ts";
 import type { ModelSelection } from "./modelSelection.ts";
 import type { ServerProviderUsageWindow } from "./providerUsageLimits.ts";
-import { isProviderAvailable, type ServerProvider } from "./server.ts";
+import { isProviderAvailable, offersProviderModels, type ServerProvider } from "./server.ts";
 import {
   providerMatchesRole,
   resolveProjectProviderInstanceEnabled,
@@ -48,7 +48,7 @@ export function exhaustedUsageWindow(
   const exhausted = windows.filter(
     (window) =>
       !(hasClaudePlanWindows && window.id === "monthly_spend") &&
-      (window.usedPercent ?? 0) >= 100 &&
+      (window.exhausted ?? (window.usedPercent ?? 0) >= 100) &&
       (model == null || window.modelIds === undefined || window.modelIds.includes(model)) &&
       (model == null ||
         window.providerIds === undefined ||
@@ -189,10 +189,11 @@ function defaultThreadModel(
     if (
       !provider.enabled ||
       !provider.installed ||
-      provider.status !== "ready" ||
+      !offersProviderModels(provider) ||
       provider.auth.status === "unauthenticated" ||
       !isProviderAvailable(provider) ||
-      (projectId === null && provider.supportsRepositoryFree === false) ||
+      // An application agent works in an empty directory of its own.
+      (projectId === null && !applicationAgent && provider.supportsRepositoryFree === false) ||
       !resolveProjectProviderInstanceEnabled(
         settings,
         projectId,

@@ -45,6 +45,7 @@ import * as HtmlRender from "../htmlRender/HtmlRender.ts";
 import * as MilestoneEvents from "../milestones/MilestoneEvents.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as ApplicationAgents from "../orchestration-v2/ApplicationAgents.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as PullRequestWatchService from "../pullRequest/PullRequestWatchService.ts";
@@ -89,6 +90,7 @@ import { WorkflowToolkit } from "./toolkits/workflow/tools.ts";
 import * as WorkflowHandlers from "./toolkits/workflow/handlers.ts";
 import * as ThreadHandlers from "./toolkits/thread/handlers.ts";
 import * as ThreadMetadataMcpService from "./ThreadMetadataMcpService.ts";
+import * as ApplicationToolsMcp from "./ApplicationToolsMcp.ts";
 import * as McpSessionRegistry from "./McpSessionRegistry.ts";
 import * as PreviewAutomationBroker from "./PreviewAutomationBroker.ts";
 import * as OrchestratorHandlers from "./toolkits/orchestrator/handlers.ts";
@@ -341,7 +343,9 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
   );
   const pullRequests = yield* Effect.serviceOption(PullRequestService.PullRequestService);
   const projections = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
+  const threads = yield* Effect.serviceOption(ThreadManagementService.ThreadManagementService);
   const sessions = yield* Effect.serviceOption(SessionStore.SessionStore);
+  const applications = yield* Effect.serviceOption(ApplicationAgents.ApplicationAgents);
   // Auth runs once per request, so a response that streams on ends when the outside client's
   // session is revoked or expires. `events/stream` ends itself first with
   // `notifications/events/terminated`, which cutting the body here would lose.
@@ -471,6 +475,23 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     const origin = Option.getOrUndefined(Option.map(requestUrl(request), (url) => url.origin));
     const forge =
       limited.thread === undefined ? undefined : yield* lookupForge(limited.thread.threadId);
+    // Providers can cache this list before the first turn. Pairing and the live
+    // Browser connection can both change during a session, so check them at call time.
+    const ownerBrowser =
+      limited.thread !== undefined &&
+      limited.client === undefined &&
+      limited.capabilities.has("preview") &&
+      Option.isSome(threads) &&
+      (yield* threads.value.getThreadShell(limited.thread.threadId).pipe(
+        Effect.map(
+          (shell) =>
+            shell !== null &&
+            shell.ownerSubject == null &&
+            shell.linkOrigin === undefined &&
+            shell.delegatedFrom == null,
+        ),
+        Effect.orElseSucceed(() => false),
+      ));
     const toolExposure = parseMcpToolExposureMode(request.headers[MCP_TOOL_EXPOSURE_HEADER]);
     return {
       ...limited,
@@ -479,6 +500,7 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
           ? request.headers[McpInvocationContext.QUESTION_CURSOR_HEADER]
           : undefined,
       linkedEnvironments: linksDisabled === undefined,
+      ownerBrowser,
       workflows,
       threadGroups,
       origin,
@@ -493,6 +515,12 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     if (request.headers.origin !== undefined) return HttpServerResponse.empty({ status: 403 });
     const admitted = yield* authenticateRequest(request);
     if (HttpServerResponse.isHttpServerResponse(admitted)) return admitted;
+    if (admitted.thread?.application === true) {
+      return yield* ApplicationToolsMcp.respond(
+        request,
+        Option.getOrUndefined(applications)?.turnTools(admitted.thread.threadId),
+      );
+    }
     if (yield* isUndefinedNotification(request)) return HttpServerResponse.empty({ status: 202 });
     const linkExpiresAt = admitted.client?.linkExpiresAt;
     return yield* httpEffect.pipe(
@@ -644,7 +672,7 @@ const boundSnapshotMetadata = (metadata: SnapshotMetadata) => {
   }
   if (visibleTextChars < metadata.visibleText.length) {
     omitted.push(
-      `visibleText after ${visibleTextChars} characters (use preview_evaluate for more)`,
+      `visibleText after ${visibleTextChars} characters (scroll for more, or use preview_evaluate where scripts are allowed)`,
     );
   }
   if (ariaTree !== undefined && ariaTreeChars < ariaTree.length) {
@@ -840,7 +868,11 @@ const registerPreviewSnapshot = Effect.fn("McpHttpServer.registerPreviewSnapshot
                   readonly width: number;
                   readonly height: number;
                 };
-                readonly fullScreenshot?: { readonly data: string };
+                readonly fullScreenshot?: {
+                  readonly data: string;
+                  readonly width: number;
+                  readonly height: number;
+                };
               };
               const { screenshot, fullScreenshot, ...page } = snapshot;
               const includeImage = payload?.includeImage === true;
@@ -869,6 +901,11 @@ const registerPreviewSnapshot = Effect.fn("McpHttpServer.registerPreviewSnapshot
                 const saved = {
                   url: cutText(snapshot.url, MAX_SNAPSHOT_IDENTIFIER_CHARS),
                   screenshotPath,
+                  viewport: page.viewport,
+                  screenshot: {
+                    width: (fullScreenshot ?? screenshot).width,
+                    height: (fullScreenshot ?? screenshot).height,
+                  },
                 };
                 return new McpSchema.CallToolResult({
                   isError: false,

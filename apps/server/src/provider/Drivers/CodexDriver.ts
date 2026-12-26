@@ -628,6 +628,7 @@ export const CodexDriver: ProviderDriver<
       beforeUpdate: codexHelper.invalidateAll,
       orchestrationAdapter,
       textGeneration,
+      generateEphemeral: textGeneration.generateEphemeral,
       investigatesCheckout: true,
     } satisfies ProviderInstance;
   }),

@@ -6,6 +6,7 @@ import {
   EnvironmentId,
   ThreadId,
   type PreviewAutomationOperation,
+  type PreviewAutomationResizeResult,
   type PreviewAutomationStatus,
   type PreviewAutomationSnapshot,
 } from "@seszat/contracts";
@@ -21,6 +22,8 @@ it.effect("uses one bound Firefox tab across broker, catalog and viewer handoff"
   Effect.gen(function* () {
     const path = `/tmp/gecko-${crypto.randomUUID()}.sock`;
     const commands: Record<string, unknown>[] = [];
+    let size: unknown[] | undefined;
+    let clickModifiers = false;
     let loseReply = false;
     const url = "https://example.org/";
     const host = createServer((socket) => {
@@ -32,6 +35,7 @@ it.effect("uses one bound Firefox tab across broker, catalog and viewer handoff"
           const q = JSON.parse(pending.slice(0, index));
           pending = pending.slice(index + 1);
           commands.push(q);
+          if (q.op === "resize") size = [q.width, q.height, 2];
           if (q.op === "bind") continue;
           if (loseReply) {
             loseReply = false;
@@ -46,15 +50,31 @@ it.effect("uses one bound Firefox tab across broker, catalog and viewer handoff"
                     url,
                     title: "Example",
                     rev: 9,
+                    ...(size ? { size } : {}),
+                    ...(clickModifiers ? { clickModifiers: true } : {}),
                     y: 0,
                     text: "Page",
                     controls: [
                       { id: 7, name: "Go", x: 12, v: 45 },
                       { id: 8, name: "Search", field: true, x: 15, v: 16 },
+                      { id: 13, name: "Message", rich: true, x: 30, v: 70 },
+                      {
+                        id: 9,
+                        name: "Choice",
+                        x: 22,
+                        v: 50,
+                        options: [
+                          { id: 10, label: "One", value: "1", selected: true },
+                          { id: 11, label: "Two", value: "2" },
+                          { id: 12, label: "Three", value: "3", disabled: true },
+                        ],
+                      },
                     ],
+                    ...(q.op === "select" ? { selected: [q.option === 11 ? "2" : "1"] } : {}),
                     ...(q.op === "point" && q.id === 8
                       ? { focus: { id: 8, value: "old", start: 3, end: 3 } }
                       : {}),
+                    ...(q.id === 13 ? { rich: { id: 13 } } : {}),
                     loginScope: "thread",
                     newTabScope: "thread",
                   },
@@ -134,6 +154,27 @@ it.effect("uses one bound Firefox tab across broker, catalog and viewer handoff"
     const snap = yield* invoke<PreviewAutomationSnapshot>("snapshot", {}, tabId);
     expect(snap.screenshot.width).toBe(1280);
     expect(snap.accessibilityTree).toContain("[ref=t3-1-e7]");
+    expect(snap.accessibilityTree).toContain('combobox "Choice" [ref=t3-1-e9]');
+    expect(snap.accessibilityTree).toContain('option "One" value="1" [selected]');
+    expect(snap.accessibilityTree).toContain('option "Three" value="3" [disabled]');
+    const select = (...values: string[]) =>
+      invoke("select", { locator: "aria-ref=t3-1-e9", values }, tabId);
+    expect(yield* select("Two")).toEqual({ selected: ["2"] });
+    expect(commands.at(-1)).toMatchObject({
+      op: "select",
+      id: 9,
+      option: 11,
+      rev: 9,
+      x: 22,
+      v: 50,
+      y: 0,
+      metadataOnly: true,
+    });
+    expect(yield* select("1")).toEqual({ selected: ["1"] });
+    const afterSelect = commands.length;
+    yield* Effect.flip(select("Three"));
+    yield* Effect.flip(select("One", "Two"));
+    expect(commands).toHaveLength(afterSelect);
     const click = invoke("click", { locator: "aria-ref=t3-1-e7" }, tabId);
     yield* click;
     expect(commands.at(-1)).toMatchObject({
@@ -144,10 +185,84 @@ it.effect("uses one bound Firefox tab across broker, catalog and viewer handoff"
       v: 45,
       metadataOnly: true,
     });
-    yield* invoke("type", { locator: "aria-ref=t3-1-e8", text: "hello", clear: true }, tabId);
-    expect(commands.at(-1)).toMatchObject({ op: "edit", id: 8, value: "hello", start: 5, end: 5 });
+    // An older worker must refuse modified clicks rather than running a plain click.
+    const beforeMod = commands.length;
+    expect(
+      (yield* Effect.flip(
+        invoke("click", { locator: "aria-ref=t3-1-e7", modifiers: ["Control"] }, tabId),
+      ))._tag,
+    ).toBe("PreviewAutomationUnsupportedClientError");
+    expect(commands).toHaveLength(beforeMod);
+    for (const action of [
+      invoke("click", { x: 1, y: 1 }, tabId),
+      invoke("click", { locator: "aria-ref=t3-1-e7", clickCount: 2 }, tabId),
+      invoke("drag", { source: { x: 1, y: 1 }, target: { x: 2, y: 2 } }, tabId),
+    ]) {
+      expect((yield* Effect.flip(action)).message).toContain("Update Browser");
+    }
+    expect(commands.slice(beforeMod).every((command) => command.op === "inspect")).toBe(true);
+    clickModifiers = true;
+    yield* invoke("snapshot", {}, tabId);
+    yield* invoke("click", { locator: "aria-ref=t3-2-e7", modifiers: ["Control"] }, tabId);
+    expect(commands.at(-1)).toMatchObject({ op: "point", id: 7, ctrl: true, metadataOnly: true });
+    expect(commands.at(-1)).not.toHaveProperty("shift");
+    yield* invoke("click", { locator: "aria-ref=t3-2-e7", modifiers: ["Meta"] }, tabId);
+    expect(commands.at(-1)).toMatchObject({ op: "point", id: 7, ctrl: true, metadataOnly: true });
+    yield* invoke("click", { locator: "aria-ref=t3-2-e7", modifiers: ["Shift"] }, tabId);
+    expect(commands.at(-1)).toMatchObject({ op: "point", id: 7, shift: true, metadataOnly: true });
+    expect(commands.at(-1)).not.toHaveProperty("ctrl");
+    yield* invoke("click", { locator: "aria-ref=t3-2-e7", modifiers: ["Meta", "Shift"] }, tabId);
+    expect(commands.at(-1)).toMatchObject({
+      op: "point",
+      id: 7,
+      ctrl: true,
+      shift: true,
+      metadataOnly: true,
+    });
+    expect(
+      (yield* Effect.flip(
+        invoke("click", { locator: "aria-ref=t3-2-e7", modifiers: ["Alt"] }, tabId),
+      ))._tag,
+    ).toBe("PreviewAutomationUnsupportedClientError");
+    yield* invoke("type", { locator: "aria-ref=t3-2-e8", text: "hello", clear: true }, tabId);
+    // Without this flag the worker takes a number field for one that only a person fills in.
+    expect(commands.at(-1)).toMatchObject({
+      op: "edit",
+      id: 8,
+      value: "hello",
+      start: 5,
+      end: 5,
+      metadataOnly: true,
+    });
     yield* invoke("press", { key: "Enter" }, tabId);
     expect(commands.at(-1)).toMatchObject({ op: "key", id: 8, key: "Enter", metadataOnly: true });
+    // A rich text editor takes ordered keys and text, never a rewritten value.
+    const typed = commands.length;
+    const message = { locator: "aria-ref=t3-2-e13", text: "Dzień dobry", clear: true };
+    yield* invoke("type", message, tabId);
+    yield* invoke("press", { key: "B", modifiers: ["Meta"] }, tabId);
+    yield* invoke("press", { key: "!" }, tabId);
+    expect(commands.slice(typed)).toMatchObject([
+      { op: "point", id: 13 },
+      { op: "key", id: 13, key: "a", ctrl: true },
+      { op: "key", id: 13, key: "Delete" },
+      { op: "insert", id: 13, text: "Dzień dobry", paste: false },
+      { op: "key", id: 13, key: "b", ctrl: true, shift: false },
+      { op: "insert", id: 13, text: "!" },
+    ]);
+    // An older worker reports no size and keeps every tab at 1280 × 800.
+    const phone = { mode: "freeform", width: 390, height: 844 };
+    expect((yield* Effect.flip(invoke("resize", phone, tabId)))._tag).toBe(
+      "PreviewAutomationUnsupportedClientError",
+    );
+    expect(commands.at(-1)?.op).toBe("inspect");
+    size = [1280, 800, 2];
+    expect(yield* invoke<PreviewAutomationResizeResult>("resize", phone, tabId)).toMatchObject({
+      setting: { _tag: "freeform" },
+      viewport: { width: 390, height: 844 },
+    });
+    expect(commands.at(-1)).toEqual({ op: "resize", width: 390, height: 844, metadataOnly: true });
+    expect((yield* invoke("status", {}, tabId)).viewport).toEqual({ width: 390, height: 844 });
     yield* invoke("scroll", { deltaY: 10 }, tabId);
     expect(commands.at(-1)).toMatchObject({ op: "sync", metadataOnly: true });
     const params = {
@@ -189,6 +304,7 @@ it.effect("uses one bound Firefox tab across broker, catalog and viewer handoff"
     // Even a read queued before takeover must not run under the new private grant.
     yield* viewer.input({ type: "gecko", id: 6, receivedGeneration: 0, command: { op: "attach" } });
     yield* Effect.flip(invoke("snapshot", {}, tabId));
+    yield* Effect.flip(select("Two"));
     yield* Effect.flip(click);
     expect(commands).toHaveLength(count);
     yield* viewer.input({
@@ -198,6 +314,7 @@ it.effect("uses one bound Firefox tab across broker, catalog and viewer handoff"
     });
     expect(commands.at(-1)).toEqual({ op: "profile", scope: "shared" });
     yield* viewer.input({ type: "releaseControl" });
+    yield* Effect.flip(select("Two"));
     yield* Effect.flip(click);
     // A lost write may already have taken effect. Recovery only observes the existing tab.
     const start = commands.length;

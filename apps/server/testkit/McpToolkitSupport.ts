@@ -36,6 +36,7 @@ import * as ThreadImportService from "../src/orchestration-v2/ThreadImportServic
 import * as ThreadLaunch from "../src/orchestration-v2/ThreadLaunchService.ts";
 import { ModelRoutingService } from "../src/orchestration-v2/ModelRoutingService.ts";
 import { AutomaticWorkAdmission } from "../src/maintenance/AutomaticWorkAdmission.ts";
+import { WorkspaceStorageReservations } from "../src/maintenance/WorkspaceStorageReservations.ts";
 import { sourceRecordingTestLayer } from "../src/testkit/SourceRecording.ts";
 import * as WorkingLocationPreparation from "../src/workspace/WorkingLocationPreparation.ts";
 import { conversationContextTestLayer } from "./ProviderTurnStartFixtures.ts";
@@ -79,6 +80,7 @@ import * as VcsDriverRegistry from "../src/vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../src/vcs/VcsProcess.ts";
 import * as VcsProjectConfig from "../src/vcs/VcsProjectConfig.ts";
 import * as LayoutCommandApprovals from "../src/workspace/LayoutCommandApprovals.ts";
+import * as ManagedPnpmStore from "../src/workspace/ManagedPnpmStore.ts";
 import * as TaskFolders from "../src/workspace/TaskFolders.ts";
 import * as TaskFolderStore from "../src/workspace/TaskFolderStore.ts";
 import * as WorkspacePaths from "../src/workspace/WorkspacePaths.ts";
@@ -118,6 +120,7 @@ const layerFoundation = Layer.mergeAll(
   sourceRecordingTestLayer,
   conversationContextTestLayer,
   Layer.succeed(AutomaticWorkAdmission, { blockedReason: Effect.succeed(null) }),
+  Layer.mock(WorkspaceStorageReservations)({ reserve: () => Effect.void }),
   // Model-routed launches are outside these toolkit tests; a test that routes provides its own.
   Layer.mock(ModelRoutingService)({}),
 );
@@ -158,7 +161,7 @@ const layerWorkspaceServices = Layer.mergeAll(
 
 const layerProjectOrchestration = Layer.mergeAll(
   ProjectCloneTracker.layer,
-  ProjectSetupScriptRunner.layer,
+  ProjectSetupScriptRunner.layer.pipe(Layer.provide(ManagedPnpmStore.layerNone)),
   Layer.fresh(RemoteDelegation.layer),
   Layer.fresh(ThreadHandoff.layer),
 ).pipe(

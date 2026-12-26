@@ -228,6 +228,7 @@ export const conversationContextTestLayer = Layer.merge(
     // conversation holds now; these conversations hold none.
     deliveredForRun: () => Effect.succeed(null),
     current: () => Effect.succeed(null),
+    roots: () => Effect.succeed([]),
   }),
 );
 

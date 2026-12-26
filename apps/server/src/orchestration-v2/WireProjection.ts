@@ -478,9 +478,17 @@ const privateContextKind = process.env.SESZAT_PRIVATE_CONTEXT_KIND;
 export function projectMessageContextForWire<
   T extends { readonly context?: OrchestrationMessageContext | undefined },
 >(message: T): T {
-  const { context } = message;
-  if (!privateContextKind || !context?.records.some((row) => row.kind === privateContextKind)) {
+  if (
+    !message.context ||
+    (!privateContextKind && !message.context.senderLinkId && !message.context.sourceSender)
+  )
     return message;
+  // The host needs link sessions for delivery. Clients need only the sender's display identity.
+  const { senderLinkId, sourceSender, ...context } = message.context;
+  if (!privateContextKind || !context.records.some((row) => row.kind === privateContextKind)) {
+    return senderLinkId === undefined && sourceSender === undefined
+      ? message
+      : { ...message, context };
   }
   const records = context.records.map((row) =>
     row.kind === privateContextKind && "payload" in row ? { ...row, payload: null } : row,
@@ -743,9 +751,7 @@ export function projectThreadProjectionForWire(
   };
   return {
     ...projection,
-    messages: privateContextKind
-      ? projection.messages.map(projectMessageContextForWire)
-      : projection.messages,
+    messages: projection.messages.map(projectMessageContextForWire),
     checkpoints: projection.checkpoints.map(projectRewindCheckpoint),
     contextHandoffs: projection.contextHandoffs.map(projectContextHandoffForWire),
     ...(options?.compactItemBodies === true

@@ -1,14 +1,29 @@
 import * as HostProcess from "@seszat/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 export const SETUP_SUBCOMMAND = "browser setup";
 
+/** Connect creates this private directory on pairing and removes it when access ends, never while offline. */
+export const browserService = Effect.fn("PreviewBrowserHost.browserService")(function* (
+  stateDir: string,
+) {
+  const path = yield* Path.Path;
+  const fs = yield* FileSystem.FileSystem;
+  const dir = path.join(stateDir, "browser");
+  return {
+    dir,
+    socket: path.join(dir, "agent.sock"),
+    configured: fs.exists(dir).pipe(Effect.orDie),
+  };
+});
+
 export const geckoSocket = (env: Readonly<Record<string, string | undefined>>) =>
-  env.SESZAT_GECKO_SOCKET ?? env.NOSTREKA_GECKO_RELAY;
+  env.SESZAT_GECKO_SOCKET;
 
 export const NO_SANDBOX_SIGNATURE = "No usable sandbox";
 /** What chrome-headless-shell prints itself when started sandboxed as root. */

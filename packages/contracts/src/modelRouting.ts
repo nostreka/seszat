@@ -309,6 +309,10 @@ const ModelRoutingLocalBudget = Schema.Struct({
       exhausted: ServerProviderUsageWindow.fields.exhausted,
       resetsAt: ServerProviderUsageWindow.fields.resetsAt,
       windowDurationMins: ServerProviderUsageWindow.fields.windowDurationMins,
+      /** Published by a proxy that pools several accounts; otherwise derived from the window. */
+      headroom: Schema.optional(Schema.Number),
+      /** Share of the proxy pool's capacity that reports this window; one account holds all of it. */
+      capacityShare: Schema.optional(Schema.Number),
     }),
   ).check(Schema.isMaxLength(2)),
 });

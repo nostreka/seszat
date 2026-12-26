@@ -1,5 +1,9 @@
 import { ConversationLocationError } from "@seszat/contracts";
 import { AutomaticWorkAdmission } from "../maintenance/AutomaticWorkAdmission.ts";
+import {
+  WorkspaceStorageReservationError,
+  WorkspaceStorageReservations,
+} from "../maintenance/WorkspaceStorageReservations.ts";
 import * as ConversationLocationStore from "../conversationLocations/ConversationLocationStore.ts";
 import { ConversationLocationService } from "../conversationLocations/ConversationLocationService.ts";
 import * as WorkingLocationPreparation from "../workspace/WorkingLocationPreparation.ts";
@@ -19,6 +23,8 @@ import * as ServerConfig from "../config.ts";
 import { createPendingAttachmentId, resolveAttachmentPath } from "../attachmentStore.ts";
 import { projectStoredEventForWire, projectThreadProjectionForWire } from "./WireProjection.ts";
 import * as ApplicationAgents from "./ApplicationAgents.ts";
+import * as LocalGuidance from "./LocalGuidance.ts";
+import { messageSender } from "../mcp/McpInvocationContext.ts";
 import {
   applicationEventMessageId,
   eventTurnMessageId,
@@ -38,6 +44,7 @@ import {
   EventId,
   NodeId,
   ProviderSessionId,
+  ProviderTurnId,
   RuntimeRequestId,
   TurnItemId,
   GitCommandError,
@@ -94,6 +101,9 @@ import * as RuntimeRequest from "./RuntimeRequestService.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
+import * as HostPeerSessions from "../peer/HostPeerSessions.ts";
+import { layerEnvironmentAuth } from "../peer/PeerLinks.testkit.ts";
+import { EnvironmentAuth } from "../auth/EnvironmentAuth.ts";
 import * as IdAllocator from "@seszat/provider-core/server/IdAllocator";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
@@ -182,6 +192,7 @@ interface HarnessOptions {
   readonly hasCommit?: GitWorkflow.GitWorkflowService["Service"]["hasCommit"];
   readonly renameBranch?: GitWorkflow.GitWorkflowService["Service"]["renameBranch"];
   readonly runSetup?: ProjectSetupScriptRunner.ProjectSetupScriptRunner["Service"]["runForThread"];
+  readonly reserveStorage?: WorkspaceStorageReservations["Service"]["reserve"];
   readonly generateTitle?: TextGeneration.TextGeneration["Service"]["generateThreadTitle"];
   readonly generateBranchName?: TextGeneration.TextGeneration["Service"]["generateBranchName"];
   readonly serverSettings?: Parameters<typeof ServerSettings.layerTest>[0];
@@ -215,7 +226,12 @@ function makeHarness(options: HarnessOptions = {}) {
   ).pipe(Layer.provide(Layer.mock(ConversationLocationService)({})));
   const layerServerSettings = ServerSettings.layerTest(options.serverSettings);
   const layerReceipts = CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase));
+  const modelChecks: Array<number | undefined> = [];
   const routing = Layer.mock(ModelRoutingService)({
+    checkThreadModel: ({ pin, context }) => {
+      modelChecks.push(context.budgetCheckAt);
+      return Effect.succeed(pin);
+    },
     independent: ({ pin }) =>
       Effect.succeed({ selection: pin ?? modelSelection, reason: "Synthetic provider" }),
   });
@@ -258,7 +274,11 @@ function makeHarness(options: HarnessOptions = {}) {
   const generateThreadTitle = vi.fn(
     options.generateTitle ?? (() => Effect.succeed({ title: "Generated title" })),
   );
+  const layerStorageReservations = Layer.mock(WorkspaceStorageReservations)({
+    reserve: options.reserveStorage ?? (() => Effect.void),
+  });
   const layerExternalServices = Layer.mergeAll(
+    layerStorageReservations,
     Layer.mock(SourceLocationRegistry)({
       isForgeMirror: () => Effect.succeed(options.forgeMirror ?? false),
     }),
@@ -459,6 +479,7 @@ function makeHarness(options: HarnessOptions = {}) {
       layerDatabase,
       layerExternalServices,
     ).pipe(Layer.provide(NodeCrypto.layer)),
+    modelChecks,
     worktreeRequested,
     branchNameRequested,
     createWorktree,
@@ -570,6 +591,12 @@ it.effect.each(
       });
       const result = yield* tasks.runNow({ id: task.id });
       assert.equal(result.task.lastRunStatus, "succeeded");
+      if (target === "new" && createdBy === "agent") {
+        // A saved model can be absent from the automatic tier. Check it directly with limits.
+        assert.isNumber(harness.modelChecks[0]);
+      } else {
+        assert.isEmpty(harness.modelChecks);
+      }
       const projectThreads = yield* threads.listScopedThreads({
         scope: { person: null, purpose: "control" },
         includeSubagents: false,
@@ -919,6 +946,99 @@ it.effect("lets only the application start an event turn and speak for it", () =
   }).pipe(Effect.provide(harness.layer));
 });
 
+// Catches a revoked link resuming queued work, losing its history or interrupting an unrelated or adopted thread.
+it.effect("revokes only the work that still belongs to the link session", () => {
+  const harness = makeHarness();
+  return Effect.gen(function* () {
+    const launches = yield* ThreadLaunch.ThreadLaunchService;
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    const auth = yield* EnvironmentAuth;
+    const { sessionId } = yield* HostPeerSessions.issue("Laptop");
+    const origin = { sessionId, label: "Laptop", access: "auto" } as const;
+    const linked = (thread: string, id: string = sessionId) =>
+      launches.launch({
+        ...launchInput({ command: `launch:${thread}`, thread, message: `Start ${thread}` }),
+        runtimeMode: "auto",
+        createdBy: "agent",
+        creationSource: "mcp",
+        linkOrigin: { ...origin, sessionId: id },
+      });
+    const target = yield* linked("thread:linked");
+    const derived = yield* forkSideChat(threads, target.threadId, "linked");
+    yield* threads.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("derived"),
+      threadId: derived,
+      messageId: MessageId.make("derived"),
+      text: "Derived",
+      attachments: [],
+      dispatchMode: { type: "start_immediately" },
+      createdBy: "agent",
+      creationSource: "mcp",
+    });
+    const other = yield* linked("thread:other", "other-session");
+    const adopted = yield* linked("thread:import:adopted");
+    yield* threads.dispatch({
+      type: "thread.link-origin.adopt",
+      commandId: CommandId.make("adopt"),
+      threadId: adopted.threadId,
+    });
+    const owner = yield* launches.launch(
+      launchInput({ command: "launch:owner", thread: "thread:owner", message: "Owner" }),
+    );
+    yield* threads.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("queue"),
+      threadId: target.threadId,
+      messageId: MessageId.make("follow-up"),
+      text: "Later",
+      attachments: [],
+      dispatchMode: { type: "queue_after_active" },
+      createdBy: "agent",
+      creationSource: "mcp",
+    });
+    const before = yield* threads.getThreadProjection(target.threadId);
+    assert.deepEqual(
+      before.runs.map((run) => run.status),
+      ["starting", "queued"],
+    );
+    const sink = yield* EventSink.EventSinkV2;
+    yield* sink.write({
+      commandId: CommandId.make("arm-recovery"),
+      events: [
+        {
+          id: EventId.make("event:arm-recovery"),
+          type: "thread.metadata-updated",
+          threadId: target.threadId,
+          occurredAt: yield* DateTime.now,
+          payload: {
+            ...before.thread,
+            limitRecovery: {
+              runId: before.runs[0]!.id,
+              resetAt: "2030-01-01T00:00:00.000Z",
+              autoResume: true,
+            },
+          },
+        },
+      ],
+    });
+    yield* HostPeerSessions.revoke(sessionId);
+    yield* HostPeerSessions.revoke(sessionId);
+    assert.isEmpty(yield* auth.listSessions());
+    const after = yield* threads.getThreadProjection(target.threadId);
+    assert.deepEqual(
+      after.runs.map((run) => run.status),
+      ["interrupted", "cancelled"],
+    );
+    assert.isFalse(after.thread.limitRecovery?.autoResume);
+    assert.equal((yield* threads.getThreadProjection(derived)).runs[0]?.status, "interrupted");
+    assert.equal(after.messages[0]?.text, before.messages[0]?.text);
+    for (const { threadId } of [other, adopted, owner]) {
+      assert.equal((yield* threads.getThreadProjection(threadId)).runs[0]?.status, "starting");
+    }
+  }).pipe(Effect.provide(Layer.merge(harness.layer, layerEnvironmentAuth("peer-revocation-"))));
+});
+
 it.effect("leaves delegated tasks and workflow agent steps out of the top-level list", () => {
   const harness = makeHarness();
   return Effect.gen(function* () {
@@ -1155,6 +1275,75 @@ it.effect("a run asked for a result stores what its agent submits once it fits t
   }).pipe(Effect.provide(harness.layer));
 });
 
+// A relay through a personal thread used to lose the isolated sender's library exclusion.
+it.effect("keeps guidance excluded on the second hop without changing who sent the message", () => {
+  const harness = makeHarness();
+  return Effect.gen(function* () {
+    const launches = yield* ThreadLaunch.ThreadLaunchService;
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    let senderThreadId: ThreadId | undefined;
+    for (const id of ["isolated", "relay", "last"]) {
+      const { threadId } = yield* launches.launch({
+        ...launchInput({ command: id, thread: id }),
+        createdBy: senderThreadId ? "agent" : "user",
+        initialMessage: {
+          text: id,
+          attachments: [],
+          ...(senderThreadId
+            ? { senderThreadId }
+            : {
+                context: ThreadManagement.clientMessageContext({
+                  version: 1,
+                  records: [],
+                  excludePersonalGuidance: true,
+                  senderLinkId: "client",
+                  sourceSender: "client",
+                }),
+              }),
+        },
+      });
+      const { messages } = yield* threads.getThreadProjection(threadId);
+      assert.isTrue(messages[0]?.context?.excludePersonalGuidance);
+      assert.isUndefined(messages[0]?.context?.senderLinkId);
+      assert.equal(messages[0]?.context?.sourceSender, senderThreadId ? "owner" : undefined);
+      senderThreadId = threadId;
+    }
+  }).pipe(Effect.provide(harness.layer));
+});
+
+// A linked steer racing provider startup used to fail or join the owner's first turn.
+it.effect("keeps a linked steer as a separate queued message while the owner starts", () => {
+  const harness = makeHarness();
+  return Effect.gen(function* () {
+    const launches = yield* ThreadLaunch.ThreadLaunchService;
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    const { threadId } = yield* launches.launch(
+      launchInput({ command: "launch", thread: "owner", message: "First" }),
+    );
+    const linkedSender = {
+      environmentId: EnvironmentId.make("remote"),
+      threadId: ThreadId.make("sender"),
+      title: "Remote",
+    };
+    const result = yield* threads.sendToThread({
+      scope: { person: null, purpose: "control" },
+      commandId: CommandId.make("steer"),
+      threadId,
+      messageId: MessageId.make("linked"),
+      text: "Follow up",
+      attachments: [],
+      mode: "steer",
+      linkedSender,
+      createdBy: "agent",
+      creationSource: "mcp",
+    });
+    assert.equal(result.delivery, "queued");
+    assert.isUndefined(result.run.steerWhenReadyRunId);
+    assert.deepEqual(result.message.linkedSender, linkedSender);
+    assert.equal(result.run.userMessageId, result.message.id);
+  }).pipe(Effect.provide(harness.layer));
+});
+
 // Catches: a steer that comes after its run ended starting a run that owes no result.
 it.effect("a late steer with an output schema starts a run that requires that schema", () => {
   const harness = makeHarness();
@@ -1309,6 +1498,131 @@ it.effect("enqueues provider work only after required setup has completed", () =
       );
     }).pipe(Effect.provide(harness.layer));
   }),
+);
+
+it.effect.each(["/compact", "before input", "automatic"])(
+  "leaves queued messages in place when promoted during compaction (%s)",
+  (kind) => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const { threadId } = yield* launches.launch(
+        launchInput({
+          command: "launch",
+          thread: "compact",
+          message: kind === "/compact" ? kind : "Work",
+        }),
+      );
+      for (const id of ["first", "second"]) {
+        yield* threads.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(id),
+          threadId,
+          messageId: MessageId.make(id),
+          text: id,
+          attachments:
+            id === "first"
+              ? []
+              : [
+                  {
+                    type: "image",
+                    id: ChatAttachmentId.make("image"),
+                    name: "image.png",
+                    mimeType: "image/png",
+                    sizeBytes: 4,
+                  },
+                ],
+          createdBy: "user",
+          creationSource: "web",
+          dispatchMode: { type: "queue_after_active" },
+        });
+      }
+      const read = threads.getThreadProjection(threadId);
+      const [target, , queued] = (yield* read).runs;
+      assert.isDefined(target);
+      assert.isDefined(queued);
+      if (kind !== "/compact") {
+        const sink = yield* EventSink.EventSinkV2;
+        const now = yield* DateTime.now;
+        const event = {
+          threadId,
+          runId: target.id,
+          providerInstanceId: target.providerInstanceId,
+          occurredAt: now,
+        };
+        const turn = {
+          id: ProviderTurnId.make("turn"),
+          nodeId: target.rootNodeId!,
+          providerThreadId: target.providerThreadId!,
+          runAttemptId: target.activeAttemptId,
+          nativeTurnRef: null,
+          ordinal: 1,
+          inputAccepted: kind !== "before input",
+          status: "running" as const,
+          startedAt: now,
+          completedAt: null,
+        };
+        yield* sink.write({
+          events: [
+            {
+              ...event,
+              id: EventId.make("run"),
+              type: "run.updated",
+              payload: { ...target, status: "running", startedAt: now },
+            },
+            { ...event, id: EventId.make("turn"), type: "provider-turn.updated", payload: turn },
+          ],
+        });
+        if (kind === "automatic") {
+          yield* sink.write({
+            events: [
+              {
+                ...event,
+                id: EventId.make("item"),
+                type: "turn-item.updated",
+                payload: {
+                  id: TurnItemId.make("item"),
+                  threadId,
+                  runId: target.id,
+                  nodeId: turn.nodeId,
+                  providerThreadId: turn.providerThreadId,
+                  providerTurnId: turn.id,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 4,
+                  type: "compaction",
+                  driver: null,
+                  status: "running",
+                  title: "Compacting context",
+                  startedAt: now,
+                  completedAt: null,
+                  updatedAt: now,
+                },
+              },
+            ],
+          });
+        }
+      }
+      const before = yield* read;
+      const commandId = CommandId.make("promote");
+      const failure = yield* Effect.flip(
+        threads.dispatch({
+          type: "queued-message.promote-to-steer",
+          commandId,
+          threadId,
+          queuedRunId: queued.id,
+          targetRunId: target.id,
+        }),
+      );
+      assert.include(String(failure.cause), "context compaction");
+      const after = yield* read;
+      assert.deepEqual(after.runs, before.runs);
+      assert.deepEqual(after.messages, before.messages);
+      assert.deepEqual(yield* outbox.listByCommandId(commandId), []);
+    }).pipe(Effect.provide(harness.layer));
+  },
 );
 
 it.effect("keeps native maintenance commands out of steering and restart messages", () =>
@@ -1757,6 +2071,103 @@ function scheduledTaskInput(id: string, targetProjectId: ProjectId) {
   };
 }
 
+// catches: a launch failing while other setups hold the space, or its reservation ending before setup does.
+it.effect("waits for other preparations and holds storage until its setup ends", () =>
+  Effect.gen(function* () {
+    const setupEntered = yield* Deferred.make<void>();
+    const allowSetup = yield* Deferred.make<void>();
+    const released = yield* Deferred.make<void>();
+    const refusal = new WorkspaceStorageReservationError({
+      directory: "/worktrees",
+      freeBytes: 25 * 1024 ** 3,
+      reservedBytes: 10 * 1024 ** 3,
+      requiredBytes: 20 * 1024 ** 3,
+    });
+    let attempts = 0;
+    const harness = makeHarness({
+      reserveStorage: () =>
+        Effect.suspend(() =>
+          ++attempts === 1
+            ? Effect.fail(refusal)
+            : Effect.addFinalizer(() => Deferred.succeed(released, undefined)),
+        ),
+      runSetup: () =>
+        Deferred.succeed(setupEntered, undefined).pipe(
+          Effect.andThen(Deferred.await(allowSetup)),
+          Effect.as({ status: "no-script" as const }),
+        ),
+    });
+    yield* Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const { threadId } = yield* launches.launch(
+        launchInput({
+          command: "storage-wait",
+          thread: "storage-wait-thread",
+          message: "Fix the parser",
+          workspace: { type: "worktree", baseRef: "main" },
+        }),
+      );
+      yield* threads.streamStoredEventsFrom({ threadId }).pipe(
+        Stream.filter(
+          ({ event }) =>
+            event.type === "turn-item.updated" &&
+            "title" in event.payload &&
+            event.payload.title === refusal.message,
+        ),
+        Stream.runHead,
+      );
+      assert.equal(harness.createWorktree.mock.calls.length, 0);
+      // The wait is published just before the launch starts sleeping.
+      yield* TestClock.adjust("30 seconds").pipe(
+        Effect.andThen(Effect.yieldNow),
+        Effect.forever,
+        Effect.raceFirst(Deferred.await(setupEntered)),
+      );
+      assert.isFalse(yield* Deferred.isDone(released));
+      yield* Deferred.succeed(allowSetup, undefined);
+      yield* Deferred.await(released);
+      assert.equal(attempts, 2);
+    }).pipe(Effect.provide(harness.layer));
+  }),
+);
+
+// catches: checking the default volume when the worktree location setting moves task folders.
+it.effect("reserves storage where the task folder will be created", () =>
+  Effect.gen(function* () {
+    const reserved = yield* Deferred.make<string | undefined>();
+    const harness = makeHarness({
+      reserveStorage: ({ directory }) =>
+        Deferred.succeed(reserved, directory).pipe(Effect.andThen(Effect.never)),
+      taskFolders: Layer.mock(TaskFolders.TaskFolders)({
+        parentDirectory: Effect.succeed("/volumes/tasks"),
+        plan: () =>
+          Effect.succeed({
+            projectId,
+            projectRoot: project.workspaceRoot,
+            projectIsRepository: true,
+            anchor: project.workspaceRoot,
+            repositories: [{ path: "/repo/app", name: "app" }],
+            trackedRepositories: ["/repo/app"],
+            laysOutFolder: false,
+          }),
+      }),
+    });
+    yield* Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      yield* launches.launch(
+        launchInput({
+          command: "storage-task-folder",
+          thread: "storage-task-folder-thread",
+          message: "Fix the parser",
+          workspace: { type: "worktree", baseRef: "main" },
+        }),
+      );
+      assert.equal(yield* Deferred.await(reserved), "/volumes/tasks");
+    }).pipe(Effect.provide(harness.layer));
+  }),
+);
+
 it.effect("records the checkout's branch on a root launch that names none", () => {
   const harness = makeHarness({
     git: { currentBranch: () => Effect.succeed("fix/checkout-total") },
@@ -2052,7 +2463,7 @@ it.effect(
           createWorktree: (input) =>
             Effect.sync(() => {
               assert.equal(input.refName, pinned);
-              assert.equal(input.baseRefName, baseRef);
+              assert.equal(input.baseRefName, `refs/remotes/${remoteName}/${baseRef}`);
               assert.match(input.newRefName!, /^t3\//);
               order.push("checkout");
               return {
@@ -2496,6 +2907,18 @@ it.effect.each(["failed", "interrupted"] as const)(
         ],
       );
       assert.equal(after.thread.worktreePath, null);
+
+      yield* threads.dispatch({
+        type: "thread.settle",
+        commandId: CommandId.make(`command:launch:late-queued-follow-up-${ending}:settle`),
+        threadId: launched.threadId,
+      });
+      const settled = yield* threads.getThreadProjection(launched.threadId);
+      assert.isNotNull(settled.thread.settledAt);
+      assert.deepInclude(
+        settled.runs.find((run) => run.id === held.id),
+        { status: "queued", queueHeld: true },
+      );
     }).pipe(Effect.provide(harness.layer));
   },
 );
@@ -3125,7 +3548,29 @@ it.effect.each(["isolated", "ordinary", "message"])(
         commandId: CommandId.make("reply"),
         answers: { card: "This one" },
         freshContext: true,
-        createdBy: "user",
+        ...(mode === "message"
+          ? {
+              createdBy: "agent" as const,
+              creationSource: "mcp" as const,
+              ...messageSender(
+                {
+                  environmentId: EnvironmentId.make("home"),
+                  client: {
+                    linked: true,
+                    sessionId: "peer",
+                    label: "Other",
+                    access: "full-access",
+                    senderThread: {
+                      environmentId: EnvironmentId.make("other"),
+                      threadId: ThreadId.make("source"),
+                      title: "Remote",
+                    },
+                  },
+                },
+                undefined,
+              ),
+            }
+          : { createdBy: "user" as const }),
         attachmentsByQuestionId: { card: [attachment] },
       } as const;
       if (mode === "isolated") {
@@ -3149,6 +3594,14 @@ it.effect.each(["isolated", "ordinary", "message"])(
       assert.deepEqual(projection.runtimeRequests[0]?.answers, command.answers);
       assert.equal(projection.messages[0]?.text, "Which card?\nThis one");
       if (mode === "message") {
+        // An answer by message used to lose its linked sender and arrive as the owner.
+        assert.equal(projection.messages[0]?.createdBy, "agent");
+        assert.equal(projection.messages[0]?.linkedSender?.threadId, "source");
+        assert.equal(
+          (yield* threads.getThreadProjection(threadId)).messages[0]?.context?.senderLinkId,
+          "peer",
+        );
+        assert.isUndefined(projection.messages[0]?.context?.senderLinkId);
         // A message answer could reuse a session that changed while the question was open.
         assert.isTrue(projection.runs[0]?.freshContext);
         assert.equal(projection.runs[0]?.userMessageId, projection.messages[0]?.id);
@@ -4389,4 +4842,38 @@ it.effect.each([{ requested: "werkstatt/baseline", blocking: "werkstatt" }])(
         yield* check(testCase.requested);
       }).pipe(Effect.provide(harness.layer));
     }),
+);
+
+// An OIDC person's scheduled task launching a new thread must keep senderSubject on its first message.
+it.effect("carries personSubject onto the initial message of a scheduled thread launch", () =>
+  Effect.gen(function* () {
+    const harness = makeHarness();
+    yield* Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const scheduledTaskId = ScheduledTaskId.make("scheduled-task:oidc-new-thread");
+      const messageId = MessageId.make("scheduled-task-message:oidc-new-thread");
+      const launched = yield* launches.launch({
+        ...launchInput({
+          command: "launch:oidc-scheduled",
+          thread: "thread:oidc-scheduled",
+        }),
+        personSubject: "krzysztof",
+        initialMessage: {
+          messageId,
+          scheduledTaskId,
+          text: "Morning check",
+          attachments: [],
+        },
+      });
+      const projection = yield* threads.getThreadProjection(launched.threadId);
+      const stored = projection.messages.find((message) => message.id === messageId);
+      assert.isDefined(stored);
+      assert.equal(projection.thread.ownerSubject, "krzysztof");
+      assert.equal(stored.senderSubject, "krzysztof");
+      assert.equal(stored.scheduledTaskId, scheduledTaskId);
+      assert.isFalse(LocalGuidance.messageExcludesOwnerLibrary(projection.thread, stored));
+      assert.equal(LocalGuidance.turnSender(projection.thread, stored), "owner");
+    }).pipe(Effect.provide(harness.layer));
+  }),
 );

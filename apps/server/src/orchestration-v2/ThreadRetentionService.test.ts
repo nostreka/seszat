@@ -16,6 +16,7 @@ import {
   RunId,
   ThreadId,
 } from "@seszat/contracts";
+import * as HostProcess from "@seszat/shared/HostProcess";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -745,4 +746,189 @@ it.effect("purges repository-free threads and deletes real Git checkpoint refs",
       ),
     ),
   ),
+);
+
+it.effect(
+  "purges repository-free worktrees across Btrfs and APFS identity transitions and fails closed on replaced repositories",
+  () =>
+    Effect.gen(function* () {
+      const runScenario = (input: {
+        readonly platform: NodeJS.Platform;
+        readonly repositories: ReadonlyArray<{
+          readonly id: string;
+          readonly cwd: string;
+          readonly gitCommonDirectoryIdentity: string;
+        }>;
+        readonly worktreeIdentity: string;
+      }) =>
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(retentionNow));
+          const sink = yield* EventSinkV2;
+          const sql = yield* SqlClient.SqlClient;
+          const cleaned = yield* Ref.make<Array<readonly [string, string]>>([]);
+          const worktreePath = "/worktrees/prepared-mixed";
+          const child = {
+            ...makeThread({ threadId: ThreadId.make("thread:child-mixed") }),
+            projectId: null,
+            workspaceRoot: worktreePath,
+            worktreePath,
+            branch: "feature/mixed",
+            deletedAt: completedAt,
+          };
+          yield* sink.write({
+            events: [
+              createdEvent(child, "child-mixed"),
+              {
+                id: EventId.make("event:delete:child-mixed"),
+                type: "thread.deleted",
+                threadId: child.id,
+                providerInstanceId,
+                occurredAt: completedAt,
+                payload: { ...child, deletedAt: completedAt },
+              },
+            ],
+          });
+          for (const repo of input.repositories) {
+            const payload = JSON.stringify({
+              id: repo.id,
+              environmentId: "environment",
+              cwd: repo.cwd,
+              directoryIdentity: repo.id,
+              kind: "git-worktree",
+              gitDirectory: `${repo.cwd}/.git`,
+              gitCommonDirectory: `${repo.cwd}/.git`,
+              gitCommonDirectoryIdentity: repo.gitCommonDirectoryIdentity,
+              registeredAt: "2026-08-01T00:00:00.000Z",
+            });
+            yield* sql`
+              INSERT INTO source_locations (location_id, environment_id, cwd, payload_json, health_json)
+              VALUES (${repo.id}, 'environment', ${repo.cwd}, ${payload}, '{}')
+            `;
+          }
+          const worktreePayload = JSON.stringify({
+            id: "location:worktree-mixed",
+            environmentId: "environment",
+            cwd: worktreePath,
+            directoryIdentity: "location:worktree-mixed",
+            kind: "git-worktree",
+            gitDirectory: "/repository/.git/worktrees/prepared-mixed",
+            gitCommonDirectory: "/repository/.git",
+            gitCommonDirectoryIdentity: input.worktreeIdentity,
+            registeredAt: "2026-08-01T00:00:00.000Z",
+          });
+          yield* sql`
+            INSERT INTO source_locations (location_id, environment_id, cwd, payload_json, health_json)
+            VALUES ('location:worktree-mixed', 'environment', ${worktreePath}, ${worktreePayload}, '{}')
+          `;
+          yield* sql`
+            INSERT INTO conversation_location_attachments (attachment_id, thread_id, location_id, payload_json)
+            VALUES ('attachment:child-mixed', ${child.id}, 'location:worktree-mixed', '{"role":"working"}')
+          `;
+          const runtime = retentionLayer.pipe(
+            Layer.provide(sourceRecordingTestLayer),
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.mock(ThreadLifecycleService)({}),
+                Layer.mock(CheckpointServiceV2)({}),
+                Layer.mock(ResourceCleanupService)({}),
+                Layer.mock(ProjectStoreV2)({ get: () => Effect.succeedNone }),
+                Layer.mock(ProviderHistoryMaintenance)({
+                  purgeSessions: () => Effect.succeed(emptyNativeOutcome),
+                }),
+                Layer.mock(WorkspaceMaintenanceService)({
+                  cleanupOwnedWorkspace: ({
+                    workspacePath,
+                    repositoryRoot,
+                  }): Effect.Effect<WorkspaceCleanupResult> =>
+                    Ref.update(cleaned, (calls) => [
+                      ...calls,
+                      [workspacePath, repositoryRoot] as const,
+                    ]).pipe(
+                      Effect.as({ status: "removed" as const, workspacePath, reason: "expired" }),
+                    ),
+                }),
+                NodeServices.layer,
+              ),
+            ),
+          );
+          const result = yield* Effect.flatMap(
+            ThreadRetentionService,
+            (retention) => retention.runOnce,
+          ).pipe(
+            Effect.provide(runtime),
+            Effect.provideService(HostProcess.Platform, input.platform),
+          );
+          return { result, cleaned: yield* Ref.get(cleaned) };
+        }).pipe(Effect.provide(TestLayer));
+
+      // Linux Btrfs: legacy anonymous repository row matches a new btrfs-<vol> worktree row.
+      const btrfsMixed = yield* runScenario({
+        platform: "linux",
+        repositories: [
+          {
+            id: "location:repo-legacy",
+            cwd: "/repository",
+            gitCommonDirectoryIdentity: "42:12345:1700000000000",
+          },
+        ],
+        worktreeIdentity: "btrfs-9f8e7d6c:12345:1700000000000",
+      });
+      assert.equal(btrfsMixed.result.failedDeletionCount, 0);
+      assert.equal(btrfsMixed.result.purgedThreadCount, 1);
+      assert.deepEqual(btrfsMixed.cleaned, [["/worktrees/prepared-mixed", "/repository"]]);
+
+      // Linux Btrfs: re-attaching the main repository adds a refreshed row at the same cwd;
+      // both rows deduplicate to the single repository root.
+      const btrfsRefreshed = yield* runScenario({
+        platform: "linux",
+        repositories: [
+          {
+            id: "location:repo-legacy",
+            cwd: "/repository",
+            gitCommonDirectoryIdentity: "42:12345:1700000000000",
+          },
+          {
+            id: "location:repo-refreshed",
+            cwd: "/repository",
+            gitCommonDirectoryIdentity: "btrfs-9f8e7d6c:12345:1700000000000",
+          },
+        ],
+        worktreeIdentity: "42:12345:1700000000000",
+      });
+      assert.equal(btrfsRefreshed.result.failedDeletionCount, 0);
+      assert.equal(btrfsRefreshed.result.purgedThreadCount, 1);
+      assert.deepEqual(btrfsRefreshed.cleaned, [["/worktrees/prepared-mixed", "/repository"]]);
+
+      // macOS APFS: repository and worktree recorded across a reboot with different st_dev.
+      const apfsMixed = yield* runScenario({
+        platform: "darwin",
+        repositories: [
+          {
+            id: "location:repo-apfs-old",
+            cwd: "/repository",
+            gitCommonDirectoryIdentity: "16777234:12345:1700000000000",
+          },
+        ],
+        worktreeIdentity: "16777235:12345:1700000000000",
+      });
+      assert.equal(apfsMixed.result.failedDeletionCount, 0);
+      assert.equal(apfsMixed.result.purgedThreadCount, 1);
+      assert.deepEqual(apfsMixed.cleaned, [["/worktrees/prepared-mixed", "/repository"]]);
+
+      // Fail-closed: a replaced repository at the same path (different inode/birthtime) must not match.
+      const replaced = yield* runScenario({
+        platform: "linux",
+        repositories: [
+          {
+            id: "location:repo-replaced",
+            cwd: "/repository",
+            gitCommonDirectoryIdentity: "btrfs-9f8e7d6c:99999:1700000099999",
+          },
+        ],
+        worktreeIdentity: "42:12345:1700000000000",
+      });
+      assert.equal(replaced.result.failedDeletionCount, 1);
+      assert.equal(replaced.result.purgedThreadCount, 0);
+      assert.deepEqual(replaced.cleaned, []);
+    }),
 );

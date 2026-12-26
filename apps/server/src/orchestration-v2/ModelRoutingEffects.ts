@@ -1,5 +1,6 @@
 import { ConversationLocationService } from "../conversationLocations/ConversationLocationService.ts";
 import { AutomaticWorkAdmission } from "../maintenance/AutomaticWorkAdmission.ts";
+import { WorkspaceStorageReservations } from "../maintenance/WorkspaceStorageReservations.ts";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- Effect's Crypto has no incremental digest.
 import * as NodeCrypto from "node:crypto";
 import {
@@ -43,6 +44,7 @@ export const layer = Layer.effect(
   OrchestrationEffectExecutorV2,
   Effect.gen(function* () {
     const admission = yield* AutomaticWorkAdmission;
+    const reservations = yield* WorkspaceStorageReservations;
     const base = yield* OrchestrationEffectExecutorV2;
     const routing = yield* ModelRoutingService;
     const threads = yield* ThreadManagementService;
@@ -157,6 +159,16 @@ export const layer = Layer.effect(
         const storageReason = yield* admission.blockedReason;
         if (storageReason !== null)
           return yield* new ModelRoutingError({ message: storageReason, retryable: true });
+        // Reserved before a model is allocated, so a task waiting for space holds no model.
+        // Preparation asks again under the same identity and shares this reservation.
+        if (task.workspaceRequest !== undefined && task.preparedWorkspace === undefined)
+          yield* reservations
+            .reserve({ operationId: workspaceOperationId })
+            .pipe(
+              Effect.mapError(
+                (error) => new ModelRoutingError({ message: error.message, retryable: true }),
+              ),
+            );
         const excluded = new Set(request.requirements.excludeFamilies);
         const snapshots = yield* providers.getProviders;
         for (const reference of request.requirements.differentFromTaskIds) {
@@ -375,6 +387,7 @@ export const layer = Layer.effect(
             yield* changeStatus("unavailable", message);
           }),
         ),
+        Effect.scoped,
       );
     });
 
@@ -463,32 +476,15 @@ export const layer = Layer.effect(
               }
             }
             if (allocationId !== undefined) {
-              yield* routing
-                .beforeStart({
-                  allocationId,
-                  threadId: effect.threadId,
-                  runId,
-                })
-                .pipe(
-                  Effect.tapError((error) =>
-                    execution?.willRetry === false && !isModelRoutingWaiting(error)
-                      ? starts
-                          .failStart({ threadId: effect.threadId, runId, cause: error })
-                          .pipe(Effect.andThen(routing.release(allocationId, "startFailed")))
-                      : Effect.void,
-                  ),
-                );
-              return yield* base
-                .execute(effect, execution)
-                .pipe(
-                  Effect.tapError((error) =>
-                    execution?.willRetry === false && !isModelRoutingWaiting(error)
-                      ? routing
-                          .release(allocationId, "startFailed")
-                          .pipe(Effect.ignore({ log: true }))
-                      : Effect.void,
-                  ),
-                );
+              // A start that fails ends its run, not the task: the child keeps its model for the next
+              // restart attempt or a follow-up, until its task is closed.
+              yield* routing.beforeStart({ allocationId, threadId: effect.threadId, runId }).pipe(
+                Effect.tapError((error) =>
+                  execution?.willRetry === false && !isModelRoutingWaiting(error)
+                    ? starts.failStart({ threadId: effect.threadId, runId, cause: error })
+                    : Effect.void,
+                ),
+              );
             }
           }
           return yield* base.execute(effect, execution);

@@ -4,6 +4,10 @@ import {
   AutomaticWorkAdmission,
 } from "../maintenance/AutomaticWorkAdmission.ts";
 import {
+  WorkspaceStorageReservationError,
+  WorkspaceStorageReservations,
+} from "../maintenance/WorkspaceStorageReservations.ts";
+import {
   CommandId,
   ConversationLocationError,
   EnvironmentId,
@@ -116,6 +120,7 @@ const runAllocation = (input: {
   readonly routing: Record<string, unknown>;
   readonly locations?: Partial<ConversationLocationService["Service"]>;
   readonly storageReason?: string;
+  readonly reserve?: WorkspaceStorageReservations["Service"]["reserve"];
   readonly onDispatch?: (command: OrchestrationV2Command) => Effect.Effect<void, unknown>;
 }) =>
   Effect.gen(function* () {
@@ -138,6 +143,9 @@ const runAllocation = (input: {
         Layer.mergeAll(
           Layer.succeed(AutomaticWorkAdmission, {
             blockedReason: Effect.succeed(input.storageReason ?? null),
+          }),
+          Layer.mock(WorkspaceStorageReservations)({
+            reserve: input.reserve ?? (() => Effect.void),
           }),
           Layer.mock(ConversationLocationService)(input.locations ?? {}),
           Layer.succeed(OrchestrationEffectExecutorV2, { execute: () => Effect.void }),
@@ -395,6 +403,20 @@ it.effect("keeps low-storage delegations pending and retries after space recover
     });
     expect(blocked).toMatchObject([
       { type: "delegated_task.routing.update", state: "pending", reason },
+    ]);
+    const refusal = new WorkspaceStorageReservationError({
+      directory: "/worktrees",
+      freeBytes: 25 * 1024 ** 3,
+      reservedBytes: 10 * 1024 ** 3,
+      requiredBytes: 20 * 1024 ** 3,
+    });
+    const { dispatched: reserved } = yield* runAllocation({
+      projection,
+      routing: {},
+      reserve: () => Effect.fail(refusal),
+    });
+    expect(reserved).toMatchObject([
+      { type: "delegated_task.routing.update", state: "pending", reason: refusal.message },
     ]);
     expect(storageBlockReason("/state", 20 * 1024 ** 3, 193 * 1024 ** 3)).toBeNull();
     let allocated = false;

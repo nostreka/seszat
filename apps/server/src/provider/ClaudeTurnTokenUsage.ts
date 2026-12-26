@@ -1,5 +1,6 @@
 import type { SDKResultMessage } from "@anthropic-ai/claude-agent-sdk";
-import type { RuntimeTurnState, TurnTokenUsage } from "@seszat/contracts";
+import type { RuntimeTurnState, TurnTokenUsage, UsageTokenTotals } from "@seszat/contracts";
+import { EMPTY_TOTALS, tokenCount } from "@seszat/provider-core/server/usage";
 
 function finiteNonNegativeInteger(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value >= 0
@@ -75,6 +76,20 @@ export function claudeModelLedger(modelUsage: unknown): ClaudeModelLedger | unde
     ledger.set(model, { input: input + cacheRead + cacheWrite, output });
   }
   return ledger;
+}
+
+/** Everything a finished `claude -p` used, including calls its result message leaves out of `usage`. */
+export function claudeProcessUsage(modelUsage: unknown): UsageTokenTotals | undefined {
+  if (claudeModelLedger(modelUsage) === undefined) return undefined;
+  const total = { ...EMPTY_TOTALS };
+  for (const entry of Object.values(modelUsage as Record<string, Record<string, unknown>>)) {
+    total.uncachedInputTokens += tokenCount(entry.inputTokens);
+    total.cachedInputTokens += tokenCount(entry.cacheReadInputTokens);
+    total.cacheCreationTokens += tokenCount(entry.cacheCreationInputTokens);
+    total.outputTokens += tokenCount(entry.outputTokens);
+    total.reasoningTokens += tokenCount(entry.thinkingTokens);
+  }
+  return total;
 }
 
 /** The window each model in the SDK's `modelUsage` is measured against, as Claude Code resolved it. */

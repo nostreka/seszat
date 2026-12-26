@@ -1,5 +1,6 @@
 import { publicT3McpInstructions } from "@seszat/contracts/t3McpNaming";
 import { ConversationLocationStore } from "../conversationLocations/ConversationLocationStore.ts";
+import { WorkspaceStorageReservations } from "../maintenance/WorkspaceStorageReservations.ts";
 import { WorkingLocationPreparation } from "../workspace/WorkingLocationPreparation.ts";
 import {
   type SourceRecordingError,
@@ -29,6 +30,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import type * as Scope from "effect/Scope";
 import type * as PlatformError from "effect/PlatformError";
 
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
@@ -103,6 +105,7 @@ const make = Effect.gen(function* () {
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const gitWorkflow = yield* GitWorkflowService.GitWorkflowService;
   const preparation = yield* WorkingLocationPreparation;
+  const reservations = yield* WorkspaceStorageReservations;
   const setupScriptRunner = yield* ProjectSetupScriptRunner.ProjectSetupScriptRunner;
   const conversationLocations = yield* ConversationLocationStore;
   const vcsStatusBroadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
@@ -395,10 +398,17 @@ const make = Effect.gen(function* () {
 
     const createTaskFolder = Effect.fn("WorktreeMcpService.createTaskFolder")(function* (
       plan: TaskFolders.TaskFolderPlan,
-    ): Effect.fn.Return<HandoffWorktree, WorktreeMcpFailure> {
+    ): Effect.fn.Return<HandoffWorktree, WorktreeMcpFailure, Scope.Scope> {
       let worktreeBaseRef = resolvedBaseRef;
       let baseRefName = resolvedBaseRef;
       let startedFromOrigin = false;
+      if (setupRequested && !(yield* setupWaitsForFullAccess))
+        yield* reservations
+          .reserve({
+            operationId: ids.commandId,
+            directory: (yield* taskFolders.parentDirectory) ?? undefined,
+          })
+          .pipe(asOperationFailed("Unable to create the worktree"));
       if (startFromOrigin && plan.projectIsRepository) {
         const resolvedRemoteBase = yield* gitWorkflow
           .fetchWorktreeBaseCommit({ cwd: projectCwd, refName: resolvedBaseRef })
@@ -624,7 +634,7 @@ const make = Effect.gen(function* () {
         return result;
       }),
     );
-  });
+  }, Effect.scoped);
 
   const handoff: WorktreeMcpService["Service"]["handoff"] = Effect.fn("WorktreeMcpService.handoff")(
     function* (callerScope, input, activeRunId) {
@@ -711,6 +721,7 @@ export const layer: Layer.Layer<
   | ServerSettings.ServerSettingsService
   | GitWorkflowService.GitWorkflowService
   | WorkingLocationPreparation
+  | WorkspaceStorageReservations
   | ProjectSetupScriptRunner.ProjectSetupScriptRunner
   | ConversationLocationStore
   | VcsStatusBroadcaster.VcsStatusBroadcaster
