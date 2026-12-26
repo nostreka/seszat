@@ -2769,6 +2769,18 @@ it.effect.each(["failed", "interrupted"] as const)(
         ],
       );
       assert.equal(after.thread.worktreePath, null);
+
+      yield* threads.dispatch({
+        type: "thread.settle",
+        commandId: CommandId.make(`command:launch:late-queued-follow-up-${ending}:settle`),
+        threadId: launched.threadId,
+      });
+      const settled = yield* threads.getThreadProjection(launched.threadId);
+      assert.isNotNull(settled.thread.settledAt);
+      assert.deepInclude(
+        settled.runs.find((run) => run.id === held.id),
+        { status: "queued", queueHeld: true },
+      );
     }).pipe(Effect.provide(harness.layer));
   },
 );
