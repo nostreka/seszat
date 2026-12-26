@@ -1,6 +1,5 @@
 import { ServerSettingsService } from "../serverSettings.ts";
 import * as Effect from "effect/Effect";
-import * as Clock from "effect/Clock";
 import * as ApplicationAgents from "./ApplicationAgents.ts";
 import * as AutomaticWorkAdmission from "../maintenance/AutomaticWorkAdmission.ts";
 import * as WorkspaceStorageReservations from "../maintenance/WorkspaceStorageReservations.ts";
@@ -385,7 +384,6 @@ const layerStorageReservations = Layer.effect(
   Effect.gen(function* () {
     const settings = yield* ServerSettingsService;
     const maintenance = yield* WorkspaceMaintenance.WorkspaceMaintenanceService;
-    let retryAfter = 0;
     return yield* WorkspaceStorageReservations.make({
       setupBytes: settings.getSettings.pipe(
         Effect.map(({ storageCleanup }) =>
@@ -397,10 +395,6 @@ const layerStorageReservations = Layer.effect(
       ),
       recover: (preparing) =>
         Effect.gen(function* () {
-          const now = yield* Clock.currentTimeMillis;
-          // Queued launches share a sweep instead of repeatedly scanning the same busy host.
-          if (now < retryAfter) return;
-          retryAfter = now + 60_000;
           const { storageCleanup } = yield* settings.getSettings;
           yield* maintenance.run({
             apply: true,

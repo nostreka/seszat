@@ -1,5 +1,6 @@
 import type { ManagedStoragePreview, StorageCleanupSettings } from "@seszat/contracts";
 import type { WorkspaceMaintenanceService } from "./WorkspaceMaintenanceService.ts";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Path from "effect/Path";
@@ -80,12 +81,23 @@ export const make = Effect.fn("WorkspaceStorageReservations.make")(function* (op
   const volumeOf = options?.volume ?? worktreeVolume;
   const diskOf = options?.disk ?? worktreeDisk;
   const volumes = new Map<bigint, VolumeReservations>();
+  const sweep = yield* Semaphore.make(1);
+  let retryAfter = 0;
 
   const recover = Effect.fn("WorkspaceStorageReservations.recover")(function* (directory: string) {
-    if (!options?.recover) return;
+    const reclaim = options?.recover;
+    if (!reclaim) return;
     const device = yield* volumeOf(directory, path);
-    if (device !== null && device === (yield* volumeOf(config.worktreesDir, path)))
-      yield* options.recover(directory);
+    if (device === null || device !== (yield* volumeOf(config.worktreesDir, path))) return;
+    // A sweep can take several minutes. Other callers recheck space without queuing another
+    // sweep, and the cooldown starts when this one finishes.
+    yield* sweep.withPermitsIfAvailable(1)(
+      Effect.gen(function* () {
+        if ((yield* Clock.currentTimeMillis) < retryAfter) return;
+        yield* reclaim(directory);
+        retryAfter = (yield* Clock.currentTimeMillis) + 60_000;
+      }),
+    );
   });
 
   const reserve = Effect.fn("WorkspaceStorageReservations.reserve")(function* (input: {
