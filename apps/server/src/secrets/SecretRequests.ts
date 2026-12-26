@@ -1,7 +1,7 @@
 // Answers stay in the secret store behind one-use refs; orchestration records only request status.
 // Consuming tools keep values out of transcripts, projections, clients and model context.
 // A `file` request instead moves its value to an owner-only file for the agent's own shell.
-// A secret the user pasted in chat goes straight to such a file, with no card.
+// A secret the user pasted in chat goes straight to such a file or a one-use ref, with no card.
 import {
   CommandId,
   SecretRef,
@@ -103,6 +103,14 @@ export class SecretRequests extends Context.Service<
       readonly requestKey: string;
       readonly value: string;
     }) => Effect.Effect<string, SecretRequestError>;
+    /** Stores a secret the user pasted in chat behind a one-use ref. */
+    readonly savePastedRef: (input: {
+      readonly threadId: ThreadId;
+      readonly projectId: ProjectId | null;
+      readonly requestNamespace: string;
+      readonly requestKey: string;
+      readonly value: string;
+    }) => Effect.Effect<SecretRef, SecretRequestError>;
   }
 >()("@seszat/server/secrets/SecretRequests") {}
 
@@ -395,14 +403,17 @@ const make = Effect.gen(function* () {
     }).pipe(consumeLock.withPermits(1));
   });
 
+  const pastedRefFor = (input: {
+    readonly threadId: ThreadId;
+    readonly requestNamespace: string;
+    readonly requestKey: string;
+  }) => refFor(input.threadId, `pasted\u0000${input.requestNamespace}\u0000${input.requestKey}`);
+
   const savePasted: SecretRequests["Service"]["savePasted"] = Effect.fn(
     "SecretRequests.savePasted",
   )(function* (input) {
     if (filesDir === undefined) return yield* new SecretRequestError({ reason: "store_failed" });
-    const ref = yield* refFor(
-      input.threadId,
-      `pasted\u0000${input.requestNamespace}\u0000${input.requestKey}`,
-    );
+    const ref = yield* pastedRefFor(input);
     const file = path.join(filesDir, ref.slice(SECRET_REF_PREFIX.length));
     // A retry with the same clientRequestId gets the file the first call wrote, unchanged, so a
     // command already holding that path never reads another value.
@@ -411,6 +422,23 @@ const make = Effect.gen(function* () {
       yield* writeSecretFile(filesDir, file, input.value);
       return file;
     }).pipe(consumeLock.withPermits(1));
+  });
+
+  const savePastedRef: SecretRequests["Service"]["savePastedRef"] = Effect.fn(
+    "SecretRequests.savePastedRef",
+  )(function* (input) {
+    const ref = yield* pastedRefFor(input);
+    const encoded = yield* encodeStored({
+      projectId: input.projectId,
+      value: input.value,
+      savedAt: yield* Clock.currentTimeMillis,
+    }).pipe(Effect.orDie);
+    // A retry with the same clientRequestId keeps the value the first call stored.
+    yield* store.create(storeName(ref), new TextEncoder().encode(encoded)).pipe(
+      Effect.catchIf(ServerSecretStore.isSecretAlreadyExistsError, () => Effect.void),
+      Effect.mapError((cause) => new SecretRequestError({ reason: "store_failed", cause })),
+    );
+    return ref;
   });
 
   const sweepExpired = Effect.gen(function* () {
@@ -459,7 +487,7 @@ const make = Effect.gen(function* () {
     Effect.forkScoped,
   );
 
-  return SecretRequests.of({ answer, savedRef, consume, saveToFile, savePasted });
+  return SecretRequests.of({ answer, savedRef, consume, saveToFile, savePasted, savePastedRef });
 });
 
 export const layer = Layer.effect(SecretRequests, make);
