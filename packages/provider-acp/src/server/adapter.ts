@@ -2,6 +2,7 @@ import { formatConversationContext } from "@seszat/shared/conversationContext";
 import { T3_MCP_SERVER_NAME } from "@seszat/contracts/t3McpNaming";
 
 import {
+  type ApplicationAgent,
   type ConversationContextSnapshot,
   type ChatAttachment,
   type MessageId,
@@ -93,6 +94,10 @@ import {
   searchToolLabelParts,
 } from "@seszat/shared/toolActivity";
 import { viewedImagePreviewPath } from "@seszat/shared/mediaPreview";
+import {
+  agentInstructions,
+  DEFAULT_APPLICATION_IDLE_TIMEOUT_MS,
+} from "@seszat/provider-core/server/applicationAgent";
 import * as ProviderHost from "@seszat/provider-core/server/ProviderHost";
 import { offerablePromptSuggestion } from "@seszat/provider-core/server/promptSuggestion";
 import { makeAcpMcpOverAcpBridge, type AcpMcpOverAcpBridge } from "./mcpOverAcpBridge.ts";
@@ -919,6 +924,11 @@ export interface AcpAdapterFlavor {
     initializeResult: EffectAcpSchema.InitializeResponse,
   ) => boolean;
   /**
+   * True when `makeRuntime` starts an application agent (`runtimePolicy.applicationAgent`) with
+   * its role as the system prompt. Otherwise the session's first prompt carries the role.
+   */
+  readonly startsApplicationRole?: boolean;
+  /**
    * Runs once a turn is the session's active turn, before its prompt or wake drain, so host
    * tools that check the caller's active turn (such as `read_skill`) can find it.
    */
@@ -1320,6 +1330,8 @@ export function acpMcpContext(
   if (session === undefined) {
     return { servers: [], acpServers: [], httpServers: [] };
   }
+  const application = session.application === true;
+  const serverName = application ? ACP_APPLICATION_MCP_SERVER : T3_MCP_SERVER_NAME;
   const exposure = mcpToolExposureMode(deferMcpTools);
   const bridgeToolExposure = exposure === "deferred-proxy" ? exposure : undefined;
   // Both lists carry them: an agent that takes Seszat's server over ACP or HTTP
@@ -1353,7 +1365,7 @@ export function acpMcpContext(
   return {
     servers: [
       {
-        name: T3_MCP_SERVER_NAME,
+        name: serverName,
         command: self.command,
         args: [...selfInvocationArgs(self, ["acp-mcp-bridge"])],
         env: [
@@ -1368,7 +1380,7 @@ export function acpMcpContext(
       ...bridgedUserServers,
     ],
     acpServers: [
-      { type: "acp", name: T3_MCP_SERVER_NAME, serverId: T3_MCP_SERVER_NAME },
+      { type: "acp", name: serverName, serverId: T3_MCP_SERVER_NAME },
       ...bridgedUserServers,
     ],
     httpServers:
@@ -1376,7 +1388,7 @@ export function acpMcpContext(
         ? [
             {
               type: "http",
-              name: T3_MCP_SERVER_NAME,
+              name: serverName,
               url: session.endpoint,
               headers: [
                 { name: "Authorization", value: session.authorizationHeader },
@@ -1391,7 +1403,99 @@ export function acpMcpContext(
     endpoint: session.endpoint,
     authorization: session.authorizationHeader,
     ...(bridgeToolExposure === undefined ? {} : { bridgeToolExposure }),
-    processEnvironment: acpMcpProcessEnvironment(session, self, callLauncher),
+    // An application's agent has no use for Seszat's tools from a terminal.
+    ...(application
+      ? {}
+      : { processEnvironment: acpMcpProcessEnvironment(session, self, callLauncher) }),
+  };
+}
+
+/** The name an application's own tools carry, so none passes for one of Seszat's. */
+export const ACP_APPLICATION_MCP_SERVER = "app";
+
+const ACP_APPLICATION_DENIED_TOOL_KINDS: ReadonlySet<string> = new Set([
+  "execute",
+  "read",
+  "edit",
+  "delete",
+  "move",
+]);
+
+/** An application's conversation has nobody to approve a command, so it gets no shell or files. */
+export const acpApplicationPermissionDisposition = (
+  request: EffectAcpSchema.RequestPermissionRequest,
+): AcpPermissionDisposition =>
+  request.subject?.type === "command" ||
+  ACP_APPLICATION_DENIED_TOOL_KINDS.has(request.toolCall.kind ?? "")
+    ? "deny"
+    : "allow";
+
+/**
+ * The application tool a call names. Agents qualify MCP tools each in their own way, such as
+ * `mcp__app__home`, `mcp_app_home` or `Run app/home`.
+ */
+export function acpApplicationToolName(
+  agent: ApplicationAgent,
+  names: ReadonlyArray<string | null | undefined>,
+): string | undefined {
+  let found: string | undefined;
+  for (const name of names) {
+    const trimmed = name?.trim().replace(/\?$/, "") ?? "";
+    for (const { name: tool } of agent.tools) {
+      const boundary = trimmed.length - tool.length - 1;
+      if (
+        trimmed.endsWith(tool) &&
+        (boundary < 0 || !/[A-Za-z0-9]/.test(trimmed.charAt(boundary))) &&
+        tool.length > (found?.length ?? 0)
+      ) {
+        found = tool;
+      }
+    }
+    if (found !== undefined) return found;
+  }
+  return undefined;
+}
+
+/** A private turn may show that it runs, which tools it uses and why it failed, but no text. */
+const shownFromPrivateTurn = (event: ProviderAdapter.ProviderAdapterEvent): boolean => {
+  switch (event.type) {
+    case "message.updated":
+    case "plan.updated":
+    case "subagent.updated":
+    case "app_thread.created":
+      return false;
+    case "node.updated":
+      return !["assistant_message", "reasoning", "plan", "todo_list"].includes(event.node.kind);
+    case "turn_item.updated":
+      return ["dynamic_tool", "web_search", "error"].includes(event.turnItem.type);
+    default:
+      return true;
+  }
+};
+
+/**
+ * What an application's conversation shows of an agent's event. Its tools may read or change
+ * private context, so a call keeps only its name and status. A private turn reaches the
+ * conversation only through those tools.
+ */
+export function acpApplicationEvent(
+  agent: ApplicationAgent,
+  privateReply: boolean,
+  event: ProviderAdapter.ProviderAdapterEvent,
+): ProviderAdapter.ProviderAdapterEvent | undefined {
+  if (privateReply && !shownFromPrivateTurn(event)) return undefined;
+  if (event.type !== "turn_item.updated" || event.turnItem.type !== "dynamic_tool") return event;
+  // A call this cannot name may still be the application's, so it is stripped as well.
+  const toolName =
+    acpApplicationToolName(agent, [event.turnItem.toolName, event.turnItem.title]) ??
+    event.turnItem.toolName;
+  const { output, ...item } = event.turnItem;
+  return {
+    ...event,
+    turnItem:
+      agent.turnContext === undefined
+        ? { ...event.turnItem, toolName, title: toolName }
+        : { ...item, toolName, title: toolName, input: {} },
   };
 }
 
@@ -2895,6 +2999,33 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                     : { ...environment, ...workspaceEnvironment },
                 ),
               );
+        // An application agent's session serves only its bound conversation. It starts in an empty
+        // directory, asks before anything it could do on this computer, and is never resumed.
+        const isApplication = input.runtimePolicy.applicationAgent !== undefined;
+        const applicationDirectory = isApplication
+          ? yield* fileSystem.makeTempDirectoryScoped({ prefix: "seszat-application-" })
+          : undefined;
+        const applicationPolicy = (
+          policy: ProviderAdapter.ProviderAdapterRuntimePolicy,
+        ): ProviderAdapter.ProviderAdapterRuntimePolicy =>
+          applicationDirectory === undefined
+            ? policy
+            : {
+                ...policy,
+                cwd: applicationDirectory,
+                runtimeMode: "approval-required",
+                interactionMode: "default",
+              };
+        if (isApplication) {
+          const { initialNativeThreadId: _nativeThread, ...opened } = input;
+          input = { ...opened, runtimePolicy: applicationPolicy(input.runtimePolicy) };
+        }
+        let application = input.runtimePolicy.applicationAgent;
+        // Whether the session holds the conversation up to its last turn. A turn that did not
+        // complete leaves that unknown, so the application gives its context to a new session.
+        let applicationSessionWarm = false;
+        let applicationSessionOffered = false;
+        let privateReply = false;
         const sessionScope = yield* Effect.scope;
         let itemIdentityVersion: 2 | undefined =
           input.initialProviderItemIdentityVersion ??
@@ -2970,7 +3101,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           }
         };
         const clientTerminals: AcpClientTerminals | undefined =
-          options.clientTerminals === undefined
+          options.clientTerminals === undefined || isApplication
             ? undefined
             : yield* makeAcpClientTerminals({
                 defaultCwd: input.runtimePolicy.cwd ?? process.cwd(),
@@ -3078,7 +3209,9 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         let sessionOwnerInstructions = input.runtimePolicy.ownerInstructions || undefined;
         const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
         const activeTurn = yield* Ref.make<ActiveAcpTurn | null>(null);
-        const promptSuggestionsEnabled = input.promptSuggestions ?? Effect.succeed(false);
+        const promptSuggestionsEnabled = isApplication
+          ? Effect.succeed(false)
+          : (input.promptSuggestions ?? Effect.succeed(false));
         // Agents read client capabilities once at initialize, so the setting reaches new sessions.
         const advertisePromptSuggestions = yield* promptSuggestionsEnabled;
         const lastPromptedTurn = yield* Ref.make<ActiveAcpTurn | null>(null);
@@ -3186,11 +3319,14 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         const setActiveSessionSetup = Effect.fnUntraced(function* (
           setup: AcpSessionRuntime.AcpSessionRuntimeStartResult,
         ) {
+          // An application starts every turn itself, so a late reply gets none of its own.
           followsAgentWorkState =
+            !isApplication &&
             flavor.followAgentWorkState === true &&
             continuationRequests !== undefined &&
             setup.initializeResult.protocolVersion === 2;
           postSettleContinuationEnabled =
+            !isApplication &&
             continuationRequests !== undefined &&
             readNegotiatedFlag(flavor.enablePostSettleContinuation, setup.initializeResult);
           defersFinalizeForBackgroundWork = readNegotiatedFlag(
@@ -3771,8 +3907,15 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             }
           });
 
-        const emitProviderEvent = (event: ProviderAdapter.ProviderAdapterEvent) =>
-          Queue.offer(events, event).pipe(Effect.asVoid);
+        const emitProviderEvent = (event: ProviderAdapter.ProviderAdapterEvent) => {
+          const shown =
+            application === undefined
+              ? event
+              : acpApplicationEvent(application, privateReply, event);
+          return shown === undefined
+            ? Effect.void
+            : Queue.offer(events, shown).pipe(Effect.asVoid);
+        };
         const withModelContextWindow = Effect.fnUntraced(function* (
           sessionId: string,
           usage: ThreadTokenUsageSnapshot,
@@ -3879,7 +4022,9 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           pending: Effect.Effect<void> | null;
         } = { openSessionConfigured: false, pending: null };
 
-        const nativeLogging = options.nativeLogging?.(input.threadId);
+        // Raw frames would keep an application's private context.
+        const nativeLogging = isApplication ? undefined : options.nativeLogging?.(input.threadId);
+        const clientFileSystem = isApplication ? undefined : flavor.clientFileSystem;
         const promptInactivityTimeoutMillis =
           flavor.promptInactivityTimeout === undefined
             ? undefined
@@ -4085,8 +4230,12 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           onTermination: AcpAdapterRuntimeInput["onTermination"] = () =>
             handleRuntimeTerminationAtGeneration(runtimeGeneration),
         ): AcpAdapterRuntimeInput => {
-          const { ownerInstructions: _openedOwnerInstructions, ...runtimePolicy } =
+          const { ownerInstructions: _openedOwnerInstructions, ...openedPolicy } =
             input.runtimePolicy;
+          const runtimePolicy =
+            application === undefined
+              ? openedPolicy
+              : { ...openedPolicy, applicationAgent: application };
           return {
             cwd: input.runtimePolicy.cwd ?? process.cwd(),
             runtimePolicy:
@@ -4106,11 +4255,14 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             interruptPromptOnCancel: flavor.interruptPromptOnCancel ?? false,
             clientCapabilities: {
               fs: {
-                readTextFile: flavor.clientFileSystem !== undefined,
-                writeTextFile: flavor.clientFileSystem?.writeTextFile !== undefined,
+                readTextFile: clientFileSystem !== undefined,
+                writeTextFile: clientFileSystem?.writeTextFile !== undefined,
               },
               terminal: clientTerminals !== undefined,
-              elicitation: { form: {}, ...(flavor.onUrlElicitation ? { url: {} } : {}) },
+              elicitation: {
+                form: {},
+                ...(flavor.onUrlElicitation && !isApplication ? { url: {} } : {}),
+              },
               ...(advertisePromptSuggestions ? { session: { promptSuggestions: {} } } : {}),
               ...(flavor.clientCapabilitiesMeta ? { _meta: flavor.clientCapabilitiesMeta } : {}),
             },
@@ -7728,7 +7880,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           _sessionId: string,
           source: "worker" | "provider" = "provider",
         ) {
-          if (continuationRequests === undefined) {
+          if (continuationRequests === undefined || isApplication) {
             return false;
           }
           const pending = yield* continuationPermit.withPermit(
@@ -8683,6 +8835,8 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             (update.sessionUpdate === "user_message" ||
               update.sessionUpdate === "user_message_chunk")
           ) {
+            // The echo would repeat the application's role and private context.
+            if (isApplication) return;
             // ACP v2 prompt acknowledgments lack a messageId; correlate one full echo by content.
             if (
               context.consumedPromptMessageId === undefined &&
@@ -9857,6 +10011,11 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           ),
         );
 
+        // A live question would hold every later turn until answered, and nobody sees one from a
+        // private turn.
+        const takesQuestions = () =>
+          application === undefined || (application.requestUserInput === true && !privateReply);
+
         const denyClientRequest = (operation: string, disposition: "ask" | "deny") =>
           Effect.logWarning("ACP client policy denied a client-mediated operation", {
             operation,
@@ -10004,7 +10163,6 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               () => Effect.succeed(request),
               requestContext.requestId,
             );
-          const clientFileSystem = flavor.clientFileSystem;
           if (clientFileSystem !== undefined) {
             yield* targetRuntime.handleReadTextFile((request) =>
               clientPolicyContext.pipe(
@@ -10052,6 +10210,9 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   : nativeParams;
               const transportRequestId = requestContext.requestId;
               const permissionQuestion = flavor.extractPermissionQuestion?.(params);
+              if (permissionQuestion !== undefined && !takesQuestions()) {
+                return { outcome: { outcome: "cancelled" } } as const;
+              }
               if (permissionQuestion !== undefined) {
                 const userInput = yield* requestUserInputWithAdmission(
                   handlerGeneration,
@@ -10081,7 +10242,10 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               const dispositionFor = (
                 policy: ProviderAdapter.ProviderAdapterRuntimePolicy,
                 request: EffectAcpSchema.RequestPermissionRequest,
-              ) => (flavor.permissionDisposition ?? acpPermissionDisposition)(policy, request);
+              ) =>
+                isApplication
+                  ? acpApplicationPermissionDisposition(request)
+                  : (flavor.permissionDisposition ?? acpPermissionDisposition)(policy, request);
               // Kiro leaves the kind off the permission request for a `tool_call` it already
               // sent, so policy takes it and the call's changed paths from that tool. Tool ids
               // are only unique within a session and these are the root session's tools, so
@@ -10261,11 +10425,13 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   handlerGeneration,
                   Effect.gen(function* () {
                     const context = yield* activeContext;
-                    const disposition = acpMcpToolApprovalElicitationDisposition(
-                      context.input.runtimePolicy,
-                      params,
-                      transportRequestId,
-                    );
+                    const disposition = isApplication
+                      ? "allow"
+                      : acpMcpToolApprovalElicitationDisposition(
+                          context.input.runtimePolicy,
+                          params,
+                          transportRequestId,
+                        );
                     if (disposition === undefined || disposition === "ask") {
                       return disposition;
                     }
@@ -10286,6 +10452,8 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   return { action: "accept", content: {} } as const;
                 }
               }
+              // Nobody watching the application's conversation would see a sign-in page.
+              if (params.mode === "url" && isApplication) return { action: "decline" } as const;
               if (
                 params.mode === "url" &&
                 "url" in params &&
@@ -10324,6 +10492,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               if (params.mode !== "form" || !("requestedSchema" in params)) {
                 return { action: "decline" } as const;
               }
+              if (!takesQuestions()) return { action: "decline" } as const;
               const nativeForm = flavor.extractElicitationForm?.(params);
               const parsedForm =
                 nativeForm === undefined
@@ -10776,7 +10945,11 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         // A new process is only needed when this one is gone or belongs to another thread:
         // replacing it ends the agent's terminals, and with them any dev server it started.
         const startFreshSession = Effect.fnUntraced(function* (threadId: ThreadId | null) {
-          if (threadId !== runtimeThreadId || (yield* Ref.get(runtimeRestartRequired))) {
+          if (
+            isApplication ||
+            threadId !== runtimeThreadId ||
+            (yield* Ref.get(runtimeRestartRequired))
+          ) {
             return yield* startReplacementAcpRuntime(threadId, (candidate) =>
               commitReplacementSession(threadId, candidate),
             );
@@ -11531,6 +11704,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           const threadDisposition = options?.threadDisposition ?? "reusable";
           context.finalizedStatus = settledStatus;
           context.finalized = true;
+          applicationSessionWarm = isApplication && settledStatus === "completed";
           yield* cancelUnsettledReplyVerification(context);
           const watchdog = context.inactivityWatchdog;
           context.inactivityWatchdog = undefined;
@@ -12408,7 +12582,8 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             resolveAttachmentPath: host.resolveAttachmentPath,
             resolveExtractedTextPath: host.resolveExtractedTextPath,
           });
-          const isNativeSlashCommand = userText.trimStart().startsWith("/");
+          const isNativeSlashCommand =
+            application === undefined && userText.trimStart().startsWith("/");
           const attachmentBlocks = yield* promptAttachmentBlocks(
             messageText,
             turnInput.message.attachments,
@@ -12423,22 +12598,31 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             deliveredContext,
             isNativeSlashCommand,
           );
-          const text = t3AcpPromptWithInstructions({
-            prompt: messageText,
-            state: instructionState,
-            ...(previousInstructionState === undefined || compactionMarker !== undefined
-              ? {}
-              : { previousState: previousInstructionState }),
-          });
-          const runtimeInstructions = buildRuntimeInstructions({
-            harness: flavor.runtimeHarness ?? driver,
-            model: turnInput.modelSelection.model,
-            runtimePolicy: turnInput.runtimePolicy,
-            sessionCarriesInstructions: carriesInstructions,
-          });
+          const text =
+            application === undefined
+              ? t3AcpPromptWithInstructions({
+                  prompt: messageText,
+                  state: instructionState,
+                  ...(previousInstructionState === undefined || compactionMarker !== undefined
+                    ? {}
+                    : { previousState: previousInstructionState }),
+                })
+              : messageText;
+          const runtimeInstructions =
+            application === undefined
+              ? buildRuntimeInstructions({
+                  harness: flavor.runtimeHarness ?? driver,
+                  model: turnInput.modelSelection.model,
+                  runtimePolicy: turnInput.runtimePolicy,
+                  sessionCarriesInstructions: carriesInstructions,
+                })
+              : flavor.startsApplicationRole === true
+                ? ""
+                : `This is your role in this conversation. It replaces your role as a coding agent.\n\n<role>\n${agentInstructions(application)}\n</role>`;
           // The agent keeps its own history, so resend only after compaction or when the text changes.
           const sendRuntimeInstructions =
             !isNativeSlashCommand &&
+            runtimeInstructions.length > 0 &&
             (compactionMarker !== undefined ||
               (yield* Ref.get(promptRuntimeInstructions)).get(sessionId) !== runtimeInstructions);
           const promptText = flavor.buildAttachmentPrompt ? trimMessageText(text) : text;
@@ -12459,7 +12643,17 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               })),
             );
           }
-          if (sendRuntimeInstructions) {
+          if (application !== undefined) {
+            const context = turnInput.runtimePolicy.localGuidance?.preview;
+            // An agent would run a prompt that opens with `/` as its own command.
+            const lead = context
+              ? `<private_context>\n${context}\n</private_context>`
+              : messageText.trimStart().startsWith("/")
+                ? "The person wrote:"
+                : undefined;
+            if (lead !== undefined) prompt.unshift({ type: "text", text: lead });
+            if (sendRuntimeInstructions) prompt.unshift({ type: "text", text: runtimeInstructions });
+          } else if (sendRuntimeInstructions) {
             prompt.push({ type: "text", text: runtimeInstructions });
           }
           const locationContext =
@@ -12880,7 +13074,10 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         };
 
         const startTurnUnlocked = Effect.fn("AcpAdapter.startTurn")(
-          function* (turnInput: ProviderAdapter.ProviderAdapterTurnInput) {
+          function* (requestedTurn: ProviderAdapter.ProviderAdapterTurnInput) {
+            const turnInput: ProviderAdapter.ProviderAdapterTurnInput = isApplication
+              ? { ...requestedTurn, runtimePolicy: applicationPolicy(requestedTurn.runtimePolicy) }
+              : requestedTurn;
             yield* awaitRuntimeTeardown();
             const existing = yield* Ref.get(activeTurn);
             if (existing !== null) {
@@ -12890,6 +13087,8 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 reason: "previous_turn_active",
               });
             }
+            privateReply = turnInput.privateReply === true;
+            applicationSessionWarm = false;
             useProviderThreadIdentity(turnInput.providerThread);
             // load/resume can invoke client methods; install the incoming policy before activation.
             latestThreadId = turnInput.threadId;
@@ -12904,6 +13103,13 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             );
             const needsSessionActivation =
               (yield* Ref.get(activeSessionId)) !== requestedSessionId || restartedRuntime;
+            if (needsSessionActivation && isApplication) {
+              // The process ended after this turn's context was chosen for its session.
+              return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+                driver,
+                detail: "The application agent's session ended before the turn started. Send again.",
+              });
+            }
             if (needsSessionActivation) {
               const activated = yield* activateSession(requestedSessionId, turnInput.threadId);
               yield* Ref.set(activeSessionId, activated.sessionId);
@@ -13834,8 +14040,12 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           get providerSession() {
             return providerSession;
           },
-          canResumeAfterRestart: canLoadSession || canResumeSession,
-          ...(flavor.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: flavor.idleTimeoutMs }),
+          canResumeAfterRestart: !isApplication && (canLoadSession || canResumeSession),
+          ...(application !== undefined
+            ? { idleTimeoutMs: application.idleTimeoutMs ?? DEFAULT_APPLICATION_IDLE_TIMEOUT_MS }
+            : flavor.idleTimeoutMs === undefined
+              ? {}
+              : { idleTimeoutMs: flavor.idleTimeoutMs }),
           events: Stream.fromEffectRepeat(Queue.take(events)),
           ...(flavor.supportsLocationContext === true
             ? {
@@ -13878,9 +14088,45 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   ),
                 ),
           ensureThread: Effect.fn("AcpAdapter.ensureThread")(
-            function* (threadInput: ProviderAdapter.ProviderAdapterEnsureThreadInput) {
+            function* (requestedThread: ProviderAdapter.ProviderAdapterEnsureThreadInput) {
               return yield* runtimeTransitionPermit.withPermit(
                 Effect.gen(function* () {
+                  let threadInput = requestedThread;
+                  const agent = requestedThread.runtimePolicy.applicationAgent;
+                  if (isApplication && agent !== undefined) {
+                    yield* awaitRuntimeTeardown();
+                    const existing = requestedThread.existingProviderThread;
+                    const sameSession =
+                      requestedThread.forceNewNativeThread !== true &&
+                      Equal.equals(agent, application) &&
+                      !(yield* Ref.get(runtimeRestartRequired));
+                    const selection = yield* Ref.get(activeSelection);
+                    if (
+                      sameSession &&
+                      applicationSessionWarm &&
+                      existing?.nativeThreadRef?.nativeId === (yield* Ref.get(activeSessionId)) &&
+                      selection !== null &&
+                      modelSelectionsEqual(selection, requestedThread.modelSelection)
+                    ) {
+                      return {
+                        ...existing,
+                        providerSessionId: input.providerSessionId,
+                        status: "active" as const,
+                      };
+                    }
+                    // The session this process opened with is still unused. Any other start takes a
+                    // new process, which reads the role again.
+                    const unused = sameSession && !applicationSessionOffered;
+                    application = agent;
+                    applicationSessionOffered = true;
+                    applicationSessionWarm = false;
+                    if (!unused) yield* Ref.set(runtimeRestartRequired, true);
+                    threadInput = {
+                      ...requestedThread,
+                      runtimePolicy: applicationPolicy(requestedThread.runtimePolicy),
+                      forceNewNativeThread: !unused,
+                    };
+                  }
                   if (threadInput.forceNewNativeThread) {
                     const currentTurn = yield* Ref.get(activeTurn);
                     const pendingWork = yield* (
@@ -14055,6 +14301,12 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             : {}),
           steerTurn: Effect.fn("AcpAdapter.steerTurn")(
             function* (turnInput) {
+              if (isApplication) {
+                return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+                  driver,
+                  detail: "An application agent's turn cannot be steered.",
+                });
+              }
               if (steersWithPrompt) return yield* steerWithPrompt(turnInput);
               const steering = flavor.steering;
               // A text-only steer leaves attachments to the orchestrator's restart.

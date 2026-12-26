@@ -1774,7 +1774,7 @@ const make = Effect.gen(function* () {
                 applicationAgent: input.applicationAgent !== undefined,
                 runtimeMode: input.runtimeMode,
                 context: {
-                  repositoryFree: input.projectId === null,
+                  repositoryFree: input.projectId === null && input.applicationAgent === undefined,
                   locationContext: !!input.attachLocation,
                 },
               };

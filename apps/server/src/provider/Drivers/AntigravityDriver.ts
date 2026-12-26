@@ -76,6 +76,7 @@ import {
   resolveAntigravityInstanceDirectories,
   type AntigravityAuthConfig,
 } from "../antigravityAuthSupport.ts";
+import { ANTIGRAVITY_APPLICATION_AGENT } from "../acp/AntigravityApplicationAgent.ts";
 import type { AntigravityAcpRuntimeInput } from "../acp/AntigravityAcpSupport.ts";
 import type * as AcpSessionRuntime from "@seszat/provider-acp/server/AcpSessionRuntime";
 import type { ServerProviderDraft } from "@seszat/provider-core/server/snapshotProbe";
@@ -626,6 +627,7 @@ export const AntigravityDriver: ProviderDriver<
       cwd: string,
       baseEnv: NodeJS.ProcessEnv,
       profileMcpLogFile?: string,
+      agent?: string,
     ): Effect.fn.Return<
       {
         readonly executable: AntigravityInstallation.AntigravityExecutable;
@@ -700,6 +702,7 @@ export const AntigravityDriver: ProviderDriver<
           baseEnv,
           auth,
           logFile,
+          agent,
         }),
       };
     });
@@ -764,13 +767,19 @@ export const AntigravityDriver: ProviderDriver<
     > {
       // `buildAntigravityAcpSpawnInput` sets `extendEnv: false`, so thread variables only reach the
       // agent's shell through `baseEnv`.
-      const { processEnvironment: threadEnvironment, profileMcpLogFile, ...runtimeInput } = input;
+      const {
+        processEnvironment: threadEnvironment,
+        profileMcpLogFile,
+        application,
+        ...runtimeInput
+      } = input;
       const { executable, spawn, profileMcpNames } = yield* prepareSpawn(
         runtimeInput.cwd,
         threadEnvironment === undefined
           ? processEnvironment
           : { ...processEnvironment, ...threadEnvironment },
         profileMcpLogFile,
+        application === true ? ANTIGRAVITY_APPLICATION_AGENT : undefined,
       );
       const { makeAntigravityAcpRuntime } = yield* loadAcpSupport;
       const runtime = yield* makeAntigravityAcpRuntime({
@@ -778,7 +787,8 @@ export const AntigravityDriver: ProviderDriver<
         authMethod: auth.authMethod,
         childProcessSpawner: spawner,
         spawn,
-        profileMcpNames,
+        // agy leaves the profile's servers out for an application, so none can stand in for its own.
+        profileMcpNames: application === true ? [] : profileMcpNames,
       }).pipe(Effect.provideService(SecureRandom.SecureRandom, random));
       const startCompatible = Effect.fn("AntigravityDriver.startCompatible")(function* () {
         // A launcher can select a different runtime based on the thread's environment.
@@ -1270,6 +1280,21 @@ export const AntigravityDriver: ProviderDriver<
       ),
     });
 
+    const ephemeral = yield* Effect.cached(
+      Effect.promise(() => import("../../textGeneration/AntigravityEphemeral.ts")).pipe(
+        Effect.flatMap(({ makeAntigravityEphemeral }) =>
+          makeAntigravityEphemeral({
+            profileDirectory,
+            defaultModel,
+            withProcess: authFlow.withProcess,
+            makeRuntime: (cwd) => makeRuntime({ cwd, mcpServers: [], application: true }),
+          }),
+        ),
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
+      ),
+    );
+
     const refreshModels = Effect.fn("AntigravityDriver.refreshModels")(
       function* () {
         const processScope = yield* Scope.make();
@@ -1364,6 +1389,8 @@ export const AntigravityDriver: ProviderDriver<
             ),
       orchestrationAdapter,
       textGeneration,
+      generateEphemeral: (modelSelection, prompt, cwd) =>
+        ephemeral.pipe(Effect.flatMap((generate) => generate(modelSelection, prompt, cwd))),
       auth: authFlow.controller,
       // Seszat approves agy's requests from this policy, and full access approves every one.
       threadReadScope: (policy) =>

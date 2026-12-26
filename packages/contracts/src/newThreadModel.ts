@@ -192,7 +192,8 @@ function defaultThreadModel(
       provider.status !== "ready" ||
       provider.auth.status === "unauthenticated" ||
       !isProviderAvailable(provider) ||
-      (projectId === null && provider.supportsRepositoryFree === false) ||
+      // An application agent works in an empty directory of its own.
+      (projectId === null && !applicationAgent && provider.supportsRepositoryFree === false) ||
       !resolveProjectProviderInstanceEnabled(
         settings,
         projectId,
