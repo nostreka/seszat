@@ -14,6 +14,7 @@ import {
   OrchestratorMcpFailure,
   type ToolActivityIcon,
   type ThreadId,
+  type EnvironmentPortTarget,
   type PreviewAutomationOperation,
   type PreviewAutomationOpenInput,
   type PreviewAutomationRecordingStatus,
@@ -59,20 +60,36 @@ function normalizePreviewOpenInput(input: PreviewAutomationOpenInput): PreviewAu
   };
 }
 
-const isLoopbackPage = (url: string): boolean => {
+const loopbackPage = (url: string | undefined): URL | undefined => {
   try {
-    return isLoopbackUrl(new URL(normalizePreviewUrl(url)));
+    const page = url === undefined ? undefined : new URL(normalizePreviewUrl(url));
+    return page && isLoopbackUrl(page) ? page : undefined;
   } catch {
-    return false; // The browser reports what is wrong with the URL.
+    return undefined; // The browser reports what is wrong with the URL.
   }
 };
+
+// On a desktop `localhost` is another computer, so the page goes through the port tunnel. A name
+// under .localhost can be the address of such a tunnel, or matter to the server itself.
+const devServerTarget = (page: URL | undefined): EnvironmentPortTarget | undefined =>
+  page && !page.hostname.endsWith(".localhost")
+    ? {
+        kind: "environment-port",
+        port: Number(page.port) || (page.protocol === "https:" ? 443 : 80),
+        protocol: page.protocol === "https:" ? "https" : "http",
+        path: page.pathname + page.search + page.hash,
+      }
+    : undefined;
 
 const invoke = Effect.fn("PreviewToolkit.invoke")(function* <A>(
   operation: PreviewAutomationOperation,
   input: unknown,
   timeoutMs?: number,
   tabId?: PreviewTabId,
-  loopbackInput?: unknown,
+  routing?: Pick<
+    PreviewAutomationBroker.PreviewAutomationInvokeInput,
+    "loopbackInput" | "desktop" | "onDesktop"
+  >,
 ): Effect.fn.Return<
   { result: A; toolIcon?: ToolActivityIcon },
   import("@seszat/contracts").PreviewAutomationError,
@@ -97,7 +114,7 @@ const invoke = Effect.fn("PreviewToolkit.invoke")(function* <A>(
     sharedThreadId,
     operation,
     input,
-    ...(loopbackInput === undefined ? {} : { loopbackInput }),
+    ...routing,
     ...(timeoutMs === undefined ? {} : { timeoutMs }),
     ...(tabId === undefined ? {} : { tabId }),
   });
@@ -137,10 +154,10 @@ const invokeTargeted = <A extends object>(
     readonly [key: string]: unknown;
   },
   timeoutMs?: number,
-  loopbackInput?: unknown,
+  routing?: Parameters<typeof invoke>[4],
 ) => {
   const { tabId, ...operationInput } = input;
-  return invoke<A>(operation, operationInput, timeoutMs, tabId, loopbackInput).pipe(
+  return invoke<A>(operation, operationInput, timeoutMs, tabId, routing).pipe(
     Effect.map(({ result, toolIcon }) => ({
       ...result,
       ...(toolIcon ? { toolIcon } : {}),
@@ -171,7 +188,9 @@ const transferFailure = (cause: unknown) =>
     message: cause instanceof Error ? cause.message : String(cause),
   });
 
-const uploadFiles = Effect.fn("PreviewToolkit.upload")(function* (input: PreviewAutomationUploadInput) {
+const uploadFiles = Effect.fn("PreviewToolkit.upload")(function* (
+  input: PreviewAutomationUploadInput,
+) {
   const deadline = performance.now() + (input.timeoutMs ?? 15_000);
   const { picker, tabId, ...result } = yield* invokeTargeted<{
     picker?: { id: number; multiple: boolean };
@@ -317,15 +336,36 @@ const handlers = {
   preview_dialog: McpToolAccess.actsAsCaller((input) =>
     invokeTargeted<PreviewAutomationStatus>("dialog", input),
   ),
-  preview_status: McpToolAccess.readsAsCaller((input) =>
-    statusWithFiles(input ?? {}),
-  ),
+  preview_status: McpToolAccess.readsAsCaller((input) => statusWithFiles(input ?? {})),
   // Models often pass a dev server as both `url` and `target`; the target knows the environment.
   preview_open: McpToolAccess.actsAsCaller(({ target, url, ...input }) =>
     Effect.gen(function* () {
+      const page = loopbackPage(url);
+      const port = target ?? devServerTarget(page);
+      let onDesktop = false;
+      const { tabId, ...desktopInput } = input;
+      const routing = {
+        // One call opens the page there. A name under .localhost only means something on the host.
+        ...((input.profileId === undefined || input.profileId === "agent") &&
+        (port || (!page && tabId === undefined))
+          ? {
+              desktop: {
+                website: port === undefined,
+                input: {
+                  ...normalizePreviewOpenInput(desktopInput),
+                  profileId: "agent",
+                  ...(port ? { target: port } : url === undefined ? {} : { url }),
+                },
+              },
+              onDesktop: () => {
+                onDesktop = true;
+              },
+            }
+          : {}),
+      };
       const loopbackInput =
         input.profileId === undefined &&
-        (target !== undefined || (url !== undefined && isLoopbackPage(url))) &&
+        (target !== undefined || page !== undefined) &&
         (yield* (yield* PreviewAutomationBroker.PreviewAutomationBroker).usesBrowserService)
           ? normalizePreviewOpenInput(target === undefined ? { ...input, url } : input)
           : undefined;
@@ -343,10 +383,12 @@ const handlers = {
         input.profileId !== "shared" &&
         geckoSocket(yield* HostProcess.Environment) !== undefined
       ) {
-        return yield* invokeTargeted<PreviewAutomationStatus>("open", {
-          ...normalizePreviewOpenInput(input),
-          target,
-        });
+        return yield* invokeTargeted<PreviewAutomationStatus>(
+          "open",
+          { ...normalizePreviewOpenInput(input), target },
+          undefined,
+          routing,
+        );
       }
       const opened = yield* invokeTargeted<PreviewAutomationStatus>(
         "open",
@@ -354,18 +396,27 @@ const handlers = {
           target === undefined && url !== undefined ? { ...input, url } : input,
         ),
         input.profileId === "shared" ? 60_000 : undefined,
-        loopbackInput,
+        { ...routing, ...(loopbackInput === undefined ? {} : { loopbackInput }) },
       );
-      if (target === undefined || opened.tabId === null) return opened;
+      if (onDesktop || target === undefined || opened.tabId === null) return opened;
       return yield* invokeTargeted<PreviewAutomationStatus>("navigate", {
         target,
         tabId: opened.tabId,
       });
     }),
   ),
-  preview_navigate: McpToolAccess.actsAsCaller((input) =>
-    invokeTargeted<PreviewAutomationStatus>("navigate", input, input.timeoutMs),
-  ),
+  preview_navigate: McpToolAccess.actsAsCaller((input) => {
+    const { url, tabId: _tabId, ...rest } = input;
+    const target = devServerTarget(
+      loopbackPage(input.target?.kind === "url" ? input.target.url : url),
+    );
+    return invokeTargeted<PreviewAutomationStatus>(
+      "navigate",
+      input,
+      input.timeoutMs,
+      target && { desktop: { website: false, input: { ...rest, target } } },
+    );
+  }),
   preview_resize: McpToolAccess.actsAsCaller((input) =>
     invokeTargeted<PreviewAutomationResizeResult>("resize", input, input.timeoutMs),
   ),

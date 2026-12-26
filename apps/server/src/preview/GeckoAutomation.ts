@@ -60,7 +60,7 @@ export const serveGeckoAutomation = Effect.fn("GeckoAutomation.serve")(function*
         ...(options.personalBrowser ? (["requestTakeover"] as const) : []),
       ],
     },
-    { preferred: true, ...options },
+    { preferred: true, remoteFirefox: true, ...options },
   );
   yield* session.pipe(
     Stream.runForEach((event) => {

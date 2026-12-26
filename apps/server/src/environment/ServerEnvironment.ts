@@ -306,6 +306,7 @@ export const make = Effect.gen(function* () {
       threadModelRouting: true,
       scopedGuidance: process.env.SESZAT_PERSONAL_THREADS_DB !== undefined,
       ...(serverConfig.browserTabs ? { browserTabs: true } : {}),
+      standingBrowserTabs: true,
       scopedThreadSearch: true,
       questionAnswerSearch: true,
       threadFileSearch: true,

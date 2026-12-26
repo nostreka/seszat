@@ -3625,12 +3625,12 @@ export const layerWsRpc = (
                 ),
               ),
             ),
-        [WS_METHODS.subscribeBrowserTabs]: ({ proof, scope, operations }) =>
+        [WS_METHODS.subscribeBrowserTabs]: ({ proof, scope, operations, standing }) =>
           Stream.unwrap(
             Effect.gen(function* () {
               if (scope) {
                 if (browserSession)
-                  return devServers.track(browserSession.subscribe(proof, scope, operations));
+                  return devServers.track(browserSession.subscribe(proof, scope, operations, standing));
                 return yield* rpcAuthorizationError(AuthOrchestrationOperateScope);
               }
               const broker = yield* browserFor(proof);

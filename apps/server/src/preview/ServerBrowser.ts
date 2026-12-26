@@ -2761,7 +2761,7 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
     const visible = isVisible(tab);
     return {
       available: true,
-      ...(config.besideBrowser && !tab.desktop ? { browser: "Host Chromium" } : {}),
+      ...(!tab.desktop ? { browser: "Host Chromium" } : {}),
       visible,
       ...(visible ? {} : { notVisibleReason: NOT_VISIBLE_REASON }),
       ...(tab.desktopMissed ? { profileWarning: DESKTOP_MISSED_WARNING } : {}),
@@ -2788,6 +2788,7 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
         )
         .map((candidate) => ({
           tabId: candidate.tabId,
+          ...(!candidate.desktop ? { browser: "Host Chromium" } : {}),
           url: candidate.control.isPrivate ? null : statusUrlOf(candidate),
           ...(candidate.openerTabId === undefined ? {} : { openerTabId: candidate.openerTabId }),
           owner: tabOwner(candidate),

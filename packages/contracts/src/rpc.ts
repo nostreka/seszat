@@ -2394,6 +2394,12 @@ const WsSubscribeBrowserTabsRpc = Rpc.make(WS_METHODS.subscribeBrowserTabs, {
      * without the list ignores such input. Names a server does not know are skipped.
      */
     operations: Schema.optionalKey(Schema.Array(Schema.String)),
+    /**
+     * The person lets agents open their own tabs in this desktop without asking. Needs a `scope`
+     * with control. The desktop with the latest `claimedAt` gets the thread's new tabs. It is when
+     * the person last wrote in or opened the thread there, in epoch milliseconds, or 0 if unknown.
+     */
+    standing: Schema.optionalKey(Schema.Struct({ claimedAt: Schema.Finite })),
   }),
   success: PreviewAutomationStreamEvent,
   error: EnvironmentAuthorizationError,
