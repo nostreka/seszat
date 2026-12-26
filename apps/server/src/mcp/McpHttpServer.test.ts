@@ -1,6 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - The agent's files are on this host's own disk.
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, it } from "@effect/vitest";
 import { NodeHttpServer } from "@effect/platform-node";
@@ -1024,7 +1023,8 @@ it.effect("carries files between this host and a desktop tab", () =>
   Effect.gen(function* () {
     const broker = yield* PreviewAutomationBroker.PreviewAutomationBroker;
     const connected = yield* Deferred.make<void>();
-    const folder = yield* Effect.promise(() => mkdtemp(join(tmpdir(), "seszat-desktop-files-")));
+    const fs = yield* FileSystem.FileSystem;
+    const folder = yield* fs.makeTempDirectoryScoped({ prefix: "seszat-desktop-files-" });
     const path = join(folder, "note.txt");
     const content = "x".repeat(70_000);
     yield* Effect.promise(() => writeFile(path, content));
