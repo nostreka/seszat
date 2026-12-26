@@ -520,6 +520,8 @@ export const layer = Layer.effect(
       "Git recorder has active or unidentified callback evidence. Retry when Git finishes.";
     const recorderElsewhere =
       "Another Seszat environment records Git operations in this repository. This one records its own snapshots and the worktree's HEAD history.";
+    const recorderMissing =
+      "Git operations are not recorded here until the next turn starts in this location.";
     /** Import a location whose recording must be complete before the caller goes on. */
     const importSpool = Effect.fn("SourceRecordingService.importSpool")(function* (
       location: SourceLocation,
@@ -851,6 +853,9 @@ export const layer = Layer.effect(
       yield* importReflog(location);
       if (yield* recorderOwnedElsewhere(location))
         return yield* health(location, "incomplete", recorderElsewhere);
+      // The other environment has left. The next prepare installs this one's recorder.
+      if ((yield* io(() => readGitRecordingLocation(hookOptions(location)))) === null)
+        return yield* health(location, "incomplete", recorderMissing);
       yield* ensureHooks(location);
       yield* unfinished
         ? health(location, "incomplete", unfinishedCallbacks)
@@ -1216,7 +1221,8 @@ export const layer = Layer.effect(
           ["update-ref", "--stdin"],
           refs.map((ref) => `delete ${ref}`).join("\n") + "\n",
         );
-      yield* io(() => unbindGitRecordingHooks(hookOptions(location)));
+      if (!(yield* recorderOwnedElsewhere(location)))
+        yield* io(() => unbindGitRecordingHooks(hookOptions(location)));
       reflogFastState.delete(location.id);
     });
     return SourceRecordingService.of({

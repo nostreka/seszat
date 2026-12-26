@@ -636,3 +636,33 @@ it.live("records a worktree another environment already records without disturbi
     }).pipe(Effect.provide(installed.layer));
   }).pipe(Effect.provide(installed.layer), Effect.scoped);
 });
+
+// Catches captures and release failing for good once the environment that owned the recorder leaves.
+it.live("keeps recording when the other environment leaves and takes over on the next turn", () => {
+  const installed = makeHarness("env:installed");
+  const development = makeHarness("env:development");
+  return Effect.gen(function* () {
+    const cwd = yield* makeRepository(yield* temporaryRoot, "repo");
+    const owner = yield* SourceRecordingService.SourceRecordingService;
+    yield* owner.prepare({ threadId, runId: null, cwd, baselineKey: "installed" });
+    yield* Effect.gen(function* () {
+      const recording = yield* SourceRecordingService.SourceRecordingService;
+      const runId = RunId.make("run:development");
+      const { locationId } = yield* recording.prepare({
+        threadId,
+        runId,
+        cwd,
+        baselineKey: "first",
+      });
+      const health = recording
+        .read({ threadId, locationId })
+        .pipe(Effect.map((read) => read.health.state));
+      yield* owner.releaseThread(threadId);
+      yield* recording.capture({ threadId, runId });
+      assert.strictEqual(yield* health, "incomplete");
+      yield* recording.prepare({ threadId, runId: null, cwd, baselineKey: "second" });
+      assert.strictEqual(yield* health, "ready");
+      yield* recording.releaseThread(threadId);
+    }).pipe(Effect.provide(development.layer, { local: true }));
+  }).pipe(Effect.provide(installed.layer), Effect.scoped);
+});
