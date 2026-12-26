@@ -967,7 +967,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
         discards:
           row.closed_at !== null &&
           discardedAt !== undefined &&
-          (row.attached_at === null || row.attached_at <= discardedAt),
+          (row.attached_at === null || row.attached_at < discardedAt),
         source: row.source,
         title: row.title,
         ownerSubject: row.owner_subject,
