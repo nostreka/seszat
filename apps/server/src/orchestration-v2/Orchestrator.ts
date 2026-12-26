@@ -6642,6 +6642,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         });
       }
     }
+    if (
+      command.type === "thread.settle" &&
+      command.discardFiles &&
+      (thread.pinnedAt != null ||
+        Object.values(thread.personalStates ?? {}).some((state) => state.pinnedAt != null) ||
+        (thread.settledAt !== null && thread.unsettledAt != null) ||
+        (yield* eventSink
+          .latestSequence({ threadId: command.threadId })
+          .pipe(mapDispatchError(command))) > command.discardFiles.snapshotSequence)
+    ) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: `Thread ${command.threadId} is pinned, was opened again or changed, and keeps its files.`,
+      });
+    }
     if (command.type === "thread.settle") {
       const projection = yield* loadProjectionForCommand(
         command,
@@ -7155,6 +7171,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             updatedAt: now,
           };
         case "thread.settle": {
+          if (
+            command.discardFiles &&
+            thread.settledOverride === "settled" &&
+            thread.settledAt !== null
+          )
+            return { ...thread, discardFilesAt: thread.settledAt };
           const wasPinned = thread.pinnedAt != null;
           const alreadySettled =
             thread.settledOverride === "settled" &&
@@ -7166,6 +7188,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             settledOverride: "settled",
             settledAt: alreadySettled ? thread.settledAt : now,
             settledByUser: true,
+            discardFilesAt: command.discardFiles
+              ? now
+              : alreadySettled
+                ? thread.discardFilesAt
+                : undefined,
             // Settled threads refuse recovery, so an armed resume would stay hidden until un-settled.
             limitRecovery: thread.limitRecovery
               ? { ...thread.limitRecovery, autoResume: false, snooze: false }

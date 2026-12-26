@@ -108,6 +108,7 @@ function makeHarness(
   const canonicalPaths = new Map<string, string>();
   let failSetup = options.preparedPaths === undefined;
   let instructionText = "First instruction";
+  let whileReading: Effect.Effect<void> = Effect.void;
   const missingLocations = new Set<LocationId>();
   const invalidRepositories = new Set<LocationId>();
   const commonRepositoryRoots = new Map<string, string>();
@@ -306,12 +307,12 @@ function makeHarness(
               message: `Instruction discovery in ${location.cwd} exceeded the folder limit (25000 entries, depth 64). Attach a narrower directory.`,
             }),
           );
-        return Effect.succeed([
+        return Effect.as(whileReading, [
           {
             sourcePath: `${location.cwd}/AGENTS.md`,
             scopePath: location.cwd,
             content: instructionText,
-            kind: "agents",
+            kind: "agents" as const,
             paths: [],
             importedFrom: null,
           },
@@ -382,6 +383,9 @@ function makeHarness(
     setCommonRepositoryRoot: (cwd: string, root: string) => {
       commonRepositoryRoots.set(cwd, root);
     },
+    setWhileReading: (effect: Effect.Effect<void>) => {
+      whileReading = effect;
+    },
     setInstruction: (text: string) => {
       instructionText = text;
     },
@@ -450,6 +454,63 @@ it.effect("publishes prepared checkouts together and refreshes the subscribed th
     assert.sameMembers(harness.instructionPaths, checkouts);
     assert.equal(yield* service.attachedCwd(threadId, LocationId.make("/second")), "/second");
     assert.isNull(yield* service.attachedCwd(threadId, LocationId.make("/elsewhere")));
+  }).pipe(Effect.scoped, Effect.provide(harness.layer));
+});
+
+// Catches: a worktree whose preparation began before the thread gave its files up passing for one
+// the thread had then, so that storage cleanup deletes it at once.
+it.effect("dates an attachment from its publication, not from the start of its preparation", () => {
+  const harness = makeHarness();
+  return Effect.gen(function* () {
+    const threads = yield* ThreadManagementService;
+    const service = yield* ConversationLocationService;
+    const store = yield* ConversationLocationStore;
+    const sink = yield* EventSinkV2;
+    const root = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+    yield* threads.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create-late-attachment"),
+      threadId,
+      projectId: null,
+      workspaceRoot: root,
+      title: "Task",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    const commandId = CommandId.make("late-attachment");
+    const context = yield* Effect.context<never>();
+    harness.setWhileReading(
+      Effect.gen(function* () {
+        yield* TestClock.adjust("1 minute");
+        yield* threads.dispatch({
+          type: "thread.settle",
+          commandId: CommandId.make("settle-late-attachment"),
+          threadId,
+          onlyIfIdle: true,
+          discardFiles: { snapshotSequence: yield* sink.latestSequence({ threadId }) },
+        });
+        yield* TestClock.adjust("1 minute");
+      }).pipe(Effect.orDie, Effect.provideContext(context)),
+    );
+    yield* service.request({
+      commandId,
+      threadId,
+      change: { type: "attach", role: "working", source: { type: "path", cwd: "/late" } },
+    });
+    yield* service.execute(commandId);
+    const { thread } = yield* threads.getThreadProjection(threadId);
+    // The change leaves the thread itself alone, so only this date keeps the folder.
+    assert.deepEqual(
+      [thread.discardFilesAt, thread.updatedAt],
+      [thread.settledAt, thread.settledAt],
+    );
+    const [attachment] = yield* store.attachments(threadId);
+    assert.isAbove(Date.parse(attachment!.attachedAt), DateTime.toEpochMillis(thread.settledAt!));
   }).pipe(Effect.scoped, Effect.provide(harness.layer));
 });
 

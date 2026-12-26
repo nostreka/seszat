@@ -30,7 +30,7 @@ import { writeFileStringAtomically } from "@seszat/shared/atomicWrite";
 import { ServerConfig } from "../config.ts";
 import { scratchFolderRoot } from "../project/ManagedProjectFolders.ts";
 import * as ProcessRunner from "../processRunner.ts";
-import { threadClosedAt } from "./threadClosedAt.ts";
+import { threadClosedAt, threadsDiscardingFiles } from "./threadClosedAt.ts";
 import { GitVcsDriver } from "../vcs/GitVcsDriver.ts";
 import { hasWorktreeSubmodules } from "../vcs/worktreeRemoval.ts";
 import {
@@ -193,6 +193,8 @@ export interface WorkspaceMaintenanceServiceShape {
     readonly apply: boolean;
     /** Background maintenance only owns checkouts inside this Seszat home. */
     readonly managedOnly?: boolean;
+    /** Looks only at the managed folders whose threads all gave their files up. */
+    readonly discardedOnly?: boolean;
     readonly retention?: ManagedRetention;
     readonly budgetGiB?: number | null | undefined;
     readonly preparing?: string;
@@ -241,6 +243,8 @@ interface ThreadOwnerRow {
   readonly title: string | null;
   readonly owner_subject: string | null;
   readonly source: "thread" | "child" | "working" | "reference";
+  /** When the folder was attached. Null for the thread's own. */
+  readonly attached_at: string | null;
 }
 
 interface ExternalOwnerRow {
@@ -283,6 +287,8 @@ interface WorkspaceOwnerRecord extends WorkspaceMaintenanceOwner {
   readonly threadId: ThreadId | null;
   readonly active: boolean;
   readonly pinned?: boolean;
+  /** Closed for good: its files have no waiting time. */
+  readonly discards?: boolean;
   readonly source?: ThreadOwnerRow["source"];
   readonly title?: string | null;
   readonly ownerSubject?: string | null;
@@ -779,6 +785,8 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
 
   const discoverWorkspaces = Effect.fn("WorkspaceMaintenance.discoverWorkspaces")(function* (
     managedOnly: boolean,
+    /** Only the worktrees these folders are in. */
+    only?: ReadonlyArray<string>,
   ) {
     const warnings: Array<string> = [];
     const projectRoots = managedOnly ? [] : yield* readProjectRoots();
@@ -788,12 +796,15 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
         checkoutStarts.add(checkout);
       }
     }
-    for (const root of [
-      config.worktreesDir,
-      ...(managedOnly
-        ? []
-        : [...nativeRoots, path.join(homeDir, ".local", "share", "agent-worktrees")]),
-    ]) {
+    for (const folder of only ?? []) checkoutStarts.add(folder);
+    for (const root of only !== undefined
+      ? []
+      : [
+          config.worktreesDir,
+          ...(managedOnly
+            ? []
+            : [...nativeRoots, path.join(homeDir, ".local", "share", "agent-worktrees")]),
+        ]) {
       for (const checkout of yield* scanCheckoutRoot(root, 2, warnings)) {
         checkoutStarts.add(checkout);
       }
@@ -824,6 +835,8 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
     for (const [repositoryRoot, registrations] of repositories) {
       for (const registration of registrations.slice(1)) {
         if (registration.bare || registration.locked) continue;
+        if (only?.every((folder) => !isWithinPath(path, folder, path.resolve(registration.path))))
+          continue;
         if (managedOnly) {
           if (!isWithinPath(path, registration.path, config.worktreesDir)) continue;
           const real = yield* fs.realPath(registration.path).pipe(Effect.option);
@@ -844,7 +857,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
       OR EXISTS (SELECT 1 FROM json_each(thread.payload_json, '$.personalStates') AS person
         WHERE json_extract(person.value, '$.pinnedAt') IS NOT NULL))`;
     const closedAt = threadClosedAt(sql, "thread.thread_id");
-    const [threadRows, externalRows] = yield* Effect.all([
+    const [threadRows, externalRows, discardingRows] = yield* Effect.all([
       sql<ThreadOwnerRow>`
         SELECT
           thread.thread_id,
@@ -873,7 +886,8 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
               AND run.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
           ) AS has_active_run,
           CASE WHEN json_extract(thread.payload_json, '$.lineage.parentThreadId') IS NOT NULL
-            THEN 'child' ELSE 'thread' END AS source
+            THEN 'child' ELSE 'thread' END AS source,
+          NULL AS attached_at
         FROM orchestration_v2_projection_threads AS thread
         WHERE json_extract(thread.payload_json, '$.workspaceRoot') IS NOT NULL
         UNION ALL
@@ -898,7 +912,8 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
           (thread.thread_id IS NULL OR json_extract(attachment.payload_json, '$.role') IS NOT 'working' OR EXISTS (SELECT 1 FROM orchestration_v2_projection_runs AS run
             WHERE run.thread_id = attachment.thread_id
               AND run.status IN ('queued', 'preparing', 'starting', 'running', 'waiting'))) AS has_active_run,
-          json_extract(attachment.payload_json, '$.role') AS source
+          json_extract(attachment.payload_json, '$.role') AS source,
+          json_extract(attachment.payload_json, '$.attachedAt') AS attached_at
         FROM conversation_location_attachments AS attachment
         JOIN source_locations AS location ON location.location_id = attachment.location_id
         LEFT JOIN source_baselines AS baseline ON baseline.baseline_id = json_extract(attachment.payload_json, '$.baselineId')
@@ -909,8 +924,10 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
         SELECT workspace_path, owner_id, thread_id, branch, updated_at
         FROM external_workspace_owners
       `,
+      threadsDiscardingFiles(sql),
     ]);
 
+    const discarding = new Map(discardingRows.map((row) => [row.thread_id, row.settled_at]));
     const owners = new Map<string, Array<WorkspaceOwnerRecord>>();
     // Threads record the scratch root as configured; processes and mounts name the real one.
     const realScratchRoot = yield* realPathOr(configuredScratchRoot);
@@ -936,6 +953,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
             : row.has_active_run === 1
               ? "active"
               : "inactive";
+      const discardedAt = discarding.get(row.thread_id);
       const owner: WorkspaceOwnerRecord = {
         kind: "thread",
         id: row.thread_id,
@@ -945,6 +963,11 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
         threadId: ThreadId.make(row.thread_id),
         active: row.has_active_run === 1 || row.pinned === 1,
         pinned: row.pinned === 1,
+        // A `reference` attachment counts as open, and a folder attached later was not given up.
+        discards:
+          row.closed_at !== null &&
+          discardedAt !== undefined &&
+          (row.attached_at === null || row.attached_at < discardedAt),
         source: row.source,
         title: row.title,
         ownerSubject: row.owner_subject,
@@ -970,6 +993,9 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
   // only ones that lose nothing.
   const isOpenThread = (owner: WorkspaceOwnerRecord) =>
     owner.kind === "thread" && owner.state !== "finished" && owner.state !== "deleted";
+
+  const allDiscard = (owners: ReadonlyArray<WorkspaceOwnerRecord>) =>
+    owners.length > 0 && owners.every((owner) => owner.discards === true && !owner.active);
 
   const ownersWithin = (
     owners: ReadonlyMap<string, ReadonlyArray<WorkspaceOwnerRecord>>,
@@ -1002,6 +1028,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
                   prior.id === owner.id &&
                   prior.state === owner.state &&
                   prior.updatedAt === owner.updatedAt &&
+                  prior.discards === owner.discards &&
                   prior.source === owner.source,
               ),
           )
@@ -1943,7 +1970,11 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
       owners.some((owner) => owner.kind !== "thread" || timestampMs(owner.updatedAt) === null)
     )
       return protect("Managed thread ownership could not be established.");
-    if (owners.some((owner) => (timestampMs(owner.updatedAt) ?? Infinity) > before)) return null;
+    if (
+      !allDiscard(owners) &&
+      owners.some((owner) => (timestampMs(owner.updatedAt) ?? Infinity) > before)
+    )
+      return null;
     if (representative?.active)
       return protect(
         representative.pinned
@@ -2016,6 +2047,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
       scratchMs: number | null,
       projectRoots: ReadonlyArray<string>,
       removed: ReadonlyArray<string>,
+      only: ReadonlyArray<string> | undefined,
     ) {
       const entries: Array<WorkspaceMaintenanceEntry> = [];
       const lstat = (target: string) =>
@@ -2027,6 +2059,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
       const ownerPaths = [...ownersByPath.keys()];
       for (const name of (yield* readdir(root)).toSorted()) {
         const folder = path.join(root, name);
+        if (only?.every((cwd) => !isWithinPath(path, cwd, folder))) continue;
         if (name.startsWith(REMOVING_PREFIX)) {
           // An earlier sweep was interrupted, or could not delete everything.
           if (
@@ -2059,6 +2092,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
             continue;
           }
         }
+        if (only !== undefined) continue;
         const owners = ownersByPath.get(folder) ?? [];
         // Unknown or live owners, nested locations, symlinks, repositories and
         // running processes keep the whole folder.
@@ -2178,13 +2212,6 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
       const currentMs = yield* nowMs;
       const currentIso = DateTime.formatIso(DateTime.makeUnsafe(currentMs));
       const observations = yield* readObservations();
-      const discovery = yield* discoverWorkspaces(input.managedOnly === true).pipe(
-        Effect.mapError((cause) =>
-          isWorkspaceMaintenanceError(cause)
-            ? cause
-            : fail("discover", "Could not discover registered Git worktrees.", cause),
-        ),
-      );
       const ownersByPath = yield* readOwners().pipe(
         Effect.mapError((cause) =>
           fail(
@@ -2192,6 +2219,30 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
             "Could not read workspace ownership; no expiry decisions were made.",
             cause,
           ),
+        ),
+      );
+      const discarded = input.discardedOnly
+        ? yield* Effect.filter(
+            [...ownersByPath].flatMap(([cwd, owners]) => (allDiscard(owners) ? [cwd] : [])),
+            pathExists,
+          )
+        : undefined;
+      if (discarded?.length === 0)
+        return {
+          status: "completed",
+          apply: input.apply,
+          scannedRepositories: 0,
+          entries: [],
+          warnings: [],
+        } satisfies WorkspaceMaintenanceReport;
+      const discovery = yield* discoverWorkspaces(
+        input.managedOnly === true,
+        discarded?.filter((cwd) => isWithinPath(path, cwd, managedRoot)),
+      ).pipe(
+        Effect.mapError((cause) =>
+          isWorkspaceMaintenanceError(cause)
+            ? cause
+            : fail("discover", "Could not discover registered Git worktrees.", cause),
         ),
       );
       const snapshot = yield* input.apply ? processCwds : previewStep(processCwds);
@@ -2206,13 +2257,15 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
         ],
       };
       const defaultBranchCache = new Map<string, RepositoryDefaultBranch>();
-      const nextObservations: Record<string, WorkspaceObservation> = input.managedOnly
-        ? Object.fromEntries(
-            Object.entries(observations.workspaces).filter(
-              ([cwd]) => !isWithinPath(path, cwd, config.worktreesDir),
-            ),
-          )
-        : {};
+      const nextObservations: Record<string, WorkspaceObservation> = discarded
+        ? { ...observations.workspaces }
+        : input.managedOnly
+          ? Object.fromEntries(
+              Object.entries(observations.workspaces).filter(
+                ([cwd]) => !isWithinPath(path, cwd, config.worktreesDir),
+              ),
+            )
+          : {};
       const entries: Array<WorkspaceMaintenanceEntry> = [];
       const pressure = (yield* disk)?.used ?? 0;
       const budget =
@@ -2340,6 +2393,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
         if (
           ownerActivityMs !== null &&
           currentMs - ownerActivityMs < shortestLimitMs &&
+          !allDiscard(owners) &&
           owners.some((owner) => owner.state !== "deleted")
         ) {
           const lastActivityAt =
@@ -2432,11 +2486,12 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
           inactiveMs >= inactiveLimitMs
             ? false
             : yield* isConfirmedMerged(workspace, defaultBranchCache);
-        const expiryMs = allDeleted
-          ? 0
-          : allFinished || confirmedMerged
-            ? finishedMs
-            : inactiveLimitMs;
+        const expiryMs =
+          allDeleted || allDiscard(owners)
+            ? 0
+            : allFinished || confirmedMerged
+              ? finishedMs
+              : inactiveLimitMs;
         const eligible =
           !open && inactiveMs >= expiryMs && (previous !== undefined || owners.length > 0);
         const projectRoot =
@@ -2633,6 +2688,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
         scratchHours === null ? null : hours(scratchHours),
         projectRoots,
         entries.flatMap(removedPath),
+        discarded,
       );
       entries.push(...(yield* input.apply ? expireScratch : previewStep(expireScratch)));
       if (!input.apply && input.measureMs !== undefined)

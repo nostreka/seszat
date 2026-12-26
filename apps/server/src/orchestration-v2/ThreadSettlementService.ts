@@ -13,18 +13,23 @@ import * as FiberSet from "effect/FiberSet";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import type * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
+import { WorkspaceMaintenanceService } from "../maintenance/WorkspaceMaintenanceService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import { forkParked } from "../serverActivation.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as PendingSettleScripts from "./PendingSettleScripts.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 
 const SETTLE_SCRIPT_SLOT_TIMEOUT = "5 minutes";
+/** Lets the provider session of a settled thread exit, and a burst of settles share one cleanup. */
+const DISCARD_FILES_DELAY = "30 seconds";
 const QUEUED_TURN_START_GRACE_MS = 2 * 60 * 1_000;
 
 function toMillis(value: DateTime.Utc | null | undefined): number | null {
@@ -117,6 +122,11 @@ export const make = Effect.gen(function* () {
   const terminals = yield* TerminalManager.TerminalManager;
   const projectScripts = yield* ProjectSetupScriptRunner.ProjectSetupScriptRunner;
   const pending = yield* PendingSettleScripts.PendingSettleScripts;
+  const maintenance = yield* WorkspaceMaintenanceService;
+  const settings = yield* ServerSettingsService;
+  // One waiting request covers every thread settled until its cleanup starts.
+  const discardRequests = yield* Queue.sliding<void>(1);
+  const requestDiscard = Queue.offer(discardRequests, undefined).pipe(Effect.asVoid);
   const scriptRuns = yield* FiberSet.make<void>();
   const scriptSlot = yield* Semaphore.make(1);
   const attempts = new Map<ThreadId, { timestamp: number; commandWritten: boolean }>();
@@ -268,24 +278,55 @@ export const make = Effect.gen(function* () {
       ),
   );
 
+  // Whatever is still in the way keeps its folder until the regular sweep.
+  const discardFiles = Effect.gen(function* () {
+    const { managedRetention } = (yield* settings.getSettings).storageCleanup;
+    const report = yield* maintenance.run({
+      apply: true,
+      managedOnly: true,
+      discardedOnly: true,
+      ...(managedRetention && { retention: managedRetention }),
+    });
+    if (report.status === "failed")
+      yield* Effect.logWarning("removing the files of settled threads failed; retrying later");
+  }).pipe(
+    Effect.catchCauseIf(
+      (cause) => !Cause.hasInterruptsOnly(cause),
+      (cause) =>
+        Effect.logWarning("removing the files of settled threads failed; retrying later", {
+          cause: Cause.pretty(cause),
+        }),
+    ),
+  );
+
   const cleanUpSettledThread = Effect.fn("ThreadSettlementServiceV2.cleanUpSettledThread")(
     function* (threadId: ThreadId) {
       const thread = yield* projections.getThread(threadId);
       if (thread.deletedAt !== null || thread.settledOverride !== "settled") return;
       const { settledAt, worktreePath } = thread;
+      const thenDiscard =
+        settledAt !== null &&
+        thread.discardFilesAt !== undefined &&
+        DateTime.Equivalence(thread.discardFilesAt, settledAt)
+          ? requestDiscard
+          : Effect.void;
       if (
         settledAt === null ||
         worktreePath === null ||
         attempts.get(threadId)?.timestamp === DateTime.toEpochMillis(settledAt)
       ) {
-        return yield* terminals.closeOnSettle({ threadId });
+        yield* terminals.closeOnSettle({ threadId });
+        return yield* thenDiscard;
       }
       // Marking it here keeps storage cleanup off the worktree while its terminals close. The
       // settlement's own write queued it; a move since then dropped it.
       const queued = yield* pending.enqueue(threadId, settledAt);
       yield* terminals.closeOnSettle({ threadId });
-      if (!queued) return;
-      yield* runSettleScript(threadId, settledAt, worktreePath).pipe(FiberSet.run(scriptRuns));
+      if (!queued) return yield* thenDiscard;
+      yield* runSettleScript(threadId, settledAt, worktreePath).pipe(
+        Effect.andThen(thenDiscard),
+        FiberSet.run(scriptRuns),
+      );
     },
     (effect, threadId) =>
       effect.pipe(
@@ -306,7 +347,10 @@ export const make = Effect.gen(function* () {
     Effect.forEach(
       [...heldSettleScripts],
       ([threadId, { settledAt }]) =>
-        runSettleScript(threadId, settledAt).pipe(FiberSet.run(scriptRuns)),
+        runSettleScript(threadId, settledAt).pipe(
+          Effect.andThen(requestDiscard),
+          FiberSet.run(scriptRuns),
+        ),
       { discard: true },
     ),
   );
@@ -336,8 +380,19 @@ export const make = Effect.gen(function* () {
       Effect.forEach(
         pending.unstarted,
         ({ threadId, settledAt }) =>
-          runSettleScript(threadId, settledAt).pipe(FiberSet.run(scriptRuns)),
+          runSettleScript(threadId, settledAt).pipe(
+            Effect.andThen(requestDiscard),
+            FiberSet.run(scriptRuns),
+          ),
         { discard: true },
+      ),
+    );
+    yield* forkParked(
+      Queue.take(discardRequests).pipe(
+        Effect.andThen(Effect.sleep(DISCARD_FILES_DELAY)),
+        Effect.andThen(Queue.clear(discardRequests)),
+        Effect.andThen(discardFiles),
+        Effect.forever,
       ),
     );
   });

@@ -227,6 +227,7 @@ export const make = Effect.gen(function* () {
       threadPeople: true,
       worktreeLaunchWithoutBaseRef: true,
       threadSettlement: true,
+      threadSettleDiscardFiles: true,
       sharedSettingsSync: true,
       storageCleanup: true,
       storageCleanupRun: true,
