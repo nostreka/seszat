@@ -717,8 +717,12 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
   const moved = (from: string, to: string) => (folder: string) =>
     isWithinPath(path, folder, from) ? path.join(to, path.relative(from, folder)) : folder;
   const realWorktree = moved(configuredRoot, managedRoot);
-  /** Threads, terminals and worktree recovery name this path. */
   const configuredWorktree = moved(managedRoot, configuredRoot);
+  /** Threads, terminals and worktree recovery name a worktree by either of these paths. */
+  const worktreeSpellings = (folder: string) => {
+    const real = realWorktree(path.resolve(folder));
+    return [...new Set([real, configuredWorktree(real)])];
+  };
   const nativeRoots = [
     path.join(homeDir, ".codex", "worktrees"),
     path.join(homeDir, ".seszat", "worktrees"),
@@ -1040,10 +1044,10 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
       Effect.orElseSucceed(() => true),
     );
 
-  const findRetainedOwnerForWorkspace = Effect.fn(
-    "WorkspaceMaintenance.findRetainedOwnerForWorkspace",
-  )(function* (workspacePath: string, ownerThreadId: ThreadId) {
-    const target = path.resolve(workspacePath);
+  const findRetainedOwnerAt = Effect.fn("WorkspaceMaintenance.findRetainedOwnerAt")(function* (
+    target: string,
+    ownerThreadId: ThreadId,
+  ) {
     const prefix = target.endsWith(path.sep) ? target : `${target}${path.sep}`;
     const likePrefix = `${prefix.replaceAll("\\", "\\\\").replaceAll("%", "\\%").replaceAll("_", "\\_")}%`;
     const isWindows = path.sep === "\\";
@@ -1121,6 +1125,16 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
       if (isWithinPath(path, path.resolve(row.workspace_path), target)) {
         return { kind: "external" as const, id: row.id };
       }
+    }
+    return undefined;
+  });
+
+  const findRetainedOwnerForWorkspace = Effect.fn(
+    "WorkspaceMaintenance.findRetainedOwnerForWorkspace",
+  )(function* (workspacePath: string, ownerThreadId: ThreadId) {
+    for (const target of worktreeSpellings(workspacePath)) {
+      const owner = yield* findRetainedOwnerAt(target, ownerThreadId);
+      if (owner !== undefined) return owner;
     }
     return undefined;
   });
@@ -1658,8 +1672,17 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
 
   // Turn starts wait for the reservation, terminals and worktree recovery for the lease. A turn
   // is recorded before it starts, so it is either seen by the last check or finds the folder gone.
-  const whileUnused = <A, E, R>(folder: string, effect: Effect.Effect<A, E, R>, leased = folder) =>
-    withCheckpointRestoreReservation(fs, path, folder, withWorkspaceLease(leased, effect));
+  const whileUnused = <A, E, R>(
+    folder: string,
+    effect: Effect.Effect<A, E, R>,
+    spellings: ReadonlyArray<string>,
+  ) =>
+    withCheckpointRestoreReservation(
+      fs,
+      path,
+      folder,
+      spellings.reduce((leased, spelling) => withWorkspaceLease(spelling, leased), effect),
+    );
 
   const removeVerifiedWorkspace = Effect.fn("WorkspaceMaintenance.removeVerifiedWorkspace")(
     function* (input: {
@@ -1750,7 +1773,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
     },
     (effect, input) => {
       const folder = realWorktree(path.resolve(input.workspacePath));
-      return Effect.catch(whileUnused(folder, effect, configuredWorktree(folder)), (cause) => {
+      return Effect.catch(whileUnused(folder, effect, worktreeSpellings(folder)), (cause) => {
         // Include only the operation and error class, never SQL or bound values.
         let inner: unknown = cause;
         while (isSourceRecordingError(inner)) inner = inner.cause;
@@ -2021,7 +2044,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
         });
         return null;
       }),
-      path.join(configuredScratchRoot, path.basename(folder)),
+      [...new Set([folder, path.join(configuredScratchRoot, path.basename(folder))])],
     ).pipe(
       // Large trees take minutes to delete, and nothing waits for them any more.
       Effect.tap((inUse) => (inUse === null ? deleteMovedScratch(doomed) : Effect.void)),

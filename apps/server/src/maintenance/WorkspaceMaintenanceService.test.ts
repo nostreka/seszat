@@ -1323,3 +1323,46 @@ it.effect("cleans worktrees and scratch folders kept on another disk behind a sy
     expect(yield* fs.exists(folders[1]!)).toBe(false);
   }).pipe(Effect.scoped, Effect.provide(retentionLayer)),
 );
+
+it.effect("protects a worktree behind a symlink under its real path as well", () =>
+  // Catches: attached locations and threads launched into a worktree record the real path, so
+  // deleting a thread that recorded the configured one removed a folder still in use.
+  Effect.gen(function* () {
+    const { fs, path, root, repo, git, sql, thread, service } = yield* retentionFixture({
+      symlinkedFolders: true,
+    });
+    const cleanup = (name: string) =>
+      service.cleanupOwnedWorkspace({
+        workspacePath: path.join(root, "worktrees", name),
+        repositoryRoot: repo,
+        branch: name,
+        ownerThreadId: ThreadId.make(name),
+      });
+    const real = (name: string) => path.join(root, "disk", "worktrees", name);
+    for (const name of ["attached", "launched", "terminal"]) {
+      git(repo, "worktree", "add", "-q", "-b", name, path.join(root, "worktrees", name));
+      yield* thread(name, path.join(root, "worktrees", name), 72);
+    }
+    yield* thread("other", repo, 1, false);
+    yield* thread("in-worktree", real("launched"), 1, false);
+    yield* sql`INSERT INTO source_locations (location_id, environment_id, cwd, payload_json, health_json)
+      VALUES ('location', 'environment', ${real("attached")}, '{}', '{}')`;
+    yield* sql`INSERT INTO conversation_location_attachments (attachment_id, thread_id, location_id, payload_json)
+      VALUES ('attachment', 'other', 'location', '{"role":"working"}')`;
+    for (const name of ["attached", "launched"]) {
+      expect((yield* cleanup(name)).status).toBe("retained");
+      expect(yield* fs.exists(real(name))).toBe(true);
+    }
+    const removal = yield* withTerminalLease(
+      real("terminal"),
+      Effect.gen(function* () {
+        const running = yield* cleanup("terminal").pipe(Effect.forkDetach);
+        yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 1500)));
+        expect(yield* fs.exists(real("terminal"))).toBe(true);
+        return running;
+      }),
+    );
+    expect((yield* Fiber.join(removal)).status).toBe("removed");
+    expect(yield* fs.exists(real("terminal"))).toBe(false);
+  }).pipe(Effect.scoped, Effect.provide(retentionLayer)),
+);
