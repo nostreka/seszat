@@ -2923,6 +2923,61 @@ it.effect.each(["failed", "interrupted"] as const)(
   },
 );
 
+it.effect("gives a thread's files up only for the settlement that said so", () => {
+  // Catches: a repeated settle moving `settledAt` or the thread in the list, one that closes a
+  // thread the person opened again, and a flag that survives reopening.
+  const harness = makeHarness();
+  return Effect.gen(function* () {
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    const threadId = ThreadId.make("thread:discard-files");
+    let step = 0;
+    const commandId = () => CommandId.make(`command:discard-files:${++step}`);
+    yield* threads.dispatch({
+      type: "thread.create",
+      commandId: commandId(),
+      threadId,
+      projectId: project.id,
+      title: "Discard files",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      workspaceRoot: "/repo",
+      createdBy: "user",
+      creationSource: "web",
+    });
+    const read = threads.getThreadProjection(threadId).pipe(Effect.map(({ thread }) => thread));
+    const settle = (discardFiles?: boolean) =>
+      threads.dispatch({
+        type: "thread.settle",
+        commandId: commandId(),
+        threadId,
+        onlyIfIdle: true,
+        ...(discardFiles && { discardFiles }),
+      });
+    yield* settle();
+    const plain = yield* read;
+    assert.isUndefined(plain.discardFilesAt);
+    yield* settle(true);
+    assert.deepStrictEqual(yield* read, { ...plain, discardFilesAt: plain.settledAt! });
+
+    yield* threads.dispatch({
+      type: "thread.unsettle",
+      commandId: commandId(),
+      threadId,
+      reason: "user",
+    });
+    assert.isTrue(Exit.isFailure(yield* Effect.exit(settle(true))));
+    const reopened = yield* read;
+    assert.isNull(reopened.settledAt);
+    yield* settle();
+    const again = yield* read;
+    assert.isNotNull(again.settledAt);
+    assert.isUndefined(again.discardFilesAt);
+  }).pipe(Effect.provide(harness.layer));
+});
+
 it.effect("keeps the first message from starting during blocking worktree setup", () =>
   Effect.gen(function* () {
     const setupStarted = yield* Deferred.make<void>();

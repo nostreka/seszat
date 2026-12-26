@@ -831,6 +831,11 @@ export const OrchestrationV2AppThread = Schema.Struct({
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
   settledByUser: Schema.optional(Schema.Boolean),
+  /**
+   * The `settledAt` whose `thread.settle` had `discardFiles`. It counts only while the two are
+   * equal, so reopening the thread or settling it again voids it.
+   */
+  discardFilesAt: Schema.optional(Schema.DateTimeUtc),
   unsettledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   snoozedUntil: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   snoozedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
@@ -3494,6 +3499,7 @@ export const OrchestrationV2AppThreadJson = OrchestrationV2AppThread.mapFields((
   unsettledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtcFromString)),
   snoozedUntil: Schema.optional(Schema.NullOr(Schema.DateTimeUtcFromString)),
   snoozedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtcFromString)),
+  discardFilesAt: Schema.optional(Schema.DateTimeUtcFromString),
   lastSnoozeWakeAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtcFromString)),
   pinnedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtcFromString)),
   autoSettleDisabledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtcFromString)),
@@ -4084,6 +4090,11 @@ export const OrchestrationV2Command = Schema.Union([
     type: Schema.Literal("thread.settle"),
     /** Closing a tab must not detach a command that appeared since the shell snapshot. */
     onlyIfIdle: Schema.optional(Schema.Boolean),
+    /**
+     * Nobody needs the thread's worktree and scratch folder, so storage cleanup skips the waiting
+     * time. It still deletes only what its settings allow. A settled thread keeps its `settledAt`.
+     */
+    discardFiles: Schema.optional(Schema.Boolean),
     commandId: CommandId,
     threadId: ThreadId,
   }),

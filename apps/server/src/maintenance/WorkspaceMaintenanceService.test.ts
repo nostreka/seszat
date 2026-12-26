@@ -1070,3 +1070,175 @@ it.effect("protects folders used through their real path when the home is a syml
     expect(yield* fs.exists(path.join(root, "repo", ".git"))).toBe(true);
   }).pipe(Effect.scoped, Effect.provide(retentionLayer)),
 );
+
+it.effect.each(["cleanup after a settle", "regular sweep"] as const)(
+  "a %s takes files given up with the settlement at once",
+  (trigger) =>
+    // Catches: the flag reaching a folder that anything else protects or that the settings keep, a
+    // flag that outlives its settlement, and a cleanup that looks at or forgets other folders.
+    Effect.gen(function* () {
+      const { fs, path, sql, root, repo, git, clock, busy, thread, service } =
+        yield* retentionFixture();
+      const at = (minutes: number) => new Date(clock.nowMs - minutes * 60_000).toISOString();
+      const settled = at(5);
+      const patch = (id: string, payload: object) =>
+        sql`UPDATE orchestration_v2_projection_threads
+          SET payload_json = json_patch(payload_json, ${JSON.stringify(payload)}) WHERE thread_id = ${id}`;
+      const run = (id: string, status: string, requestedAt: string) =>
+        sql`INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+          VALUES (${`run-${id}`}, ${id}, 1, 'codex', ${status}, ${requestedAt}, '{}')`;
+      const flagged = { settledAt: settled, settledOverride: "settled", discardFilesAt: settled };
+      const child = (parentThreadId: string) => ({
+        settledAt: null,
+        settledOverride: null,
+        discardFilesAt: null,
+        lineage: { parentThreadId, relationshipToParent: "subagent" },
+      });
+      const gone = ["given", "child", "grandchild", "own-settled-child"];
+      const kept = [
+        ...["unflagged", "open-parent-child", "mixed", "mixed-open", "reopened", "settled-again"],
+        ...["resumed-child", "reopened-child", "running", "queued", "pinned", "personal-pin"],
+        ...["script", "busy", "project"],
+      ];
+      yield* thread("parent", path.join(root, "elsewhere"), 1);
+      yield* patch("parent", flagged);
+      yield* thread("open-parent", path.join(root, "elsewhere"), 1, false);
+      const folders: Array<string> = [];
+      for (const place of ["w", "s"] as const) {
+        for (const name of [...gone, ...kept]) {
+          const id = `${place}-${name}`;
+          const folder =
+            place === "w"
+              ? path.join(root, "worktrees", "repo", name)
+              : path.join(root, "scratch", name);
+          if (place === "w") git(repo, "worktree", "add", "-q", "-b", name, folder);
+          else yield* fs.makeDirectory(folder, { recursive: true });
+          yield* fs.writeFileString(path.join(folder, "untracked"), "personal");
+          folders.push(folder);
+          yield* thread(id, folder, 1);
+          yield* patch(id, flagged);
+          if (name === "unflagged") yield* patch(id, { discardFilesAt: null });
+          if (name === "child") yield* patch(id, child("parent"));
+          if (name === "grandchild") yield* patch(id, child(`${place}-child`));
+          if (name === "own-settled-child")
+            yield* patch(id, { ...child("parent"), settledAt: at(30), settledOverride: "settled" });
+          if (name === "open-parent-child") yield* patch(id, child("open-parent"));
+          if (name.startsWith("mixed"))
+            yield* thread(`${id}-other`, path.join(folder, "sub"), 1, name === "mixed");
+          // What settling, reopening and settling again leave behind.
+          if (name === "reopened")
+            yield* patch(id, { settledAt: null, settledOverride: null, unsettledAt: at(4) });
+          if (name === "settled-again") yield* patch(id, { settledAt: at(3), unsettledAt: at(4) });
+          if (name === "resumed-child") {
+            yield* patch(id, child("parent"));
+            yield* run(id, "completed", at(4));
+          }
+          if (name === "reopened-child")
+            yield* patch(id, { ...child("parent"), settledOverride: "active" });
+          if (name === "running" || name === "queued") yield* run(id, name, at(10));
+          if (name === "pinned") yield* patch(id, { pinnedAt: settled });
+          if (name === "personal-pin")
+            yield* patch(id, { personalStates: { guest: { pinnedAt: settled } } });
+          if (name === "script")
+            yield* sql`INSERT INTO pending_settle_scripts (thread_id, settled_at) VALUES (${id}, ${settled})`;
+          if (name === "busy") busy.push(path.join(folder, "file"));
+          if (name === "project")
+            yield* sql`INSERT INTO projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at)
+              VALUES (${id}, ${id}, ${path.join(folder, "app")}, '[]', ${settled}, ${settled})`;
+        }
+      }
+      // A clone in a given-up folder still serves a worktree elsewhere.
+      const serving = path.join(root, "scratch", "serving");
+      yield* fs.makeDirectory(serving);
+      git(serving, "clone", "-q", repo, "clone");
+      git(
+        path.join(serving, "clone"),
+        "worktree",
+        "add",
+        "-q",
+        "--detach",
+        path.join(root, "linked"),
+      );
+      yield* thread("s-serving", serving, 1);
+      yield* patch("s-serving", flagged);
+      folders.push(serving);
+      const present = Effect.filter(folders, (folder) => fs.exists(folder));
+
+      const scope = {
+        managedOnly: true,
+        ...(trigger === "cleanup after a settle" && { discardedOnly: true }),
+      };
+      const off = { finishedHours: 48 };
+      yield* service.run({ ...scope, apply: true, retention: off });
+      expect(yield* present).toEqual(folders);
+
+      const retention = { ...off, discardLocalChanges: true, scratchHours: 48 };
+      const expected = folders.filter((folder) => gone.includes(path.basename(folder)));
+      const observations = path.join(root, "userdata", "workspace-maintenance.json");
+      yield* service.run({ apply: true, managedOnly: true, retention: off });
+      const before = JSON.parse(yield* fs.readFileString(observations));
+      for (const preview of [scope, { managedOnly: true }]) {
+        const dry = yield* service.run({ ...preview, apply: false, retention });
+        expect(
+          dry.entries.flatMap((entry) => (entry.removal ? [entry.path] : [])).toSorted(),
+        ).toEqual(expected.toSorted());
+      }
+      expect(yield* present).toEqual(folders);
+      const applied = yield* service.run({ ...scope, apply: true, retention });
+      expect(
+        applied.entries
+          .flatMap((entry) => (entry.status === "removed" ? [entry.path] : []))
+          .toSorted(),
+      ).toEqual(expected.toSorted());
+      expect(yield* present).toEqual(folders.filter((folder) => !expected.includes(folder)));
+      if (trigger === "cleanup after a settle") {
+        expect(applied.entries.map((entry) => path.basename(entry.path))).not.toContain(
+          "unflagged",
+        );
+        const after = JSON.parse(yield* fs.readFileString(observations));
+        const unflagged = path.join(root, "worktrees", "repo", "unflagged");
+        expect(after.workspaces[unflagged]).toEqual(before.workspaces[unflagged]);
+        expect(Object.keys(after.workspaces).toSorted()).toEqual(
+          Object.keys(before.workspaces)
+            .filter((folder) => !expected.includes(folder))
+            .toSorted(),
+        );
+      }
+    }).pipe(Effect.scoped, Effect.provide(retentionLayer)),
+);
+
+it.effect("keeps given-up files when the thread is opened again right before the removal", () =>
+  Effect.gen(function* () {
+    const context = yield* Effect.context<SqlClient.SqlClient>();
+    const reopened: Array<string> = [];
+    const { fs, path, sql, root, repo, git, thread, service } = yield* retentionFixture({
+      beforeRemove: (folder) =>
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          reopened.push(folder);
+          // Opened and settled again without the flag: closed at both ends of the removal.
+          yield* sql`UPDATE orchestration_v2_projection_threads
+            SET payload_json = json_remove(payload_json, '$.discardFilesAt') WHERE thread_id = 'given'`;
+        }).pipe(Effect.orDie, Effect.provideContext(context)),
+    });
+    const worktree = path.join(root, "worktrees", "repo", "given");
+    const scratch = path.join(root, "scratch", "given");
+    git(repo, "worktree", "add", "-q", "-b", "given", worktree);
+    yield* fs.makeDirectory(scratch, { recursive: true });
+    yield* thread("given", worktree, 1);
+    yield* sql`INSERT INTO source_locations (location_id, environment_id, cwd, payload_json, health_json)
+      VALUES ('l', 'local', ${scratch}, '{}', '{}')`;
+    yield* sql`INSERT INTO conversation_location_attachments (attachment_id, thread_id, location_id, payload_json)
+      VALUES ('a', 'given', 'l', ${JSON.stringify({ role: "working", attachedAt: "2026-12-25T00:00:00.000Z" })})`;
+    yield* sql`UPDATE orchestration_v2_projection_threads
+      SET payload_json = json_set(payload_json, '$.discardFilesAt', json_extract(payload_json, '$.settledAt'))`;
+    yield* service.run({
+      apply: true,
+      managedOnly: true,
+      discardedOnly: true,
+      retention: { finishedHours: 48, discardLocalChanges: true, scratchHours: 48 },
+    });
+    expect(reopened).toEqual([worktree, scratch]);
+    for (const folder of reopened) expect(yield* fs.exists(folder)).toBe(true);
+  }).pipe(Effect.scoped, Effect.provide(retentionLayer)),
+);
