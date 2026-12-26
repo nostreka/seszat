@@ -23,6 +23,7 @@ import * as ServerConfig from "../config.ts";
 import { createPendingAttachmentId, resolveAttachmentPath } from "../attachmentStore.ts";
 import { projectStoredEventForWire, projectThreadProjectionForWire } from "./WireProjection.ts";
 import * as ApplicationAgents from "./ApplicationAgents.ts";
+import * as LocalGuidance from "./LocalGuidance.ts";
 import { messageSender } from "../mcp/McpInvocationContext.ts";
 import {
   applicationEventMessageId,
@@ -4691,4 +4692,38 @@ it.effect.each([{ requested: "werkstatt/baseline", blocking: "werkstatt" }])(
         yield* check(testCase.requested);
       }).pipe(Effect.provide(harness.layer));
     }),
+);
+
+// An OIDC person's scheduled task launching a new thread must keep senderSubject on its first message.
+it.effect("carries personSubject onto the initial message of a scheduled thread launch", () =>
+  Effect.gen(function* () {
+    const harness = makeHarness();
+    yield* Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const scheduledTaskId = ScheduledTaskId.make("scheduled-task:oidc-new-thread");
+      const messageId = MessageId.make("scheduled-task-message:oidc-new-thread");
+      const launched = yield* launches.launch({
+        ...launchInput({
+          command: "launch:oidc-scheduled",
+          thread: "thread:oidc-scheduled",
+        }),
+        personSubject: "krzysztof",
+        initialMessage: {
+          messageId,
+          scheduledTaskId,
+          text: "Morning check",
+          attachments: [],
+        },
+      });
+      const projection = yield* threads.getThreadProjection(launched.threadId);
+      const stored = projection.messages.find((message) => message.id === messageId);
+      assert.isDefined(stored);
+      assert.equal(projection.thread.ownerSubject, "krzysztof");
+      assert.equal(stored.senderSubject, "krzysztof");
+      assert.equal(stored.scheduledTaskId, scheduledTaskId);
+      assert.isFalse(LocalGuidance.messageExcludesOwnerLibrary(projection.thread, stored));
+      assert.equal(LocalGuidance.turnSender(projection.thread, stored), "owner");
+    }).pipe(Effect.provide(harness.layer));
+  }),
 );

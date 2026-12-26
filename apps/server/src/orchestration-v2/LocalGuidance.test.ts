@@ -8,6 +8,7 @@ import {
   AuthStandardClientScopes,
   EnvironmentId,
   ProviderInstanceId,
+  ScheduledTaskId,
   ThreadId,
   type OrchestrationV2AppThread,
 } from "@seszat/contracts";
@@ -450,12 +451,73 @@ it("enforces personal-threads DB membership for owner threads/subagents and bloc
     const client = { createdBy: "agent", creationSource: "mcp" } as const;
     assert.notEqual(Guidance.turnSender(dadsThread, client), "owner");
     assert.isTrue(Guidance.messageExcludesOwnerLibrary(dadsThread, client));
-    // Scheduled/wake runs on Dad's thread have no senderSubject and remain eligible.
+    // Wake runs on Dad's thread have no senderSubject and remain eligible.
     assert.isFalse(
       Guidance.messageExcludesOwnerLibrary(dadsThread, {
         createdBy: "agent",
         senderSubject: undefined,
       }),
+    );
+    // Scheduled tasks on another person's thread get that person's library only when they own the task.
+    const scheduledTaskId = ScheduledTaskId.make("scheduled-task:1");
+    assert.isTrue(
+      Guidance.messageExcludesOwnerLibrary(dadsThread, {
+        createdBy: "user",
+        creationSource: "web",
+        scheduledTaskId,
+        senderSubject: undefined,
+      }),
+    );
+    assert.isTrue(
+      Guidance.messageExcludesOwnerLibrary(dadsThread, {
+        createdBy: "agent",
+        creationSource: "web",
+        scheduledTaskId,
+        senderSubject: undefined,
+      }),
+    );
+    assert.isTrue(
+      Guidance.messageExcludesOwnerLibrary(dadsThread, {
+        createdBy: "agent",
+        creationSource: "mcp",
+        scheduledTaskId,
+        senderSubject: undefined,
+      }),
+    );
+    assert.isTrue(
+      Guidance.messageExcludesOwnerLibrary(dadsThread, {
+        createdBy: "user",
+        creationSource: "web",
+        scheduledTaskId,
+        senderSubject: "anna",
+      }),
+    );
+    assert.isFalse(
+      Guidance.messageExcludesOwnerLibrary(dadsThread, {
+        createdBy: "user",
+        creationSource: "web",
+        scheduledTaskId,
+        senderSubject: "krzysztof",
+      }),
+    );
+    assert.isFalse(
+      Guidance.messageExcludesOwnerLibrary(dadsThread, {
+        createdBy: "agent",
+        creationSource: "mcp",
+        scheduledTaskId,
+        senderSubject: "krzysztof",
+      }),
+    );
+    assert.isFalse(
+      Guidance.messageExcludesOwnerLibrary(
+        { ownerSubject: null },
+        {
+          createdBy: "user",
+          creationSource: "web",
+          scheduledTaskId,
+          senderSubject: undefined,
+        },
+      ),
     );
   } finally {
     rmSync(dir, { recursive: true, force: true });

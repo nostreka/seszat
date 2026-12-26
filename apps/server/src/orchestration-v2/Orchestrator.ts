@@ -1079,6 +1079,7 @@ function threadCreateInitialMessage(
       workspaceStrategy === undefined
         ? { type: "start_immediately" }
         : { type: "defer_start", workspaceStrategy },
+    ...(command.personSubject === undefined ? {} : { personSubject: command.personSubject }),
     createdBy: command.createdBy,
     creationSource: command.creationSource,
   };
