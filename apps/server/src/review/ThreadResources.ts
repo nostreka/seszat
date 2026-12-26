@@ -17,6 +17,7 @@ import { fileDownload } from "../assets/AssetAccess.ts";
 import { AssetSigner } from "../assets/AssetSigner.ts";
 import { makeIsServerInternalPath } from "../auth/serverInternalPaths.ts";
 import { ServerConfig } from "../config.ts";
+import { ConversationLocationService } from "../conversationLocations/ConversationLocationService.ts";
 import { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
 import { RuntimePolicyV2 } from "../orchestration-v2/RuntimePolicy.ts";
 import { ProviderInstanceRegistry } from "../provider/ProviderInstanceRegistry.ts";
@@ -45,6 +46,7 @@ export const makeThreadReader = Effect.gen(function* () {
   const files = yield* WorkspaceFileSystem;
   const entries = yield* WorkspaceEntries;
   const changes = yield* ConversationChangesService;
+  const conversationLocations = yield* ConversationLocationService;
   const review = yield* ReviewService;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -244,11 +246,27 @@ export const makeThreadReader = Effect.gen(function* () {
 
     // Use this thread's recorded roots and revision pairs, never a caller's cwd or refs.
     const { threadId } = input;
+    // An expired work folder is gone, so it is no longer among the roots. The thread worked
+    // there, so the commits recorded in it stay readable. A folder that later took its path
+    // gets no such exception.
+    const isExpired = (directory: string) =>
+      conversationLocations.read(threadId).pipe(
+        Effect.map(({ attachments }) =>
+          attachments.some(
+            ({ attachment, location }) =>
+              attachment.role === "working" &&
+              attachment.detachedAt !== null &&
+              location.cwd === directory,
+          ),
+        ),
+        Effect.orElseSucceed(() => false),
+      );
     const allowed = Effect.fnUntraced(function* (directory: string) {
       if (yield* internal(directory)) return false;
       if (!roots) return true;
       const real = yield* fs.realPath(directory).pipe(Effect.orElseSucceed(() => undefined));
-      return !!real && roots.some((root) => isWithinRoot(path, real, root));
+      if (!real) return yield* isExpired(directory);
+      return roots.some((root) => isWithinRoot(path, real, root));
     });
     const evidence = yield* changes.read({ threadId }, allowed);
     const sources: Source[] = [];
