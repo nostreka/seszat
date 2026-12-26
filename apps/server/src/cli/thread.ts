@@ -2,6 +2,7 @@ import { publicT3McpToolName } from "@seszat/contracts/t3McpNaming";
 import { graphemeSegmenter } from "../utils/graphemePrefix.ts";
 
 import {
+  EnvironmentId,
   ModelSelection,
   NonNegativeInt,
   OrchestratorMcpFailure,
@@ -260,6 +261,11 @@ const makeThreadTools = (session: McpToolSession, origin: string) => {
   };
 };
 export type ThreadTools = ReturnType<typeof makeThreadTools>;
+
+/** The same tools, each call forwarded by the server to its linked environment. */
+const inEnvironment = (tools: ThreadTools, environmentId: EnvironmentId): ThreadTools => ({
+  call: (tool, args, schema) => tools.call(tool, { ...args, environmentId }, schema),
+});
 
 export const ThreadToolSessionConnector = Context.Reference<typeof mcpToolSession>(
   "@seszat/server/cli/thread/ThreadToolSessionConnector",
@@ -703,21 +709,46 @@ const readFullText = Effect.fn("cli.thread.readFullText")(function* (
 });
 
 /** The run's last assistant message, or its last error when it did not complete. */
-const runResultText = Effect.fn("cli.thread.runResultText")(function* (
+export const runResultText = Effect.fn("cli.thread.runResultText")(function* (
   tools: ThreadTools,
   threadId: ThreadId,
   runId: RunId,
   type: "assistant_message" | "error",
 ) {
-  const { items } = yield* readTimeline(
-    tools,
-    threadId,
-    type === "assistant_message" ? "messages" : "activity",
-  );
-  const item = items.findLast(
-    (candidate) =>
-      candidate.runId === runId && candidate.type === type && !isWithdrawnReply(candidate),
-  );
+  const view = type === "assistant_message" ? "messages" : "activity";
+  const lastMatch = (items: ReadonlyArray<OrchestratorMcpThreadTimelineItem>) =>
+    items.findLast(
+      (candidate) =>
+        candidate.runId === runId && candidate.type === type && !isWithdrawnReply(candidate),
+    );
+  let item: OrchestratorMcpThreadTimelineItem | undefined;
+  let beforePosition: number | null | undefined;
+  let reachedRun = false;
+  do {
+    const page: OrchestratorMcpThreadReadResult = yield* tools.call(
+      "t3_thread_read",
+      {
+        threadId,
+        view,
+        limit: READ_PAGE_LIMIT,
+        maxCharsPerItem: READ_ITEM_MAX_CHARS,
+        runLimit: 1,
+        ...(beforePosition === undefined ? {} : { beforePosition }),
+      },
+      OrchestratorMcpThreadReadResult,
+    );
+    // Older linked environments only read forward.
+    if (page.earlierPosition === undefined) {
+      item = lastMatch((yield* readTimeline(tools, threadId, view)).items);
+      break;
+    }
+    item = lastMatch(page.items);
+    reachedRun ||= page.items.some((candidate) => candidate.runId === runId);
+    const oldestRunId = page.items.find((candidate) => candidate.runId !== null)?.runId;
+    // The page starts in an earlier run, so nothing older belongs to this one.
+    if (reachedRun && oldestRunId !== undefined && oldestRunId !== runId) break;
+    beforePosition = page.earlierPosition;
+  } while (item === undefined && beforePosition !== null);
   return item === undefined ? null : yield* readFullText(tools, threadId, item);
 });
 
@@ -1384,6 +1415,13 @@ const threadShowCommand = Command.make("show", {
     Flag.withDescription("How many of the latest messages to print."),
     Flag.withDefault(10),
   ),
+  environment: Flag.String("environment").pipe(
+    Flag.withSchema(EnvironmentId),
+    Flag.withDescription(
+      "Read the thread in this linked environment. Takes an id from `seszat environment list`.",
+    ),
+    Flag.optional,
+  ),
   json: jsonFlag,
 }).pipe(
   Command.withDescription("Show a thread's state and its latest messages."),
@@ -1392,7 +1430,11 @@ const threadShowCommand = Command.make("show", {
       const threadId = yield* decodeThreadId(flags.thread);
       yield* withThreadTools(
         flags,
-        Effect.fn("cli.thread.show")(function* (tools) {
+        Effect.fn("cli.thread.show")(function* (localTools) {
+          const tools = Option.match(flags.environment, {
+            onNone: () => localTools,
+            onSome: (environmentId) => inEnvironment(localTools, environmentId),
+          });
           const { thread, messages: latest } = yield* readLatestMessages(
             tools,
             threadId,

@@ -29,6 +29,7 @@ import {
   launchModelSelection,
   readLatestMessages,
   resolveProject,
+  runResultText,
   threadCommand,
   ThreadToolSessionConnector,
   type ThreadTools,
@@ -929,6 +930,54 @@ it.effect("configure sets the model, then prints what the thread now uses", () =
   ),
 );
 
+it.effect("show --environment reads the thread there and prints why a link refused", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-thread-show-" });
+    yield* persistServerRuntimeState({
+      path: path.join(baseDir, "userdata", "server-runtime.json"),
+      state: yield* makePersistedServerRuntimeState({
+        config: { host: "127.0.0.1", devUrl: undefined },
+        port: 3_773,
+      }),
+    });
+    const show = Effect.fn("test.show")(function* (flags: ReadonlyArray<string>) {
+      const targets: Array<unknown> = [];
+      const failure = yield* Command.runWith(threadCommand, { version: "0.0.0" })([
+        "show",
+        threadId,
+        ...flags,
+        "--base-dir",
+        baseDir,
+      ]).pipe(
+        provideToolSession((_tool, args) => {
+          targets.push(args.environmentId);
+          return Effect.succeed({
+            isError: true,
+            content: [{ type: "text", text: "That link expired." }],
+          });
+        }),
+        Effect.flip,
+      );
+      assert.include(String(failure), "That link expired.");
+      return targets;
+    });
+    assert.deepStrictEqual(yield* show(["--environment", "env-2"]), ["env-2"]);
+    assert.deepStrictEqual(yield* show([]), [undefined]);
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(
+      Layer.mergeAll(
+        NodeServices.layer,
+        NodeCrypto.layer,
+        NetService.layer,
+        ConfigProvider.layer(ConfigProvider.fromEnv({ env: { SESZAT_PORT: "3773" } })),
+      ),
+    ),
+  ),
+);
+
 it.effect("show counts the replacement reply even when a withdrawn draft sorts last", () =>
   Effect.gen(function* () {
     const message = { type: "assistant_message", status: "completed", text: "" };
@@ -1032,6 +1081,39 @@ it.effect("show widens back to the first item when the thread has fewer messages
       latest(10),
     );
     assert.lengthOf(messages, 5);
+  }),
+);
+
+it.effect("a failed run's error is read from the end, without the runs before it", () =>
+  Effect.gen(function* () {
+    const item = { type: "tool_call", status: "completed", text: "", textTruncated: false };
+    const earlier = RunId.make("run-0");
+    const read = (error: boolean) => {
+      const scripted = scriptedTools({
+        t3_thread_read: [
+          { items: [{ ...item, runId }], earlierPosition: 200 },
+          {
+            items: [
+              { ...item, runId: earlier, type: "error", text: "Old" },
+              ...(error ? [{ ...item, runId, type: "error", text: "Limit reached" }] : []),
+              { ...item, runId },
+            ],
+            earlierPosition: 100,
+          },
+        ],
+      });
+      return Effect.map(runResultText(scripted.tools, threadId, runId, "error"), (text) => ({
+        text,
+        cursors: scripted.calls.map(
+          (call) => (call.args as { readonly beforePosition?: number }).beforePosition,
+        ),
+      }));
+    };
+    assert.deepStrictEqual(yield* read(true), {
+      text: "Limit reached",
+      cursors: [undefined, 200],
+    });
+    assert.deepStrictEqual(yield* read(false), { text: null, cursors: [undefined, 200] });
   }),
 );
 
