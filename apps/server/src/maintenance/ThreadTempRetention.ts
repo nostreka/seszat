@@ -6,6 +6,7 @@ import type { ManagedRetention } from "@seszat/contracts";
 import * as Effect from "effect/Effect";
 import * as Path from "effect/Path";
 import * as SqlClient from "effect/sql/SqlClient";
+import { threadClosedAt } from "./threadClosedAt.ts";
 import { ServerConfig } from "../config.ts";
 import { processUsesWorkspace, type ProcessCwdSnapshot } from "./WorkspaceMaintenanceService.ts";
 
@@ -25,9 +26,12 @@ export const make = Effect.fn("ThreadTempRetention.make")(function* (input: {
   const path = yield* Path.Path;
   const config = yield* ServerConfig;
   const root = threadTempRoot(config.baseDir, path);
-  const ownerOf = (id: string) => sql<Owner>`
+  const ownerOf = (id: string, inheritClosure: boolean) => sql<Owner>`
     SELECT t.thread_id,
-      COALESCE(t.deleted_at, json_extract(t.payload_json, '$.settledAt')) AS finished,
+      CASE WHEN ${inheritClosure ? 1 : 0} AND json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'subagent'
+        THEN ${threadClosedAt(sql, "t.thread_id")}
+        ELSE COALESCE(t.deleted_at, json_extract(t.payload_json, '$.settledAt'))
+      END AS finished,
       MAX(t.updated_at, COALESCE((
         SELECT MAX(COALESCE(completed_at, requested_at))
         FROM orchestration_v2_projection_runs WHERE thread_id = t.thread_id
@@ -76,11 +80,13 @@ export const make = Effect.fn("ThreadTempRetention.make")(function* (input: {
       const key = threadTempKey(thread_id);
       if (keys.has(key)) owners.set(key, owners.has(key) ? null : thread_id);
     }
+    // The default short delay only covers independently closed threads.
+    const inheritClosure = options.retention?.childTempMinutes !== undefined;
     let snapshot: ProcessCwdSnapshot | undefined;
     for (const [key, id] of owners) {
       if (!id || (options.threadId && options.threadId !== id)) continue;
       const folder = path.join(root, key);
-      const [owner] = yield* ownerOf(id);
+      const [owner] = yield* ownerOf(id, inheritClosure);
       const grace = owner?.child
         ? (options.retention?.childTempMinutes ?? 30) * 60_000
         : (options.retention?.tempHours ?? 2) * 3_600_000;
@@ -137,7 +143,7 @@ export const make = Effect.fn("ThreadTempRetention.make")(function* (input: {
         folder,
         Effect.gen(function* () {
           const fresh = yield* input.processes;
-          const [current] = yield* ownerOf(id);
+          const [current] = yield* ownerOf(id, inheritClosure);
           if (
             !fresh.available ||
             processUsesWorkspace(path, fresh.cwds, folder) ||
