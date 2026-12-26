@@ -107,7 +107,7 @@ Leave the server running. In another terminal, open the same `seszat-client` dir
 
 The server exposes its descriptor at `/.well-known/seszat/environment`. It has no web page at `/`. In the examples below, use `./node_modules/.bin/seszat` for `seszat` when working from the local installation.
 
-Use `seszat thread show <thread-id>` to read a conversation and `seszat thread send <thread-id> 'Give me an example.' --wait` to continue it. With no `--project`, a new thread starts in its own scratch folder. Attach or detach locations later. A worktree needs a repository. Use `seszat thread start --help` for explicit model and workspace options.
+Use `seszat thread show <thread-id>` to read a conversation and `seszat thread send <thread-id> 'Give me an example.' --wait` to continue it. To read a conversation in a linked environment, add `--environment <environment-id>` to `thread show`, with an ID from `seszat environment list`. With no `--project`, a new thread starts in its own scratch folder. Attach or detach locations later. A worktree needs a repository. Use `seszat thread start --help` for explicit model and workspace options.
 
 State defaults to `~/.seszat`. Select another installation with `SESZAT_HOME` or pass the same `--base-dir` to each command. Keep the data directory private. A scratch folder sets the working directory. Isolation depends on the operating system and provider configuration. Review the agent's runtime permissions before granting access to files or commands.
 
