@@ -34,6 +34,10 @@ it.effect("returns the turns of the asked threads in the period with the delegat
     yield* turn("child", "11:30", null, {});
     yield* turn("child", "12:00", "12:30", {});
     yield* turn("other", "10:00", "11:00", {});
+    yield* sql`INSERT INTO orchestration_v2_projection_subagents
+      (subagent_id, thread_id, parent_node_id, provider, origin, status, updated_at, payload_json)
+      VALUES ('remote', 'idle', 'node', 'codex', 'app_owned', 'completed', 'now',
+        ${JSON.stringify({ routing: { requirements: { role: "reviewer" } }, remoteChild: { threadId: "elsewhere" } })})`;
     for (const [id, routing] of [
       ["first", { requirements: { role: "reviewer" } }],
       ["follow-up", undefined],
@@ -43,20 +47,15 @@ it.effect("returns the turns of the asked threads in the period with the delegat
         VALUES (${id}, 'parent', 'node', 'codex', 'child', 'app_owned', 'completed', 'now', ${JSON.stringify({ routing })})`;
     }
 
-    yield* sql`INSERT INTO orchestration_v2_projection_subagents
-      (subagent_id, thread_id, parent_node_id, provider, origin, status, updated_at, payload_json)
-      VALUES ('remote', 'child', 'node', 'codex', 'app_owned', 'completed', 'now',
-        ${JSON.stringify({ routing: { requirements: { role: "reviewer" } }, remoteChild: { threadId: "elsewhere" } })})`;
-
     const found = yield* store.getThreadTurnUsage({
-      threadIds: [ThreadId.make("child"), ThreadId.make("idle")],
+      threadIds: [ThreadId.make("child"), ThreadId.make("idle"), ThreadId.make("unused")],
       since: at("10:00"),
       until: at("12:00"),
     });
     expect(found).toEqual({
+      idle: { remoteReviewThreadIds: ["elsewhere"], turns: [] },
       child: {
         role: "reviewer",
-        remoteReviewThreadIds: ["elsewhere"],
         turns: [
           {
             status: "completed",

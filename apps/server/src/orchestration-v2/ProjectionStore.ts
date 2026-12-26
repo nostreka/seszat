@@ -974,7 +974,7 @@ export interface ProjectionStoreV2Shape {
   readonly getThreadLinkMetadata: (
     threadIds: ReadonlyArray<ThreadId>,
   ) => Effect.Effect<Record<ThreadId, OrchestrationV2ThreadLinkMetadata>, ProjectionStoreV2Error>;
-  /** Threads without a turn in the period are absent. */
+  /** Threads without a turn in the period are absent, unless they delegated a review to another environment. */
   readonly getThreadTurnUsage: (
     input: OrchestrationV2GetThreadTurnUsageInput,
   ) => Effect.Effect<Record<ThreadId, OrchestrationV2ThreadTurnUsage>, ProjectionStoreV2Error>;
@@ -13449,7 +13449,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           AND json_extract(payload_json, '$.routing.requirements.role') = 'reviewer'
           AND json_extract(payload_json, '$.remoteChild.threadId') IS NOT NULL
       `;
-      const remoteOf = Map.groupBy(remote, (row) => row.thread_id);
       const rows = yield* sql<{ readonly thread_id: string; readonly turn: string }>`
         SELECT thread_id, json_object(
           'status', status, 'startedAt', started_at, 'completedAt', completed_at,
@@ -13465,17 +13464,17 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         string,
         { role?: string; remoteReviewThreadIds?: Array<string>; turns: Array<unknown> }
       > = {};
+      const entry = (threadId: string) => {
+        const role = roleOf.get(threadId);
+        return (found[threadId] ??= { ...(role !== undefined && { role }), turns: [] });
+      };
+      for (const { thread_id, child } of remote) {
+        (entry(thread_id).remoteReviewThreadIds ??= []).push(child);
+      }
       for (const { thread_id, turn } of rows) {
-        const role = roleOf.get(thread_id);
-        const reviews = remoteOf.get(thread_id)?.map((row) => row.child);
-        found[thread_id] ??= {
-          ...(role !== undefined && { role }),
-          ...(reviews && { remoteReviewThreadIds: reviews }),
-          turns: [],
-        };
         // SQL gives null for what the turn did not record.
         const { model, usage, ...rest } = JSON.parse(turn);
-        found[thread_id].turns.push({ ...rest, ...(model && { model }), ...(usage && { usage }) });
+        entry(thread_id).turns.push({ ...rest, ...(model && { model }), ...(usage && { usage }) });
       }
       return yield* decodeThreadTurnUsage(found);
     }, Effect.mapError(shellSnapshotReadError));
