@@ -82,6 +82,8 @@ export type HostDevice = Omit<DeviceSummary, "hostId">;
 /** Where a device is being opened from, for hosts whose devices depend on the project. */
 export interface DeviceOpenContext {
   readonly workspaceRoot?: string | undefined;
+  /** An agent opens it. A device it boots is shut down once no thread has used it for a while. */
+  readonly byAgent?: boolean | undefined;
 }
 
 export type AgentDaemonEndpoint = Pick<AgentDeviceEndpoint, "baseUrl" | "token">;
@@ -124,6 +126,8 @@ export interface DeviceOperations {
   readonly boot: (
     device: HostDevice,
     context?: DeviceOpenContext,
+    /** Runs with the booted id once the device is on, before the wait until it is usable. */
+    onStarted?: (deviceId: string) => Effect.Effect<void>,
   ) => Effect.Effect<string, DeviceOperationError | DeviceBootError | DeviceHostUnavailableError>;
   /** Prepares the stream of a device that is already booted. */
   readonly attach: (device: HostDevice) => Effect.Effect<void, DeviceOperationError>;

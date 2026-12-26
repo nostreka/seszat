@@ -57,6 +57,7 @@ import {
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -82,10 +83,20 @@ import * as EasDeviceHost from "./EasDeviceHost.ts";
 import * as SimlockDeviceHost from "./SimlockDeviceHost.ts";
 import * as HostProcess from "@seszat/shared/HostProcess";
 import { makeExpoApi } from "./ExpoApi.ts";
+import {
+  IDLE_DEVICE_CHECK_MS,
+  IDLE_DEVICE_MS,
+  IdleDeviceSweep,
+  idleDeviceScript,
+  type IdleDeviceRequest,
+} from "./idleDevices.ts";
 import * as Exit from "effect/Exit";
 import * as LocalDeviceHost from "./LocalDeviceHost.ts";
 
 export const DEVICE_HUB_ROUTE_PREFIX = "/api/device-hub";
+
+const decodeIdleDeviceSweep = Schema.decodeUnknownEffect(IdleDeviceSweep);
+const BootedDeviceHosts = Schema.fromJsonString(Schema.Array(DeviceHostId));
 
 const isSshCommandError = Schema.is(SshCommandError);
 
@@ -328,6 +339,12 @@ export interface AgentDeviceLaunchers {
   readonly release?: (launcher: string) => Effect.Effect<void>;
 }
 
+/** Remembers across restarts which hosts may still run a device an agent booted. */
+export interface BootedDeviceHostStore {
+  readonly load: Effect.Effect<ReadonlyArray<DeviceHostId>>;
+  readonly save: (hostIds: ReadonlyArray<DeviceHostId>) => Effect.Effect<void>;
+}
+
 export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* (
   hosts: ReadonlyMap<DeviceHostId, DeviceHost.DeviceHost["Service"]>,
   testHost: DeviceService["Service"]["testHost"] = (host) =>
@@ -351,6 +368,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     ),
   installTool?: (tool: "hub" | "agent") => Effect.Effect<unknown, DeviceError>,
   launchers?: AgentDeviceLaunchers,
+  bootedHostStore?: BootedDeviceHostStore,
 ) {
   const settings = yield* ServerSettings.ServerSettingsService;
   const digest = yield* Digest.Digest;
@@ -984,6 +1002,122 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     }
   });
 
+  const bootedHosts = new Set(bootedHostStore ? yield* bootedHostStore.load : []);
+  const saveBootedHosts = Effect.suspend(
+    () => bootedHostStore?.save([...bootedHosts]) ?? Effect.void,
+  );
+  // Expo and Simlock hosts end their devices themselves.
+  const keepsDevicesOn = (ready: DeviceReadiness) => !ready.upstream && !ready.devices.endsDevices;
+
+  const runIdleDeviceScript = Effect.fn("DeviceService.runIdleDeviceScript")(function* (
+    ready: DeviceReadiness,
+    request: IdleDeviceRequest,
+  ) {
+    const result = yield* ready.run(
+      ready.nodePath,
+      ["-e", idleDeviceScript, JSON.stringify(request)],
+      { timeoutMs: request.type === "sweep" ? 60_000 : 15_000 },
+    );
+    if (result.code === 0) return result.stdout;
+    return yield* new DeviceOperationError({
+      operation: "track idle devices",
+      reason: "command_failed",
+      exitCode: result.code,
+      cause: result.stderr.slice(-500),
+    });
+  });
+
+  let recordedBoots = 0;
+  /** Best effort: a device without a record stays on. */
+  const recordDeviceUse = (
+    ready: DeviceReadiness,
+    type: "booted" | "used",
+    device: { readonly platform: DevicePlatform; readonly id: string },
+  ) =>
+    keepsDevicesOn(ready)
+      ? runIdleDeviceScript(ready, { type, platform: device.platform, id: device.id }).pipe(
+          Effect.andThen(
+            type === "booted"
+              ? Effect.suspend(() => {
+                  recordedBoots += 1;
+                  bootedHosts.add(ready.hostId);
+                  return saveBootedHosts;
+                })
+              : Effect.void,
+          ),
+          Effect.catch((cause) =>
+            Effect.logWarning("Could not record device use", { deviceId: device.id, cause }),
+          ),
+        )
+      : Effect.void;
+
+  const openSessionsOn = (hostId: DeviceHostId) =>
+    SynchronizedRef.get(stateRef).pipe(
+      Effect.map(({ state }) => state.sessions.filter((session) => session.hostId === hostId)),
+    );
+
+  const shutdownIdleDevicesOn = Effect.fn("DeviceService.shutdownIdleDevicesOn")(function* (
+    hostId: DeviceHostId,
+  ) {
+    const host = hosts.get(hostId);
+    if (!host) return;
+    // Connecting can take minutes, so unlike `readiness` it must not hold the lifecycle lock.
+    const ready = {
+      hostId,
+      ...((yield* host.current) ?? (yield* host.ensureReady(() => Effect.void))),
+    };
+    if (!(yield* readDeviceSettings).enabled) return yield* host.stop;
+    const boots = recordedBoots;
+    if (!keepsDevicesOn(ready)) return;
+    const { remaining, expired } = yield* runIdleDeviceScript(ready, {
+      type: "sweep",
+      open: (yield* openSessionsOn(hostId)).map((session) => session.deviceId),
+      idleMs: IDLE_DEVICE_MS,
+      maxStepMs: IDLE_DEVICE_CHECK_MS * 1.5,
+    }).pipe(Effect.flatMap(decodeIdleDeviceSweep));
+    if (remaining === 0 && boots === recordedBoots && bootedHosts.delete(hostId))
+      yield* saveBootedHosts;
+    for (const { platform, id, boot } of expired) {
+      yield* lifecycleLock.withPermit(
+        Effect.gen(function* () {
+          // A thread here or on another server may have opened it since the sweep.
+          const sessions = yield* openSessionsOn(hostId);
+          if (sessions.some((session) => session.deviceId === id)) return;
+          yield* runIdleDeviceScript(ready, {
+            type: "confirm",
+            platform,
+            id,
+            boot,
+            idleMs: IDLE_DEVICE_MS,
+          });
+          yield* shutdownDevice(ready, id, platform);
+          yield* Effect.logInfo("Shut down an idle device", { hostId, deviceId: id });
+        }).pipe(
+          Effect.catch((cause) =>
+            Effect.logWarning("Did not shut down an idle device", { hostId, deviceId: id, cause }),
+          ),
+        ),
+      );
+    }
+  });
+
+  /** Shuts down the devices agents booted that no thread has had open for `IDLE_DEVICE_MS`. */
+  const shutdownIdleDevices = Effect.gen(function* () {
+    if (!(yield* readDeviceSettings).enabled) return;
+    const { state } = yield* SynchronizedRef.get(stateRef);
+    const hostIds = new Set([...bootedHosts, ...state.sessions.map((session) => session.hostId)]);
+    yield* Effect.forEach(
+      hostIds,
+      (hostId) =>
+        shutdownIdleDevicesOn(hostId).pipe(
+          Effect.catch((cause) =>
+            Effect.logWarning("Could not check for idle devices", { hostId, cause }),
+          ),
+        ),
+      { concurrency: 4, discard: true },
+    );
+  }).pipe(Effect.withSpan("DeviceService.shutdownIdleDevices"));
+
   const open: DeviceService["Service"]["open"] = Effect.fn("DeviceService.open")(
     function* (input, context) {
       const host = yield* resolveHost(input.hostId);
@@ -1033,7 +1167,11 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
             booting,
           ],
         }));
-        const bootedId = yield* ready.devices.boot(device, context).pipe(
+        const { platform } = device;
+        const onStarted = context?.byAgent
+          ? (id: string) => recordDeviceUse(ready, "booted", { platform, id })
+          : undefined;
+        const bootedId = yield* ready.devices.boot(device, context, onStarted).pipe(
           Effect.ensuring(
             publish((current) => ({
               ...current,
@@ -1056,6 +1194,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
           return yield* missingAfterRefresh(state, host.id, bootedId, bootedPlatform);
         }
       } else if (device.booted) {
+        if (!device.physical) yield* recordDeviceUse(ready, "used", device);
         yield* ready.devices.attach(device);
       }
       if (hosts.get(host.id) !== host)
@@ -1553,6 +1692,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     }),
     setHostStatus,
     syncSettings,
+    shutdownIdleDevices,
     withLifecycleLock: lifecycleLock.withPermit,
     refreshHosts: Effect.gen(function* () {
       const summaries = yield* Effect.forEach(hosts.values(), (host) => host.summary);
@@ -1712,6 +1852,19 @@ export const make = Effect.gen(function* () {
         Effect.ignore,
       ),
   };
+  const bootedHostsPath = path.join(config.stateDir, "device", "booted-hosts.json");
+  const bootedHostStore: BootedDeviceHostStore = {
+    load: fs.readFileString(bootedHostsPath).pipe(
+      Effect.flatMap(Schema.decodeUnknownEffect(BootedDeviceHosts)),
+      Effect.orElseSucceed(() => []),
+    ),
+    save: (hostIds) =>
+      Schema.encodeEffect(BootedDeviceHosts)(hostIds).pipe(
+        Effect.tap(() => fs.makeDirectory(path.dirname(bootedHostsPath), { recursive: true })),
+        Effect.flatMap((text) => fs.writeFileString(bootedHostsPath, text)),
+        Effect.catch((cause) => Effect.logWarning("Could not save the device hosts", { cause })),
+      ),
+  };
   const probeContext =
     yield* Effect.context<Effect.Services<ReturnType<typeof SshDeviceHost.probe>>>();
   const localTargetContext =
@@ -1762,6 +1915,7 @@ export const make = Effect.gen(function* () {
         ),
       ),
     launchers,
+    bootedHostStore,
   );
   const hostContext =
     yield* Effect.context<Effect.Services<ReturnType<typeof SshDeviceHost.make>>>();
@@ -1914,6 +2068,12 @@ export const make = Effect.gen(function* () {
     Stream.runForEach((value) =>
       service.syncSettings.pipe(Effect.ignore, Effect.andThen(reconcile(configuredHosts(value)))),
     ),
+    Effect.forkIn(scope),
+  );
+  yield* service.shutdownIdleDevices.pipe(
+    Effect.catch((cause) => Effect.logWarning("Could not check for idle devices", { cause })),
+    Effect.delay(Duration.millis(IDLE_DEVICE_CHECK_MS)),
+    Effect.forever,
     Effect.forkIn(scope),
   );
   yield* Effect.addFinalizer(() =>
