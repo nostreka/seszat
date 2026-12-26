@@ -73,6 +73,8 @@ export interface McpProviderSessionConfig {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly subagent?: boolean;
+  /** The credential opens an application's own tools instead of Seszat's. */
+  readonly application?: boolean;
   readonly providerSessionId: string;
   readonly providerInstanceId: ProviderInstanceId;
   readonly endpoint: string;

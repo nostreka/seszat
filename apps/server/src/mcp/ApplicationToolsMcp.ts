@@ -23,6 +23,16 @@ const decodeCall = Schema.decodeUnknownOption(
     ),
   }),
 );
+// Since 2026-07-28 a client asks `server/discover` instead of negotiating with `initialize`, and
+// each of its requests names the protocol. Some agents speak nothing older.
+const STATELESS_PROTOCOL = "2026-07-28";
+const namesProtocol = Schema.is(
+  Schema.Struct({
+    _meta: Schema.Struct({
+      "io.modelcontextprotocol/protocolVersion": Schema.Literal(STATELESS_PROTOCOL),
+    }),
+  }),
+);
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
 /**
@@ -38,8 +48,21 @@ export const respond = Effect.fn("ApplicationToolsMcp.respond")(function* (
   if (Option.isNone(message)) return HttpServerResponse.empty({ status: 400 });
   const { id, method, params } = message.value;
   if (id === undefined) return HttpServerResponse.empty({ status: 202 });
-  const reply = (body: { readonly result: unknown } | { readonly error: unknown }) =>
-    HttpServerResponse.jsonUnsafe({ jsonrpc: "2.0", id, ...body });
+  const reply = (body: { readonly result: object } | { readonly error: unknown }) =>
+    HttpServerResponse.jsonUnsafe({
+      jsonrpc: "2.0",
+      id,
+      ...("result" in body && namesProtocol(params)
+        ? {
+            result: {
+              ...body.result,
+              resultType: "complete",
+              // The tools are those of the running turn.
+              ...(method === "tools/call" ? {} : { ttlMs: 0, cacheScope: "private" }),
+            },
+          }
+        : body),
+    });
   switch (method) {
     case "initialize":
       return reply({
@@ -47,6 +70,13 @@ export const respond = Effect.fn("ApplicationToolsMcp.respond")(function* (
           protocolVersion: params?.protocolVersion ?? "2025-06-18",
           capabilities: { tools: {} },
           serverInfo: { name: "Seszat application tools", version: "1" },
+        },
+      });
+    case "server/discover":
+      return reply({
+        result: {
+          supportedVersions: [STATELESS_PROTOCOL, "2025-06-18"],
+          capabilities: { tools: {} },
         },
       });
     case "ping":

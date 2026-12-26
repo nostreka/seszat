@@ -228,21 +228,21 @@ it.effect("uses the palette for delegation but keeps the user's exact thread mod
       snapshots = [other];
       expect((yield* manual.pipe(Effect.flip)).retryable).toBe(false);
 
-      // An application thread must reject a policy's only choice if it cannot isolate that agent.
-      const antigravity = { ...other, driver: ProviderDriverKind.make("antigravity") };
+      // An application thread must reject a policy's only choice if it cannot run that agent.
+      const unsupported = { ...other, driver: ProviderDriverKind.make("opencode") };
       const job = {
         projectId: null,
         settings: {
           ...threadChoice.settings,
           providerInstances: {
             ...threadChoice.settings.providerInstances,
-            [antigravity.instanceId]: { driver: antigravity.driver, enabled: true },
+            [unsupported.instanceId]: { driver: unsupported.driver, enabled: true },
           },
         },
         complexity: "standard",
       } as const;
       const targets = [
-        { harness: antigravity.driver, model: "test-model" },
+        { harness: unsupported.driver, model: "test-model" },
         ...policy.classes.standard.targets,
       ];
       yield* routing.publishPolicy({
@@ -252,15 +252,15 @@ it.effect("uses the palette for delegation but keeps the user's exact thread mod
           classes: { ...policy.classes, standard: { enabled: true, targets } },
         }),
       });
-      snapshots = [antigravity];
+      snapshots = [unsupported];
       const application = routing
         .independent({ ...job, applicationAgent: true })
         .pipe(Effect.scoped);
       yield* application.pipe(Effect.flip);
       expect((yield* routing.independent(job).pipe(Effect.scoped)).selection.instanceId).toBe(
-        antigravity.instanceId,
+        unsupported.instanceId,
       );
-      snapshots = [antigravity, provider];
+      snapshots = [unsupported, provider];
       expect((yield* application).selection.instanceId).toBe(provider.instanceId);
 
       // Tet must run on any current Codex, and an outdated one must say so before the first turn.

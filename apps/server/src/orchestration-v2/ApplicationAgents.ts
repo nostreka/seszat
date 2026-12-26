@@ -16,6 +16,10 @@ import {
   type GuidanceForRoles,
   type OrchestrationV2Run,
 } from "@seszat/contracts";
+import {
+  agentInstructions,
+  DEFAULT_APPLICATION_IDLE_TIMEOUT_MS,
+} from "@seszat/provider-core/server/applicationAgent";
 import { randomUuidV4 } from "@seszat/provider-core/server/randomUuid";
 import { compareSemverVersions, parseSemver } from "@seszat/shared/semver";
 import type * as ProviderAdapter from "@seszat/provider-core/server/ProviderAdapter";
@@ -35,14 +39,23 @@ import { contextBoundaryOrdinal } from "./contextBoundary.ts";
 import { checkOutput, outputSchemaProblem } from "./runOutput.ts";
 import type * as ThreadManagementService from "./ThreadManagementService.ts";
 
-// Admission and session startup must agree on which adapters isolate the application's tools.
-export const supportsIsolation = (driver: ProviderDriverKind) =>
-  driver === "codex" || driver === "claudeAgent";
+const APPLICATION_DRIVERS: ReadonlySet<string> = new Set([
+  "codex",
+  "claudeAgent",
+  // The ACP adapter runs these. Only Antigravity can also drop its own shell and file tools.
+  "antigravity",
+  "acpRegistry",
+  "fx",
+  "kiro",
+]);
+
+// Admission and session startup must agree on which adapters can run an application agent.
+export const supportsApplications = (driver: ProviderDriverKind) => APPLICATION_DRIVERS.has(driver);
 
 // Codex takes the application's tools with its thread. Every other adapter reaches them over
 // Seszat's MCP server, with a credential that opens nothing else.
 export const usesMcpTools = (driver: ProviderDriverKind) =>
-  supportsIsolation(driver) && driver !== "codex";
+  supportsApplications(driver) && driver !== "codex";
 
 const MINIMUM_CODEX_VERSION = "0.177.4";
 
@@ -58,12 +71,7 @@ export const codexVersionProblem = (version: string | null | undefined) =>
 export const versionProblem = (driver: ProviderDriverKind, version: string | null | undefined) =>
   driver === "codex" ? codexVersionProblem(version) : undefined;
 
-/** The application's role for its model: its instructions, then its skills. */
-export const agentInstructions = (agent: ApplicationAgent) =>
-  [
-    agent.instructions,
-    ...(agent.skills ?? []).map((skill) => `## Skill: ${skill.name}\n\n${skill.instructions}`),
-  ].join("\n\n");
+export { agentInstructions, DEFAULT_APPLICATION_IDLE_TIMEOUT_MS };
 
 /** The tools of a bound conversation's running turn, for calls that arrive over MCP. */
 export interface ApplicationTurnTools {
@@ -80,7 +88,6 @@ export function applicationBindingsEqual(
   return left.agentId === right.agentId && left.sessionId === right.sessionId;
 }
 
-export const DEFAULT_APPLICATION_IDLE_TIMEOUT_MS = 60 * 60 * 1_000;
 export const APPLICATION_TOOL_RESULT_MAX_BYTES = 128 * 1024;
 
 function canonicalJson(value: unknown): unknown {

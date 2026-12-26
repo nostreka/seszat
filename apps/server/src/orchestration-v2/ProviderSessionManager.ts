@@ -1026,6 +1026,7 @@ export const layerWithOptions = (
             yield* mcpSessions.set({
               ...credential.config,
               subagent,
+              application,
               mcpProject,
               ...gatewaySignInRequiredFor(threadId),
               tools: yield* routeThroughGateway(
@@ -3859,11 +3860,11 @@ export const layerWithOptions = (
               }
               if (
                 binding &&
-                !ApplicationAgents.supportsIsolation((yield* lookupAdapter(target)).driver)
+                !ApplicationAgents.supportsApplications((yield* lookupAdapter(target)).driver)
               ) {
                 return yield* new ProviderSessionOpenError({
                   ...target,
-                  cause: "This provider cannot isolate an application agent.",
+                  cause: "This provider cannot run an application agent.",
                 });
               }
               const locationContext = input.runtimePolicy.locationContext;
@@ -4014,7 +4015,7 @@ export const layerWithOptions = (
                   cause: `This thread's owner works as the Linux user "${runAs}", and only Claude and Codex can run as another user. Pick one of them.`,
                 });
               }
-              if (thread.projectId === null) {
+              if (thread.projectId === null && binding === undefined) {
                 const capabilities = yield* adapter.getCapabilities().pipe(
                   Effect.mapError(
                     (cause) =>

@@ -15,6 +15,7 @@ import {
   type OrchestrationV2AppThread,
   type OrchestrationV2ProviderThread,
 } from "@seszat/contracts";
+import { acpApplicationPermissionDisposition } from "@seszat/provider-acp/server/adapter";
 import * as IdAllocator from "@seszat/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@seszat/provider-core/server/McpProviderSessions";
 import * as ProviderHost from "@seszat/provider-core/server/ProviderHost";
@@ -23,7 +24,9 @@ import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@seszat/provider-core/server/
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
 
 import { readSkillForCaller } from "../../mcp/GuidanceResource.ts";
@@ -328,5 +331,138 @@ it.effect("keeps the running agy's owner instructions when a fresh session fails
     assert.isTrue(Exit.isFailure(yield* Effect.exit(openFreshSession(policy(rulesB)))));
     assert.isTrue(Exit.isSuccess(yield* runTurn(policy(rulesA))));
     assert.equal(agys[0]?.prompts.length, 1);
+  }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
+
+// An application such as Tet gets its own role and tools instead of agy's coding agent, keeps one
+// conversation while the process lives, and hears an event without the thread showing it.
+it.effect("runs an application agent without agy's own tools or the person's rules", () =>
+  Effect.gen(function* () {
+    const { agys, makeRuntime } = makeFakeAgy({ appendsSystemPrompt: true });
+    const fileSystem = yield* FileSystem.FileSystem;
+    const adapter = yield* makeAntigravityAdapter({
+      instanceId,
+      selfInvocation: { command: process.execPath, args: [] } as never,
+      makeRuntime,
+      withProcess: (_stop, task) => task,
+      defaultModel: Effect.succeed(undefined),
+    });
+    yield* (yield* McpProviderSessions.McpProviderSessions).set({
+      environmentId: EnvironmentId.make("env:antigravity-test"),
+      threadId,
+      application: true,
+      providerSessionId: "mcp:antigravity-application",
+      providerInstanceId: instanceId,
+      endpoint: "http://127.0.0.1/mcp",
+      authorizationHeader: "Bearer test",
+      browserToolsAvailable: false,
+    });
+    const application = (instructions: string): ProviderAdapter.ProviderAdapterRuntimePolicy => ({
+      ...policy(undefined),
+      applicationAgent: {
+        agentId: "tet",
+        instructions,
+        webSearch: true,
+        turnContext: "application",
+        tools: [{ name: "home", description: "Home", inputSchema: { type: "object" } }],
+      },
+      localGuidance: {
+        revision: "1",
+        preview: "The person is Ada.",
+        readSkill: () => undefined,
+      },
+    });
+    const session = yield* adapter.openSession({
+      threadId,
+      providerSessionId,
+      modelSelection,
+      runtimePolicy: application("You are Tet."),
+    });
+    const events: Array<ProviderAdapter.ProviderAdapterEvent> = [];
+    yield* session.events.pipe(
+      Stream.runForEach((event) => Effect.sync(() => events.push(event))),
+      Effect.forkScoped,
+    );
+    const ensure = (instructions: string, existing?: OrchestrationV2ProviderThread) =>
+      session.ensureThread({
+        threadId,
+        modelSelection,
+        runtimePolicy: application(instructions),
+        providerSessionId,
+        ...(existing === undefined ? {} : { existingProviderThread: existing }),
+      });
+    let ordinal = 0;
+    const runTurn = Effect.fn(function* (
+      providerThread: OrchestrationV2ProviderThread,
+      privateReply: boolean,
+    ) {
+      ordinal += 1;
+      yield* session.startTurn({
+        threadId,
+        appThread: idleThreadProjection(liveThreadShell(threadId))
+          .thread as OrchestrationV2AppThread,
+        providerThread,
+        runId: RunId.make(`run:app:${ordinal}`),
+        attemptId: RunAttemptId.make(`attempt:app:${ordinal}`),
+        rootNodeId: NodeId.make(`node:app:${ordinal}`),
+        runOrdinal: ordinal,
+        providerTurnOrdinal: ordinal,
+        ...(privateReply ? { privateReply: true as const } : {}),
+        message: {
+          messageId: MessageId.make(`message:app:${ordinal}`),
+          text: "/plan my day",
+          attachments: [],
+          createdBy: "user",
+          creationSource: "web",
+        },
+        modelSelection,
+        runtimePolicy: application("You are Tet."),
+      });
+      yield* agys.at(-1)!.reply!(providerThread.nativeThreadRef!.nativeId!, `Reply ${ordinal}`);
+      yield* TestClock.adjust("10 seconds");
+    });
+
+    const role = (index: number) =>
+      fileSystem.readFileString(`${agys[index]!.input.cwd}/.agents/agents/application.md`);
+    assert.isUndefined(agys[0]!.append);
+    assert.isTrue(agys[0]!.input.application);
+    assert.deepEqual(
+      agys[0]!.input.httpMcpServers?.map((server) => "name" in server && server.name),
+      [...(agys[0]!.input.eagerMcpServers ?? [])],
+    );
+    assert.isUndefined(agys[0]!.input.processEnvironment);
+    assert.include(yield* role(0), "excludeDefaultComponents: true");
+    assert.include(yield* role(0), "You are Tet.");
+    assert.notInclude(yield* role(0), "ask_question");
+
+    // The session agy opened with serves the first turn, and later turns continue it.
+    const thread = yield* ensure("You are Tet.");
+    yield* runTurn(thread, false);
+    assert.isTrue(agys[0]!.prompts[0]!.startsWith("<private_context>\nThe person is Ada."));
+    assert.notInclude(agys[0]!.prompts[0]!, "<pull_request_linking>");
+    const warm = yield* ensure("You are Tet.", thread);
+    assert.equal(warm.nativeThreadRef?.nativeId, thread.nativeThreadRef?.nativeId);
+    yield* runTurn(warm, true);
+    assert.equal(agys.length, 1);
+    const shown = JSON.stringify(events);
+    assert.include(shown, "Reply 1");
+    assert.notInclude(shown, "Reply 2");
+
+    // agy reads the role when it starts, so another role takes another process.
+    const changed = yield* ensure("You are Nod.", warm);
+    assert.equal(agys.length, 2);
+    assert.notEqual(changed.nativeThreadRef?.nativeId, warm.nativeThreadRef?.nativeId);
+    assert.include(yield* role(1), "You are Nod.");
+
+    // Its own tools run unasked. Nobody is there to approve anything on this computer.
+    const permission = (kind: "other" | "execute" | "read") =>
+      acpApplicationPermissionDisposition({
+        sessionId: "s",
+        options: [],
+        toolCall: { toolCallId: "t", kind, title: "Run mcp_app_home" },
+      });
+    assert.equal(permission("other"), "allow");
+    assert.equal(permission("execute"), "deny");
+    assert.equal(permission("read"), "deny");
   }).pipe(Effect.scoped, Effect.provide(testLayer)),
 );

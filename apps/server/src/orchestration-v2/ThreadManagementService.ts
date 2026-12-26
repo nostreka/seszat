@@ -901,7 +901,10 @@ const make = Effect.gen(function* () {
           applicationAgent,
           projectId: thread.projectId,
           runtimeMode: thread.runtimeMode,
-          context: { repositoryFree: thread.projectId === null, locationContext: false },
+          context: {
+            repositoryFree: thread.projectId === null && !applicationAgent,
+            locationContext: false,
+          },
         };
         if (
           yield* Effect.isSuccess(routing.checkThreadModel({ ...job, pin: thread.modelSelection }))

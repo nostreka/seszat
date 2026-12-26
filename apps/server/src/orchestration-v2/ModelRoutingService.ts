@@ -277,7 +277,7 @@ function outdatedCodex(
 ) {
   for (const { driver, instanceId, version } of snapshots) {
     if (
-      ApplicationAgents.supportsIsolation(driver) &&
+      ApplicationAgents.supportsApplications(driver) &&
       resolveProjectProviderInstanceEnabled(settings, projectId, instanceId, true)
     ) {
       const problem = ApplicationAgents.versionProblem(driver, version);
@@ -301,7 +301,7 @@ function jobProviders(
     const id = snapshot.instanceId;
     if (
       job.applicationAgent &&
-      (!ApplicationAgents.supportsIsolation(snapshot.driver) ||
+      (!ApplicationAgents.supportsApplications(snapshot.driver) ||
         ApplicationAgents.versionProblem(snapshot.driver, snapshot.version))
     )
       continue;

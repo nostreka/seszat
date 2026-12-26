@@ -462,6 +462,17 @@ it.effect("an application's credential opens only the tools of its running turn"
     expect(yield* rpc("tools/list")).toEqual({
       tools: [{ name: "home", description: "Home", inputSchema }],
     });
+    // An agent on the newer protocol never sends `initialize`.
+    const _meta = { "io.modelcontextprotocol/protocolVersion": "2026-07-28" };
+    expect(yield* rpc("server/discover", { _meta })).toMatchObject({
+      supportedVersions: ["2026-07-28", "2025-06-18"],
+      resultType: "complete",
+    });
+    expect(yield* rpc("tools/list", { _meta })).toMatchObject({
+      tools: [{ name: "home" }],
+      resultType: "complete",
+      ttlMs: 0,
+    });
     expect(yield* rpc("tools/call", { name: "home", arguments: {} })).toMatchObject({
       isError: false,
       content: [{ text: '"plans"' }],
