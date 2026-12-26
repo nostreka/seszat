@@ -19,6 +19,7 @@ import { graphemeSegmenter } from "../utils/graphemePrefix.ts";
 import type {
   OrchestrationV2Actor,
   OrchestrationV2ThreadLinkMetadata,
+  OrchestrationV2ThreadTurnUsage,
   GuestShareId,
   OrchestrationV2SearchThreadInput,
   OrchestrationV2SearchThreadResult,
@@ -731,6 +732,9 @@ export interface OrchestratorV2Shape {
   readonly getThreadLinkMetadata: (
     threadIds: ReadonlyArray<ThreadId>,
   ) => Effect.Effect<Record<ThreadId, OrchestrationV2ThreadLinkMetadata>, OrchestratorV2Error>;
+  readonly getThreadTurnUsage: (
+    input: Parameters<ProjectionStoreV2["Service"]["getThreadTurnUsage"]>[0],
+  ) => Effect.Effect<Record<ThreadId, OrchestrationV2ThreadTurnUsage>, OrchestratorV2Error>;
   readonly getThreadTitles: (
     threadIds: ReadonlyArray<ThreadId>,
   ) => Effect.Effect<Record<ThreadId, string>, OrchestratorV2Error>;
@@ -23467,6 +23471,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return projectionStore
         .getThreadLinkMetadata(threadIds)
         .pipe(Effect.mapError(shellProjectionError));
+    }),
+    getThreadTurnUsage: Effect.fn("OrchestratorV2.getThreadTurnUsage")(function (input) {
+      return projectionStore.getThreadTurnUsage(input).pipe(Effect.mapError(shellProjectionError));
     }),
     getThreadTitles: Effect.fn("OrchestratorV2.getThreadTitles")(function (threadIds) {
       return projectionStore.getThreadTitles(threadIds).pipe(Effect.mapError(shellProjectionError));
