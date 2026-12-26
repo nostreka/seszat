@@ -153,6 +153,7 @@ function makeHarness(
             const stored = yield* sources.get(location.id);
             return stored?.health.state === "retained" && missingLocations.has(location.id);
           }).pipe(Effect.orDie),
+        isRepositoryGone: () => Effect.succeed(false),
         validate: (location) =>
           missingLocations.has(location.id)
             ? Effect.fail(

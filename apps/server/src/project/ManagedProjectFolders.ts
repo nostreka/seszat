@@ -73,6 +73,22 @@ export class ScratchProjectError extends Schema.TaggedError<ScratchProjectError>
 export const scratchFolderRoot = (baseDir: string, path: Path.Path) =>
   path.resolve(baseDir, "scratch");
 
+/** A thread's own folder directly in the scratch root, which the root's real path names too. */
+export const isScratchFolder = Effect.fnUntraced(function* (
+  fileSystem: FileSystem.FileSystem,
+  path: Path.Path,
+  baseDir: string,
+  folder: string,
+) {
+  if (path.resolve(folder) !== folder) return false;
+  const root = scratchFolderRoot(baseDir, path);
+  const parent = path.dirname(folder);
+  return (
+    parent === root ||
+    parent === (yield* fileSystem.realPath(root).pipe(Effect.orElseSucceed(() => root)))
+  );
+});
+
 export type ScratchError = ScratchUnavailableError | ScratchFolderError | ScratchProjectError;
 
 // The spawner checks cwd before spawning, so NotFound from spawn itself means a missing executable.

@@ -26,6 +26,17 @@ import * as LocationInstructions from "./LocationInstructions.ts";
 
 const threadId = ThreadId.make("thread:expired-scratch");
 
+const git = (cwd: string, ...args: Array<string>) =>
+  execFileSync(
+    "git",
+    ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...args],
+    { cwd },
+  );
+const initRepository = (cwd: string) => {
+  git(cwd, "init", "-q");
+  git(cwd, "commit", "-q", "--allow-empty", "-m", "init");
+};
+
 const layer = ConversationContextService.layer.pipe(
   Layer.provideMerge(LocationInstructions.layer),
   Layer.provideMerge(SourceRecordingService.layer),
@@ -61,13 +72,11 @@ it.live("resumes in a fresh folder after maintenance deleted the thread's scratc
     const store = yield* ConversationLocationStore.ConversationLocationStore;
     const sources = yield* SourceLocationStore.SourceLocationStore;
     const context = yield* ConversationContextService.ConversationContextService;
-    const scratch = path.join(yield* fs.realPath(yield* fs.makeTempDirectoryScoped()), "scratch");
+    const { baseDir } = yield* ServerConfig.ServerConfig;
+    const scratch = path.join(yield* fs.realPath(baseDir), "scratch", "folder");
     const clone = path.join(scratch, "clone");
     yield* fs.makeDirectory(clone, { recursive: true });
-    const git = (...args: Array<string>) =>
-      execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: clone });
-    git("init", "-q");
-    git("-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "init");
+    initRepository(clone);
 
     const createdAt = "2026-12-25T00:00:00.000Z";
     const entries = yield* Effect.forEach([scratch, clone], (cwd, index) =>
@@ -119,7 +128,75 @@ it.live("resumes in a fresh folder after maintenance deleted the thread's scratc
       expect(yield* capture(`${round}-next`)).toEqual([scratch]);
     }
 
+    // Another repository at the clone's path is not the recorded one, whose history is gone.
+    yield* fs.makeDirectory(clone);
+    initRepository(clone);
+    yield* recording.reconcile();
     yield* recording.releaseThread(threadId);
     expect(yield* sources.forThread(threadId)).toEqual([]);
+  }).pipe(Effect.scoped, Effect.provide(layer)),
+);
+
+it.live("never puts an empty folder in place of a removed worktree", () =>
+  // Catches: a thread that runs in its worktree continuing in an empty folder there, without its
+  // repository, and a worktree recovery restored being refused as a replaced location.
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const registry = yield* SourceLocationRegistry.SourceLocationRegistry;
+    const recording = yield* SourceRecordingService.SourceRecordingService;
+    const store = yield* ConversationLocationStore.ConversationLocationStore;
+    const context = yield* ConversationContextService.ConversationContextService;
+    const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+    const repository = path.join(root, "repo");
+    const worktree = path.join(root, "worktree");
+    yield* fs.makeDirectory(repository);
+    initRepository(repository);
+    git(repository, "worktree", "add", "-q", "-b", "topic", worktree);
+    const location = yield* registry.adopt({ cwd: worktree, mode: "working" });
+    const remove = Effect.gen(function* () {
+      yield* recording.beforeRemove({ path: worktree, snapshot: false });
+      git(repository, "worktree", "remove", "--force", worktree);
+    });
+    const capture = (thread: ThreadId, run: string) =>
+      context
+        .captureForRun({ threadId: thread, runId: RunId.make(run) })
+        .pipe(Effect.map((snapshot) => snapshot?.locations.map((entry) => entry.location.cwd)));
+
+    for (const thread of ["restored", "lost"].map((id) => ThreadId.make(id))) {
+      const attachmentId = CommandId.make(`attach-${thread}`);
+      const createdAt = "2026-12-25T00:00:00.000Z";
+      yield* store.publish({
+        attachments: [
+          {
+            id: attachmentId,
+            threadId: thread,
+            locationId: location.id,
+            role: "working",
+            projectId: null,
+            baselineId: null,
+            worktreePath: worktree,
+            attachedAt: createdAt,
+            detachedAt: null,
+          },
+        ],
+        snapshot: {
+          threadId: thread,
+          revision: 1,
+          createdAt,
+          executionCwd: worktree,
+          locations: [
+            { attachmentId, location, role: "working", baselineId: null, instructions: [] },
+          ],
+        },
+      });
+    }
+
+    yield* remove;
+    expect(yield* capture(ThreadId.make("lost"), "lost")).toEqual([]);
+    expect(yield* fs.exists(worktree)).toBe(false);
+    // Turn start restores the worktree of a thread with a project before reading its locations.
+    git(repository, "worktree", "add", "-q", worktree, "topic");
+    expect(yield* capture(ThreadId.make("restored"), "restored")).toEqual([worktree]);
   }).pipe(Effect.scoped, Effect.provide(layer)),
 );

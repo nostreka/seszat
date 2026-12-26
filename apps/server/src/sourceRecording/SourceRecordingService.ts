@@ -849,14 +849,12 @@ export const layer = Layer.effect(
         ? health(location, "incomplete", unfinishedCallbacks)
         : health(location, "ready");
     });
-    // A clone removed with its folder took its recorded refs along: nothing is left to check.
+    // A clone removed with its folder took its recorded refs along: nothing is left to check,
+    // also when the thread has cloned to the same path again since.
     const removedWithRepository = (
-      { gitCommonDirectory }: SourceLocation,
+      location: SourceLocation,
       { state }: { readonly state: string },
-    ) =>
-      state === "retained" && gitCommonDirectory !== null
-        ? io(() => pathMissing(gitCommonDirectory))
-        : Effect.succeed(false);
+    ) => (state === "retained" ? registry.isRepositoryGone(location) : Effect.succeed(false));
     const reconcileLocation = (location: SourceLocation) =>
       failLocation(
         location,

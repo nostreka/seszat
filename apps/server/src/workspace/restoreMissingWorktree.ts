@@ -19,7 +19,7 @@ import * as Schema from "effect/Schema";
 import * as ServerConfig from "../config.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import type * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
-import { scratchFolderRoot } from "../project/ManagedProjectFolders.ts";
+import { isScratchFolder } from "../project/ManagedProjectFolders.ts";
 import { parseGitfileTarget } from "../project/worktreeContainer.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import { makeIsManagedWorktreePath } from "../worktreesDirectory.ts";
@@ -152,11 +152,8 @@ export const makeRestoreMissingWorktree = Effect.fn("makeRestoreMissingWorktree"
   // Scratch has no branch to restore. Only recreate a direct child of the managed root.
   const recreateScratchFolder = Effect.fn("restoreMissingWorktree.recreateScratchFolder")(
     function* (threadId: ThreadId, projectId: ProjectId | null, folder: string) {
-      if (path.resolve(folder) !== folder || (yield* fileSystem.exists(folder))) return;
-      const root = scratchFolderRoot(serverConfig.baseDir, path);
-      const realRoot = yield* fileSystem.realPath(root).pipe(Effect.orElseSucceed(() => root));
-      const parent = path.dirname(folder);
-      if (parent !== root && parent !== realRoot) return;
+      if (yield* fileSystem.exists(folder)) return;
+      if (!(yield* isScratchFolder(fileSystem, path, serverConfig.baseDir, folder))) return;
       if (projectId !== null) {
         const project = Option.getOrUndefined(yield* projects.getById(projectId));
         if (project === undefined || path.dirname(folder) !== path.resolve(project.workspaceRoot))

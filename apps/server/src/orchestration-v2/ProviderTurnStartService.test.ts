@@ -1,3 +1,8 @@
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
 import { NodeServices } from "@effect/platform-node";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, it } from "@effect/vitest";
@@ -18,13 +23,18 @@ import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@seszat/provider-core/server/
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import { TestClock } from "effect/testing";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import { withCheckpointRestoreReservation } from "../workspace/workspaceLease.ts";
 import { makeAntigravityAdapter } from "./Adapters/AntigravityAdapter.ts";
+import * as ProjectService from "../project/ProjectService.ts";
 import { makeFakeAgy } from "./Adapters/AntigravityAdapter.testkit.ts";
 import * as ApplicationAgents from "./ApplicationAgents.ts";
 import * as LocalGuidance from "./LocalGuidance.ts";
@@ -42,7 +52,13 @@ const rulesB = "## Rules\nAlways answer in English.";
  * An Antigravity thread on the full orchestrator over a stubbed `agy acp`, whose owner
  * instructions the test sets before each turn.
  */
-const antigravityThread = (name: string) => {
+const antigravityThread = (
+  name: string,
+  options: Pick<
+    ProviderReplayHarness.ProviderReplayLayerOptions,
+    "conversationContext" | "projectService" | "settings"
+  > = {},
+) => {
   const fakeAgy = makeFakeAgy({ appendsSystemPrompt: true });
   const missingRead = Deferred.makeUnsafe<void>();
   const rules: { current: string | undefined | OwnerInstructionsReadError } = {
@@ -76,13 +92,17 @@ const antigravityThread = (name: string) => {
   const layer = Layer.mergeAll(
     ApplicationAgents.layer,
     ProviderReplayHarness.layerWithRegistry({ name }, registry, {
+      ...options,
       databaseLayer: SqlitePersistence.layerMemory,
       runContinuationWorker: true,
-      // Continuation runs only start on an enabled instance.
-      settings: ProviderReplayHarness.enabledInstanceSettings({
-        driver: ProviderDriverKind.make("antigravity"),
-        modelSelection: { instanceId },
-      }),
+      settings: {
+        ...options.settings,
+        // Continuation runs only start on an enabled instance.
+        ...ProviderReplayHarness.enabledInstanceSettings({
+          driver: ProviderDriverKind.make("antigravity"),
+          modelSelection: { instanceId },
+        }),
+      },
       ownerInstructions: {
         forOwner: () =>
           rules.current instanceof OwnerInstructionsReadError
@@ -374,71 +394,74 @@ it.effect(
 
 // regression: a wake run sends no prompt, so a pending merge-back handoff on the resumed session
 // must neither rotate/fail the wake nor be dropped before the next user prompt receives it.
-it.effect("defers a pending merge-back handoff across a wake and delivers it to the next user prompt", () => {
-  const { fakeAgy, layer, start } = antigravityThread("antigravity-wake-defers-merge-back");
-  return Effect.gen(function* () {
-    const { send, wake, orchestrator } = yield* start;
-    const first = yield* send(rulesA);
-    const parentAgy = fakeAgy.agys[0]!;
-    const forkThreadId = ThreadId.make("thread:antigravity-wake-fork");
-    yield* orchestrator.dispatch({
-      type: "thread.fork",
-      commandId: CommandId.make("fork:1"),
-      sourceThreadId: threadId,
-      targetThreadId: forkThreadId,
-      sourcePoint: { type: "run", runId: first.run.id },
-      title: "Fork",
-      createdBy: "user",
-      creationSource: "web",
-    });
-    yield* orchestrator.dispatch({
-      type: "message.dispatch",
-      commandId: CommandId.make("fork-send:1"),
-      threadId: forkThreadId,
-      messageId: MessageId.make("fork-message:1"),
-      text: "Fork discovery: remember-this-detail",
-      attachments: [],
-      dispatchMode: { type: "start_immediately" },
-      createdBy: "user",
-      creationSource: "web",
-    });
-    let forkRunId = "";
-    for (let tick = 0; tick < 300; tick++) {
-      const forkProjection = yield* orchestrator.getThreadProjection(forkThreadId);
-      const forkRun = forkProjection.runs[0];
-      if (forkRun?.status === "completed" && forkRun.checkpointId !== null) {
-        forkRunId = forkRun.id;
-        break;
+it.effect(
+  "defers a pending merge-back handoff across a wake and delivers it to the next user prompt",
+  () => {
+    const { fakeAgy, layer, start } = antigravityThread("antigravity-wake-defers-merge-back");
+    return Effect.gen(function* () {
+      const { send, wake, orchestrator } = yield* start;
+      const first = yield* send(rulesA);
+      const parentAgy = fakeAgy.agys[0]!;
+      const forkThreadId = ThreadId.make("thread:antigravity-wake-fork");
+      yield* orchestrator.dispatch({
+        type: "thread.fork",
+        commandId: CommandId.make("fork:1"),
+        sourceThreadId: threadId,
+        targetThreadId: forkThreadId,
+        sourcePoint: { type: "run", runId: first.run.id },
+        title: "Fork",
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("fork-send:1"),
+        threadId: forkThreadId,
+        messageId: MessageId.make("fork-message:1"),
+        text: "Fork discovery: remember-this-detail",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      let forkRunId = "";
+      for (let tick = 0; tick < 300; tick++) {
+        const forkProjection = yield* orchestrator.getThreadProjection(forkThreadId);
+        const forkRun = forkProjection.runs[0];
+        if (forkRun?.status === "completed" && forkRun.checkpointId !== null) {
+          forkRunId = forkRun.id;
+          break;
+        }
+        yield* TestClock.adjust("100 millis");
+        yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 10)));
       }
-      yield* TestClock.adjust("100 millis");
-      yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 10)));
-    }
-    assert.isNotEmpty(forkRunId, "Fork run did not complete");
+      assert.isNotEmpty(forkRunId, "Fork run did not complete");
 
-    yield* orchestrator.dispatch({
-      type: "thread.merge_back",
-      commandId: CommandId.make("merge-back:1"),
-      sourceThreadId: forkThreadId,
-      targetThreadId: threadId,
-      sourcePoint: { type: "run", runId: forkRunId as never },
-      createdBy: "user",
-      creationSource: "web",
-    });
+      yield* orchestrator.dispatch({
+        type: "thread.merge_back",
+        commandId: CommandId.make("merge-back:1"),
+        sourceThreadId: forkThreadId,
+        targetThreadId: threadId,
+        sourcePoint: { type: "run", runId: forkRunId as never },
+        createdBy: "user",
+        creationSource: "web",
+      });
 
-    // Wake drains on the parent session without prompting or dropping the merge-back handoff.
-    const promptsBeforeWake = parentAgy.prompts.length;
-    const drained = yield* wake(rulesA, "agy-session-1", parentAgy);
-    assert.equal(drained.run.status, "completed");
-    assert.equal(drained.nativeId, "agy-session-1");
-    assert.equal(parentAgy.prompts.length, promptsBeforeWake);
+      // Wake drains on the parent session without prompting or dropping the merge-back handoff.
+      const promptsBeforeWake = parentAgy.prompts.length;
+      const drained = yield* wake(rulesA, "agy-session-1", parentAgy);
+      assert.equal(drained.run.status, "completed");
+      assert.equal(drained.nativeId, "agy-session-1");
+      assert.equal(parentAgy.prompts.length, promptsBeforeWake);
 
-    // The next user prompt on the parent session receives the deferred merge-back context.
-    const next = yield* send(rulesA);
-    assert.equal(next.run.status, "completed");
-    assert.equal(next.nativeId, "agy-session-1");
-    assert.include(parentAgy.prompts.at(-1) ?? "", "Fork discovery: remember-this-detail");
-  }).pipe(Effect.provide(layer));
-});
+      // The next user prompt on the parent session receives the deferred merge-back context.
+      const next = yield* send(rulesA);
+      assert.equal(next.run.status, "completed");
+      assert.equal(next.nativeId, "agy-session-1");
+      assert.include(parentAgy.prompts.at(-1) ?? "", "Fork discovery: remember-this-detail");
+    }).pipe(Effect.provide(layer));
+  },
+);
 
 const missingProfile = new OwnerInstructionsReadError({
   path: "/home/owner/.agents/people/owner.md",
@@ -532,4 +555,81 @@ it.effect("rewinds a completed turn after the owner profile disappears", () => {
     }
     assert.fail("Rollback did not finish");
   }).pipe(Effect.provide(layer));
+});
+
+// Catches a turn starting in an attached worktree while maintenance removes it.
+it.effect("waits for work that rewrites or removes an attached working folder", () => {
+  const { fakeAgy, layer, start } = antigravityThread("antigravity-attached-reservation");
+  return Effect.gen(function* () {
+    const { dispatch, orchestrator, sql } = yield* start;
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const attached = yield* fs.makeTempDirectoryScoped();
+    yield* sql`INSERT INTO source_locations (location_id, environment_id, cwd, payload_json, health_json)
+      VALUES ('attached', 'local', ${attached}, '{}', '{}')`;
+    yield* sql`INSERT INTO conversation_location_attachments (attachment_id, thread_id, location_id, payload_json)
+      VALUES ('attached', ${threadId}, 'attached', ${JSON.stringify({ role: "working" })})`;
+    const held = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    const removal = yield* withCheckpointRestoreReservation(
+      fs,
+      path,
+      attached,
+      Deferred.succeed(held, undefined).pipe(Effect.andThen(Deferred.await(release))),
+    ).pipe(Effect.forkScoped);
+    yield* Deferred.await(held);
+    const turn = yield* dispatch(undefined).pipe(Effect.forkScoped);
+    yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 1500)));
+    assert.equal((yield* orchestrator.getThreadProjection(threadId)).runs[0]?.status, "starting");
+    assert.isEmpty(fakeAgy.agys);
+    yield* Deferred.succeed(release, undefined);
+    yield* Fiber.join(removal);
+    assert.equal((yield* Fiber.join(turn)).run.status, "completed");
+  }).pipe(Effect.scoped, Effect.provide(Layer.merge(layer, NodeServices.layer)));
+});
+
+// Catches a conversation with attached locations that runs in its own worktree starting without
+// it after maintenance removed it.
+it.effect("restores a removed worktree for a conversation with working locations", () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "turn-start-restore-")));
+  const repository = join(root, "repo");
+  const worktree = join(root, "worktrees", "prepared", "topic");
+  const git = (...args: Array<string>) =>
+    execFileSync("git", [
+      ...["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"],
+      ...args,
+    ]);
+  git("init", "-q", "-b", "main", repository);
+  git("-C", repository, "commit", "-q", "--allow-empty", "-m", "init");
+  git("-C", repository, "branch", "topic");
+  const createdAt = "2026-12-25T00:00:00.000Z";
+  const { layer, start } = antigravityThread("antigravity-restored-worktree", {
+    settings: { worktreesDirectory: join(root, "worktrees") },
+    projectService: Layer.mock(ProjectService.ProjectService)({
+      getById: (id) => Effect.succeed(Option.some({ id, workspaceRoot: repository } as never)),
+    }),
+    conversationContext: {
+      threadId,
+      revision: 1,
+      createdAt,
+      executionCwd: worktree,
+      locations: [],
+    },
+  });
+  return Effect.gen(function* () {
+    const { send, orchestrator } = yield* start;
+    yield* orchestrator.dispatch({
+      type: "thread.metadata.update",
+      commandId: CommandId.make("own-worktree"),
+      threadId,
+      workspaceRoot: worktree,
+      worktreePath: worktree,
+      branch: "topic",
+    });
+    yield* send(undefined);
+    assert.isTrue(existsSync(join(worktree, ".git")));
+  }).pipe(
+    Effect.ensuring(Effect.sync(() => rmSync(root, { recursive: true, force: true }))),
+    Effect.provide(layer),
+  );
 });

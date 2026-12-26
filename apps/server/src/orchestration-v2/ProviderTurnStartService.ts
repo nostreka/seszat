@@ -1474,32 +1474,11 @@ export const layer: Layer.Layer<
           return;
         }
       }
-      const capturedContext = application
-        ? { _tag: "Success" as const, success: null }
-        : yield* Effect.result(
-            conversationContext.captureForRun({
-              threadId: input.threadId,
-              runId,
-            }),
-          );
-      if (capturedContext._tag === "Failure") {
-        if (input.willRetry === true) return yield* capturedContext.failure;
-        yield* settleStartFailure({
-          signal: "location-context-capture-failure",
-          title: "Working location context unavailable",
-          error: capturedContext.failure,
-          failureClass: "validation_error",
-          code: ORCHESTRATION_V2_LOCATION_CONTEXT_UNAVAILABLE_FAILURE_CODE,
-        });
-        return;
-      }
-      const locationContext = capturedContext.success;
       // Compacting only rewrites the conversation. A worktree removed after its work landed stays
       // removed; the next message recreates it. Automatic compactions restore it as before, so
       // a finished thread never gets this error without anyone asking to compact.
       if (
         !application &&
-        locationContext === null &&
         isCompactionCommandMessage(providerMessage) &&
         idleCompactionOf(providerMessage) === undefined &&
         Option.isSome(yield* findRemovedWorktree(projection.thread))
@@ -1538,10 +1517,9 @@ export const layer: Layer.Layer<
         });
         return;
       }
+      // Before the working locations are read: a restored worktree has to be found there.
       const recreateResult = yield* Effect.result(
-        application || locationContext !== null
-          ? Effect.void
-          : restoreMissingWorktree(projection.thread),
+        application ? Effect.void : restoreMissingWorktree(projection.thread),
       );
       if (recreateResult._tag === "Failure") {
         if (input.willRetry === true) return yield* recreateResult.failure;
@@ -1616,6 +1594,26 @@ export const layer: Layer.Layer<
           }),
         };
       }
+      const capturedContext = application
+        ? { _tag: "Success" as const, success: null }
+        : yield* Effect.result(
+            conversationContext.captureForRun({
+              threadId: input.threadId,
+              runId,
+            }),
+          );
+      if (capturedContext._tag === "Failure") {
+        if (input.willRetry === true) return yield* capturedContext.failure;
+        yield* settleStartFailure({
+          signal: "location-context-capture-failure",
+          title: "Working location context unavailable",
+          error: capturedContext.failure,
+          failureClass: "validation_error",
+          code: ORCHESTRATION_V2_LOCATION_CONTEXT_UNAVAILABLE_FAILURE_CODE,
+        });
+        return;
+      }
+      const locationContext = capturedContext.success;
       const inheritedBackgroundResult = yield* Effect.result(
         projectionStore.getInheritedBackgroundTurnItems({
           threadId: projection.thread.id,
@@ -3389,8 +3387,7 @@ export const layer: Layer.Layer<
         ? run.freshContext !== true &&
           !brokenNativeThread &&
           providerThread.nativeThreadRef?.nativeId != null &&
-          loadedProviderThread.nativeThreadRef?.nativeId ===
-            providerThread.nativeThreadRef.nativeId
+          loadedProviderThread.nativeThreadRef?.nativeId === providerThread.nativeThreadRef.nativeId
           ? "warm"
           : "fresh"
         : undefined;
@@ -4409,17 +4406,19 @@ export const layer: Layer.Layer<
             ),
             Effect.map((started) => (started === CUT_TURN_SETTLED ? undefined : started)),
           );
-          const withLease =
-            cwd === undefined
+          const leased =
+            thread.worktreePath === null
               ? startSettled
-              : withTurnStartReservation(
-                  fileSystem,
-                  path,
-                  path.resolve(cwd),
-                  thread.worktreePath === null
-                    ? startSettled
-                    : withTurnStartLease(path.resolve(thread.worktreePath), startSettled),
-                );
+              : withTurnStartLease(path.resolve(thread.worktreePath), startSettled);
+          // The turn works in its attached worktrees as much as in its own folder.
+          const attached = (yield* locationStore.roots(input.threadId))
+            .filter((location) => location.role === "working")
+            .map((location) => location.cwd);
+          const withLease = [...(cwd === undefined ? [] : [cwd]), ...attached].reduce(
+            (effect, folder) =>
+              withTurnStartReservation(fileSystem, path, path.resolve(folder), effect),
+            leased,
+          );
           // Keep the checkout's queue position across setup, without holding the git lease.
           let providerTurn = yield* withLease;
           while (
