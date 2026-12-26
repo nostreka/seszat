@@ -44,6 +44,7 @@ import {
   EventId,
   NodeId,
   ProviderSessionId,
+  ProviderTurnId,
   RuntimeRequestId,
   TurnItemId,
   GitCommandError,
@@ -1497,6 +1498,131 @@ it.effect("enqueues provider work only after required setup has completed", () =
       );
     }).pipe(Effect.provide(harness.layer));
   }),
+);
+
+it.effect.each(["/compact", "before input", "automatic"])(
+  "leaves queued messages in place when promoted during compaction (%s)",
+  (kind) => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const { threadId } = yield* launches.launch(
+        launchInput({
+          command: "launch",
+          thread: "compact",
+          message: kind === "/compact" ? kind : "Work",
+        }),
+      );
+      for (const id of ["first", "second"]) {
+        yield* threads.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(id),
+          threadId,
+          messageId: MessageId.make(id),
+          text: id,
+          attachments:
+            id === "first"
+              ? []
+              : [
+                  {
+                    type: "image",
+                    id: ChatAttachmentId.make("image"),
+                    name: "image.png",
+                    mimeType: "image/png",
+                    sizeBytes: 4,
+                  },
+                ],
+          createdBy: "user",
+          creationSource: "web",
+          dispatchMode: { type: "queue_after_active" },
+        });
+      }
+      const read = threads.getThreadProjection(threadId);
+      const [target, , queued] = (yield* read).runs;
+      assert.isDefined(target);
+      assert.isDefined(queued);
+      if (kind !== "/compact") {
+        const sink = yield* EventSink.EventSinkV2;
+        const now = yield* DateTime.now;
+        const event = {
+          threadId,
+          runId: target.id,
+          providerInstanceId: target.providerInstanceId,
+          occurredAt: now,
+        };
+        const turn = {
+          id: ProviderTurnId.make("turn"),
+          nodeId: target.rootNodeId!,
+          providerThreadId: target.providerThreadId!,
+          runAttemptId: target.activeAttemptId,
+          nativeTurnRef: null,
+          ordinal: 1,
+          inputAccepted: kind !== "before input",
+          status: "running" as const,
+          startedAt: now,
+          completedAt: null,
+        };
+        yield* sink.write({
+          events: [
+            {
+              ...event,
+              id: EventId.make("run"),
+              type: "run.updated",
+              payload: { ...target, status: "running", startedAt: now },
+            },
+            { ...event, id: EventId.make("turn"), type: "provider-turn.updated", payload: turn },
+          ],
+        });
+        if (kind === "automatic") {
+          yield* sink.write({
+            events: [
+              {
+                ...event,
+                id: EventId.make("item"),
+                type: "turn-item.updated",
+                payload: {
+                  id: TurnItemId.make("item"),
+                  threadId,
+                  runId: target.id,
+                  nodeId: turn.nodeId,
+                  providerThreadId: turn.providerThreadId,
+                  providerTurnId: turn.id,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 4,
+                  type: "compaction",
+                  driver: null,
+                  status: "running",
+                  title: "Compacting context",
+                  startedAt: now,
+                  completedAt: null,
+                  updatedAt: now,
+                },
+              },
+            ],
+          });
+        }
+      }
+      const before = yield* read;
+      const commandId = CommandId.make("promote");
+      const failure = yield* Effect.flip(
+        threads.dispatch({
+          type: "queued-message.promote-to-steer",
+          commandId,
+          threadId,
+          queuedRunId: queued.id,
+          targetRunId: target.id,
+        }),
+      );
+      assert.include(String(failure.cause), "context compaction");
+      const after = yield* read;
+      assert.deepEqual(after.runs, before.runs);
+      assert.deepEqual(after.messages, before.messages);
+      assert.deepEqual(yield* outbox.listByCommandId(commandId), []);
+    }).pipe(Effect.provide(harness.layer));
+  },
 );
 
 it.effect("keeps native maintenance commands out of steering and restart messages", () =>

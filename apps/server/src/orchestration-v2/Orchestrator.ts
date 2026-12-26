@@ -16104,8 +16104,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         "runtimeRequests",
         "subagents",
       ],
-      // User messages measure a restart's model switch. Steering reads root and live nodes only.
-      { turnItemTypes: ["user_message"], messageRoles: ["user"], omitSettledLeafNodes: true },
+      {
+        turnItemTypes: ["user_message", "compaction"],
+        messageRoles: ["user"],
+        omitSettledLeafNodes: true,
+      },
     );
     if (projection.thread.archivedAt !== null || projection.thread.deletedAt !== null) {
       return yield* new OrchestratorDispatchError({
@@ -16203,38 +16206,28 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ) {
       return yield* unattendedRefusal;
     }
-    // A compacting turn cannot take steering input, so steering skips the compaction instead.
+    // Check before command promotion can reorder the queue or stop the active run.
+    const turn = latestProviderTurnForAttempt(
+      projection.providerTurns.filter((candidate) => candidate.nodeId === target?.rootNodeId),
+      target?.activeAttemptId,
+    );
     if (
-      target !== undefined &&
-      targetMessage !== undefined &&
-      isCompactionCommandMessage(targetMessage)
+      (targetMessage !== undefined && isCompactionCommandMessage(targetMessage)) ||
+      turn?.inputAccepted === false ||
+      (turn !== undefined &&
+        projection.turnItems.some(
+          (item) =>
+            item.type === "compaction" &&
+            item.providerTurnId === turn.id &&
+            item.status === "running",
+        ))
     ) {
-      if (goalCommand !== null) {
-        yield* ensureGoalCommandSupported(command, queuedMessage, modelSelection.instanceId);
-      }
-      yield* emitEvent({
-        type: "run.updated",
-        threadId: command.threadId,
-        runId: queuedRun.id,
-        nodeId: queuedRootNode.id,
-        providerInstanceId: queuedRun.providerInstanceId,
-        occurredAt: now,
-        payload: { ...queuedRun, queuePosition: 1 },
-      });
-      const stops =
-        isLiveRun(target) && !(yield* stopReachedRun(command, command.threadId, target.id));
-      return yield* stopRunForQueuedCommand({
-        command,
-        events,
-        effects,
-        projection,
-        queuedRunId: queuedRun.id,
-        targetRunId: stops ? target.id : undefined,
-        reason: "Skipped compaction to send a queued message",
-        now,
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "Wait for context compaction to finish before steering the thread.",
       });
     }
-    // Skipping compaction starts the message as its own turn; steering would join the current one.
     if (queuedRun.freshContext === true) {
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
