@@ -137,7 +137,7 @@ export interface ThreadLaunchInput {
   /** The caller chose `title`, so a first message keeps it. */
   readonly titleRenamed?: boolean;
   readonly modelSelection: NewThreadModelSelection;
-  /** Client picks are checked as given. Scheduled jobs still require a routing allocation. */
+  /** Check concrete picks as given. Scheduled runs also respect account limits. */
   readonly admission?: "client" | "scheduled";
   readonly runtimeMode: RuntimeMode;
   readonly interactionMode: ProviderInteractionMode;
@@ -1776,19 +1776,17 @@ const make = Effect.gen(function* () {
                 context: {
                   repositoryFree: input.projectId === null && input.applicationAgent === undefined,
                   locationContext: !!input.attachLocation,
+                  ...(input.admission === "scheduled"
+                    ? { budgetCheckAt: yield* Clock.currentTimeMillis }
+                    : {}),
                 },
               };
               const selection =
-                input.admission === "client" && !("complexity" in choice)
-                  ? routing.checkThreadModel({ ...job, pin: choice })
-                  : routing
-                      .independent({
-                        ...job,
-                        ...("complexity" in choice
-                          ? choice
-                          : { complexity: "standard" as const, pin: choice }),
-                      })
-                      .pipe(Effect.map((decision) => decision.selection));
+                "complexity" in choice
+                  ? routing
+                      .independent({ ...job, ...choice })
+                      .pipe(Effect.map((decision) => decision.selection))
+                  : routing.checkThreadModel({ ...job, pin: choice });
               return yield* selection.pipe(
                 Effect.mapError((error) => mapError(input, "select-model")(error.message)),
               );

@@ -225,7 +225,12 @@ function makeHarness(options: HarnessOptions = {}) {
   ).pipe(Layer.provide(Layer.mock(ConversationLocationService)({})));
   const layerServerSettings = ServerSettings.layerTest(options.serverSettings);
   const layerReceipts = CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase));
+  const modelChecks: Array<number | undefined> = [];
   const routing = Layer.mock(ModelRoutingService)({
+    checkThreadModel: ({ pin, context }) => {
+      modelChecks.push(context.budgetCheckAt);
+      return Effect.succeed(pin);
+    },
     independent: ({ pin }) =>
       Effect.succeed({ selection: pin ?? modelSelection, reason: "Synthetic provider" }),
   });
@@ -473,6 +478,7 @@ function makeHarness(options: HarnessOptions = {}) {
       layerDatabase,
       layerExternalServices,
     ).pipe(Layer.provide(NodeCrypto.layer)),
+    modelChecks,
     worktreeRequested,
     branchNameRequested,
     createWorktree,
@@ -584,6 +590,12 @@ it.effect.each(
       });
       const result = yield* tasks.runNow({ id: task.id });
       assert.equal(result.task.lastRunStatus, "succeeded");
+      if (target === "new" && createdBy === "agent") {
+        // A saved model can be absent from the automatic tier. Check it directly with limits.
+        assert.isNumber(harness.modelChecks[0]);
+      } else {
+        assert.isEmpty(harness.modelChecks);
+      }
       const projectThreads = yield* threads.listScopedThreads({
         scope: { person: null, purpose: "control" },
         includeSubagents: false,
