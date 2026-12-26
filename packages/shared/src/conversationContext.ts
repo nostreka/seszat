@@ -105,7 +105,11 @@ export function formatConversationContext(
     );
     if (entry.instructionsError !== undefined) {
       blocks.push(
-        `The instructions of this location are unknown: ${entry.instructionsError} Before working there, look for AGENTS.md and CLAUDE.md files that govern the exact path.`,
+        `${
+          entry.instructions.length === 0
+            ? "The instructions of this location are unknown"
+            : "The instructions of this location could not be read again, so those recorded earlier are given and may be out of date"
+        }: ${entry.instructionsError} Before working there, look for AGENTS.md and CLAUDE.md files that govern the exact path.`,
       );
     }
     const deferredScopes = new Set<string>();

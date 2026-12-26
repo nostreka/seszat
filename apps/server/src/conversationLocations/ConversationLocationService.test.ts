@@ -505,7 +505,7 @@ it.effect("keeps recorded neutral directories when their first location is attac
   }).pipe(Effect.provide(harness.layer));
 });
 
-// Catches: detaching an unreadable location failing after a turn stops before native startup.
+// Catches: detaching an unavailable location failing after a turn stops before native startup.
 it.effect("detaches context after a turn fails before creating a native thread", () => {
   const harness = makeHarness();
   return Effect.gen(function* () {
@@ -552,7 +552,7 @@ it.effect("detaches context after a turn fails before creating a native thread",
     const projection = yield* threads.getThreadProjection(threadId);
     const run = projection.runs[0]!;
     const now = yield* DateTime.now;
-    harness.setUnreadableInstructions("/reference");
+    harness.setMissingLocation(attachment.locationId);
     assert.isTrue(
       Result.isFailure(yield* Effect.result(context.captureForRun({ threadId, runId: run.id }))),
     );
@@ -858,14 +858,20 @@ it.effect("attaches and prepares beside a location whose instructions cannot be 
     const recovered = yield* context.captureForRun({ threadId, runId: RunId.make("recovered") });
     assert.deepEqual(summary(recovered)?.[0], [oversized, ["First instruction"], false]);
 
-    // A folder that outgrew the limits later keeps the instructions already recorded for it.
+    // A folder that outgrew the limits later keeps the instructions already recorded for it,
+    // however many turns start before it can be read again.
     harness.setUnreadableInstructions(oversized);
+    for (const run of ["outgrown", "still-outgrown"]) {
+      const stale = yield* context.captureForRun({ threadId, runId: RunId.make(run) });
+      assert.deepEqual(summary(stale)?.[0], [oversized, ["First instruction"], true]);
+      assert.include(formatConversationContext(stale!), "may be out of date");
+    }
     const second = yield* apply("attach-second", {
       type: "attach",
       role: "reference",
       source: { type: "path", cwd: "/second" },
     });
-    assert.deepEqual(summary(second)?.[0], [oversized, ["First instruction"], false]);
+    assert.deepEqual(summary(second)?.[0], [oversized, ["First instruction"], true]);
 
     // The requested location itself must still be readable.
     harness.setUnreadableInstructions("/third");
