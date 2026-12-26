@@ -614,6 +614,8 @@ export interface ProjectionRecordFilter {
   readonly subagentIds?: ReadonlyArray<NodeId>;
   readonly subagentRunIds?: ReadonlyArray<RunId>;
   readonly subagentStatuses?: ReadonlyArray<OrchestrationV2Subagent["status"]>;
+  /** Only unclosed remote tasks, and only while this parent is settled or archived. */
+  readonly remoteTasksForClosureOnly?: true;
   readonly subagentChildThreadIds?: ReadonlyArray<ThreadId>;
   readonly nodeIds?: ReadonlyArray<NodeId>;
   readonly nodeRunId?: RunId;
@@ -994,6 +996,10 @@ export interface ProjectionStoreV2Shape {
    */
   readonly getOpenRemoteDelegatedTasks: Effect.Effect<
     ReadonlyArray<{ readonly parentThreadId: ThreadId; readonly taskId: NodeId }>,
+    ProjectionStoreV2Error
+  >;
+  readonly getClosedParentsWithRemoteTasks: Effect.Effect<
+    ReadonlyArray<ThreadId>,
     ProjectionStoreV2Error
   >;
   readonly getTurnStartContext: (
@@ -2945,6 +2951,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           AND run.status IN ('preparing', 'queued', 'starting', 'running', 'waiting')
       )
     )`;
+
+    const openRemoteSubagent = sql`subagent.origin = 'app_owned' AND subagent.child_thread_id IS NULL
+      AND json_type(subagent.payload_json, '$.remoteChild') = 'object'
+      AND json_extract(subagent.payload_json, '$.closedAt') IS NULL`;
 
     // The settled index holds every column the check reads, so the settled tasks are dropped
     // there and their rows, each with a full prompt, stay unread.
@@ -5852,6 +5862,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                   ),
                 ),
           (fields !== undefined && !fields.includes("subagents")) ||
+          (filter?.remoteTasksForClosureOnly &&
+            (thread.deletedAt !== null || (thread.settledAt === null && thread.archivedAt === null))) ||
           (window === undefined &&
             matchesNothing(
               filter?.subagentIds,
@@ -5865,6 +5877,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             SELECT payload_json
             FROM orchestration_v2_projection_subagents AS subagent
             WHERE ${threadColumn(filter?.subagentIds ?? filter?.subagentChildThreadIds)} = ${threadId}
+              ${filter?.remoteTasksForClosureOnly ? sql`AND ${openRemoteSubagent}` : sql``}
               ${filter?.subagentStatuses === undefined ? sql`` : sql`AND status IN (SELECT value FROM json_each(${encodeIdList(filter.subagentStatuses)}))`}
               ${filter?.subagentIds === undefined ? sql`` : sql`AND subagent_id IN (SELECT value FROM json_each(${encodeIdList(filter.subagentIds)}))`}
               ${filter?.subagentChildThreadIds === undefined ? sql`` : sql`AND child_thread_id IN (SELECT value FROM json_each(${encodeIdList(filter.subagentChildThreadIds)}))`}
@@ -12474,6 +12487,17 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       return { providerThreadsByThreadId, pendingTurnItemsByThreadId };
     });
 
+    const getClosedParentsWithRemoteTasks = sql<{ readonly thread_id: string }>`
+      SELECT DISTINCT subagent.thread_id FROM orchestration_v2_projection_subagents subagent
+      JOIN orchestration_v2_projection_threads t ON t.thread_id = subagent.thread_id
+      WHERE ${openRemoteSubagent}
+        AND t.deleted_at IS NULL
+        AND COALESCE(t.archived_at, json_extract(t.payload_json, '$.settledAt')) IS NOT NULL
+    `.pipe(
+      Effect.map((rows) => rows.map((row) => ThreadId.make(row.thread_id))),
+      Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+    );
+
     const getOpenRemoteDelegatedTasks: ProjectionStoreV2Shape["getOpenRemoteDelegatedTasks"] = sql<{
       readonly thread_id: string;
       readonly subagent_id: string;
@@ -13663,6 +13687,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       getThreadLinkMetadata: readOnReader(getThreadLinkMetadata),
       getThreadTurnUsage: readOnReader(getThreadTurnUsage),
       getThreadWorktreePaths: readOnReader(getThreadWorktreePaths),
+      getClosedParentsWithRemoteTasks: getClosedParentsWithRemoteTasks.pipe(
+        NodeSqliteClient.readOnly,
+      ),
       getOpenRemoteDelegatedTasks: getOpenRemoteDelegatedTasks.pipe(NodeSqliteClient.readOnly),
       getThreadProjection: readOnReader(getThreadProjection),
       getTurnStartContext: readOnReader(getTurnStartContext),

@@ -210,6 +210,15 @@ export const make = Effect.gen(function* () {
             commandId: CommandId.make(REMOTE_CLOSE_COMMAND_PREFIX + threadId),
           })
           .pipe(Effect.mapError(dispatchFailure));
+        if (target.settledAt === null && target.archivedAt === null) {
+          yield* threads
+            .dispatch({
+              type: "thread.settle",
+              threadId,
+              commandId: CommandId.make(`command:remote-settle:${threadId}`),
+            })
+            .pipe(Effect.mapError(dispatchFailure));
+        }
       }
       if (threadId.startsWith(REMOTE_DELEGATE_PREFIX)) {
         const { runs } = yield* threads
