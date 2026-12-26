@@ -22,6 +22,7 @@ import {
 } from "../provider/acp/AntigravityAcpSupport.ts";
 import { writeAntigravityApplicationAgent } from "../provider/acp/AntigravityApplicationAgent.ts";
 import { removeAntigravitySessionFiles } from "../provider/acp/AntigravitySessionFiles.ts";
+import { watchAntigravityPromptOutcome } from "../provider/acp/AntigravityTurnOutcome.ts";
 
 const operation = "generateEphemeral";
 const failed = (detail: string, cause?: unknown) =>
@@ -138,13 +139,31 @@ export const makeAntigravityEphemeral = Effect.fn("makeAntigravityEphemeral")(fu
             level !== thinking.currentValue &&
             collectSessionConfigOptionValues(thinking).includes(level)
           ) {
-            yield* runtime.setConfigOption(thinking.id, level);
+            // agy can list a level the model then refuses. It answers with its own instead.
+            yield* runtime
+              .setConfigOption(thinking.id, level)
+              .pipe(
+                Effect.catchTags({
+                  AcpRequestError: (error) =>
+                    error.code === -32602 ? Effect.void : Effect.fail(error),
+                }),
+              );
           }
+          const checkOutcome = yield* watchAntigravityPromptOutcome(
+            options.profileDirectory,
+            sessionId,
+          );
           const result = yield* runtime.prompt({ prompt: [{ type: "text", text: prompt }] });
+          yield* runtime.drainEvents;
+          if (yield* Deferred.isDone(refused)) return yield* Deferred.await(refused);
+          // agy streams an upstream failure as its reply and still ends the turn normally.
+          const outcome = yield* checkOutcome(result);
+          if (outcome !== undefined && outcome !== "completed") {
+            return yield* failed(outcome.failure.message);
+          }
           if (result.stopReason !== "end_turn") {
             return yield* failed(`Antigravity stopped early: ${result.stopReason}.`);
           }
-          yield* runtime.drainEvents;
           return {
             text: text.trim(),
             ...(result.usage == null ? {} : { usage: tokenTotals(result.usage) }),

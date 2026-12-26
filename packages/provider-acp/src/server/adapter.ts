@@ -1456,6 +1456,23 @@ export function acpApplicationToolName(
   return undefined;
 }
 
+/** A private turn may show that it runs, which tools it uses and why it failed, but no text. */
+const shownFromPrivateTurn = (event: ProviderAdapter.ProviderAdapterEvent): boolean => {
+  switch (event.type) {
+    case "message.updated":
+    case "plan.updated":
+    case "subagent.updated":
+    case "app_thread.created":
+      return false;
+    case "node.updated":
+      return !["assistant_message", "reasoning", "plan", "todo_list"].includes(event.node.kind);
+    case "turn_item.updated":
+      return ["dynamic_tool", "web_search", "error"].includes(event.turnItem.type);
+    default:
+      return true;
+  }
+};
+
 /**
  * What an application's conversation shows of an agent's event. Its tools may read or change
  * private context, so a call keeps only its name and status. A private turn reaches the
@@ -1466,18 +1483,12 @@ export function acpApplicationEvent(
   privateReply: boolean,
   event: ProviderAdapter.ProviderAdapterEvent,
 ): ProviderAdapter.ProviderAdapterEvent | undefined {
-  if (
-    privateReply &&
-    ((event.type === "message.updated" && event.message.role === "assistant") ||
-      (event.type === "node.updated" && event.node.kind === "assistant_message") ||
-      (event.type === "turn_item.updated" &&
-        (event.turnItem.type === "assistant_message" || event.turnItem.type === "reasoning")))
-  ) {
-    return undefined;
-  }
+  if (privateReply && !shownFromPrivateTurn(event)) return undefined;
   if (event.type !== "turn_item.updated" || event.turnItem.type !== "dynamic_tool") return event;
-  const toolName = acpApplicationToolName(agent, [event.turnItem.toolName, event.turnItem.title]);
-  if (toolName === undefined) return event;
+  // A call this cannot name may still be the application's, so it is stripped as well.
+  const toolName =
+    acpApplicationToolName(agent, [event.turnItem.toolName, event.turnItem.title]) ??
+    event.turnItem.toolName;
   const { output, ...item } = event.turnItem;
   return {
     ...event,
@@ -3010,7 +3021,10 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           input = { ...opened, runtimePolicy: applicationPolicy(input.runtimePolicy) };
         }
         let application = input.runtimePolicy.applicationAgent;
-        let applicationSessionServed = false;
+        // Whether the session holds the conversation up to its last turn. A turn that did not
+        // complete leaves that unknown, so the application gives its context to a new session.
+        let applicationSessionWarm = false;
+        let applicationSessionOffered = false;
         let privateReply = false;
         const sessionScope = yield* Effect.scope;
         let itemIdentityVersion: 2 | undefined =
@@ -3305,11 +3319,14 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         const setActiveSessionSetup = Effect.fnUntraced(function* (
           setup: AcpSessionRuntime.AcpSessionRuntimeStartResult,
         ) {
+          // An application starts every turn itself, so a late reply gets none of its own.
           followsAgentWorkState =
+            !isApplication &&
             flavor.followAgentWorkState === true &&
             continuationRequests !== undefined &&
             setup.initializeResult.protocolVersion === 2;
           postSettleContinuationEnabled =
+            !isApplication &&
             continuationRequests !== undefined &&
             readNegotiatedFlag(flavor.enablePostSettleContinuation, setup.initializeResult);
           defersFinalizeForBackgroundWork = readNegotiatedFlag(
@@ -4242,7 +4259,10 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 writeTextFile: clientFileSystem?.writeTextFile !== undefined,
               },
               terminal: clientTerminals !== undefined,
-              elicitation: { form: {}, ...(flavor.onUrlElicitation ? { url: {} } : {}) },
+              elicitation: {
+                form: {},
+                ...(flavor.onUrlElicitation && !isApplication ? { url: {} } : {}),
+              },
               ...(advertisePromptSuggestions ? { session: { promptSuggestions: {} } } : {}),
               ...(flavor.clientCapabilitiesMeta ? { _meta: flavor.clientCapabilitiesMeta } : {}),
             },
@@ -7860,7 +7880,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           _sessionId: string,
           source: "worker" | "provider" = "provider",
         ) {
-          if (continuationRequests === undefined) {
+          if (continuationRequests === undefined || isApplication) {
             return false;
           }
           const pending = yield* continuationPermit.withPermit(
@@ -8815,6 +8835,8 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             (update.sessionUpdate === "user_message" ||
               update.sessionUpdate === "user_message_chunk")
           ) {
+            // The echo would repeat the application's role and private context.
+            if (isApplication) return;
             // ACP v2 prompt acknowledgments lack a messageId; correlate one full echo by content.
             if (
               context.consumedPromptMessageId === undefined &&
@@ -10430,6 +10452,8 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   return { action: "accept", content: {} } as const;
                 }
               }
+              // Nobody watching the application's conversation would see a sign-in page.
+              if (params.mode === "url" && isApplication) return { action: "decline" } as const;
               if (
                 params.mode === "url" &&
                 "url" in params &&
@@ -10921,7 +10945,11 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         // A new process is only needed when this one is gone or belongs to another thread:
         // replacing it ends the agent's terminals, and with them any dev server it started.
         const startFreshSession = Effect.fnUntraced(function* (threadId: ThreadId | null) {
-          if (threadId !== runtimeThreadId || (yield* Ref.get(runtimeRestartRequired))) {
+          if (
+            isApplication ||
+            threadId !== runtimeThreadId ||
+            (yield* Ref.get(runtimeRestartRequired))
+          ) {
             return yield* startReplacementAcpRuntime(threadId, (candidate) =>
               commitReplacementSession(threadId, candidate),
             );
@@ -11676,6 +11704,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           const threadDisposition = options?.threadDisposition ?? "reusable";
           context.finalizedStatus = settledStatus;
           context.finalized = true;
+          applicationSessionWarm = isApplication && settledStatus === "completed";
           yield* cancelUnsettledReplyVerification(context);
           const watchdog = context.inactivityWatchdog;
           context.inactivityWatchdog = undefined;
@@ -13059,7 +13088,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               });
             }
             privateReply = turnInput.privateReply === true;
-            applicationSessionServed = isApplication;
+            applicationSessionWarm = false;
             useProviderThreadIdentity(turnInput.providerThread);
             // load/resume can invoke client methods; install the incoming policy before activation.
             latestThreadId = turnInput.threadId;
@@ -13074,6 +13103,13 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             );
             const needsSessionActivation =
               (yield* Ref.get(activeSessionId)) !== requestedSessionId || restartedRuntime;
+            if (needsSessionActivation && isApplication) {
+              // The process ended after this turn's context was chosen for its session.
+              return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+                driver,
+                detail: "The application agent's session ended before the turn started. Send again.",
+              });
+            }
             if (needsSessionActivation) {
               const activated = yield* activateSession(requestedSessionId, turnInput.threadId);
               yield* Ref.set(activeSessionId, activated.sessionId);
@@ -14067,8 +14103,8 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                     const selection = yield* Ref.get(activeSelection);
                     if (
                       sameSession &&
-                      existing !== undefined &&
-                      existing.nativeThreadRef?.nativeId === (yield* Ref.get(activeSessionId)) &&
+                      applicationSessionWarm &&
+                      existing?.nativeThreadRef?.nativeId === (yield* Ref.get(activeSessionId)) &&
                       selection !== null &&
                       modelSelectionsEqual(selection, requestedThread.modelSelection)
                     ) {
@@ -14080,9 +14116,10 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                     }
                     // The session this process opened with is still unused. Any other start takes a
                     // new process, which reads the role again.
-                    const unused = sameSession && !applicationSessionServed;
+                    const unused = sameSession && !applicationSessionOffered;
                     application = agent;
-                    applicationSessionServed = false;
+                    applicationSessionOffered = true;
+                    applicationSessionWarm = false;
                     if (!unused) yield* Ref.set(runtimeRestartRequired, true);
                     threadInput = {
                       ...requestedThread,

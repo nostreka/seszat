@@ -58,7 +58,9 @@ export const respond = Effect.fn("ApplicationToolsMcp.respond")(function* (
               ...body.result,
               resultType: "complete",
               // The tools are those of the running turn.
-              ...(method === "tools/call" ? {} : { ttlMs: 0, cacheScope: "private" }),
+              ...(method === "server/discover" || method === "tools/list"
+                ? { ttlMs: 0, cacheScope: "private" }
+                : {}),
             },
           }
         : body),

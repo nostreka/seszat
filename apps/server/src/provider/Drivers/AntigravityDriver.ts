@@ -787,7 +787,8 @@ export const AntigravityDriver: ProviderDriver<
         authMethod: auth.authMethod,
         childProcessSpawner: spawner,
         spawn,
-        profileMcpNames,
+        // agy leaves the profile's servers out for an application, so none can stand in for its own.
+        profileMcpNames: application === true ? [] : profileMcpNames,
       }).pipe(Effect.provideService(SecureRandom.SecureRandom, random));
       const startCompatible = Effect.fn("AntigravityDriver.startCompatible")(function* () {
         // A launcher can select a different runtime based on the thread's environment.

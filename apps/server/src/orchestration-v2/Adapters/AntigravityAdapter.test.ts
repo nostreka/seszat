@@ -454,6 +454,11 @@ it.effect("runs an application agent without agy's own tools or the person's rul
     assert.notEqual(changed.nativeThreadRef?.nativeId, warm.nativeThreadRef?.nativeId);
     assert.include(yield* role(1), "You are Nod.");
 
+    // No turn completed there, so that session holds no conversation to continue.
+    const retried = yield* ensure("You are Nod.", changed);
+    assert.equal(agys.length, 3);
+    assert.notEqual(retried.nativeThreadRef?.nativeId, changed.nativeThreadRef?.nativeId);
+
     // Its own tools run unasked. Nobody is there to approve anything on this computer.
     const permission = (kind: "other" | "execute" | "read") =>
       acpApplicationPermissionDisposition({
