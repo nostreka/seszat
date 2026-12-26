@@ -121,8 +121,12 @@ export const layer = Layer.effect(
               ? yield* registry.adopt({ cwd: entry.location.cwd, mode: "working" })
               : yield* registry.resolveCurrent(entry.location, entry.role);
             const { instructionsError: _, ...known } = entry;
-            // A slow disk or an outgrown folder must not cost the thread its message.
-            const captured = yield* readOrExplain(instructions.read(location), entry.instructions);
+            // A slow disk or an outgrown folder must not cost the thread its message. What was
+            // recorded for a removed folder says nothing about the one recreated in its place.
+            const captured = yield* readOrExplain(
+              instructions.read(location),
+              removed ? [] : entry.instructions,
+            );
             if (location.id === entry.location.id) return { ...known, ...captured };
             const next = continueAsRepository(attachment, location, now);
             attachments.push(next.detached, next.attachment);
