@@ -195,6 +195,8 @@ interface BrokerState {
   readonly threadHosts: ReadonlyMap<string, ThreadHostEntry>;
   // The desktop where the person last used a thread gets its new tabs, also after it was away.
   readonly claims: ReadonlyMap<string, { readonly clientId: string; readonly claimedAt: number }>;
+  // The last claim that each desktop sent, as it sent it. A reconnect repeats it.
+  readonly reportedClaims: ReadonlyMap<string, number>;
   // Server tabs key by canonical root thread; desktop tabs key by exact caller thread.
   readonly tabRoutes: ReadonlyMap<string, TabRoute>;
   readonly assignments: ReadonlyMap<string, HostAssignment>;
@@ -609,6 +611,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
     clients: new Map(),
     threadHosts: new Map(),
     claims: new Map(),
+    reportedClaims: new Map(),
     tabRoutes: new Map(),
     assignments: new Map(),
     pending: new Map(),
@@ -685,6 +688,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
       focusOrder: 0,
       queue,
     };
+    const now = Date.now();
     const registration = yield* SynchronizedRef.modify(state, (current) => {
       const previousConnection = current.clients.get(clientId);
       const removed = previousConnection
@@ -701,9 +705,16 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
               threadKey(host.environmentId, connection.threadId),
               { clientId, isScopeActive: connection.isScopeActive },
             );
-      let claims = removed.state.claims;
-      if (connection.threadId !== undefined && options?.standing) {
-        const { claimedAt } = options.standing;
+      let { claims, reportedClaims } = removed.state;
+      const reported = options?.standing?.claimedAt;
+      if (
+        connection.threadId !== undefined &&
+        reported !== undefined &&
+        reported !== reportedClaims.get(clientId)
+      ) {
+        reportedClaims = new Map(reportedClaims).set(clientId, reported);
+        // A desktop clock that runs ahead must not hold the thread, nor win it back by reconnecting.
+        const claimedAt = Math.min(reported, now);
         const key = threadKey(host.environmentId, connection.threadId);
         const holder = claims.get(key);
         if (claimedAt > (holder?.claimedAt ?? 0))
@@ -715,7 +726,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
           disconnected: removed.disconnected,
           registeredConnection,
         },
-        { ...removed.state, clients, threadHosts, claims, focusSequence },
+        { ...removed.state, clients, threadHosts, claims, reportedClaims, focusSequence },
       ] as const;
     });
     if (registration.previousConnection) {
@@ -1175,7 +1186,9 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
         ? desktops.find((host) => host.clientId === claim.clientId)
         : desktops.length === 1
           ? desktops[0]
-          : desktops.find((host) => host.clientId === previous?.clientId);
+          : desktops.find(
+              (host) => previous?.tabId !== undefined && host.clientId === previous.clientId,
+            );
       const undecided = !claim && !standing && desktops.length > 1;
       // A share that ended does not hold the thread while its desktop takes agent tabs.
       const selectedEntry = desktops.length > 0 && !selectedLive ? undefined : chosenEntry;
@@ -1403,14 +1416,14 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
         connection = selected;
         allowAssignedTab = true;
       } else if (input.operation === "open") {
-        if (reuseDisabled) {
+        // The rules above chose no standing desktop, so working on one now is no reason to use it.
+        if (reuseDisabled || !hasLiveAssignment || assignedConnection.standing) {
           connection = defaultEnvHost;
-        } else if (hasLiveAssignment && supportsRequest(assignedConnection)) {
+        } else if (supportsRequest(assignedConnection)) {
           connection = assignedConnection;
           allowAssignedTab = true;
-        } else if (!hasLiveAssignment) {
-          connection = defaultEnvHost;
         }
+        if (!connection && desktops.length > 0 && input.desktop) return reject("undecided");
       } else if (hasLiveAssignment) {
         if (!supportsRequest(assignedConnection)) {
           return reject(!isServerClient(assignedConnection.clientId) ? "unsupported" : undefined);
@@ -1418,7 +1431,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
         connection = assignedConnection;
         allowAssignedTab = true;
       } else {
-        connection = defaultEnvHost ?? standing;
+        connection = defaultEnvHost ?? standing ?? (inventory ? desktops[0] : undefined);
         allowAssignedTab = true;
       }
 
@@ -1502,16 +1515,18 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
       const usesDesktop =
         standing !== undefined ||
         (serverConnection?.personalBrowser === true && secondaryDesktop !== undefined);
-      const chromium =
-        hostChromium ?? (serverConnection?.remoteFirefox ? undefined : serverConnection);
+      const chromium = serverConnection?.remoteFirefox ? hostChromium : serverConnection;
+      // Also when the desktop that has the thread is away and this host has no browser instead.
+      const mustChoose =
+        undecided || (desktops.length > 0 && !standing && !selectedLive && !defaultEnvHost);
       const website = serverConnection?.remoteFirefox
         ? FIREFOX_NAME
-        : undecided
+        : mustChoose
           ? UNDECIDED_NAME
           : standing
             ? DESKTOP_NAME
             : serverConnection && CHROMIUM_NAME;
-      const devServer = undecided
+      const devServer = mustChoose
         ? UNDECIDED_NAME
         : usesDesktop
           ? DESKTOP_NAME

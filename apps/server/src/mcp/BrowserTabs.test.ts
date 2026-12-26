@@ -1116,3 +1116,106 @@ it.effect("keeps a conversation's new tabs on the desktop where the person uses 
     expect((yield* invoke("click", { tabId: again.tabId })).host).toBe("old");
   }).pipe(Effect.provide(NodeCrypto.layer)),
 );
+
+// Catches a desktop that connected first, holds the agent's page or has a fast clock taking new
+// tabs from the desktop where the person uses the conversation.
+it.effect("leaves the choice of a desktop to the person's own use of it", () =>
+  Effect.gen(function* () {
+    const environmentId = EnvironmentId.make("host");
+    const threadId = ThreadId.make("one");
+    const start = Effect.fnUntraced(function* () {
+      const broker = yield* make;
+      const attach = Effect.fnUntraced(function* (
+        clientId: string,
+        claimedAt: number,
+        tabId: string | null = clientId,
+      ) {
+        const ready = yield* Deferred.make<void>();
+        const events = yield* broker.connect(
+          { clientId, environmentId },
+          { threadId, standing: { claimedAt } },
+        );
+        const fiber = yield* events.pipe(
+          Stream.runForEach((event) =>
+            event.type === "connected"
+              ? Deferred.succeed(ready, undefined).pipe(Effect.asVoid)
+              : broker.respond({
+                  clientId,
+                  connectionId: event.connectionId,
+                  requestId: event.request.requestId,
+                  ok: true,
+                  result: {
+                    available: true,
+                    tabId,
+                    tabs: tabId ? [{ tabId, url: null }] : [],
+                    host: clientId,
+                  },
+                }),
+          ),
+          Effect.forkScoped,
+        );
+        yield* Deferred.await(ready);
+        return Fiber.interrupt(fiber);
+      });
+      const invoke = (operation: "open" | "status" | "click") =>
+        broker.invoke<{ host: string; tabs: Array<{ tabId: string }>; opensIn: object }>({
+          scope: {
+            environmentId,
+            thread: {
+              threadId,
+              providerSessionId: "ps",
+              providerInstanceId: liveThreadShell(threadId).providerInstanceId,
+            },
+            client: undefined,
+            issuedAt: 1,
+            requestNamespace: "test",
+            capabilities: new Set(["preview"] as const),
+          },
+          operation,
+          input: {},
+          ...(operation === "open" ? { desktop: { input: {}, website: true } } : {}),
+        });
+      return { attach, invoke };
+    });
+    const undecided = { browserReason: "undecided" };
+    const choose = { website: expect.stringContaining("Open new tabs here") };
+
+    // Looking at two desktops without a tab decides nothing.
+    const fresh = yield* start();
+    yield* fresh.attach("mac", 0, null);
+    yield* fresh.attach("linux", 0, null);
+    expect((yield* fresh.invoke("status")).opensIn).toMatchObject(choose);
+    expect(yield* Effect.flip(fresh.invoke("open"))).toMatchObject(undecided);
+
+    // The host has no browser and the desktop with the conversation is away. The other one keeps
+    // the agent's page and stays in the list, but gets no new tab.
+    const away = yield* start();
+    yield* away.attach("linux", 100);
+    expect((yield* away.invoke("open")).host).toBe("linux");
+    const stopMac = yield* away.attach("mac", 200);
+    yield* stopMac;
+    expect(yield* Effect.flip(away.invoke("open"))).toMatchObject(undecided);
+    expect((yield* away.invoke("click")).host).toBe("linux");
+    const status = yield* away.invoke("status");
+    expect(status.tabs.map((tab) => tab.tabId)).toEqual(["linux"]);
+    expect(status.opensIn).toMatchObject(choose);
+
+    // A clock an hour ahead counts as now, once. Reconnecting with it wins nothing back.
+    const clock = yield* start();
+    const ahead = Date.now() + 3_600_000;
+    const stopFast = yield* clock.attach("fast", ahead);
+    expect((yield* clock.invoke("open")).host).toBe("fast");
+    // Claims compare in milliseconds of the real clock.
+    const tick = Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 5)));
+    yield* tick;
+    yield* clock.attach("mac", Date.now());
+    expect((yield* clock.invoke("open")).host).toBe("mac");
+    yield* stopFast;
+    yield* tick;
+    yield* clock.attach("fast", ahead);
+    expect((yield* clock.invoke("open")).host).toBe("mac");
+    // Using it there again does.
+    yield* clock.attach("fast", ahead + 1);
+    expect((yield* clock.invoke("open")).host).toBe("fast");
+  }).pipe(Effect.provide(NodeCrypto.layer)),
+);

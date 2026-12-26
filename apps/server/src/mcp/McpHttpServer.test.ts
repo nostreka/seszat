@@ -444,6 +444,19 @@ it.effect("opens pages without a profile on the desktop that takes agent tabs", 
       { ...isolated, target: { ...target, protocol: "http", path: "/a?b=1" } },
       { target: { ...target, protocol: "http", path: "/c" } },
     ]);
+    // Naming the tab, or the address as a target, does not change whose localhost it is.
+    desktop.length = 0;
+    yield* open({ tabId: "local", url: "http://localhost:5173/d" });
+    yield* callTool("preview_navigate", {
+      tabId: "local",
+      target: { kind: "url", url: "http://localhost:5173/e" },
+    });
+    yield* open({ tabId: "local", url });
+    expect(desktop).toEqual([
+      { ...isolated, target: { ...target, protocol: "http", path: "/d" } },
+      { target: { ...target, protocol: "http", path: "/e" } },
+      { url, reuseExistingTab: true },
+    ]);
     expect((yield* callTool("preview_resize", { tabId: "local", mode: "fill" })).isError).toBe(
       true,
     );

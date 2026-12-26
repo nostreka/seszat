@@ -343,16 +343,16 @@ const handlers = {
       const page = loopbackPage(url);
       const port = target ?? devServerTarget(page);
       let onDesktop = false;
+      const { tabId, ...desktopInput } = input;
       const routing = {
         // One call opens the page there. A name under .localhost only means something on the host.
         ...((input.profileId === undefined || input.profileId === "agent") &&
-        input.tabId === undefined &&
-        (port || !page)
+        (port || (!page && tabId === undefined))
           ? {
               desktop: {
                 website: port === undefined,
                 input: {
-                  ...normalizePreviewOpenInput(input),
+                  ...normalizePreviewOpenInput(desktopInput),
                   profileId: "agent",
                   ...(port ? { target: port } : url === undefined ? {} : { url }),
                 },
@@ -407,7 +407,9 @@ const handlers = {
   ),
   preview_navigate: McpToolAccess.actsAsCaller((input) => {
     const { url, tabId: _tabId, ...rest } = input;
-    const target = devServerTarget(loopbackPage(url));
+    const target = devServerTarget(
+      loopbackPage(input.target?.kind === "url" ? input.target.url : url),
+    );
     return invokeTargeted<PreviewAutomationStatus>(
       "navigate",
       input,

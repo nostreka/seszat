@@ -820,7 +820,7 @@ export class PreviewAutomationNoAvailableHostError extends Schema.TaggedError<Pr
     if (this.browserReason === "unsupported")
       return `The selected browser does not allow ${this.operation}. If preview_status shows browserAccess "watch", ask the user to choose Give control. Otherwise this browser cannot do it.`;
     if (this.browserReason === "undecided")
-      return "Nothing was opened. This conversation is available in more than one of the user's Nostreka browsers. Ask the user to choose Open new tabs here in one of them, then try again.";
+      return "Nothing was opened. Seszat cannot tell which of the user's Nostreka browsers should open this page. Ask the user to choose Open new tabs here in one of them, then try again.";
     if (this.browserReason === "unauthorized")
       return "The selected browser is no longer authorized for this run.";
     return `No preview automation host is available for ${this.operation} in environment ${this.environmentId}. The server-owned browser may be starting or reconnecting. Retry preview_status, then call preview_open if no tab is available. If it remains unavailable, report the browser connection failure.`;

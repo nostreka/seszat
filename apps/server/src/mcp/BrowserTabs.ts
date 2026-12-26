@@ -255,10 +255,7 @@ export function browserTabSession(
             { clientId, environmentId, supportedOperations },
             {
               explainsRefusals,
-              // A desktop clock that runs ahead must not hold the thread.
-              ...(standing && {
-                standing: { claimedAt: Math.min(standing.claimedAt, Date.now()) },
-              }),
+              ...(standing && { standing }),
               threadId: scope.threadId,
               runId: scope.runId,
               isScopeActive: () => current(scope).pipe(Effect.map((shell) => shell !== null)),
