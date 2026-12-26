@@ -1,5 +1,6 @@
 import * as Schema from "effect/Schema";
 import type * as V2 from "./_generated/schema.gen.ts";
+import type { SessionlessMessageMcpRequest as SessionlessMessageMcpRequestSchema } from "./rpc.ts";
 
 type Meta = AcpMeta | null;
 type AcpMeta = NonNullable<V2.InitializeRequest["_meta"]>;
@@ -36,7 +37,8 @@ export type DisableProviderRequest = V2.DisableProviderRequest;
 export type DisableProviderResponse = V2.DisableProviderResponse;
 export type ConnectMcpRequest = V2.ConnectMcpRequest;
 export type ConnectMcpResponse = V2.ConnectMcpResponse;
-export type MessageMcpRequest = V2.MessageMcpRequest;
+export type SessionlessMessageMcpRequest = typeof SessionlessMessageMcpRequestSchema.Type;
+export type MessageMcpRequest = V2.MessageMcpRequest | SessionlessMessageMcpRequest;
 export type MessageMcpNotification = V2.MessageMcpNotification;
 export type MessageMcpResponse = V2.MessageMcpResponse;
 export type DisconnectMcpRequest = V2.DisconnectMcpRequest;

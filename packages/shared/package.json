@@ -511,6 +511,10 @@
       "types": "./src/atomicWrite.ts",
       "import": "./src/atomicWrite.ts"
     },
+    "./mcpRequestHeaders": {
+      "types": "./src/mcpRequestHeaders.ts",
+      "import": "./src/mcpRequestHeaders.ts"
+    },
     "./mcpResponsePayloads": {
       "types": "./src/mcpResponsePayloads.ts",
       "import": "./src/mcpResponsePayloads.ts"

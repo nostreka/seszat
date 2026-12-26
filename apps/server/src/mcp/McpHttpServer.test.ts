@@ -25,6 +25,7 @@ import {
   SERVER_BROWSER_AUTOMATION_CLIENT_ID,
   ThreadId,
 } from "@seszat/contracts";
+import { makeAcpMcpOverAcpBridge } from "@seszat/provider-acp/server/mcpOverAcpBridge";
 import * as McpProviderSessions from "@seszat/provider-core/server/McpProviderSessions";
 import * as NetService from "@seszat/shared/Net";
 import * as SourceControlRateLimit from "@seszat/source-control-core/server/SourceControlRateLimit";
@@ -1032,7 +1033,11 @@ it.effect("carries files between this host and a desktop tab", () =>
     let checks = 0;
     let missing = true;
     const events = yield* broker.connect(
-      { clientId: "desktop", environmentId, supportedOperations: PREVIEW_AUTOMATION_DESKTOP_OPERATIONS },
+      {
+        clientId: "desktop",
+        environmentId,
+        supportedOperations: PREVIEW_AUTOMATION_DESKTOP_OPERATIONS,
+      },
       { explainsRefusals: true },
     );
     const answer = (operation: string, input: Record<string, unknown>) => {
@@ -1063,7 +1068,12 @@ it.effect("carries files between this host and a desktop tab", () =>
       if (input.step === "data") received += Buffer.from(String(input.data), "base64").toString();
       if (input.step === "attach") return received === content ? {} : { refused: "upload" };
       const done = received.length === content.length;
-      return { upload: "u", file: done ? 1 : 0, offset: done ? 0 : received.length, received: received.length };
+      return {
+        upload: "u",
+        file: done ? 1 : 0,
+        offset: done ? 0 : received.length,
+        received: received.length,
+      };
     };
     yield* Stream.runForEach(events, (event) =>
       event.type === "connected"
@@ -1095,8 +1105,9 @@ it.effect("carries files between this host and a desktop tab", () =>
     expect(without.structuredContent).not.toHaveProperty("downloads");
     missing = false;
     const status = yield* callTool("preview_status", {});
-    const [saved] = (status.structuredContent as { downloads: { path: string; fileName: string }[] })
-      .downloads;
+    const [saved] = (
+      status.structuredContent as { downloads: { path: string; fileName: string }[] }
+    ).downloads;
     expect(saved!.fileName).toBe("report.txt");
     expect(yield* Effect.promise(() => readFile(saved!.path, "utf8"))).toBe(download.toString());
     expect(status.structuredContent).not.toHaveProperty("transfers");
@@ -1570,6 +1581,94 @@ it.effect("answers 2026-07-28 discovery and keeps 2025-06-18 as the initialize f
       expect(initialized.result.protocolVersion).toBe("2025-06-18");
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("serves ACP agents that connect first and agents that send standalone requests", () =>
+  Effect.gen(function* () {
+    const ProbeToolkit = Toolkit.make(
+      Tool.make("probe", {
+        description: "Reports success.",
+        success: Schema.Struct({ ok: Schema.Boolean }),
+      }),
+    );
+    const meta = {
+      "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+      "io.modelcontextprotocol/clientCapabilities": {},
+      "io.modelcontextprotocol/clientInfo": { name: "acp-test", version: "1.0.0" },
+    };
+    const registryContext = yield* Layer.build(layerSessionRegistry);
+    const issued = yield* Context.get(registryContext, McpSessionRegistry.McpSessionRegistry).issue(
+      {
+        threadId: ThreadId.make("thread-provider"),
+        providerInstanceId: ProviderInstanceId.make("acpRegistry"),
+        capabilities: new Set(["orchestration"]),
+      },
+    );
+    yield* HttpRouter.serve(
+      McpHttpServer.layerMcpTransport(
+        McpHttpServer.toolkitRegistration(
+          ProbeToolkit,
+          McpToolAccess.toLayer(ProbeToolkit, {
+            probe: McpToolAccess.reads(() => Effect.succeed({ ok: true })),
+          }),
+        ),
+      ).pipe(
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(Layer.succeedContext(registryContext)),
+      ),
+      { disableListenLog: true, disableLogger: true },
+    ).pipe(Layer.build);
+    const { address } = yield* HttpServer.HttpServer;
+    if (!("port" in address)) return expect.fail("expected a TCP address");
+    const bridge = yield* makeAcpMcpOverAcpBridge({
+      endpoint: `http://127.0.0.1:${address.port}/mcp`,
+      authorization: issued.config.authorizationHeader,
+      allocateConnectionId: Effect.succeed("connection"),
+    });
+
+    const { connectionId } = yield* bridge.connect({ serverId: "seszat" });
+    yield* bridge.message({
+      connectionId,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-06-18",
+        capabilities: {},
+        clientInfo: { name: "acp-test", version: "1.0.0" },
+      },
+    });
+    yield* bridge.notification({ connectionId, method: "notifications/initialized" });
+    expect(
+      yield* bridge.message({
+        connectionId,
+        method: "tools/call",
+        params: { name: "probe", arguments: {} },
+      }),
+    ).toMatchObject({ structuredContent: { ok: true } });
+
+    const standalone = (method: string, params: Readonly<Record<string, Schema.Json>> = {}) =>
+      bridge.message({
+        serverId: "seszat",
+        requestId: `request-${method}`,
+        method,
+        params: { ...params, _meta: meta },
+      });
+    expect(yield* standalone("server/discover")).toMatchObject({
+      result: { supportedVersions: expect.arrayContaining(["2026-07-28"]) },
+    });
+    expect(yield* standalone("tools/call", { name: "probe", arguments: {} })).toMatchObject({
+      result: { structuredContent: { ok: true } },
+    });
+    expect(yield* standalone("no/such-method")).toMatchObject({ error: { code: -32601 } });
+
+    const subscription = yield* standalone("subscriptions/listen", {
+      notifications: { toolsListChanged: true },
+    }).pipe(Effect.exit, Effect.forkChild({ startImmediately: true }));
+    yield* bridge.stopCalls;
+    yield* standalone("tools/call", { name: "probe", arguments: {} });
+    expect(subscription.pollUnsafe()).toBeUndefined();
+    yield* bridge.dispose;
+    expect(yield* Fiber.join(subscription)).toMatchObject({ _tag: "Failure" });
+  }).pipe(Effect.scoped, Effect.provide(NodeHttpServer.layerTest)),
 );
 
 it.effect("admits provider and OAuth client credentials and points only clients at OAuth", () =>
