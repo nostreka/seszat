@@ -1526,11 +1526,13 @@ export const ManagedRetention = Schema.Struct({
   tempHours: Schema.optionalKey(RetentionHours),
   buildHours: Schema.optionalKey(RetentionHours),
   dependencyHours: Schema.optionalKey(RetentionHours),
+  /** Worktrees of threads that are settled, archived or deleted. Open threads keep theirs. */
   finishedHours: Schema.optionalKey(RetentionHours),
+  /** Worktrees another tool registered, which only `seszat maintenance` removes. */
   inactiveHours: Schema.optionalKey(RetentionHours),
   /** Uncommitted, untracked and ignored files no longer keep a managed worktree past its limit. */
   discardLocalChanges: Schema.optionalKey(Schema.Boolean),
-  /** Deletes a whole scratch folder once its threads are idle this long. Null or absent: never. */
+  /** Deletes a whole scratch folder this long after its threads are closed and idle. Null or absent: never. */
   scratchHours: Schema.optionalKey(Schema.NullOr(RetentionHours)),
 });
 export type ManagedRetention = typeof ManagedRetention.Type;

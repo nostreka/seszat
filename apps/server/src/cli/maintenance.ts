@@ -35,7 +35,7 @@ const jsonFlag = Flag.Boolean("json").pipe(
 const proposedFlag = Flag.String("managed-storage").pipe(
   Flag.optional,
   Flag.withDescription(
-    'Only list what the server would remove from its own worktrees and scratch folders under these settings, without saving them, for example \'{"managedRetention":{"inactiveHours":48,"discardLocalChanges":true,"scratchHours":48}}\'.',
+    'Only list what the server would remove from its own worktrees and scratch folders under these settings, without saving them, for example \'{"managedRetention":{"finishedHours":48,"discardLocalChanges":true,"scratchHours":48}}\'.',
   ),
 );
 const decodeProposed = Schema.decodeUnknownEffect(Schema.fromJsonString(ManagedStorageSettings), {

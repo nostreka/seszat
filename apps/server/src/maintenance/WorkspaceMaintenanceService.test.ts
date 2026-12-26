@@ -411,7 +411,7 @@ it.effect("managed sweep cleans idle worktrees when the macOS process scan excee
         git("worktree", "add", "-q", "-b", name, wt(name));
         yield* sql`INSERT INTO orchestration_v2_projection_threads
           (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
-          VALUES (${name}, NULL, ${name}, 'codex', 'full-access', 'default', ${old}, ${old}, ${JSON.stringify({ workspaceRoot: wt(name), branch: name })})`;
+          VALUES (${name}, NULL, ${name}, 'codex', 'full-access', 'default', ${old}, ${old}, ${JSON.stringify({ workspaceRoot: wt(name), branch: name, settledAt: old })})`;
       }
 
       // The live path comes last, so losing any of the output would lose its protection.
@@ -569,9 +569,9 @@ it.effect("only expires a known private temp directory after a fresh owner and p
   ),
 );
 
-it.effect("deletes idle worktrees and scratch folders whole only when the settings say so", () =>
-  // Catches: a setting that is off deleting personal files, a live, pinned, shared or busy owner
-  // losing its folder, and a dry run promising anything but what the next applied run deletes.
+it.effect("deletes closed threads' folders whole only when the settings say so", () =>
+  // Catches: a setting that is off deleting personal files, an open, live, pinned, shared or busy
+  // owner losing its folder, a subagent outliving the thread it worked for, and a dry run promising anything but what the next applied run deletes.
   Effect.scoped(
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -600,7 +600,7 @@ it.effect("deletes idle worktrees and scratch folders whole only when the settin
       const thread = (id: string, workspaceRoot: string, hours: number, payload: object = {}) =>
         sql`INSERT INTO orchestration_v2_projection_threads
           (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
-          VALUES (${id}, NULL, ${`Title ${id}`}, 'codex', 'full-access', 'default', ${ago(hours)}, ${ago(hours)}, ${JSON.stringify({ workspaceRoot, ...payload })})`;
+          VALUES (${id}, NULL, ${`Title ${id}`}, 'codex', 'full-access', 'default', ${ago(hours)}, ${ago(hours)}, ${JSON.stringify({ workspaceRoot, settledAt: ago(hours), ...payload })})`;
       const running = (id: string) =>
         sql`INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
           VALUES (${`run-${id}`}, ${id}, 1, 'codex', 'running', ${ago(72)}, '{}')`;
@@ -608,10 +608,19 @@ it.effect("deletes idle worktrees and scratch folders whole only when the settin
         sql`INSERT INTO projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at)
           VALUES (${id}, ${id}, ${workspaceRoot}, '[]', ${ago(72)}, ${ago(72)})`;
 
-      const kept = ["pinned", "running", "queued", "busy", "shared", "recent", "project"];
+      const kept = [
+        ...["open", "open-child", "just-closed", "pinned", "running", "queued", "busy", "shared"],
+        ...["recent", "project"],
+      ];
+      const child = (parentThreadId: string) => ({
+        settledAt: null,
+        lineage: { parentThreadId, relationshipToParent: "subagent" },
+      });
+      yield* thread("closed", path.join(root, "elsewhere"), 72);
+      yield* thread("open", path.join(root, "elsewhere"), 720, { settledAt: null });
       for (const place of ["w", "s"] as const) {
         const folder = place === "w" ? wt : scratch;
-        for (const name of ["idle", ...kept]) {
+        for (const name of ["idle", "child", ...kept]) {
           const id = `${place}-${name}`;
           if (place === "w") git(repo, "worktree", "add", "-q", "-b", name, wt(name));
           else {
@@ -624,6 +633,10 @@ it.effect("deletes idle worktrees and scratch folders whole only when the settin
           yield* fs.writeFileString(path.join(checkout, ".env"), "KEEP=personal\n");
           yield* thread(id, folder(name), name === "recent" ? 47 : 72, {
             ...(name === "pinned" && { pinnedAt: ago(72) }),
+            ...(name === "open" && { settledAt: null }),
+            ...(name === "just-closed" && { settledAt: ago(47) }),
+            ...(name === "child" && child("closed")),
+            ...(name === "open-child" && child("open")),
             ...(name === "idle" && { ownerSubject: "someone-else" }),
           });
           if (name === "shared") yield* thread(`${id}-2`, path.join(folder(name), "sub"), 2);
@@ -691,15 +704,15 @@ it.effect("deletes idle worktrees and scratch folders whole only when the settin
         ),
       );
       const folders = [
-        ...["idle", "detached", "locked", "spent", ...kept].map(wt),
-        ...["idle", "unowned", "link", "source", "spent", ...kept].map(scratch),
+        ...["idle", "child", "detached", "locked", "spent", ...kept].map(wt),
+        ...["idle", "child", "unowned", "link", "source", "spent", ...kept].map(scratch),
         path.join(root, "outside"),
       ];
       const present = Effect.filter(folders, (folder) => fs.exists(folder));
-      const off = { managedOnly: true, retention: { inactiveHours: 48 } };
+      const off = { managedOnly: true, retention: { finishedHours: 48 } };
       const on = {
         managedOnly: true,
-        retention: { inactiveHours: 48, discardLocalChanges: true, scratchHours: 48 },
+        retention: { finishedHours: 48, discardLocalChanges: true, scratchHours: 48 },
       };
 
       expect(
@@ -731,8 +744,10 @@ it.effect("deletes idle worktrees and scratch folders whole only when the settin
       expect(
         promised.map((entry) => [path.relative(root, entry.path), entry.removal?.kind]).toSorted(),
       ).toEqual([
+        ["scratch/child", "scratch"],
         ["scratch/idle", "scratch"],
         ["scratch/spent", "scratch"],
+        ["worktrees/repo/child", "worktree"],
         ["worktrees/repo/detached", "worktree"],
         ["worktrees/repo/idle", "worktree"],
         ["worktrees/repo/spent", "worktree"],
@@ -767,8 +782,10 @@ it.effect("deletes idle worktrees and scratch folders whole only when the settin
           expect(yield* fs.exists(path.join(checkout, ".env"))).toBe(true);
       expect(git(repo, "rev-parse", "--verify", "-q", "refs/heads/idle").trim()).not.toBe("");
       expect(snapshots.toSorted()).toEqual([
+        ["scratch/child", false],
         ["scratch/idle", false],
         ["scratch/spent", false],
+        ["worktrees/repo/child", false],
         ["worktrees/repo/detached", false],
         ["worktrees/repo/idle", false],
         ["worktrees/repo/spent", false],
@@ -785,7 +802,7 @@ it.effect("deletes idle worktrees and scratch folders whole only when the settin
   ),
 );
 
-/** A repository, idle threads and a service over a fixed clock for one disposable Seszat home. */
+/** A repository, settled threads and a service over a fixed clock for one disposable Seszat home. */
 const retentionFixture = Effect.fn(function* (options?: {
   readonly symlinkedBase?: boolean;
   readonly beforeRemove?: (folder: string) => Effect.Effect<void>;
@@ -813,11 +830,11 @@ const retentionFixture = Effect.fn(function* (options?: {
   git(repo, "commit", "-qm", "init");
   const clock = { nowMs: Date.now() + 4 * 86_400_000 };
   const busy: Array<string> = [];
-  const thread = (id: string, workspaceRoot: string, hours: number) => {
+  const thread = (id: string, workspaceRoot: string, hours: number, settled = true) => {
     const at = new Date(clock.nowMs - hours * 3_600_000).toISOString();
     return sql`INSERT INTO orchestration_v2_projection_threads
       (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
-      VALUES (${id}, NULL, ${id}, 'codex', 'full-access', 'default', ${at}, ${at}, ${JSON.stringify({ workspaceRoot })})`;
+      VALUES (${id}, NULL, ${id}, 'codex', 'full-access', 'default', ${at}, ${at}, ${JSON.stringify({ workspaceRoot, settledAt: settled ? at : null })})`;
   };
   const service = yield* WorkspaceMaintenanceService.make({
     homeDir: root,
@@ -885,7 +902,7 @@ it.effect("keeps a folder whose thread resumes before the removal and holds late
     yield* service.run({
       apply: true,
       managedOnly: true,
-      retention: { inactiveHours: 48, discardLocalChanges: true, scratchHours: 48 },
+      retention: { finishedHours: 48, discardLocalChanges: true, scratchHours: 48 },
     });
     expect(yield* Effect.filter(folders, (folder) => fs.exists(folder))).toEqual(
       folders.filter((folder) => path.basename(folder).startsWith("resumed")),
@@ -895,15 +912,15 @@ it.effect("keeps a folder whose thread resumes before the removal and holds late
 );
 
 it.effect.each([
-  ["the limit", { retention: { inactiveHours: 48 } }],
-  ["the budget", { budgetGiB: 0 }],
-] as const)("promises exactly what a sweep under %s then removes", ([, settings]) =>
+  ["the limit", { retention: { finishedHours: 48 } }, ["plain"]],
+  ["the budget", { budgetGiB: 0 }, ["open", "plain"]],
+] as const)("promises exactly what a sweep under %s then removes", ([, settings, removable]) =>
   // Catches: a preview that counts a repository nested in dependencies as cleared, or forgets
-  // that clearing dependencies is what makes a checkout removable.
+  // that clearing dependencies is what makes a checkout removable, or a limit reaching an open thread.
   Effect.gen(function* () {
     const { fs, path, sql, root, repo, git, thread, service } = yield* retentionFixture();
     const wt = (name: string) => path.join(root, "worktrees", "repo", name);
-    for (const name of ["plain", "nested", "project"]) {
+    for (const name of ["plain", "nested", "project", "open"]) {
       git(repo, "worktree", "add", "-q", "-b", name, wt(name));
       const modules = path.join(wt(name), "node_modules");
       yield* fs.makeDirectory(path.join(modules, "package"), { recursive: true });
@@ -912,7 +929,7 @@ it.effect.each([
         git(path.join(modules, "package"), "init", "-q");
         git(path.join(modules, "package"), "commit", "-q", "--allow-empty", "-m", "local");
       }
-      yield* thread(name, wt(name), 72);
+      yield* thread(name, wt(name), 72, name !== "open");
     }
     yield* sql`INSERT INTO projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at)
       VALUES ('p', 'p', ${path.join(wt("project"), "app")}, '[]', '2026-12-25', '2026-12-25')`;
@@ -927,7 +944,7 @@ it.effect.each([
     const whole = dry.entries.flatMap((entry) =>
       entry.removal?.kind === "worktree" ? [entry.path] : [],
     );
-    expect(whole).toEqual([wt("plain")]);
+    expect(whole).toEqual(removable.map(wt));
     expect(
       applied.entries.flatMap((entry) => (entry.status === "removed" ? [entry.path] : [])),
     ).toEqual(whole);
@@ -947,7 +964,7 @@ it.effect("counts idle time from the last activity, whatever the thread changed 
     const sweep = service.run({
       apply: true,
       managedOnly: true,
-      retention: { inactiveHours: 48, discardLocalChanges: true },
+      retention: { finishedHours: 48, discardLocalChanges: true },
     });
     yield* sweep;
     yield* fs.writeFileString(path.join(folder, "result"), "work");

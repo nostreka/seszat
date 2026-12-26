@@ -30,6 +30,7 @@ import { writeFileStringAtomically } from "@seszat/shared/atomicWrite";
 import { ServerConfig } from "../config.ts";
 import { scratchFolderRoot } from "../project/ManagedProjectFolders.ts";
 import * as ProcessRunner from "../processRunner.ts";
+import { threadClosedAt } from "./threadClosedAt.ts";
 import { GitVcsDriver } from "../vcs/GitVcsDriver.ts";
 import { hasWorktreeSubmodules } from "../vcs/worktreeRemoval.ts";
 import {
@@ -233,7 +234,7 @@ interface ThreadOwnerRow {
   readonly workspace_root: string | null;
   readonly branch: string | null;
   readonly activity_at: string;
-  readonly settled_at: string | null;
+  readonly closed_at: string | null;
   readonly deleted_at: string | null;
   readonly has_active_run: number;
   readonly pinned: number;
@@ -842,6 +843,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
     const pinned = sql`(json_extract(thread.payload_json, '$.pinnedAt') IS NOT NULL
       OR EXISTS (SELECT 1 FROM json_each(thread.payload_json, '$.personalStates') AS person
         WHERE json_extract(person.value, '$.pinnedAt') IS NOT NULL))`;
+    const closedAt = threadClosedAt(sql, "thread.thread_id");
     const [threadRows, externalRows] = yield* Effect.all([
       sql<ThreadOwnerRow>`
         SELECT
@@ -851,7 +853,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
           MAX(
             thread.created_at, thread.updated_at,
             COALESCE(thread.deleted_at, thread.created_at),
-            COALESCE(json_extract(thread.payload_json, '$.settledAt'), thread.created_at),
+            COALESCE(${closedAt}, thread.created_at),
             COALESCE(json_extract(thread.payload_json, '$.lastVisitedAt'), thread.created_at),
             COALESCE((
               SELECT MAX(COALESCE(run.completed_at, run.requested_at))
@@ -859,7 +861,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
               WHERE run.thread_id = thread.thread_id
             ), thread.created_at)
           ) AS activity_at,
-          json_extract(thread.payload_json, '$.settledAt') AS settled_at,
+          ${closedAt} AS closed_at,
           thread.deleted_at,
           ${pinned} AS pinned,
           thread.title,
@@ -882,11 +884,12 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
           MAX(
             json_extract(attachment.payload_json, '$.attachedAt'),
             COALESCE(json_extract(thread.payload_json, '$.lastVisitedAt'), json_extract(attachment.payload_json, '$.attachedAt')),
+            COALESCE(${closedAt}, json_extract(attachment.payload_json, '$.attachedAt')),
             COALESCE((SELECT MAX(COALESCE(run.completed_at, run.requested_at))
               FROM orchestration_v2_projection_runs AS run WHERE run.thread_id = attachment.thread_id), json_extract(attachment.payload_json, '$.attachedAt'))
           ) AS activity_at,
           CASE WHEN json_extract(attachment.payload_json, '$.role') = 'reference'
-            THEN NULL ELSE json_extract(thread.payload_json, '$.settledAt') END AS settled_at,
+            THEN NULL ELSE ${closedAt} END AS closed_at,
           CASE WHEN json_extract(attachment.payload_json, '$.role') = 'reference'
             THEN NULL ELSE thread.deleted_at END AS deleted_at,
           ${pinned} AS pinned,
@@ -928,7 +931,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
       const state =
         row.deleted_at !== null
           ? "deleted"
-          : row.settled_at !== null
+          : row.closed_at !== null
             ? "finished"
             : row.has_active_run === 1
               ? "active"
@@ -962,6 +965,11 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
     }
     return owners;
   });
+
+  // No age limit applies to these. Only a budget or a full disk takes their worktrees, and then
+  // only ones that lose nothing.
+  const isOpenThread = (owner: WorkspaceOwnerRecord) =>
+    owner.kind === "thread" && owner.state !== "finished" && owner.state !== "deleted";
 
   const ownersWithin = (
     owners: ReadonlyMap<string, ReadonlyArray<WorkspaceOwnerRecord>>,
@@ -1942,6 +1950,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
           ? "An owning Seszat thread is pinned."
           : "An owning Seszat thread is active.",
       );
+    if (owners.some(isOpenThread)) return null;
     if (projectRoots.some((root) => isWithinPath(path, root, folder)))
       return protect("The scratch folder holds a project folder.");
     if (processUsesWorkspace(path, processes.cwds, folder))
@@ -2413,8 +2422,10 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
         const allFinished =
           owners.length > 0 &&
           owners.every((owner) => owner.state === "finished" || owner.state === "deleted");
+        const open = owners.some(isOpenThread);
         const confirmedMerged =
           owners.length === 0 ||
+          open ||
           allDeleted ||
           allFinished ||
           inactiveMs < finishedMs ||
@@ -2426,7 +2437,8 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
           : allFinished || confirmedMerged
             ? finishedMs
             : inactiveLimitMs;
-        const eligible = inactiveMs >= expiryMs && (previous !== undefined || owners.length > 0);
+        const eligible =
+          !open && inactiveMs >= expiryMs && (previous !== undefined || owners.length > 0);
         const projectRoot =
           managed && projectRoots.some((root) => isWithinPath(path, root, workspace.path));
         // Everything in it goes with the worktree, so nothing is checked or trimmed first. Merged
@@ -2514,7 +2526,9 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
               generated?.reason ??
               (previous === undefined && owners.length === 0
                 ? "First-seen grace period starts on the first applied sweep."
-                : "The workspace has not reached its inactivity threshold."),
+                : open
+                  ? "An owning Seszat thread is still open."
+                  : "The workspace has not reached its inactivity threshold."),
           });
           return;
         }
