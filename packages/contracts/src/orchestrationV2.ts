@@ -833,7 +833,7 @@ export const OrchestrationV2AppThread = Schema.Struct({
   settledByUser: Schema.optional(Schema.Boolean),
   /**
    * The `settledAt` whose `thread.settle` had `discardFiles`. It counts only while the two are
-   * equal, so reopening the thread or settling it again voids it.
+   * equal and the thread stays unchanged.
    */
   discardFilesAt: Schema.optional(Schema.DateTimeUtc),
   unsettledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
@@ -4093,8 +4093,10 @@ export const OrchestrationV2Command = Schema.Union([
     /**
      * Nobody needs the thread's worktree and scratch folder, so storage cleanup skips the waiting
      * time. It still deletes only what its settings allow. A settled thread keeps its `settledAt`.
+     * Rejects a pinned thread, one opened again since it first settled, and any change since the
+     * snapshot the caller decided on.
      */
-    discardFiles: Schema.optional(Schema.Boolean),
+    discardFiles: Schema.optional(Schema.Struct({ snapshotSequence: NonNegativeInt })),
     commandId: CommandId,
     threadId: ThreadId,
   }),

@@ -6642,16 +6642,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         });
       }
     }
-    // The person opened this thread again after the caller last looked at it.
     if (
       command.type === "thread.settle" &&
       command.discardFiles &&
-      thread.settledOverride === "active"
+      (thread.pinnedAt != null ||
+        Object.values(thread.personalStates ?? {}).some((state) => state.pinnedAt != null) ||
+        (thread.settledAt !== null && thread.unsettledAt != null) ||
+        (yield* eventSink
+          .latestSequence({ threadId: command.threadId })
+          .pipe(mapDispatchError(command))) > command.discardFiles.snapshotSequence)
     ) {
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
         commandType: command.type,
-        cause: `Thread ${command.threadId} was opened again and keeps its files.`,
+        cause: `Thread ${command.threadId} is pinned, was opened again or changed, and keeps its files.`,
       });
     }
     if (command.type === "thread.settle") {

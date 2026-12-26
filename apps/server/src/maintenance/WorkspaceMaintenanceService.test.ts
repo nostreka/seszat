@@ -1081,6 +1081,16 @@ it.effect.each(["cleanup after a settle", "regular sweep"] as const)(
         yield* retentionFixture();
       const at = (minutes: number) => new Date(clock.nowMs - minutes * 60_000).toISOString();
       const settled = at(5);
+      const attach = (id: string, folder: string, attachedAt: string) =>
+        Effect.gen(function* () {
+          yield* sql`INSERT INTO source_locations (location_id, environment_id, cwd, payload_json, health_json)
+            VALUES (${id}, 'local', ${folder}, '{}', '{}')`;
+          yield* sql`INSERT INTO conversation_location_attachments (attachment_id, thread_id, location_id, payload_json)
+            VALUES (${id}, ${id}, ${id}, ${JSON.stringify({ role: "working", attachedAt })})`;
+        });
+      const message = (id: string, createdBy: string) =>
+        sql`INSERT INTO orchestration_v2_projection_messages (message_id, thread_id, role, streaming, created_at, updated_at, payload_json)
+          VALUES (${`${id}-${createdBy}`}, ${id}, 'user', 0, ${at(20)}, ${at(20)}, ${JSON.stringify({ createdBy })})`;
       const patch = (id: string, payload: object) =>
         sql`UPDATE orchestration_v2_projection_threads
           SET payload_json = json_patch(payload_json, ${JSON.stringify(payload)}) WHERE thread_id = ${id}`;
@@ -1094,11 +1104,12 @@ it.effect.each(["cleanup after a settle", "regular sweep"] as const)(
         discardFilesAt: null,
         lineage: { parentThreadId, relationshipToParent: "subagent" },
       });
-      const gone = ["given", "child", "grandchild", "own-settled-child"];
+      const gone = ["given", "child", "grandchild", "own-settled-child", "attached"];
       const kept = [
         ...["unflagged", "open-parent-child", "mixed", "mixed-open", "reopened", "settled-again"],
         ...["resumed-child", "reopened-child", "running", "queued", "pinned", "personal-pin"],
-        ...["script", "busy", "project"],
+        ...["script", "busy", "project", "moved", "attached-later", "person-wrote-child"],
+        "below-person-wrote-child",
       ];
       yield* thread("parent", path.join(root, "elsewhere"), 1);
       yield* patch("parent", flagged);
@@ -1118,7 +1129,24 @@ it.effect.each(["cleanup after a settle", "regular sweep"] as const)(
           yield* thread(id, folder, 1);
           yield* patch(id, flagged);
           if (name === "unflagged") yield* patch(id, { discardFilesAt: null });
-          if (name === "child") yield* patch(id, child("parent"));
+          // The agent's own brief is a user message too.
+          if (name === "child") {
+            yield* patch(id, child("parent"));
+            yield* message(id, "agent");
+          }
+          if (name === "person-wrote-child") {
+            yield* patch(id, child("parent"));
+            yield* message(id, "user");
+          }
+          if (name === "below-person-wrote-child")
+            yield* patch(id, child(`${place}-person-wrote-child`));
+          // A thread that moved here after it was settled, and folders attached before and after.
+          if (name === "moved")
+            yield* sql`UPDATE orchestration_v2_projection_threads SET updated_at = ${at(4)} WHERE thread_id = ${id}`;
+          if (name === "attached" || name === "attached-later") {
+            yield* patch(id, { workspaceRoot: path.join(root, "elsewhere") });
+            yield* attach(id, folder, at(name === "attached" ? 30 : 4));
+          }
           if (name === "grandchild") yield* patch(id, child(`${place}-child`));
           if (name === "own-settled-child")
             yield* patch(id, { ...child("parent"), settledAt: at(30), settledOverride: "settled" });
@@ -1126,9 +1154,8 @@ it.effect.each(["cleanup after a settle", "regular sweep"] as const)(
           if (name.startsWith("mixed"))
             yield* thread(`${id}-other`, path.join(folder, "sub"), 1, name === "mixed");
           // What settling, reopening and settling again leave behind.
-          if (name === "reopened")
-            yield* patch(id, { settledAt: null, settledOverride: null, unsettledAt: at(4) });
-          if (name === "settled-again") yield* patch(id, { settledAt: at(3), unsettledAt: at(4) });
+          if (name === "reopened") yield* patch(id, { settledAt: null, settledOverride: null });
+          if (name === "settled-again") yield* patch(id, { settledAt: at(3) });
           if (name === "resumed-child") {
             yield* patch(id, child("parent"));
             yield* run(id, "completed", at(4));

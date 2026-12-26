@@ -243,6 +243,8 @@ interface ThreadOwnerRow {
   readonly title: string | null;
   readonly owner_subject: string | null;
   readonly source: "thread" | "child" | "working" | "reference";
+  /** When the folder was attached. Null for the thread's own. */
+  readonly attached_at: string | null;
 }
 
 interface ExternalOwnerRow {
@@ -884,7 +886,8 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
               AND run.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
           ) AS has_active_run,
           CASE WHEN json_extract(thread.payload_json, '$.lineage.parentThreadId') IS NOT NULL
-            THEN 'child' ELSE 'thread' END AS source
+            THEN 'child' ELSE 'thread' END AS source,
+          NULL AS attached_at
         FROM orchestration_v2_projection_threads AS thread
         WHERE json_extract(thread.payload_json, '$.workspaceRoot') IS NOT NULL
         UNION ALL
@@ -909,7 +912,8 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
           (thread.thread_id IS NULL OR json_extract(attachment.payload_json, '$.role') IS NOT 'working' OR EXISTS (SELECT 1 FROM orchestration_v2_projection_runs AS run
             WHERE run.thread_id = attachment.thread_id
               AND run.status IN ('queued', 'preparing', 'starting', 'running', 'waiting'))) AS has_active_run,
-          json_extract(attachment.payload_json, '$.role') AS source
+          json_extract(attachment.payload_json, '$.role') AS source,
+          json_extract(attachment.payload_json, '$.attachedAt') AS attached_at
         FROM conversation_location_attachments AS attachment
         JOIN source_locations AS location ON location.location_id = attachment.location_id
         LEFT JOIN source_baselines AS baseline ON baseline.baseline_id = json_extract(attachment.payload_json, '$.baselineId')
@@ -923,7 +927,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
       threadsDiscardingFiles(sql),
     ]);
 
-    const discarding = new Set(discardingRows.map((row) => row.thread_id));
+    const discarding = new Map(discardingRows.map((row) => [row.thread_id, row.settled_at]));
     const owners = new Map<string, Array<WorkspaceOwnerRecord>>();
     // Threads record the scratch root as configured; processes and mounts name the real one.
     const realScratchRoot = yield* realPathOr(configuredScratchRoot);
@@ -949,6 +953,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
             : row.has_active_run === 1
               ? "active"
               : "inactive";
+      const discardedAt = discarding.get(row.thread_id);
       const owner: WorkspaceOwnerRecord = {
         kind: "thread",
         id: row.thread_id,
@@ -958,8 +963,11 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
         threadId: ThreadId.make(row.thread_id),
         active: row.has_active_run === 1 || row.pinned === 1,
         pinned: row.pinned === 1,
-        // A closed thread's `reference` attachment counts as open, so it never discards.
-        discards: row.closed_at !== null && discarding.has(row.thread_id),
+        // A `reference` attachment counts as open, and a folder attached later was not given up.
+        discards:
+          row.closed_at !== null &&
+          discardedAt !== undefined &&
+          (row.attached_at === null || row.attached_at <= discardedAt),
         source: row.source,
         title: row.title,
         ownerSubject: row.owner_subject,

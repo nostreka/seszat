@@ -2923,58 +2923,98 @@ it.effect.each(["failed", "interrupted"] as const)(
   },
 );
 
-it.effect("gives a thread's files up only for the settlement that said so", () => {
-  // Catches: a repeated settle moving `settledAt` or the thread in the list, one that closes a
-  // thread the person opened again, and a flag that survives reopening.
+it.effect("gives a thread's files up only for the settlement and the state that was read", () => {
+  // Catches: a repeated settle moving `settledAt` or the thread in the list, a pin or a change since
+  // the snapshot that is overridden, a person's own closing that is flagged, and a flag that stays.
   const harness = makeHarness();
   return Effect.gen(function* () {
     const threads = yield* ThreadManagement.ThreadManagementService;
-    const threadId = ThreadId.make("thread:discard-files");
+    const sink = yield* EventSink.EventSinkV2;
     let step = 0;
     const commandId = () => CommandId.make(`command:discard-files:${++step}`);
-    yield* threads.dispatch({
-      type: "thread.create",
-      commandId: commandId(),
-      threadId,
-      projectId: project.id,
-      title: "Discard files",
-      modelSelection,
-      runtimeMode: "full-access",
-      interactionMode: "default",
-      branch: null,
-      worktreePath: null,
-      workspaceRoot: "/repo",
-      createdBy: "user",
-      creationSource: "web",
-    });
-    const read = threads.getThreadProjection(threadId).pipe(Effect.map(({ thread }) => thread));
-    const settle = (discardFiles?: boolean) =>
-      threads.dispatch({
-        type: "thread.settle",
+    const open = Effect.fn(function* (name: string) {
+      const threadId = ThreadId.make(`thread:discard-files:${name}`);
+      yield* threads.dispatch({
+        type: "thread.create",
         commandId: commandId(),
         threadId,
-        onlyIfIdle: true,
-        ...(discardFiles && { discardFiles }),
+        projectId: project.id,
+        title: name,
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        workspaceRoot: "/repo",
+        createdBy: "user",
+        creationSource: "web",
       });
-    yield* settle();
-    const plain = yield* read;
-    assert.isUndefined(plain.discardFilesAt);
-    yield* settle(true);
-    assert.deepStrictEqual(yield* read, { ...plain, discardFilesAt: plain.settledAt! });
-
-    yield* threads.dispatch({
-      type: "thread.unsettle",
-      commandId: commandId(),
-      threadId,
-      reason: "user",
+      return {
+        read: threads.getThreadProjection(threadId).pipe(Effect.map(({ thread }) => thread)),
+        sequence: sink.latestSequence({ threadId }),
+        settle: (snapshotSequence?: number) =>
+          threads.dispatch({
+            type: "thread.settle",
+            commandId: commandId(),
+            threadId,
+            onlyIfIdle: true,
+            ...(snapshotSequence !== undefined && { discardFiles: { snapshotSequence } }),
+          }),
+        unsettle: threads.dispatch({
+          type: "thread.unsettle",
+          commandId: commandId(),
+          threadId,
+          reason: "user",
+        }),
+        pin: (personSubject?: string) =>
+          threads.dispatch({
+            type: "thread.pin",
+            commandId: commandId(),
+            threadId,
+            ...(personSubject && { personSubject }),
+          }),
+        rename: threads.dispatch({
+          type: "thread.metadata.update",
+          commandId: commandId(),
+          threadId,
+          title: "Renamed",
+        }),
+      };
     });
-    assert.isTrue(Exit.isFailure(yield* Effect.exit(settle(true))));
-    const reopened = yield* read;
-    assert.isNull(reopened.settledAt);
-    yield* settle();
-    const again = yield* read;
-    assert.isNotNull(again.settledAt);
+    const refused = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+      Effect.exit(effect).pipe(Effect.map((exit) => assert.isTrue(Exit.isFailure(exit))));
+
+    const given = yield* open("given");
+    yield* given.settle();
+    const plain = yield* given.read;
+    assert.isUndefined(plain.discardFilesAt);
+    yield* given.settle(yield* given.sequence);
+    assert.deepStrictEqual(yield* given.read, { ...plain, discardFilesAt: plain.settledAt! });
+    yield* given.unsettle;
+    yield* given.settle();
+    const again = yield* given.read;
     assert.isUndefined(again.discardFilesAt);
+    // Closed again by the person: that closing is not the caller's to flag.
+    yield* refused(given.settle(yield* given.sequence));
+    assert.deepStrictEqual(yield* given.read, again);
+
+    // The thread changed between the caller's look and its settle.
+    const changed = yield* open("changed");
+    const seen = yield* changed.sequence;
+    yield* changed.rename;
+    yield* refused(changed.settle(seen));
+    assert.isNull((yield* changed.read).settledAt);
+    yield* changed.settle(yield* changed.sequence);
+    const flagged = yield* changed.read;
+    assert.deepStrictEqual(flagged.discardFilesAt, flagged.settledAt!);
+
+    for (const person of [undefined, "guest"]) {
+      const pinned = yield* open(`pinned-${person}`);
+      yield* pinned.pin(person);
+      const before = yield* pinned.read;
+      yield* refused(pinned.settle(yield* pinned.sequence));
+      assert.deepStrictEqual(yield* pinned.read, before);
+    }
   }).pipe(Effect.provide(harness.layer));
 });
 
