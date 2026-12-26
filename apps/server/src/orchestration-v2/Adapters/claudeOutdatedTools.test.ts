@@ -1,28 +1,38 @@
 import { expect, it } from "@effect/vitest";
 
-import { createClaudeLoadedToolsCollector } from "./claudeOutdatedTools.ts";
+import {
+  claudeOutdatedToolsNote,
+  createClaudeLoadedToolsCollector,
+} from "./claudeOutdatedTools.ts";
 
 const tool = (description: string, properties: object = {}) => ({
   name: "mcp__seszat__drag",
   description,
   input_schema: { type: "object", properties },
 });
-const loads = (...entries: ReadonlyArray<object>) =>
-  JSON.stringify({ type: "attachment", attachment: { type: "deferred_tools_record", entries } });
-const hookContext = (content: string) =>
-  JSON.stringify({
-    type: "attachment",
-    attachment: { type: "hook_additional_context", content: [content] },
-  });
-const COMPACTED = JSON.stringify({ type: "system", subtype: "compact_boundary" });
+const loads = (...entries: ReadonlyArray<object>) => ({
+  type: "attachment",
+  attachment: { type: "deferred_tools_record", entries },
+});
+const hookContext = (content: string) => ({
+  type: "attachment",
+  attachment: { type: "hook_additional_context", content: [content] },
+});
+const COMPACTED = { type: "system", subtype: "compact_boundary" };
 
+// Entries follow each other unless one names its parent; uuids are their positions.
 const noteAfter = (
-  lines: ReadonlyArray<string>,
-  ...current: ReadonlyArray<ReturnType<typeof tool>>
+  lines: ReadonlyArray<object>,
+  current: ReturnType<typeof tool>,
+  headUuid?: string,
 ) => {
   const collector = createClaudeLoadedToolsCollector();
-  for (const line of lines) collector.push(line);
-  return collector.note(current);
+  lines.forEach((line, index) =>
+    collector.push(
+      JSON.stringify({ uuid: `${index}`, parentUuid: index ? `${index - 1}` : null, ...line }),
+    ),
+  );
+  return claudeOutdatedToolsNote(collector.loaded(headUuid), [current]);
 };
 
 it("gives a changed definition once, and again only after another change", () => {
@@ -50,4 +60,16 @@ it("says nothing about tools Claude has not loaded, holds unchanged, or drops at
       current,
     ),
   ).toBeUndefined();
+});
+
+it("ignores turns a rewind removed", () => {
+  const current = tool("New.");
+  const note = noteAfter([loads(tool("Old."))], current)!;
+  for (const removed of [COMPACTED, hookContext(note)]) {
+    expect(noteAfter([loads(tool("Old.")), removed], current, "0")).toBe(note);
+    expect(
+      noteAfter([loads(tool("Old.")), removed, { type: "user", parentUuid: "0" }], current),
+    ).toBe(note);
+  }
+  expect(noteAfter([{ type: "user" }, loads(tool("Old."))], current, "0")).toBeUndefined();
 });

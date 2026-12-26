@@ -1,5 +1,6 @@
+import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
-import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
+import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 
 import { field } from "../unknownField.ts";
 
@@ -36,59 +37,83 @@ const fingerprint = (tool: ClaudeToolDefinition) =>
       : value,
   );
 
+function savedDefinitions(attachment: unknown): ReadonlyArray<ClaudeToolDefinition> {
+  const type = field(attachment, "type");
+  let saved: ReadonlyArray<unknown> = [];
+  if (type === "deferred_tools_record") {
+    const entries = field(attachment, "entries");
+    if (Array.isArray(entries)) saved = entries;
+  } else if (type === "hook_additional_context") {
+    const content = field(attachment, "content");
+    if (Array.isArray(content)) {
+      saved = content.flatMap((text) =>
+        typeof text === "string" && text.startsWith(NOTE_INTRO)
+          ? text.split("\n").slice(1).map(parseJson)
+          : [],
+      );
+    }
+  }
+  return saved.flatMap((value) => toolDefinition(value) ?? []);
+}
+
+interface TranscriptEntrySummary {
+  readonly parentUuid: unknown;
+  readonly compacted: boolean;
+  readonly tools: ReadonlyArray<ClaudeToolDefinition>;
+}
+
 /**
  * Claude Code saves each definition ToolSearch loads and replays it until the conversation
  * compacts, to keep the prompt cache. Reads a transcript for the definitions Claude holds now,
- * including those an earlier note gave it.
+ * including those an earlier note gave it. A rewind leaves the removed turns in the file, so only
+ * the branch that ends at the head counts.
  */
 export function createClaudeLoadedToolsCollector() {
-  const loaded = new Map<string, ClaudeToolDefinition>();
-  const add = (value: unknown) => {
-    const tool = toolDefinition(value);
-    if (tool !== undefined) loaded.set(tool.name, tool);
-  };
+  const entries = new Map<unknown, TranscriptEntrySummary>();
+  let lastUuid: unknown;
   return {
     push(line: string): void {
-      // Transcripts reach hundreds of megabytes; parse only the lines that can matter.
-      if (
-        !line.includes('"compact_boundary"') &&
-        !line.includes('"deferred_tools_record"') &&
-        !line.includes(NOTE_INTRO)
-      ) {
-        return;
-      }
       const entry = parseJson(line);
-      if (field(entry, "isSidechain") === true) return;
-      if (field(entry, "type") === "system" && field(entry, "subtype") === "compact_boundary") {
-        loaded.clear();
-        return;
-      }
-      const attachment = field(entry, "attachment");
-      const type = field(attachment, "type");
-      if (type === "deferred_tools_record") {
-        const entries = field(attachment, "entries");
-        if (Array.isArray(entries)) entries.forEach(add);
-      } else if (type === "hook_additional_context") {
-        const content = field(attachment, "content");
-        if (!Array.isArray(content)) return;
-        for (const text of content) {
-          if (typeof text !== "string" || !text.startsWith(NOTE_INTRO)) continue;
-          text.split("\n").slice(1).map(parseJson).forEach(add);
-        }
-      }
-    },
-    /** The note naming the loaded tools that `current` defines differently, if there are any. */
-    note(current: ReadonlyArray<ClaudeToolDefinition>): string | undefined {
-      const changed = current.filter((tool) => {
-        const held = loaded.get(tool.name);
-        return held !== undefined && fingerprint(held) !== fingerprint(tool);
+      const uuid = field(entry, "uuid");
+      if (typeof uuid !== "string" || field(entry, "isSidechain") === true) return;
+      entries.set(uuid, {
+        parentUuid: field(entry, "parentUuid"),
+        compacted: field(entry, "subtype") === "compact_boundary",
+        tools: savedDefinitions(field(entry, "attachment")),
       });
-      return changed.length === 0
-        ? undefined
-        : [NOTE_INTRO, ...changed.map((tool) => JSON.stringify(tool))].join("\n");
+      lastUuid = uuid;
+    },
+    loaded(headUuid?: string): ReadonlyMap<string, ClaudeToolDefinition> {
+      const loaded = new Map<string, ClaudeToolDefinition>();
+      const visited = new Set<unknown>();
+      let uuid: unknown = headUuid ?? lastUuid;
+      while (!visited.has(uuid)) {
+        visited.add(uuid);
+        const entry = entries.get(uuid);
+        if (entry === undefined || entry.compacted) break;
+        for (const tool of entry.tools) if (!loaded.has(tool.name)) loaded.set(tool.name, tool);
+        uuid = entry.parentUuid;
+      }
+      return loaded;
     },
   };
 }
+
+/** The note naming the loaded tools that `current` defines differently, if there are any. */
+export function claudeOutdatedToolsNote(
+  loaded: ReadonlyMap<string, ClaudeToolDefinition>,
+  current: ReadonlyArray<ClaudeToolDefinition>,
+): string | undefined {
+  const changed = current.filter((tool) => {
+    const held = loaded.get(tool.name);
+    return held !== undefined && fingerprint(held) !== fingerprint(tool);
+  });
+  return changed.length === 0
+    ? undefined
+    : [NOTE_INTRO, ...changed.map((tool) => JSON.stringify(tool))].join("\n");
+}
+
+class ClaudeToolListError extends Data.TaggedError("ClaudeToolListError") {}
 
 const MCP_PROTOCOL_VERSION = "2026-07-28";
 

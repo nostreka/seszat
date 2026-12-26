@@ -39,7 +39,11 @@ import {
   createClaudeAutoMemoryRestoreCollector,
   isUnchangedSinceRemovedWrite,
 } from "./claudeAutoMemoryRollback.ts";
-import { createClaudeLoadedToolsCollector, listCurrentClaudeTools } from "./claudeOutdatedTools.ts";
+import {
+  claudeOutdatedToolsNote,
+  createClaudeLoadedToolsCollector,
+  listCurrentClaudeTools,
+} from "./claudeOutdatedTools.ts";
 import {
   CLAUDE_COMPACTION_TITLE,
   claudeCompactionCutPoint,
@@ -15642,6 +15646,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         const outdatedToolsNote = Effect.fn("ClaudeAdapter.outdatedToolsNote")(
           function* (
             nativeThreadId: string,
+            headUuid: string | undefined,
             mcpSession: McpProviderSession.McpProviderSessionConfig,
           ) {
             const transcriptPath = yield* locateClaudeTranscript(nativeThreadId);
@@ -15653,7 +15658,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               Stream.splitLines,
               Stream.runForEach((line) => Effect.sync(() => collector.push(line))),
             );
-            return collector.note(
+            const loaded = collector.loaded(headUuid);
+            if (loaded.size === 0) return undefined;
+            return claudeOutdatedToolsNote(
+              loaded,
               yield* listCurrentClaudeTools({
                 endpoint: mcpSession.endpoint,
                 authorizationHeader: mcpSession.authorizationHeader,
@@ -16095,7 +16103,17 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             ...(shouldResume && mcpSession !== undefined
               ? {
                   firstPromptContext: () =>
-                    runPromise(outdatedToolsNote(nativeThreadId, mcpSession)),
+                    runPromise(
+                      Effect.gen(function* () {
+                        const active =
+                          (yield* Ref.get(queryContext))?.nativeThreadId ?? nativeThreadId;
+                        return yield* outdatedToolsNote(
+                          active,
+                          active === nativeThreadId ? resumeSessionAt : undefined,
+                          mcpSession,
+                        );
+                      }),
+                    ),
                 }
               : {}),
             ...(resumeSessionAt === undefined ? {} : { resumeSessionAt }),
