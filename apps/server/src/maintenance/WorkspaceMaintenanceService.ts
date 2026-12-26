@@ -1833,7 +1833,13 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
         try {
           return await read;
         } catch (cause) {
-          if (cause instanceof Error && "code" in cause && cause.code === "ENOENT") return missing;
+          // ENOTDIR: `.git` is a file in a worktree or submodule, whose repository is elsewhere.
+          if (
+            cause instanceof Error &&
+            "code" in cause &&
+            (cause.code === "ENOENT" || cause.code === "ENOTDIR")
+          )
+            return missing;
           throw cause;
         }
       };
@@ -1971,14 +1977,10 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
     ).pipe(
       // Large trees take minutes to delete, and nothing waits for them any more.
       Effect.tap((inUse) => (inUse === null ? deleteMovedScratch(doomed) : Effect.void)),
-      Effect.map((inUse) => (inUse === null ? null : protect(inUse))),
-      Effect.map(
-        (kept) =>
-          kept ?? {
-            ...entry,
-            status: "removed" as const,
-            reason: "Removed the expired scratch folder.",
-          },
+      Effect.map((inUse) =>
+        inUse === null
+          ? { ...entry, status: "removed" as const, reason: "Removed the expired scratch folder." }
+          : protect(inUse),
       ),
       Effect.catch((cause) =>
         Effect.succeed({

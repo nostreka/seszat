@@ -648,6 +648,8 @@ it.effect("deletes idle worktrees and scratch folders whole only when the settin
       yield* fs.makeDirectory(scratch("unowned"));
       yield* fs.symlink(repo, scratch("link"));
       yield* thread("s-link", scratch("link"), 72);
+      // A worktree of a repository elsewhere, whose .git is a file.
+      git(repo, "worktree", "add", "-q", "--detach", path.join(scratch("idle"), "checkout"));
       // A read-only tree, as Go's module cache writes it.
       const readOnly = path.join(scratch("idle"), "module");
       yield* fs.makeDirectory(readOnly);
