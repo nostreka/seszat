@@ -70,6 +70,7 @@ import {
   authScopeResponse,
   AuthAccessStreamError,
   type AuthAccessStreamEvent,
+  AuthFilesystemWriteScope,
   AuthOrchestrationOperateScope,
   AuthTerminalOperateScope,
   AuthProvidersManageScope,
@@ -5347,8 +5348,39 @@ export const layerWsRpc = (
           conversationLocations.read(input.threadId),
         [WS_METHODS.sourceLocationRestoreRead]: (input) => sourceRestores.read(input),
         [WS_METHODS.sourceLocationRestore]: (input) => sourceRestoreQueue.request(input),
-        [WS_METHODS.conversationLocationsChange]: (input) => conversationLocations.request(input),
-        [WS_METHODS.conversationLocationsRetry]: (input) => conversationLocations.retry(input),
+        [WS_METHODS.conversationLocationsChange]: (input) =>
+          Effect.gen(function* () {
+            if (!currentSession.scopes.includes(AuthFilesystemWriteScope)) {
+              const allowed =
+                input.change.type === "prepare" &&
+                "sourceLocationId" in input.change &&
+                (yield* conversationLocations.isExpiredLocationPrepare(
+                  input.threadId,
+                  input.change.sourceLocationId,
+                ));
+              if (!allowed) return yield* rpcAuthorizationError(AuthFilesystemWriteScope);
+            }
+            return yield* conversationLocations.request(input);
+          }),
+        [WS_METHODS.conversationLocationsRetry]: (input) =>
+          Effect.gen(function* () {
+            if (!currentSession.scopes.includes(AuthFilesystemWriteScope)) {
+              const operation = yield* conversationLocations.operation(
+                input.threadId,
+                input.commandId,
+              );
+              const allowed =
+                operation !== null &&
+                operation.change.type === "prepare" &&
+                "sourceLocationId" in operation.change &&
+                (yield* conversationLocations.isExpiredLocationPrepare(
+                  input.threadId,
+                  operation.change.sourceLocationId,
+                ));
+              if (!allowed) return yield* rpcAuthorizationError(AuthFilesystemWriteScope);
+            }
+            return yield* conversationLocations.retry(input);
+          }),
         [WS_METHODS.reviewGetConversationChanges]: (input) => conversationChanges.read(input),
         [WS_METHODS.threadReadResource]: (input) =>
           readThreadResource(input, authorizeThreadRead(input.threadId)),

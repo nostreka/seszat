@@ -1806,6 +1806,16 @@ it.effect(
       });
       harness.setMissingLocation(oldId);
 
+      assert.equal(yield* service.isExpiredLocationPrepare(threadId, oldId), true);
+      assert.equal(
+        yield* service.isExpiredLocationPrepare(threadId, LocationId.make(repoRoot)),
+        true,
+      );
+      assert.equal(
+        yield* service.isExpiredLocationPrepare(threadId, LocationId.make("/repos/unrelated")),
+        false,
+      );
+
       // Re-preparing from the expired worktree finds the legacy reference instead of calling
       // validateRepository on the expired location.
       harness.setInvalidRepository(oldId);
@@ -1816,6 +1826,13 @@ it.effect(
         change: { type: "prepare", sourceLocationId: oldId },
       });
       yield* service.execute(reprepare);
+
+      // Once a fresh working location is active for the repository, it is no longer an expired re-prepare.
+      assert.equal(yield* service.isExpiredLocationPrepare(threadId, oldId), false);
+      assert.equal(
+        yield* service.isExpiredLocationPrepare(threadId, LocationId.make(repoRoot)),
+        false,
+      );
 
       const after = yield* service.read(threadId);
       assert.deepEqual(

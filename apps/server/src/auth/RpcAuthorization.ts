@@ -358,10 +358,30 @@ const sendsProviderSignOutPrompt = (method: string, payload: unknown): boolean =
   }
 };
 
+const isPrepareBySourceLocationId = (payload: unknown): boolean => {
+  if (typeof payload !== "object" || payload === null || !("change" in payload)) return false;
+  const change = (payload as { readonly change: unknown }).change;
+  return (
+    typeof change === "object" &&
+    change !== null &&
+    "type" in change &&
+    change.type === "prepare" &&
+    "sourceLocationId" in change
+  );
+};
+
 const requiredScopesForRpcCall = (
   method: string,
   payload: unknown,
 ): ReadonlyArray<AuthEnvironmentScope> => {
+  // Re-preparing an expired working location of this conversation (or retrying it) only needs
+  // orchestration:operate; ws.ts enforces filesystem:write for every other target.
+  if (method === WS_METHODS.conversationLocationsChange && isPrepareBySourceLocationId(payload)) {
+    return [AuthOrchestrationOperateScope];
+  }
+  if (method === WS_METHODS.conversationLocationsRetry) {
+    return [AuthOrchestrationOperateScope];
+  }
   if (
     method === ORCHESTRATION_V2_WS_METHODS.registerApplicationAgent ||
     method === ORCHESTRATION_V2_WS_METHODS.applicationAgentCommand
