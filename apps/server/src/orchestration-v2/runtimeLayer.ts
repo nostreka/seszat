@@ -562,7 +562,10 @@ export const layerWorker = Layer.merge(
   layerEffectWorkerProvided,
   layerProviderRuntimeRecoveryProvided,
 );
-const routedReplayWorker = EffectWorker.layer.pipe(
+
+// Restart replays exercise the continuation retry budget. A scripted refusal is permanent,
+// so retrying the same outbox effect five times per start adds no new outcome.
+const routedReplayWorker = EffectWorker.layerWithOptions({ maxAttempts: 1 }).pipe(
   Layer.provide(
     Layer.merge(
       layerStores,
