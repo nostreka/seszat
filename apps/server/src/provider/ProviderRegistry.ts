@@ -442,7 +442,11 @@ const carrySavedAntigravityAccount = (
   return { auth, status };
 };
 
-/** One failed check after a ready one is often transient, so its retained catalog stays offered. */
+/**
+ * One failed check after a ready one is often transient, so its retained catalog stays offered.
+ * A warning means the provider answered, so the catalog also outlives repeated warnings, such as
+ * Codex timing out on its model list while the machine is busy.
+ */
 const retainsReadyCatalog = (
   previousProvider: ServerProvider,
   nextProvider: ServerProvider,
@@ -455,9 +459,10 @@ const retainsReadyCatalog = (
   nextProvider.auth.status !== "unauthenticated" &&
   models.length > 0 &&
   (previousProvider.status === "ready" ||
-    // Usage and metadata updates republish the same check.
     (previousProvider.modelsRetained === true &&
-      previousProvider.checkedAt === nextProvider.checkedAt));
+      (status === "warning" ||
+        // Usage and metadata updates republish the same check.
+        previousProvider.checkedAt === nextProvider.checkedAt)));
 
 export const mergeProviderSnapshot = (
   previousProvider: ServerProvider | undefined,
