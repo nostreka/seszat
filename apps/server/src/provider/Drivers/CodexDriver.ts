@@ -371,10 +371,11 @@ export const CodexDriver: ProviderDriver<
         ),
     });
 
+    let modelDiscovery = false;
     const checkProvider = Effect.zipWith(
-      checkCodexProviderStatus(effectiveConfig, undefined, processEnv).pipe(
-        Effect.provideService(Scope.Scope, providerScope),
-      ),
+      checkCodexProviderStatus(effectiveConfig, undefined, processEnv, undefined, (enabled) => {
+        modelDiscovery = enabled;
+      }).pipe(Effect.provideService(Scope.Scope, providerScope)),
       currentCatalog,
       (draft, catalog) => stampIdentity(applyCodexModelCatalog(draft, catalog)),
       { concurrent: true },
@@ -397,7 +398,8 @@ export const CodexDriver: ProviderDriver<
       getSettings: snapshotSettings.getSettings,
       streamSettings: snapshotSettings.streamSettings,
       haveSettingsChanged: haveProviderSnapshotSettingsChanged,
-      refreshOnInterval: shouldRefreshCodexProviderOnInterval,
+      refreshOnInterval: (snapshot) =>
+        shouldRefreshCodexProviderOnInterval(snapshot, modelDiscovery),
       initialSnapshot: (settings) =>
         Effect.zipWith(
           makePendingCodexProvider(settings.provider),
