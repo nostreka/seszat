@@ -1474,6 +1474,9 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
         (yield* executeGit(
           workspacePath,
           [
+            // Otherwise Git quotes a path with letters outside ASCII, which then matches nothing.
+            "-c",
+            "core.quotePath=false",
             "--literal-pathspecs",
             "clean",
             "-n",
