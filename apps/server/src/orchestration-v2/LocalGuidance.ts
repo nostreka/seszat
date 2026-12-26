@@ -216,13 +216,14 @@ export function messageExcludesOwnerLibrary(
   if (message.senderSubject !== undefined && message.senderSubject !== thread.ownerSubject) {
     return true;
   }
-  // On an OIDC person's thread, a direct human or MCP message from the environment owner carries no
-  // senderSubject; never pull another person's library for a message they didn't send.
+  // On an OIDC person's thread, a direct human, MCP, or scheduled message from the environment
+  // owner carries no senderSubject; never pull another person's library for a message they didn't send.
   if (
     thread.ownerSubject != null &&
-    (message.createdBy === "user" || message.creationSource === "mcp") &&
+    (message.createdBy === "user" ||
+      message.creationSource === "mcp" ||
+      message.scheduledTaskId !== undefined) &&
     message.senderThreadId === undefined &&
-    message.scheduledTaskId === undefined &&
     message.notification === undefined &&
     message.senderSubject !== thread.ownerSubject
   ) {
