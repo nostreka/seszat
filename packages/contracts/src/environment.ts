@@ -107,6 +107,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   /** Serves `server.previewStorageCleanup`. */
   storageCleanupPreview: Schema.optionalKey(Schema.Boolean),
   managedStorage: Schema.optionalKey(Schema.Boolean),
+  /** Honors `managedRetention.discardLocalChanges` and `managedRetention.scratchHours`. */
+  disposableRetention: Schema.optionalKey(Schema.Boolean),
   databaseStorage: Schema.optionalKey(Schema.Boolean),
   /** Settings patches take `{ update }` text generator entries; older servers reject them. */
   textGeneratorUpdates: Schema.optionalKey(Schema.Boolean),

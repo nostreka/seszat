@@ -76,6 +76,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("ServerEnvironmen
         storageCleanupRun: true,
         storageCleanupPreview: true,
         managedStorage: true,
+        disposableRetention: true,
         projectWorktreeCleanup: true,
         worktreesDirectory: true,
         sharedSettingsSync: true,
