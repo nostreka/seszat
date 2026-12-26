@@ -263,6 +263,15 @@ it.effect("uses the palette for delegation but keeps the user's exact thread mod
       snapshots = [unsupported, provider];
       expect((yield* application).selection.instanceId).toBe(provider.instanceId);
 
+      // Tet must start where the host's default permissions are ones its only provider lacks.
+      const auto = { ...job, runtimeMode: "auto" } as const;
+      snapshots = [{ ...provider, supportedRuntimeModes: ["approval-required", "full-access"] }];
+      expect(
+        (yield* routing.independent({ ...auto, applicationAgent: true }).pipe(Effect.scoped))
+          .selection.instanceId,
+      ).toBe(provider.instanceId);
+      yield* routing.independent(auto).pipe(Effect.scoped, Effect.flip);
+
       // Tet must run on any current Codex, and an outdated one must say so before the first turn.
       snapshots = [{ ...provider, version: "0.180.0" }];
       expect((yield* application).selection.instanceId).toBe(provider.instanceId);

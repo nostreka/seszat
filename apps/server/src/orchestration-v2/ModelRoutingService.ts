@@ -314,8 +314,10 @@ function jobProviders(
     // A tool-free run carries no coding profile, so an instance reserved for applications serves it.
     const applicationRole = job.applicationAgent || (job.ephemeral && snapshot.applicationOnly);
     if (!resolveProjectProviderInstanceEnabled(settings, projectId, id, applicationRole)) continue;
+    // The SDK fills in the host's default mode, which an application neither chooses nor shows.
     if (
       runtimeMode &&
+      !job.applicationAgent &&
       snapshot.supportedRuntimeModes &&
       !snapshot.supportedRuntimeModes.includes(runtimeMode)
     )
