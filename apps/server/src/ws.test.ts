@@ -52,7 +52,11 @@ import {
   MessageId,
   mcpClientScopes,
   ProjectId,
+  CommandId,
+  LocationId,
   ThreadId,
+  AuthFilesystemWriteScope,
+  type ConversationLocationChange,
   TurnItemId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -7618,4 +7622,144 @@ it.effect("vcs.refreshStatus omits the full status payload when omitResult is tr
       { cwd: "/repo", localOnly: true },
     ]);
   }).pipe(Effect.provide(layerWorkflowRpcTest), Effect.scoped),
+);
+
+const conversationLocationRpcs = WsRpcGroup.omit(
+  ...[...WsRpcGroup.requests.keys()].filter(
+    (
+      tag,
+    ): tag is Exclude<
+      keyof typeof RpcAuthorization.RPC_REQUIRED_SCOPES,
+      typeof WS_METHODS.conversationLocationsChange | typeof WS_METHODS.conversationLocationsRetry
+    > =>
+      tag !== WS_METHODS.conversationLocationsChange &&
+      tag !== WS_METHODS.conversationLocationsRetry,
+  ),
+);
+
+it.effect(
+  "conversationLocations.change and retry allow expired-location re-prepare with orchestration:operate and require filesystem:write otherwise",
+  () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("thread-expired-auth");
+      const expiredId = LocationId.make("loc-expired");
+      const otherId = LocationId.make("loc-other");
+      const expiredOpId = CommandId.make("op-expired");
+      const attachOpId = CommandId.make("op-attach");
+      const fakeOp = (commandId: CommandId, change: ConversationLocationChange) => ({
+        commandId,
+        threadId,
+        change,
+        requestedAt: "2026-12-26T14:00:00.000Z",
+        status: "pending" as const,
+        preparation: null,
+        revision: null,
+        attachmentId: null,
+        sourceRunId: null,
+        continuationRunId: null,
+        error: null,
+      });
+      const serverBrowser = yield* ServerBrowser.ServerBrowser;
+      const makeClient = (scopes: ReadonlyArray<AuthEnvironmentScope>) => {
+        const services = Layer.mergeAll(
+          layerUnusedConfigRpcServices,
+          Layer.mock(ConversationLocations.ConversationLocationService)({
+            isExpiredLocationPrepare: (tid, locId) =>
+              Effect.succeed(tid === threadId && locId === expiredId),
+            request: (input) => Effect.succeed(fakeOp(input.commandId, input.change)),
+            operation: (tid, cid) =>
+              Effect.succeed(
+                tid !== threadId
+                  ? null
+                  : cid === expiredOpId
+                    ? fakeOp(expiredOpId, { type: "prepare", sourceLocationId: expiredId })
+                    : cid === attachOpId
+                      ? fakeOp(attachOpId, {
+                          type: "attach",
+                          role: "working",
+                          source: { type: "path", cwd: "/tmp/repo" },
+                        })
+                      : null,
+              ),
+            retry: (input) =>
+              Effect.succeed(
+                fakeOp(input.commandId, { type: "prepare", sourceLocationId: expiredId }),
+              ),
+          }),
+          Layer.mock(VcsStatusBroadcaster.VcsStatusBroadcaster)({}),
+          Layer.mock(ExternalLauncher.ExternalLauncher)({}),
+          Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+          Layer.mock(UsageLimitSources.UsageLimitSources)({}),
+          Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
+          Layer.mock(DirectEndpoints.DirectEndpoints)({}),
+          Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/unused" }),
+          Layer.mock(ThreadWorkspaceService.ThreadWorkspaceService)({}),
+          Layer.mock(ServerEnvironment.ServerEnvironment)({}),
+          Layer.mock(EnvironmentAuth.EnvironmentAuth)({}),
+        );
+        return RpcTest.makeClient(conversationLocationRpcs).pipe(
+          Effect.provide(
+            layerWsRpc(
+              {
+                sessionId: AuthSessionId.make("loc-auth-test"),
+                subject: "loc-auth-test",
+                method: "browser-session-cookie",
+                scopes,
+              },
+              serverBrowser,
+              () => Effect.void,
+              { secretReferences: true },
+            ).pipe(Layer.provide(services), Layer.merge(RpcAuthorization.layer(scopes))),
+          ),
+        );
+      };
+
+      const operateClient = yield* makeClient([
+        AuthOrchestrationReadScope,
+        AuthOrchestrationOperateScope,
+      ]);
+      const prepared = yield* operateClient[WS_METHODS.conversationLocationsChange]({
+        commandId: expiredOpId,
+        threadId,
+        change: { type: "prepare", sourceLocationId: expiredId },
+      });
+      assert.equal(prepared.commandId, expiredOpId);
+
+      const retried = yield* operateClient[WS_METHODS.conversationLocationsRetry]({
+        threadId,
+        commandId: expiredOpId,
+      });
+      assert.equal(retried.commandId, expiredOpId);
+
+      const nonExpiredErr = yield* operateClient[WS_METHODS.conversationLocationsChange]({
+        commandId: CommandId.make("op-other"),
+        threadId,
+        change: { type: "prepare", sourceLocationId: otherId },
+      }).pipe(Effect.flip);
+      assert.equal(nonExpiredErr._tag, "EnvironmentAuthorizationError");
+      if (nonExpiredErr._tag === "EnvironmentAuthorizationError") {
+        assert.equal(nonExpiredErr.requiredScope, AuthFilesystemWriteScope);
+      }
+
+      const attachRetryErr = yield* operateClient[WS_METHODS.conversationLocationsRetry]({
+        threadId,
+        commandId: attachOpId,
+      }).pipe(Effect.flip);
+      assert.equal(attachRetryErr._tag, "EnvironmentAuthorizationError");
+      if (attachRetryErr._tag === "EnvironmentAuthorizationError") {
+        assert.equal(attachRetryErr.requiredScope, AuthFilesystemWriteScope);
+      }
+
+      const fullClient = yield* makeClient([
+        AuthOrchestrationReadScope,
+        AuthOrchestrationOperateScope,
+        AuthFilesystemWriteScope,
+      ]);
+      const fullPrepared = yield* fullClient[WS_METHODS.conversationLocationsChange]({
+        commandId: CommandId.make("op-full"),
+        threadId,
+        change: { type: "prepare", sourceLocationId: otherId },
+      });
+      assert.equal(fullPrepared.commandId, CommandId.make("op-full"));
+    }).pipe(Effect.provide(layerWorkflowRpcTest), Effect.scoped),
 );

@@ -2,6 +2,7 @@ import {
   AuthEnvironmentMaintainScope,
   AuthDiagnosticsReadScope,
   AuthFilesystemReadScope,
+  AuthFilesystemWriteScope,
   AuthProvidersManageScope,
   AuthSettingsWriteScope,
   AuthAccessWriteScope,
@@ -1049,6 +1050,13 @@ it.effect("keeps a person who is not the environment owner to their own conversa
 
     expect(yield* call(WS_METHODS.subscribeVcsStatus, { cwd: "/home/owner" })).toBe(ownerOnly);
     expect(yield* call(WS_METHODS.conversationLocationsChange, { threadId: mine })).not.toBe("ran");
+    expect(
+      yield* call(WS_METHODS.conversationLocationsChange, {
+        threadId: mine,
+        change: { type: "prepare", sourceLocationId: "loc-1" },
+      }),
+    ).toBe(ownerOnly);
+    expect(yield* call(WS_METHODS.conversationLocationsRetry, { threadId: mine })).toBe(ownerOnly);
     expect(yield* call(WS_METHODS.conversationLocationsRead, { threadId: shared })).toBe(
       threadOwnerOnly,
     );
@@ -1090,4 +1098,83 @@ it.effect("keeps a person who is not the environment owner to their own conversa
     ).toBe("ran");
     expect(yield* command("thread.create", mine, { workspaceRoot: "/home/owner" })).toBe(ownerOnly);
   }),
+);
+
+it.effect(
+  "requires orchestration:operate for prepare by sourceLocationId and retry, and filesystem:write for other location changes",
+  () =>
+    Effect.gen(function* () {
+      const callWith = (
+        scopes: ReadonlyArray<Parameters<typeof RpcAuthorization.layer>[0][number]>,
+        method: string,
+        payload: unknown,
+      ) =>
+        Effect.gen(function* () {
+          const authorize = yield* RpcScopeAuthorization;
+          return yield* authorize(Effect.succeed("ran" as never), {
+            rpc: { _tag: method },
+            payload,
+          } as never).pipe(
+            Effect.match({
+              onFailure: (error) => (error as { readonly requiredScope?: string }).requiredScope,
+              onSuccess: () => "ran",
+            }),
+          );
+        }).pipe(Effect.provide(RpcAuthorization.layer(scopes)));
+
+      const threadId = ThreadId.make("thread-loc-auth");
+      const prepareById = {
+        threadId,
+        change: { type: "prepare", sourceLocationId: "loc-expired" },
+      };
+      const prepareByPath = {
+        threadId,
+        change: { type: "prepare", source: { type: "path", cwd: "/tmp/repo" } },
+      };
+      const attach = {
+        threadId,
+        change: { type: "attach", role: "working", source: { type: "path", cwd: "/tmp/repo" } },
+      };
+
+      expect(
+        yield* callWith(
+          [AuthOrchestrationReadScope],
+          WS_METHODS.conversationLocationsChange,
+          prepareById,
+        ),
+      ).toBe(AuthOrchestrationOperateScope);
+      expect(
+        yield* callWith(
+          [AuthOrchestrationOperateScope],
+          WS_METHODS.conversationLocationsChange,
+          prepareById,
+        ),
+      ).toBe("ran");
+      expect(
+        yield* callWith(
+          [AuthOrchestrationOperateScope],
+          WS_METHODS.conversationLocationsChange,
+          prepareByPath,
+        ),
+      ).toBe(AuthFilesystemWriteScope);
+      expect(
+        yield* callWith(
+          [AuthOrchestrationOperateScope],
+          WS_METHODS.conversationLocationsChange,
+          attach,
+        ),
+      ).toBe(AuthFilesystemWriteScope);
+      expect(
+        yield* callWith([AuthOrchestrationReadScope], WS_METHODS.conversationLocationsRetry, {
+          threadId,
+          commandId: "op-1",
+        }),
+      ).toBe(AuthOrchestrationOperateScope);
+      expect(
+        yield* callWith([AuthOrchestrationOperateScope], WS_METHODS.conversationLocationsRetry, {
+          threadId,
+          commandId: "op-1",
+        }),
+      ).toBe("ran");
+    }),
 );

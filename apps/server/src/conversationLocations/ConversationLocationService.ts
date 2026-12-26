@@ -100,6 +100,14 @@ export class ConversationLocationService extends Context.Service<
       threadId: ThreadId,
     ) => Effect.Effect<ConversationLocationsResult, ConversationLocationError>;
     /**
+     * Whether `sourceLocationId` is an expired working location of `threadId` or an active
+     * reference for the same repository, so re-preparing it stays within this conversation.
+     */
+    readonly isExpiredLocationPrepare: (
+      threadId: ThreadId,
+      sourceLocationId: LocationId,
+    ) => Effect.Effect<boolean, ConversationLocationError>;
+    /**
      * Validate a delegated worktree request from SQLite metadata before model allocation,
      * without fetching or creating a worktree on disk.
      */
@@ -1159,6 +1167,107 @@ export const layer = Layer.effect(
         ),
     );
 
+    const readLocations = Effect.fn("ConversationLocationService.read")((threadId: ThreadId) =>
+      wrap(
+        Effect.gen(function* () {
+          yield* threads.getThreadRecords(threadId, []);
+          const snapshot = yield* sql.withTransaction(
+            Effect.gen(function* () {
+              return {
+                entries: yield* store.list(threadId, true),
+                desiredRevision: yield* store.latestRevision(threadId),
+                appliedRevision: yield* store.appliedRevision(threadId),
+                operations: yield* store.operations(threadId),
+              };
+            }),
+          );
+          const active: Array<ConversationLocationsResult["attachments"][number]> = [];
+          const expiredCandidates: Array<ConversationLocationsResult["attachments"][number]> = [];
+          for (const entry of snapshot.entries) {
+            const isExpiredWorking =
+              entry.attachment.role === "working" &&
+              (yield* registry
+                .isRetainedMissing(entry.location)
+                .pipe(Effect.catch(() => Effect.succeed(false))));
+            if (isExpiredWorking) {
+              const stored =
+                entry.attachment.detachedAt === null
+                  ? yield* sourceStore.get(entry.location.id)
+                  : null;
+              expiredCandidates.push({
+                ...entry,
+                attachment:
+                  entry.attachment.detachedAt === null
+                    ? {
+                        ...entry.attachment,
+                        detachedAt: stored?.health.checkedAt ?? entry.attachment.attachedAt,
+                      }
+                    : entry.attachment,
+              });
+              continue;
+            }
+            if (entry.attachment.detachedAt === null) {
+              active.push(entry);
+            }
+          }
+          const activeWorking = active.filter((entry) => entry.attachment.role === "working");
+          const sameExpiredGroup = (
+            a: ConversationLocationsResult["attachments"][number],
+            b: ConversationLocationsResult["attachments"][number],
+          ): boolean =>
+            a.location.id === b.location.id ||
+            sameGitCommonDirectory(platform, a.location, b.location) ||
+            (a.location.gitCommonDirectoryIdentity === null &&
+              b.location.gitCommonDirectoryIdentity === null &&
+              a.repository?.canonicalKey !== undefined &&
+              b.repository?.canonicalKey !== undefined &&
+              a.repository.canonicalKey.toLowerCase() === b.repository.canonicalKey.toLowerCase());
+          const latestExpired: Array<ConversationLocationsResult["attachments"][number]> = [];
+          for (const entry of expiredCandidates) {
+            if (activeWorking.some((working) => sameRepository(working, entry))) continue;
+            const existingIndex = latestExpired.findIndex((existing) =>
+              sameExpiredGroup(existing, entry),
+            );
+            if (existingIndex === -1) {
+              latestExpired.push(entry);
+            } else {
+              latestExpired[existingIndex] = entry;
+            }
+          }
+          return {
+            threadId,
+            attachments: [...active, ...latestExpired],
+            desiredRevision: snapshot.desiredRevision,
+            appliedRevision: snapshot.appliedRevision,
+            operations: snapshot.operations,
+          };
+        }),
+      ),
+    );
+
+    const isExpiredLocationPrepare = Effect.fn(
+      "ConversationLocationService.isExpiredLocationPrepare",
+    )((threadId: ThreadId, sourceLocationId: LocationId) =>
+      Effect.gen(function* () {
+        const { attachments } = yield* readLocations(threadId);
+        const expiredWorking = attachments.filter(
+          (entry) => entry.attachment.detachedAt !== null && entry.attachment.role === "working",
+        );
+        if (expiredWorking.length === 0) return false;
+        if (expiredWorking.some((entry) => entry.location.id === sourceLocationId)) return true;
+        const activeRef = attachments.find(
+          (entry) =>
+            entry.attachment.detachedAt === null &&
+            entry.attachment.role === "reference" &&
+            entry.location.id === sourceLocationId,
+        );
+        return (
+          activeRef !== undefined &&
+          expiredWorking.some((expired) => sameRepository(activeRef, expired))
+        );
+      }),
+    );
+
     return ConversationLocationService.of({
       requireProviderSupport,
       request,
@@ -1193,84 +1302,8 @@ export const layer = Layer.effect(
             return operation?.threadId === threadId ? operation : null;
           }),
         ),
-      read: Effect.fn("ConversationLocationService.read")((threadId) =>
-        wrap(
-          Effect.gen(function* () {
-            yield* threads.getThreadRecords(threadId, []);
-            const snapshot = yield* sql.withTransaction(
-              Effect.gen(function* () {
-                return {
-                  entries: yield* store.list(threadId, true),
-                  desiredRevision: yield* store.latestRevision(threadId),
-                  appliedRevision: yield* store.appliedRevision(threadId),
-                  operations: yield* store.operations(threadId),
-                };
-              }),
-            );
-            const active: Array<ConversationLocationsResult["attachments"][number]> = [];
-            const expiredCandidates: Array<ConversationLocationsResult["attachments"][number]> = [];
-            for (const entry of snapshot.entries) {
-              const isExpiredWorking =
-                entry.attachment.role === "working" &&
-                (yield* registry
-                  .isRetainedMissing(entry.location)
-                  .pipe(Effect.catch(() => Effect.succeed(false))));
-              if (isExpiredWorking) {
-                const stored =
-                  entry.attachment.detachedAt === null
-                    ? yield* sourceStore.get(entry.location.id)
-                    : null;
-                expiredCandidates.push({
-                  ...entry,
-                  attachment:
-                    entry.attachment.detachedAt === null
-                      ? {
-                          ...entry.attachment,
-                          detachedAt: stored?.health.checkedAt ?? entry.attachment.attachedAt,
-                        }
-                      : entry.attachment,
-                });
-                continue;
-              }
-              if (entry.attachment.detachedAt === null) {
-                active.push(entry);
-              }
-            }
-            const activeWorking = active.filter((entry) => entry.attachment.role === "working");
-            const sameExpiredGroup = (
-              a: ConversationLocationsResult["attachments"][number],
-              b: ConversationLocationsResult["attachments"][number],
-            ): boolean =>
-              a.location.id === b.location.id ||
-              sameGitCommonDirectory(platform, a.location, b.location) ||
-              (a.location.gitCommonDirectoryIdentity === null &&
-                b.location.gitCommonDirectoryIdentity === null &&
-                a.repository?.canonicalKey !== undefined &&
-                b.repository?.canonicalKey !== undefined &&
-                a.repository.canonicalKey.toLowerCase() ===
-                  b.repository.canonicalKey.toLowerCase());
-            const latestExpired: Array<ConversationLocationsResult["attachments"][number]> = [];
-            for (const entry of expiredCandidates) {
-              if (activeWorking.some((working) => sameRepository(working, entry))) continue;
-              const existingIndex = latestExpired.findIndex((existing) =>
-                sameExpiredGroup(existing, entry),
-              );
-              if (existingIndex === -1) {
-                latestExpired.push(entry);
-              } else {
-                latestExpired[existingIndex] = entry;
-              }
-            }
-            return {
-              threadId,
-              attachments: [...active, ...latestExpired],
-              desiredRevision: snapshot.desiredRevision,
-              appliedRevision: snapshot.appliedRevision,
-              operations: snapshot.operations,
-            };
-          }),
-        ),
-      ),
+      read: readLocations,
+      isExpiredLocationPrepare,
     });
   }),
 );
