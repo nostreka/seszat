@@ -19317,6 +19317,24 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: `Thread ${command.threadId} is archived.`,
         });
       }
+      if (command.expectedLatestRunId !== undefined) {
+        const latestRun = projection.runs.reduce<OrchestrationV2Run | undefined>((latest, run) => {
+          if (
+            run.status === "rolled_back" ||
+            (run.status === "cancelled" && run.startedAt === null)
+          ) {
+            return latest;
+          }
+          return latest === undefined || run.ordinal > latest.ordinal ? run : latest;
+        }, undefined);
+        if (latestRun?.id !== command.expectedLatestRunId) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: "The thread received another run before rollback.",
+          });
+        }
+      }
       const providerThread = projection.providerThreads.find(
         (candidate) => candidate.id === projection.thread.activeProviderThreadId,
       );

@@ -4564,6 +4564,7 @@ export const OrchestrationV2Command = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("checkpoint.rollback"),
     restoreFiles: Schema.optional(Schema.Boolean),
+    expectedLatestRunId: Schema.optional(RunId),
     commandId: CommandId,
     threadId: ThreadId,
     scopeId: CheckpointScopeId,
