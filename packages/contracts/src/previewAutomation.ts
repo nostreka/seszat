@@ -24,7 +24,7 @@ const BoundedUrl = Schema.String.check(Schema.isTrimmed())
   .check(Schema.isMaxLength(2048));
 const URL_GUIDANCE = "Absolute http(s) URL, or a bare host (https; http for loopback).";
 const PROFILE_GUIDANCE =
-  "Omit for an isolated server tab. Choose a saved server profile from preview_status only when requested. For a trusted desktop browser use agent for its isolated container or shared with a URL to request a personal tab. Never retry a declined request.";
+  "Omit to let Seszat choose the browser. Use agent only for an isolated tab in a desktop Nostreka that the user allowed for this turn. A desktop that shares only personal tabs refuses it, so omit profileId then. Use shared with a URL to request a personal tab there. Choose a saved server profile from preview_status only when requested. Never retry a declined request.";
 const OptionalTimeoutMs = Schema.optional(
   Schema.Int.check(Schema.isGreaterThan(0)).check(Schema.isLessThanOrEqualTo(60_000)),
 ).annotate({ description: "Default 15000." });
@@ -114,8 +114,19 @@ export type PreviewAutomationLoadError = typeof PreviewAutomationLoadError.Type;
 
 export const PreviewAutomationStatus = Schema.Struct({
   available: Schema.Boolean,
-  browser: Schema.optional(TrimmedNonEmptyString),
+  browser: Schema.optional(TrimmedNonEmptyString).annotate({
+    description: "Where this page runs.",
+  }),
   browserAccess: Schema.optional(BrowserAccess),
+  unsupported: Schema.optional(Schema.Array(PreviewAutomationOperation)).annotate({
+    description: "Operations this page's browser cannot do.",
+  }),
+  opensIn: Schema.optional(
+    Schema.Struct({
+      website: Schema.optional(Schema.String),
+      devServer: Schema.optional(Schema.String),
+    }),
+  ).annotate({ description: "Where preview_open without a profileId opens a new page now." }),
   visible: Schema.Boolean.annotate({ description: VISIBLE_DESCRIPTION }),
   /** Set when `visible` is false for an open tab, so an agent can tell the user where to find it. */
   notVisibleReason: Schema.optional(Schema.String),
@@ -168,6 +179,7 @@ export const PreviewAutomationStatus = Schema.Struct({
     Schema.Array(
       Schema.Struct({
         tabId: PreviewTabId,
+        browser: Schema.optional(Schema.String),
         url: Schema.NullOr(Schema.String),
         openerTabId: Schema.optional(PreviewTabId),
         owner: Schema.optional(PreviewAutomationTabOwner),
@@ -792,7 +804,7 @@ export class PreviewAutomationNoAvailableHostError extends Schema.TaggedError<Pr
   {
     ...PreviewAutomationScopeErrorFields,
     browserReason: Schema.optional(
-      Schema.Literals(["disconnected", "unsupported", "unauthorized"]),
+      Schema.Literals(["disconnected", "unsupported", "unauthorized", "undecided"]),
     ),
     clientId: Schema.optional(TrimmedNonEmptyString),
     connectionId: Schema.optional(PreviewAutomationConnectionId),
@@ -807,6 +819,8 @@ export class PreviewAutomationNoAvailableHostError extends Schema.TaggedError<Pr
       return "The desktop browser or tab this request needs is not connected. Call preview_status for current tabs. preview_open with only a url or target opens a new tab that does not need it. To use a desktop tab, ask the user to open Nostreka and share it again.";
     if (this.browserReason === "unsupported")
       return `The selected browser does not allow ${this.operation}. If preview_status shows browserAccess "watch", ask the user to choose Give control. Otherwise this browser cannot do it.`;
+    if (this.browserReason === "undecided")
+      return "Nothing was opened. This conversation is available in more than one of the user's Nostreka browsers. Ask the user to choose Open new tabs here in one of them, then try again.";
     if (this.browserReason === "unauthorized")
       return "The selected browser is no longer authorized for this run.";
     return `No preview automation host is available for ${this.operation} in environment ${this.environmentId}. The server-owned browser may be starting or reconnecting. Retry preview_status, then call preview_open if no tab is available. If it remains unavailable, report the browser connection failure.`;
@@ -867,7 +881,7 @@ export class PreviewAutomationTimeoutError extends Schema.TaggedError<PreviewAut
   override get message(): string {
     // Without a remote tag the host never answered; its own timeout says what did not happen.
     if (this.remoteTag === undefined) {
-      return `Preview automation ${this.operation} got no answer from desktop client ${this.clientId} within ${this.timeoutMs}ms. Check preview_status before retrying.`;
+      return `Preview automation ${this.operation} got no answer from desktop client ${this.clientId} within ${this.timeoutMs}ms. It may still have run. Check preview_status before repeating it.`;
     }
     const remoteMessage =
       typeof this.cause === "object" &&

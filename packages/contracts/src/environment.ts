@@ -236,6 +236,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   threadModelRouting: Schema.optionalKey(Schema.Boolean),
   scopedGuidance: Schema.optionalKey(Schema.Boolean),
   browserTabs: Schema.optionalKey(Schema.Boolean),
+  /** Accepts `standing` on `preview.subscribeBrowserTabs`. Without it two desktops replace each other. */
+  standingBrowserTabs: Schema.optionalKey(Schema.Boolean),
   scopedThreadSearch: Schema.optionalKey(Schema.Boolean),
   /** Supports `includeQuestionAnswers` on `orchestration.searchThreads` and `orchestration.getMessageContext`. */
   questionAnswerSearch: Schema.optionalKey(Schema.Boolean),

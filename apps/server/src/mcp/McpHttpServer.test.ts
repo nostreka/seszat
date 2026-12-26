@@ -240,7 +240,12 @@ const snapshotResult = {
   },
 };
 
-const serveSnapshots = (clientId: string, result: unknown, personalBrowser = false) =>
+const serveSnapshots = (
+  clientId: string,
+  result: unknown,
+  personalBrowser = false,
+  options: PreviewAutomationBroker.PreviewAutomationConnectOptions = {},
+) =>
   Effect.gen(function* () {
     const broker = yield* PreviewAutomationBroker.PreviewAutomationBroker;
     const connected = yield* Deferred.make<void>();
@@ -258,7 +263,7 @@ const serveSnapshots = (clientId: string, result: unknown, personalBrowser = fal
             }
           : {}),
       },
-      { personalBrowser },
+      { personalBrowser, remoteFirefox: personalBrowser, ...options },
     );
     yield* Stream.runForEach(events, (event) => {
       if (event.type === "connected") return Deferred.succeed(connected, undefined);
@@ -407,6 +412,64 @@ it.effect("opens only loopback pages in host Chromium while no desktop is connec
     // An explicit tab keeps its place even after a desktop connects.
     expect((yield* open({ target, tabId: "host" })).structuredContent).toMatchObject(inHost);
     expect(host).toHaveLength(5);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+// Catches an agent that names no profile missing the desktop, opening the wrong computer's
+// localhost there, or an action moving to another browser because the desktop cannot do it.
+it.effect("opens pages without a profile on the desktop that takes agent tabs", () =>
+  Effect.gen(function* () {
+    const base = { available: true, visible: false, loading: false, title: null, url: null };
+    const server = yield* serveSnapshots(SERVER_BROWSER_AUTOMATION_CLIENT_ID, {
+      ...base,
+      tabId: "server",
+    });
+    const desktop = yield* serveSnapshots("desktop", { ...base, tabId: "local" }, false, {
+      threadId,
+      standing: { claimedAt: 1 },
+    });
+    const open = (args: Record<string, unknown>) => callTool("preview_open", args);
+    const local = { tabId: "local", browser: "Nostreka on the user's computer" };
+    const isolated = { profileId: "agent", reuseExistingTab: true };
+    const target = { kind: "environment-port", port: 5173 };
+    const url = "https://example.test/";
+
+    expect((yield* open({ url })).structuredContent).toMatchObject({ tabId: "local" });
+    expect((yield* open({ target })).structuredContent).toMatchObject({ tabId: "local" });
+    yield* open({ url: "localhost:5173/a?b=1" });
+    yield* callTool("preview_navigate", { tabId: "local", url: "http://127.0.0.1:5173/c" });
+    expect(desktop).toEqual([
+      { ...isolated, url },
+      { ...isolated, target },
+      { ...isolated, target: { ...target, protocol: "http", path: "/a?b=1" } },
+      { target: { ...target, protocol: "http", path: "/c" } },
+    ]);
+    expect((yield* callTool("preview_resize", { tabId: "local", mode: "fill" })).isError).toBe(
+      true,
+    );
+    expect(server).toEqual([]);
+    expect((yield* callTool("preview_status", { tabId: "local" })).structuredContent).toMatchObject(
+      { ...local, unsupported: expect.arrayContaining(["resize"]) },
+    );
+
+    // Only the host knows what a name under .localhost means, and it alone has saved profiles.
+    for (const args of [{ url: "http://app.localhost:5173/" }, { url, profileId: "saved" }])
+      expect((yield* open(args)).structuredContent).toMatchObject({ tabId: "server" });
+
+    // The owner's remote Firefox keeps websites. Development servers still open on the desktop.
+    const remote = yield* serveSnapshots(
+      SERVER_BROWSER_AUTOMATION_CLIENT_ID,
+      { ...base, tabId: "remote" },
+      true,
+    );
+    desktop.length = 0;
+    expect((yield* open({ url })).structuredContent).toMatchObject({ tabId: "remote" });
+    expect((yield* open({ target })).structuredContent).toMatchObject({ tabId: "local" });
+    expect(desktop).toEqual([{ ...isolated, target }]);
+    expect(remote).toHaveLength(1);
+    expect((yield* callTool("preview_status", {})).structuredContent).toMatchObject({
+      opensIn: { website: "Remote Firefox", devServer: local.browser },
+    });
   }).pipe(Effect.provide(layerTest)),
 );
 

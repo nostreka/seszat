@@ -13,6 +13,7 @@ import {
   WsRpcGroup,
 } from "@seszat/contracts";
 import { Deferred, Effect, Fiber, Stream } from "effect";
+import * as TestClock from "effect/testing/TestClock";
 import { PreviewTunnelDisabledError } from "../preview/PreviewTunnel.ts";
 import { browserDevServers } from "./BrowserDevServers.ts";
 import {
@@ -901,5 +902,211 @@ it.effect("keeps live browsers reachable across turns and native tab shares", ()
     expect((yield* Effect.flip(invoke("turn-3", "open"))).message).toContain(
       "server-owned browser",
     );
+  }).pipe(Effect.provide(NodeCrypto.layer)),
+);
+
+// Catches a second desktop taking over a conversation, a guess between two desktops, or a
+// withdrawn choice leaving the agent connected or ending the person's own share.
+it.effect("keeps a conversation's new tabs on the desktop where the person uses it", () =>
+  Effect.gen(function* () {
+    const broker = yield* make;
+    const environmentId = EnvironmentId.make("host");
+    const threadId = ThreadId.make("one");
+    const shell = liveThreadShell(threadId);
+    const runId = shell.activeRunId!;
+    const seen: string[] = [];
+    let silent = false;
+    let tabs = 0;
+    const answer = (name: string, tabId: string) => ({
+      available: true,
+      tabId,
+      tabs: [{ tabId, url: null }],
+      host: name,
+    });
+    const server = yield* broker.connect(
+      { clientId: SERVER_BROWSER_AUTOMATION_CLIENT_ID, environmentId },
+      { preferred: true },
+    );
+    yield* server.pipe(
+      Stream.runForEach((event) =>
+        event.type === "connected"
+          ? Effect.void
+          : broker.respond({
+              clientId: SERVER_BROWSER_AUTOMATION_CLIENT_ID,
+              connectionId: event.connectionId,
+              requestId: event.request.requestId,
+              ok: true,
+              result: answer("server", "srv"),
+            }),
+      ),
+      Effect.forkScoped,
+    );
+    // Each desktop has its own socket and proof. Only the signed header names the device.
+    const attach = Effect.fnUntraced(function* (device: string, claimedAt?: number) {
+      const proof = randomBytes(32).toString("hex");
+      const scope = { threadId, runId, access: "control" as const };
+      const session = browserTabSession(
+        broker,
+        {
+          sessionId: AuthSessionId.make(device),
+          method: "bearer-access-token",
+          subject: "owner",
+          scopes: AuthPersonClientScopes,
+        },
+        { selfSubject: null, environmentOwnerSubject: null },
+        environmentId,
+        () => Effect.succeed(shell),
+        Object.assign(() => true, { device }),
+      );
+      const ready = yield* Deferred.make<void>();
+      const tabId = `${device}-${++tabs}`;
+      const events = session.subscribe(
+        proof,
+        scope,
+        undefined,
+        claimedAt === undefined ? undefined : { claimedAt },
+      );
+      const fiber = yield* events.pipe(
+        Stream.runForEach((event) => {
+          if (event.type === "connected") return Deferred.succeed(ready, undefined);
+          seen.push(`${device}:${event.request.operation}`);
+          if (silent) return Effect.void;
+          return session.respond(proof, scope, {
+            connectionId: event.connectionId,
+            requestId: event.request.requestId,
+            ok: true,
+            result: answer(device, tabId),
+          });
+        }),
+        Effect.forkScoped,
+      );
+      yield* Deferred.await(ready);
+      return { tabId, stop: Fiber.interrupt(fiber) };
+    });
+    const invoke = (
+      operation: "open" | "status" | "click",
+      {
+        tabId,
+        input = {},
+        session = "ps",
+      }: { tabId?: string; input?: object; session?: string } = {},
+    ) =>
+      broker.invoke<{ host: string; tabs: Array<{ tabId: string }>; opensIn: object }>({
+        scope: {
+          environmentId,
+          thread: {
+            threadId,
+            providerSessionId: session,
+            providerInstanceId: shell.providerInstanceId,
+            previewExecutor: { id: "turn", runId, isCurrent: Effect.succeed(true) },
+          },
+          client: undefined,
+          issuedAt: 1,
+          requestNamespace: "test",
+          capabilities: new Set(["preview"] as const),
+        },
+        operation,
+        input,
+        ...(operation === "open" ? { desktop: { input, website: true } } : {}),
+        ...(tabId ? { tabId: PreviewTabId.make(tabId) } : {}),
+      });
+    const agent = { input: { profileId: "agent" } };
+    // The desktop has the request, and the broker waits for its answer.
+    const asked = Effect.fnUntraced(function* (request: string) {
+      for (let i = 0; i < 200 && seen.at(-1) !== request; i++) yield* Effect.yieldNow;
+      expect(seen.at(-1)).toBe(request);
+      for (let i = 0; i < 20; i++) yield* Effect.yieldNow;
+    });
+
+    // Two restored desktops and no choice: nothing opens anywhere until the person decides.
+    const mac = yield* attach("mac", 0);
+    expect((yield* invoke("open", { session: "alone" })).host).toBe("mac");
+    const linux = yield* attach("linux", 0);
+    seen.length = 0;
+    expect(yield* Effect.flip(invoke("open"))).toMatchObject({ browserReason: "undecided" });
+    expect(yield* Effect.flip(invoke("open", agent))).toMatchObject({ browserReason: "undecided" });
+    expect(seen).toEqual([]);
+    // The page that the agent already works on is context enough.
+    expect((yield* invoke("open", { session: "alone" })).host).toBe("mac");
+
+    yield* linux.stop;
+    const chosen = yield* attach("linux", 100);
+    expect((yield* invoke("open")).host).toBe("linux");
+    // Another desktop that was used earlier, or reconnects, does not take the conversation.
+    yield* mac.stop;
+    const older = yield* attach("mac", 50);
+    expect((yield* invoke("open")).host).toBe("linux");
+    expect((yield* invoke("click")).host).toBe("linux");
+    const status = yield* invoke("status");
+    expect(status.tabs.map((tab) => tab.tabId).sort()).toEqual(
+      [chosen.tabId, older.tabId, "srv"].sort(),
+    );
+    expect(status.opensIn).toMatchObject({ website: "Nostreka on the user's computer" });
+
+    // Writing on the other computer moves new tabs there. The open page stays where it is.
+    yield* older.stop;
+    const newer = yield* attach("mac", 200);
+    expect((yield* invoke("click")).host).toBe("linux");
+    expect((yield* invoke("open")).host).toBe("mac");
+    expect((yield* invoke("click", { tabId: chosen.tabId })).host).toBe("linux");
+
+    // An answer that never comes is not repeated on the other desktop or the host.
+    silent = true;
+    seen.length = 0;
+    const waiting = yield* invoke("open").pipe(Effect.flip, Effect.forkScoped);
+    yield* asked("mac:open");
+    yield* TestClock.adjust("20 seconds");
+    expect(yield* Fiber.join(waiting)).toMatchObject({ _tag: "PreviewAutomationTimeoutError" });
+    expect(seen).toEqual(["mac:open"]);
+    silent = false;
+    // The desktop that has the conversation is away, so the page opens on the host.
+    expect((yield* invoke("open")).host).toBe("server");
+    yield* newer.stop;
+
+    // A grant for one run, from a desktop that knows no standing choice, keeps working beside it.
+    const back = yield* attach("mac", 200);
+    const grant = yield* attach("old");
+    expect((yield* invoke("open", agent)).host).toBe("old");
+    expect((yield* invoke("open")).host).toBe("mac");
+    // So does the local desktop that has no operator to name it.
+    yield* grant.stop;
+    const localReady = yield* Deferred.make<void>();
+    const localEvents = yield* broker.connect({ clientId: "local", environmentId });
+    const local = yield* localEvents.pipe(
+      Stream.runForEach((event) =>
+        event.type === "connected"
+          ? Deferred.succeed(localReady, undefined).pipe(Effect.asVoid)
+          : broker.respond({
+              clientId: "local",
+              connectionId: event.connectionId,
+              requestId: event.request.requestId,
+              ok: true,
+              result: answer("local", "local-1"),
+            }),
+      ),
+      Effect.forkScoped,
+    );
+    yield* Deferred.await(localReady);
+    expect((yield* invoke("open", agent)).host).toBe("local");
+    expect((yield* invoke("open")).host).toBe("mac");
+    yield* Fiber.interrupt(local);
+    const again = yield* attach("old");
+    expect((yield* invoke("open", agent)).host).toBe("old");
+    expect((yield* invoke("open")).host).toBe("mac");
+
+    // Withdrawing the choice cuts the pending action and later ones, and leaves the grant alone.
+    silent = true;
+    const cut = yield* invoke("click", { tabId: back.tabId }).pipe(Effect.flip, Effect.forkScoped);
+    yield* asked("mac:click");
+    yield* back.stop;
+    silent = false;
+    expect(yield* Fiber.join(cut)).toMatchObject({
+      _tag: "PreviewAutomationClientDisconnectedError",
+    });
+    expect(yield* Effect.flip(invoke("click", { tabId: back.tabId }))).toMatchObject({
+      browserReason: "disconnected",
+    });
+    expect(yield* Effect.flip(invoke("click"))).toMatchObject({ browserReason: "disconnected" });
+    expect((yield* invoke("click", { tabId: again.tabId })).host).toBe("old");
   }).pipe(Effect.provide(NodeCrypto.layer)),
 );

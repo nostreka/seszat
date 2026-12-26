@@ -59,7 +59,11 @@ interface BrowserClaim extends BrowserTabScope {
   readonly person: string | null;
 }
 
-export type BrowserApproval = (claim: BrowserClaim) => boolean;
+export interface BrowserApproval {
+  (claim: BrowserClaim): boolean;
+  /** The desktop that the operator names. Trust it only after the claim is approved. */
+  readonly device?: string;
+}
 
 // The local operator alone knows the key and the real session ticket. Connect
 // carries a one-use ticket handle. Nothing on the RPC socket can set this header.
@@ -69,9 +73,16 @@ export function makeBrowserVerifier(key: Uint8Array) {
     if (!header || key.length !== 32 || tickets.length !== 1 || !tickets[0]?.trim()) return;
     const fields = /^([\w-]{43})\.([\w-]{43})\.(\d{13})\.([a-f0-9]{64})$/.exec(header);
     if (!fields?.[4]) return;
-    const [, opening, device, deadline, signature] = fields;
+    const [, opening, device = "", deadline, signature] = fields;
     const expires = Number(deadline);
-    return ({ environmentId, person, browserId, threadId, runId, access }) => {
+    const approve = ({
+      environmentId,
+      person,
+      browserId,
+      threadId,
+      runId,
+      access,
+    }: BrowserClaim) => {
       const now = Date.now();
       if (expires <= now || expires > now + 60_000 || used.has(signature)) return false;
       const expected = createHmac("sha256", key)
@@ -95,6 +106,7 @@ export function makeBrowserVerifier(key: Uint8Array) {
       used.set(signature, expires);
       return true;
     };
+    return Object.assign(approve, { device });
   };
 }
 
@@ -182,9 +194,10 @@ export function browserTabSession(
   getThread: ThreadManagementService["Service"]["getThreadShell"],
   approve?: BrowserApproval,
 ) {
-  const active = new Map<string, { scope: BrowserTabScope; connectionId: string }>();
-  const clientId = (scope: BrowserTabScope) =>
-    "thread-browser:" + digest(JSON.stringify([environmentId, scope.threadId]));
+  const active = new Map<
+    string,
+    { scope: BrowserTabScope; clientId: string; connectionId: string }
+  >();
   const current = (scope: BrowserTabScope) =>
     getThread(scope.threadId).pipe(
       Effect.map((shell) =>
@@ -201,12 +214,18 @@ export function browserTabSession(
       Effect.orElseSucceed(() => null),
     );
   return {
-    subscribe: (proof: string, scope: BrowserTabScope, operations?: readonly string[]) =>
+    subscribe: (
+      proof: string,
+      scope: BrowserTabScope,
+      operations?: readonly string[],
+      standing?: { readonly claimedAt: number },
+    ) =>
       Stream.unwrap(
         Effect.gen(function* () {
           if (
             session.method !== "bearer-access-token" ||
             !/^[0-9a-f]{64}$/.test(proof) ||
+            (standing && (scope.access !== "control" || !approve?.device)) ||
             !approve?.({
               threadId: scope.threadId,
               runId: scope.runId,
@@ -222,10 +241,24 @@ export function browserTabSession(
             operations,
             scope.access === "watch",
           );
+          // Desktops with a standing choice wait side by side. A grant for one run replaces the last.
+          const clientId =
+            "thread-browser:" +
+            digest(
+              JSON.stringify([
+                environmentId,
+                scope.threadId,
+                ...(standing ? [approve.device] : []),
+              ]),
+            );
           const events = yield* broker.connect(
-            { clientId: clientId(scope), environmentId, supportedOperations },
+            { clientId, environmentId, supportedOperations },
             {
               explainsRefusals,
+              // A desktop clock that runs ahead must not hold the thread.
+              ...(standing && {
+                standing: { claimedAt: Math.min(standing.claimedAt, Date.now()) },
+              }),
               threadId: scope.threadId,
               runId: scope.runId,
               isScopeActive: () => current(scope).pipe(Effect.map((shell) => shell !== null)),
@@ -247,7 +280,7 @@ export function browserTabSession(
           return events.pipe(
             Stream.map((event) => {
               if (event.type === "connected")
-                active.set(proof, { scope, connectionId: event.connectionId });
+                active.set(proof, { scope, clientId, connectionId: event.connectionId });
               return event;
             }),
             Stream.ensuring(Effect.sync(() => active.delete(proof))),
@@ -270,7 +303,7 @@ export function browserTabSession(
           !(yield* current(grant.scope))
         )
           return yield* denied();
-        return yield* broker.checkpoint(clientId(grant.scope), connectionId, grant.scope);
+        return yield* broker.checkpoint(grant.clientId, connectionId, grant.scope);
       }),
     respond: (
       proof: string,
@@ -286,7 +319,7 @@ export function browserTabSession(
           !(yield* current(scope))
         )
           return yield* denied();
-        return yield* broker.respond({ ...response, clientId: clientId(scope) });
+        return yield* broker.respond({ ...response, clientId: grant.clientId });
       }),
   };
 }
