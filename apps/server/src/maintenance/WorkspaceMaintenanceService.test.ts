@@ -569,6 +569,64 @@ it.effect("only expires a known private temp directory after a fresh owner and p
   ),
 );
 
+it.effect("expires subagent temp only after the configured delay and a fresh parent check", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const sql = yield* SqlClient.SqlClient;
+      const root = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "ws-child-temp-" }),
+      );
+      const folder = path.join(threadTempRoot(root, path), threadTempKey("child"));
+      yield* fs.makeDirectory(folder, { recursive: true, mode: 0o700 });
+      const closed = Date.now() + 1000;
+      const at = new Date(closed).toISOString();
+      const deadline = closed + 48 * 3_600_000;
+      const parent = JSON.stringify({ settledAt: at });
+      const child = JSON.stringify({
+        lineage: { parentThreadId: "parent", relationshipToParent: "subagent" },
+      });
+      for (const [id, payload] of [
+        ["parent", parent],
+        ["child", child],
+      ] as const) {
+        yield* sql`INSERT INTO orchestration_v2_projection_threads
+          (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+          VALUES (${id}, NULL, ${id}, 'codex', 'full-access', 'default', ${at}, ${at}, ${payload})`;
+      }
+      let scans = 0;
+      const sweep = yield* ThreadTempRetention.make({
+        processes: Effect.gen(function* () {
+          if (++scans === 2) {
+            yield* sql`UPDATE orchestration_v2_projection_threads SET payload_json = '{}' WHERE thread_id = 'parent'`.pipe(
+              Effect.orDie,
+            );
+          }
+          return { available: true, cwds: [], reason: null };
+        }),
+        terminalThreads: Effect.succeed(new Set<string>()),
+      }).pipe(Effect.provide(ServerConfig.ServerConfig.layerTest(root, root)));
+      const apply = { apply: true, now: deadline, retention: { childTempMinutes: 2880 } };
+      expect((yield* sweep({ apply: true, now: deadline })).removed).toEqual([]);
+      expect((yield* sweep({ ...apply, now: deadline - 1 })).removed).toEqual([]);
+      expect(scans).toBe(0);
+      expect((yield* sweep(apply)).removed).toEqual([]);
+      expect(scans).toBe(2);
+      expect(yield* fs.exists(folder)).toBe(true);
+      yield* sql`UPDATE orchestration_v2_projection_threads SET payload_json = ${parent} WHERE thread_id = 'parent'`;
+      yield* sql`UPDATE orchestration_v2_projection_threads SET updated_at = ${new Date(closed + 1000).toISOString()} WHERE thread_id = 'child'`;
+      expect((yield* sweep(apply)).removed).toEqual([]);
+      expect((yield* sweep({ ...apply, now: deadline + 1000 })).removed).toEqual(["child"]);
+      expect(yield* fs.exists(folder)).toBe(false);
+    }),
+  ).pipe(
+    Effect.provide(
+      Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, SqlitePersistence.layerMemory),
+    ),
+  ),
+);
+
 it.effect("deletes closed threads' folders whole only when the settings say so", () =>
   // Catches: a setting that is off deleting personal files, an open, live, pinned, shared or busy
   // owner losing its folder, a subagent outliving the thread it worked for, and a dry run promising anything but what the next applied run deletes.
