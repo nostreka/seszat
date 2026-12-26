@@ -13,8 +13,11 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
+import { ServerConfig } from "../config.ts";
+import { isScratchFolder } from "../project/ManagedProjectFolders.ts";
 import { SourceLocationRegistry } from "../sourceRecording/SourceLocationRegistry.ts";
 import { SourceRecordingService } from "../sourceRecording/SourceRecordingService.ts";
 import { ConversationLocationStore } from "./ConversationLocationStore.ts";
@@ -25,8 +28,8 @@ const locationsEqual = Schema.toEquivalence(Schema.Array(ConversationContextLoca
 const isLocationError = Schema.is(ConversationLocationError);
 
 /**
- * An ordinary folder that became a Git repository continues as that repository under a new
- * attachment. The folder's attachment stays as history with its baseline; the repository's
+ * An ordinary folder that became a Git repository, or a removed folder that was recreated,
+ * continues as that location under a new attachment. The folder's attachment stays as history with its baseline; the repository's
  * next run captures its own.
  */
 export const continueAsRepository = (
@@ -63,6 +66,8 @@ export const layer = Layer.effect(
     const sources = yield* SourceRecordingService;
     const instructions = yield* LocationInstructions;
     const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const { baseDir } = yield* ServerConfig;
     const wrap = <A, E>(effect: Effect.Effect<A, E>) =>
       effect.pipe(
         Effect.mapError((error) =>
@@ -75,6 +80,10 @@ export const layer = Layer.effect(
     const refresh = Effect.fn("ConversationContextService.refresh")(function* (
       snapshot: ConversationContextSnapshot,
     ) {
+      // Missing only when it is a removed worktree nothing could restore.
+      const ownFolder = yield* fs
+        .realPath(snapshot.executionCwd)
+        .pipe(Effect.orElseSucceed(() => null));
       const now = DateTime.formatIso(yield* DateTime.now);
       const attachments: Array<ConversationLocationAttachment> = [];
       const currentAttachments = yield* store.attachments(snapshot.threadId);
@@ -87,13 +96,18 @@ export const layer = Layer.effect(
               return yield* new ConversationLocationError({
                 message: `Attachment '${entry.attachmentId}' is no longer active.`,
               });
-            // Maintenance keeps source history but expires inactive worktrees. Remove
-            // their selection so the next turn can prepare a fresh workspace normally.
-            if (entry.role === "working" && (yield* registry.isRetainedMissing(entry.location))) {
+            // Maintenance keeps source history but expires inactive worktrees and scratch
+            // folders. Remove their selection so the next turn can prepare a fresh workspace
+            // normally. The thread's own folder was recreated before this, so it continues there.
+            const removed =
+              entry.role === "working" && (yield* registry.isRetainedMissing(entry.location));
+            if (removed && entry.location.cwd !== ownFolder) {
               attachments.push({ ...attachment, detachedAt: now });
               return null;
             }
-            const location = yield* registry.resolveCurrent(entry.location, entry.role);
+            const location = removed
+              ? yield* registry.adopt({ cwd: entry.location.cwd, mode: "working" })
+              : yield* registry.resolveCurrent(entry.location, entry.role);
             if (location.id === entry.location.id)
               return { ...entry, instructions: yield* instructions.read(location) };
             const next = continueAsRepository(attachment, location, now);
@@ -119,8 +133,10 @@ export const layer = Layer.effect(
             let snapshot = recorded ?? (yield* store.current(input.threadId));
             if (snapshot === null) return null;
             // Inherited contexts are published atomically with thread creation, without
-            // filesystem writes. Materialize their neutral runtime directory on first use.
-            yield* fs.makeDirectory(snapshot.executionCwd, { recursive: true });
+            // filesystem writes. Materialize their neutral runtime directory on first use. An
+            // empty folder in place of a removed worktree would pass for its repository.
+            if (yield* isScratchFolder(fs, path, baseDir, snapshot.executionCwd))
+              yield* fs.makeDirectory(snapshot.executionCwd, { recursive: true });
             if (recorded === null) {
               const refreshed = yield* refresh(snapshot);
               if (!locationsEqual(refreshed.locations, snapshot.locations)) {

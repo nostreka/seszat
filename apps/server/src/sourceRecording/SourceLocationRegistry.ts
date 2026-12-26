@@ -47,6 +47,10 @@ export class SourceLocationRegistry extends Context.Service<
     readonly isRetainedMissing: (
       location: SourceLocation,
     ) => Effect.Effect<boolean, SourceLocationRegistryError>;
+    /** Whether the location's Git storage is gone, or another repository took its path. */
+    readonly isRepositoryGone: (
+      location: SourceLocation,
+    ) => Effect.Effect<boolean, SourceLocationRegistryError>;
     /**
      * Validate a registered location, or adopt the Git repository its ordinary folder became
      * in place. The folder's own registration stays as history; any other change fails.
@@ -626,19 +630,41 @@ export const layer = Layer.effect(
       validate,
       resolveCurrent,
       validateRepository,
+      isRepositoryGone: Effect.fn("SourceLocationRegistry.isRepositoryGone")((location) =>
+        wrap(
+          "validateRepository",
+          location.cwd,
+          Effect.gen(function* () {
+            const common = location.gitCommonDirectory;
+            if (common === null) return false;
+            if (!(yield* fs.exists(common))) return true;
+            return !matchesDirectoryIdentity(
+              location.gitCommonDirectoryIdentity,
+              yield* directoryIdentity(common),
+            );
+          }),
+        ),
+      ),
       isRetainedMissing: Effect.fn("SourceLocationRegistry.isRetainedMissing")((location) =>
         wrap(
           "validate",
           location.cwd,
           Effect.gen(function* () {
             const stored = yield* store.get(location.id);
+            if (
+              stored === null ||
+              stored.releasePending ||
+              !sameLocation(stored.location, location) ||
+              stored.health.state !== "retained"
+            )
+              return false;
+            // Resuming recreates a thread's own folder, which is then another directory.
             return (
-              location.kind === "git-worktree" &&
-              stored !== null &&
-              !stored.releasePending &&
-              sameLocation(stored.location, location) &&
-              stored.health.state === "retained" &&
-              !(yield* fs.exists(location.cwd))
+              !(yield* fs.exists(location.cwd)) ||
+              !matchesDirectoryIdentity(
+                location.directoryIdentity,
+                yield* directoryIdentity(location.cwd),
+              )
             );
           }),
         ),

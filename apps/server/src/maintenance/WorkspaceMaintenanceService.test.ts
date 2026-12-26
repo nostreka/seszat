@@ -7,6 +7,7 @@ import { expect, it } from "@effect/vitest";
 import { DEFAULT_SERVER_SETTINGS, ThreadId } from "@seszat/contracts";
 import * as HostProcess from "@seszat/shared/HostProcess";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
@@ -17,6 +18,7 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { SourceRecordingService } from "../sourceRecording/SourceRecordingService.ts";
 import { GitVcsDriver, layer as GitVcsDriverLayer } from "../vcs/GitVcsDriver.ts";
+import { withTurnStartReservation } from "../workspace/workspaceLease.ts";
 import { ensureThreadTempDir, threadTempKey, threadTempRoot } from "../workspace/threadTempDir.ts";
 import { managedStoragePreview, make as makeReservations } from "./WorkspaceStorageReservations.ts";
 import * as ThreadTempRetention from "./ThreadTempRetention.ts";
@@ -303,6 +305,11 @@ const managedSweep = (trigger: "pressure" | "budget") =>
         expect(
           preview.largest.find((entry) => entry.threadId === "t-settled")?.reclaimableBytes,
         ).toBeNull();
+        expect(
+          preview.removals?.find((entry) => entry.threads[0]?.threadId === "t-settled"),
+        ).toMatchObject({ kind: "generated", path: wt("settled"), bytesComplete: true });
+        // Its .env stays ignored after the trim, so the applied sweep below keeps the checkout.
+        expect(preview.removals?.find((entry) => entry.path === wt("env"))?.kind).toBe("generated");
         expect(yield* fs.exists(source)).toBe(true);
       }
       yield* service.run(sweep);
@@ -560,4 +567,428 @@ it.effect("only expires a known private temp directory after a fresh owner and p
       Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, SqlitePersistence.layerMemory),
     ),
   ),
+);
+
+it.effect("deletes idle worktrees and scratch folders whole only when the settings say so", () =>
+  // Catches: a setting that is off deleting personal files, a live, pinned, shared or busy owner
+  // losing its folder, and a dry run promising anything but what the next applied run deletes.
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const sql = yield* SqlClient.SqlClient;
+      const root = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "ws-maint-discard-" }),
+      );
+      const git = (cwd: string, ...args: Array<string>) =>
+        execFileSync(
+          "git",
+          ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...args],
+          { cwd, encoding: "utf8" },
+        );
+      const repo = path.join(root, "repo");
+      const wt = (name: string) => path.join(root, "worktrees", "repo", name);
+      const scratch = (name: string) => path.join(root, "scratch", name);
+      yield* fs.makeDirectory(repo);
+      git(repo, "init", "-q", "-b", "main");
+      yield* fs.writeFileString(path.join(repo, ".gitignore"), ".env\n");
+      git(repo, "add", ".");
+      git(repo, "commit", "-qm", "init");
+
+      const nowMs = Date.now() + 4 * 86_400_000;
+      const ago = (hours: number) => new Date(nowMs - hours * 3_600_000).toISOString();
+      const thread = (id: string, workspaceRoot: string, hours: number, payload: object = {}) =>
+        sql`INSERT INTO orchestration_v2_projection_threads
+          (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+          VALUES (${id}, NULL, ${`Title ${id}`}, 'codex', 'full-access', 'default', ${ago(hours)}, ${ago(hours)}, ${JSON.stringify({ workspaceRoot, ...payload })})`;
+      const running = (id: string) =>
+        sql`INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+          VALUES (${`run-${id}`}, ${id}, 1, 'codex', 'running', ${ago(72)}, '{}')`;
+      const project = (id: string, workspaceRoot: string) =>
+        sql`INSERT INTO projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at)
+          VALUES (${id}, ${id}, ${workspaceRoot}, '[]', ${ago(72)}, ${ago(72)})`;
+
+      const kept = ["pinned", "running", "queued", "busy", "shared", "recent", "project"];
+      for (const place of ["w", "s"] as const) {
+        const folder = place === "w" ? wt : scratch;
+        for (const name of ["idle", ...kept]) {
+          const id = `${place}-${name}`;
+          if (place === "w") git(repo, "worktree", "add", "-q", "-b", name, wt(name));
+          else {
+            yield* fs.makeDirectory(scratch(name), { recursive: true });
+            git(scratch(name), "clone", "-q", repo, "clone");
+          }
+          const checkout = place === "w" ? wt(name) : path.join(scratch(name), "clone");
+          yield* fs.writeFileString(path.join(checkout, ".gitignore"), ".env\nchanged\n");
+          yield* fs.writeFileString(path.join(checkout, "untracked"), "x".repeat(5000));
+          yield* fs.writeFileString(path.join(checkout, ".env"), "KEEP=personal\n");
+          yield* thread(id, folder(name), name === "recent" ? 47 : 72, {
+            ...(name === "pinned" && { pinnedAt: ago(72) }),
+            ...(name === "idle" && { ownerSubject: "someone-else" }),
+          });
+          if (name === "shared") yield* thread(`${id}-2`, path.join(folder(name), "sub"), 2);
+          if (name === "running") yield* running(id);
+          if (name === "queued") {
+            yield* running(id);
+            yield* sql`UPDATE orchestration_v2_projection_runs SET status = 'queued' WHERE thread_id = ${id}`;
+          }
+          if (name === "project") yield* project(id, path.join(folder(name), "inner"));
+        }
+      }
+      git(repo, "worktree", "add", "-q", "--detach", wt("detached"));
+      git(wt("detached"), "commit", "-q", "--allow-empty", "-m", "only here");
+      yield* thread("w-detached", wt("detached"), 72);
+      git(repo, "worktree", "add", "-q", "--detach", wt("locked"));
+      git(repo, "worktree", "lock", wt("locked"));
+      yield* thread("w-locked", wt("locked"), 72);
+      // Outside the managed folder nothing is disposable, whatever its owner looks like.
+      git(repo, "worktree", "add", "-q", "-b", "outside", path.join(root, "outside"));
+      yield* fs.writeFileString(path.join(root, "outside", "untracked"), "personal");
+      yield* thread("w-outside", path.join(root, "outside"), 72);
+      yield* fs.makeDirectory(scratch("unowned"));
+      yield* fs.symlink(repo, scratch("link"));
+      yield* thread("s-link", scratch("link"), 72);
+      // A worktree of a repository elsewhere, whose .git is a file.
+      git(repo, "worktree", "add", "-q", "--detach", path.join(scratch("idle"), "checkout"));
+      // A read-only tree, as Go's module cache writes it.
+      const readOnly = path.join(scratch("idle"), "module");
+      yield* fs.makeDirectory(readOnly);
+      yield* fs.writeFileString(path.join(readOnly, "file"), "data");
+      yield* fs.chmod(readOnly, 0o555);
+      // A clone outlives its own idle thread while any worktree that stays depends on it.
+      for (const [name, linked] of [
+        ["source", path.join(root, "linked")],
+        ["spent", wt("spent")],
+      ] as const) {
+        yield* fs.makeDirectory(scratch(name));
+        git(scratch(name), "clone", "-q", repo, "clone");
+        git(path.join(scratch(name), "clone"), "worktree", "add", "-q", "-b", name, linked);
+        yield* thread(`s-${name}`, scratch(name), 72);
+      }
+      yield* thread("w-spent", wt("spent"), 72);
+
+      const snapshots: Array<readonly [string, boolean | undefined]> = [];
+      let available = true;
+      const service = yield* WorkspaceMaintenanceService.make({
+        homeDir: root,
+        nowMs: Effect.succeed(nowMs),
+        processCwds: Effect.sync(() => ({
+          available,
+          cwds: [path.join(wt("busy"), "file"), path.join(scratch("busy"), "file")],
+          reason: available ? null : "Process scan unavailable",
+        })),
+        disk: Effect.succeed({ freeBytes: 1, totalBytes: 2, used: 0.5 }),
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            GitVcsDriverLayer,
+            Layer.mock(SourceRecordingService)({
+              beforeRemove: ({ path: removed, snapshot }) =>
+                Effect.sync(() => void snapshots.push([path.relative(root, removed), snapshot])),
+            }),
+            ProcessRunner.layer,
+          ).pipe(Layer.provideMerge(ServerConfig.ServerConfig.layerTest(root, root))),
+        ),
+      );
+      const folders = [
+        ...["idle", "detached", "locked", "spent", ...kept].map(wt),
+        ...["idle", "unowned", "link", "source", "spent", ...kept].map(scratch),
+        path.join(root, "outside"),
+      ];
+      const present = Effect.filter(folders, (folder) => fs.exists(folder));
+      const off = { managedOnly: true, retention: { inactiveHours: 48 } };
+      const on = {
+        managedOnly: true,
+        retention: { inactiveHours: 48, discardLocalChanges: true, scratchHours: 48 },
+      };
+
+      expect(
+        (yield* service.run({ ...off, apply: false })).entries.flatMap((entry) =>
+          entry.removal ? [entry.path] : [],
+        ),
+      ).toEqual([wt("spent")]);
+      git(path.join(scratch("spent"), "clone"), "worktree", "lock", wt("spent"));
+      yield* service.run({ ...off, apply: true });
+      expect(yield* present).toEqual(folders);
+
+      available = false;
+      yield* service.run({ ...on, apply: true });
+      expect(yield* present).toEqual(folders);
+      available = true;
+      expect(
+        (yield* service.run({ ...on, apply: false })).entries.find(
+          (entry) => entry.path === scratch("spent"),
+        )?.reason,
+      ).toBe(`A repository in the scratch folder serves the worktree ${wt("spent")}.`);
+      git(path.join(scratch("spent"), "clone"), "worktree", "unlock", wt("spent"));
+
+      const observations = path.join(root, "userdata", "workspace-maintenance.json");
+      const before = yield* fs.readFileString(observations).pipe(Effect.option);
+      const dry = yield* service.run({ ...on, apply: false, measureMs: 60_000 });
+      expect(yield* present).toEqual(folders);
+      expect(yield* fs.readFileString(observations).pipe(Effect.option)).toEqual(before);
+      const promised = dry.entries.filter((entry) => entry.removal);
+      expect(
+        promised.map((entry) => [path.relative(root, entry.path), entry.removal?.kind]).toSorted(),
+      ).toEqual([
+        ["scratch/idle", "scratch"],
+        ["scratch/spent", "scratch"],
+        ["worktrees/repo/detached", "worktree"],
+        ["worktrees/repo/idle", "worktree"],
+        ["worktrees/repo/spent", "worktree"],
+      ]);
+      for (const entry of promised) {
+        expect(entry.removal?.bytesComplete).toBe(true);
+        if (path.basename(entry.path) !== "idle") continue;
+        expect(entry.removal?.bytes).toBeGreaterThanOrEqual(5000);
+        expect(entry.removal?.threads).toEqual([
+          expect.objectContaining({
+            title: expect.stringMatching(/^Title [ws]-idle$/),
+            ownerSubject: "someone-else",
+          }),
+        ]);
+      }
+
+      const applied = yield* service.run({ ...on, apply: true });
+      expect(
+        applied.entries
+          .filter((entry) => entry.status === "removed")
+          .map((entry) => entry.path)
+          .toSorted(),
+      ).toEqual(promised.map((entry) => entry.path).toSorted());
+      expect(applied.status).toBe("completed");
+      const gone = new Set(promised.map((entry) => entry.path));
+      expect(yield* present).toEqual(folders.filter((folder) => !gone.has(folder)));
+      expect(yield* fs.readDirectory(path.join(root, "scratch"))).not.toContainEqual(
+        expect.stringContaining(".removing-"),
+      );
+      for (const name of kept)
+        for (const checkout of [wt(name), path.join(scratch(name), "clone")])
+          expect(yield* fs.exists(path.join(checkout, ".env"))).toBe(true);
+      expect(git(repo, "rev-parse", "--verify", "-q", "refs/heads/idle").trim()).not.toBe("");
+      expect(snapshots.toSorted()).toEqual([
+        ["scratch/idle", false],
+        ["scratch/spent", false],
+        ["worktrees/repo/detached", false],
+        ["worktrees/repo/idle", false],
+        ["worktrees/repo/spent", false],
+      ]);
+    }),
+  ).pipe(
+    Effect.provide(
+      Layer.mergeAll(
+        ProcessRunner.layer.pipe(Layer.provideMerge(NodeServices.layer)),
+        NodeCrypto.layer,
+        SqlitePersistence.layerMemory,
+      ),
+    ),
+  ),
+);
+
+/** A repository, idle threads and a service over a fixed clock for one disposable Seszat home. */
+const retentionFixture = Effect.fn(function* (options?: {
+  readonly symlinkedBase?: boolean;
+  readonly beforeRemove?: (folder: string) => Effect.Effect<void>;
+}) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const sql = yield* SqlClient.SqlClient;
+  const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: "ws-maint-" }));
+  const base = options?.symlinkedBase ? `${root}-link` : root;
+  if (options?.symlinkedBase) {
+    yield* fs.symlink(root, base);
+    yield* Effect.addFinalizer(() => fs.remove(base).pipe(Effect.ignore));
+  }
+  const git = (cwd: string, ...args: Array<string>) =>
+    execFileSync(
+      "git",
+      ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...args],
+      { cwd, encoding: "utf8" },
+    );
+  const repo = path.join(root, "repo");
+  yield* fs.makeDirectory(repo);
+  git(repo, "init", "-q", "-b", "main");
+  yield* fs.writeFileString(path.join(repo, ".gitignore"), "node_modules/\n");
+  git(repo, "add", ".");
+  git(repo, "commit", "-qm", "init");
+  const clock = { nowMs: Date.now() + 4 * 86_400_000 };
+  const busy: Array<string> = [];
+  const thread = (id: string, workspaceRoot: string, hours: number) => {
+    const at = new Date(clock.nowMs - hours * 3_600_000).toISOString();
+    return sql`INSERT INTO orchestration_v2_projection_threads
+      (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+      VALUES (${id}, NULL, ${id}, 'codex', 'full-access', 'default', ${at}, ${at}, ${JSON.stringify({ workspaceRoot })})`;
+  };
+  const service = yield* WorkspaceMaintenanceService.make({
+    homeDir: root,
+    nowMs: Effect.sync(() => clock.nowMs),
+    processCwds: Effect.sync(() => ({ available: true, cwds: [...busy], reason: null })),
+    disk: Effect.succeed({ freeBytes: 1, totalBytes: 2, used: 0.5 }),
+  }).pipe(
+    Effect.provide(
+      Layer.mergeAll(
+        GitVcsDriverLayer,
+        Layer.mock(SourceRecordingService)({
+          beforeRemove: (input) => options?.beforeRemove?.(input.path) ?? Effect.void,
+        }),
+        ProcessRunner.layer,
+      ).pipe(Layer.provideMerge(ServerConfig.ServerConfig.layerTest(root, base))),
+    ),
+  );
+  return { fs, path, sql, root, base, repo, git, clock, busy, thread, service };
+});
+const retentionLayer = Layer.mergeAll(
+  ProcessRunner.layer.pipe(Layer.provideMerge(NodeServices.layer)),
+  NodeCrypto.layer,
+  SqlitePersistence.layerMemory,
+);
+
+it.effect("keeps a folder whose thread resumes before the removal and holds later turns back", () =>
+  // Catches: a turn recorded while the final snapshot waits losing its folder, and a turn that
+  // starts during the removal running in a folder that is about to disappear.
+  Effect.gen(function* () {
+    const resume = (id: string) =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+          VALUES (${`run-${id}`}, ${id}, 1, 'codex', 'starting', '2026-12-25T00:00:00.000Z', '{}')`;
+      }).pipe(Effect.orDie);
+    const context = yield* Effect.context<SqlClient.SqlClient>();
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const turns: Array<Fiber.Fiber<boolean>> = [];
+    const fixture = yield* retentionFixture({
+      beforeRemove: (folder) =>
+        Effect.gen(function* () {
+          const name = path.basename(folder);
+          if (name.startsWith("resumed")) return yield* resume(name);
+          turns.push(
+            yield* withTurnStartReservation(
+              fs,
+              path,
+              folder,
+              fs.exists(folder).pipe(Effect.orDie),
+            ).pipe(Effect.forkDetach),
+          );
+          yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 50)));
+        }).pipe(Effect.provideContext(context)),
+    });
+    const { root, repo, git, thread, service } = fixture;
+    const folders = ["scratch", "worktrees/repo"].flatMap((place) =>
+      ["resumed", "later"].map((name) => path.join(root, place, `${name}-${place.slice(0, 1)}`)),
+    );
+    for (const folder of folders) {
+      if (folder.includes("scratch")) yield* fs.makeDirectory(folder, { recursive: true });
+      else git(repo, "worktree", "add", "-q", "-b", path.basename(folder), folder);
+      yield* thread(path.basename(folder), folder, 72);
+    }
+    yield* service.run({
+      apply: true,
+      managedOnly: true,
+      retention: { inactiveHours: 48, discardLocalChanges: true, scratchHours: 48 },
+    });
+    expect(yield* Effect.filter(folders, (folder) => fs.exists(folder))).toEqual(
+      folders.filter((folder) => path.basename(folder).startsWith("resumed")),
+    );
+    expect(yield* Effect.forEach(turns, (turn) => Fiber.join(turn))).toEqual([false, false]);
+  }).pipe(Effect.scoped, Effect.provide(retentionLayer)),
+);
+
+it.effect.each([
+  ["the limit", { retention: { inactiveHours: 48 } }],
+  ["the budget", { budgetGiB: 0 }],
+] as const)("promises exactly what a sweep under %s then removes", ([, settings]) =>
+  // Catches: a preview that counts a repository nested in dependencies as cleared, or forgets
+  // that clearing dependencies is what makes a checkout removable.
+  Effect.gen(function* () {
+    const { fs, path, sql, root, repo, git, thread, service } = yield* retentionFixture();
+    const wt = (name: string) => path.join(root, "worktrees", "repo", name);
+    for (const name of ["plain", "nested", "project"]) {
+      git(repo, "worktree", "add", "-q", "-b", name, wt(name));
+      const modules = path.join(wt(name), "node_modules");
+      yield* fs.makeDirectory(path.join(modules, "package"), { recursive: true });
+      yield* fs.writeFileString(path.join(modules, "package", "index.js"), "");
+      if (name === "nested") {
+        git(path.join(modules, "package"), "init", "-q");
+        git(path.join(modules, "package"), "commit", "-q", "--allow-empty", "-m", "local");
+      }
+      yield* thread(name, wt(name), 72);
+    }
+    yield* sql`INSERT INTO projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at)
+      VALUES ('p', 'p', ${path.join(wt("project"), "app")}, '[]', '2026-12-25', '2026-12-25')`;
+    // A budget only considers checkouts an earlier sweep has seen.
+    yield* service.run({
+      apply: true,
+      managedOnly: true,
+      retention: { buildHours: 999, dependencyHours: 999, finishedHours: 999, inactiveHours: 999 },
+    });
+    const dry = yield* service.run({ ...settings, apply: false, managedOnly: true });
+    const applied = yield* service.run({ ...settings, apply: true, managedOnly: true });
+    const whole = dry.entries.flatMap((entry) =>
+      entry.removal?.kind === "worktree" ? [entry.path] : [],
+    );
+    expect(whole).toEqual([wt("plain")]);
+    expect(
+      applied.entries.flatMap((entry) => (entry.status === "removed" ? [entry.path] : [])),
+    ).toEqual(whole);
+    expect(yield* fs.exists(path.join(wt("project"), "node_modules", "package"))).toBe(true);
+  }).pipe(Effect.scoped, Effect.provide(retentionLayer)),
+);
+
+it.effect("counts idle time from the last activity, whatever the thread changed before it", () =>
+  // Catches: the first reading of files after an active spell passing for new activity, which
+  // would keep a worktree for up to twice its limit.
+  Effect.gen(function* () {
+    const { fs, path, root, repo, git, clock, thread, service } = yield* retentionFixture();
+    const folder = path.join(root, "worktrees", "repo", "worked");
+    git(repo, "worktree", "add", "-q", "-b", "worked", folder);
+    git(folder, "commit", "-q", "--allow-empty", "-m", "unmerged");
+    yield* thread("worked", folder, 30);
+    const sweep = service.run({
+      apply: true,
+      managedOnly: true,
+      retention: { inactiveHours: 48, discardLocalChanges: true },
+    });
+    yield* sweep;
+    yield* fs.writeFileString(path.join(folder, "result"), "work");
+    const sql = yield* SqlClient.SqlClient;
+    const active = new Date(clock.nowMs).toISOString();
+    yield* sql`UPDATE orchestration_v2_projection_threads SET updated_at = ${active}`;
+    yield* sweep;
+    for (const hours of [30, 47]) {
+      clock.nowMs = Date.parse(active) + hours * 3_600_000;
+      yield* sweep;
+      expect(yield* fs.exists(folder)).toBe(true);
+    }
+    clock.nowMs = Date.parse(active) + 49 * 3_600_000;
+    yield* sweep;
+    expect(yield* fs.exists(folder)).toBe(false);
+  }).pipe(Effect.scoped, Effect.provide(retentionLayer)),
+);
+
+it.effect("protects folders used through their real path when the home is a symlink", () =>
+  Effect.gen(function* () {
+    const { fs, path, sql, root, base, busy, thread, service } = yield* retentionFixture({
+      symlinkedBase: true,
+    });
+    const names = ["idle", "busy", "project", ".removing-busy", ".removing-done"];
+    for (const name of names) {
+      yield* fs.makeDirectory(path.join(root, "scratch", name), { recursive: true });
+      yield* thread(name, path.join(base, "scratch", name), 72);
+    }
+    yield* fs.symlink(path.join(root, "repo"), path.join(root, "scratch", ".removing-link"));
+    busy.push(
+      ...["busy", ".removing-busy"].map((name) => path.join(root, "scratch", name, "file")),
+    );
+    yield* sql`INSERT INTO projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at)
+      VALUES ('p', 'p', ${path.join(base, "scratch", "project")}, '[]', '2026-12-25', '2026-12-25')`;
+    yield* service.run({ apply: true, managedOnly: true, retention: { scratchHours: 48 } });
+    expect((yield* fs.readDirectory(path.join(root, "scratch"))).toSorted()).toEqual([
+      ".removing-busy",
+      ".removing-link",
+      "busy",
+      "project",
+    ]);
+    expect(yield* fs.exists(path.join(root, "repo", ".git"))).toBe(true);
+  }).pipe(Effect.scoped, Effect.provide(retentionLayer)),
 );

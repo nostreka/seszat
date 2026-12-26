@@ -84,8 +84,13 @@ export class SourceRecordingService extends Context.Service<
       readonly locationId: LocationId;
       readonly key: string;
     }) => Effect.Effect<SourceRecordingEvent, SourceRecordingError>;
+    /**
+     * Take the final snapshot of every location in a folder that is about to be removed. With
+     * `snapshot: false` its unrecorded changes are disposable: keep only the existing history.
+     */
     readonly beforeRemove: (input: {
       readonly path: string;
+      readonly snapshot?: boolean;
     }) => Effect.Effect<void, SourceRecordingError>;
     readonly releaseThread: (threadId: ThreadId) => Effect.Effect<void, SourceRecordingError>;
     /**
@@ -861,6 +866,12 @@ export const layer = Layer.effect(
         ? health(location, "incomplete", unfinishedCallbacks)
         : health(location, "ready");
     });
+    // A clone removed with its folder took its recorded refs along: nothing is left to check,
+    // also when the thread has cloned to the same path again since.
+    const removedWithRepository = (
+      location: SourceLocation,
+      { state }: { readonly state: string },
+    ) => (state === "retained" ? registry.isRepositoryGone(location) : Effect.succeed(false));
     const reconcileLocation = (location: SourceLocation) =>
       failLocation(
         location,
@@ -870,6 +881,7 @@ export const layer = Layer.effect(
           // working adoption.
           if (previous === null || previous.releasePending || previous.health.state === "read-only")
             return;
+          if (yield* removedWithRepository(location, previous.health)) return;
           const available = yield* Effect.result(registry.validate(location));
           if (available._tag === "Failure") {
             if (
@@ -1347,6 +1359,10 @@ export const layer = Layer.effect(
             } of yield* store.list()) {
               if (!within(path, location.cwd)) continue;
               if (releasePending || previousHealth.state === "read-only") continue;
+              if (input.snapshot === false) {
+                yield* health(location, "retained");
+                continue;
+              }
               const validation = yield* Effect.result(registry.validate(location));
               if (validation._tag === "Failure") {
                 const missing = yield* io(() => pathMissing(location.cwd));
@@ -1367,7 +1383,7 @@ export const layer = Layer.effect(
                 return yield* validation.failure;
               }
               yield* captureLocation(location, null, `remove-${NodeCrypto.randomUUID()}`);
-              if (location.kind === "git-worktree") yield* health(location, "retained");
+              yield* health(location, "retained");
             }
           }),
         ),
@@ -1382,7 +1398,9 @@ export const layer = Layer.effect(
               // Reference-only adoption never installs a recorder. Recorded sources
               // keep their recording state after their last baseline is purged.
               const recorded =
-                location.kind === "git-worktree" && stored.health.state !== "read-only";
+                location.kind === "git-worktree" &&
+                stored.health.state !== "read-only" &&
+                !(yield* removedWithRepository(location, stored.health));
               if (!stored.releasePending) {
                 if (recorded) yield* reconcileLocation(location);
                 yield* store.beginRelease(location.id, threadId);

@@ -232,6 +232,7 @@ export const make = Effect.gen(function* () {
       storageCleanupRun: true,
       storageCleanupPreview: true,
       managedStorage: true,
+      disposableRetention: true,
       databaseStorage: true,
       textGeneratorUpdates: true,
       agentMcpServerUpdates: true,

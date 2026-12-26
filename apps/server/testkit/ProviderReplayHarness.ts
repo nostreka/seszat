@@ -63,6 +63,7 @@ import * as ProjectionStore from "../src/orchestration-v2/ProjectionStore.ts";
 import type * as ProviderAdapterRegistry from "../src/orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ProviderRuntimeRecoveryService from "../src/orchestration-v2/ProviderRuntimeRecoveryService.ts";
 import type * as ProviderSessionManager from "../src/orchestration-v2/ProviderSessionManager.ts";
+import * as ProjectService from "../src/project/ProjectService.ts";
 import * as ProviderTurnStartServiceTestkit from "./ProviderTurnStartFixtures.ts";
 import * as RuntimeLayer from "../src/orchestration-v2/runtimeLayer.ts";
 import type { OwnerInstructions } from "../src/orchestration-v2/OwnerInstructions.ts";
@@ -200,6 +201,8 @@ export interface ProviderReplayLayerOptions {
   readonly modelRoutingEffects?: Layer.Layer<ModelRoutingService | ProviderRegistry>;
   readonly managedFolders?: Layer.Layer<ManagedProjectFolders.ManagedProjectFolders>;
   readonly conversationContext?: ConversationContextSnapshot;
+  /** The projects worktree recovery finds; without it there are none. */
+  readonly projectService?: Layer.Layer<ProjectService.ProjectService>;
   readonly runContinuationWorker?: boolean;
   readonly databaseLayer?: Layer.Layer<
     SqlClient.SqlClient,
@@ -493,6 +496,7 @@ export function layerWithRegistry<Error>(
     Layer.provide(Layer.mock(WorkspaceStorageReservations)({ reserve: () => Effect.void })),
     Layer.provide(sourceLocationStoreLayer),
     Layer.provide(conversationLocationStoreLayer),
+    Layer.provide(options.projectService ?? Layer.empty),
     Layer.provide(ProviderTurnStartServiceTestkit.layer),
     Layer.provide(
       Layer.mergeAll(
