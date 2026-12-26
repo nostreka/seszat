@@ -13442,6 +13442,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       for (const { thread_id, role } of roles) {
         if (role !== null && !roleOf.has(thread_id)) roleOf.set(thread_id, role);
       }
+      const remote = yield* sql<{ readonly thread_id: string; readonly child: string }>`
+        SELECT DISTINCT thread_id, json_extract(payload_json, '$.remoteChild.threadId') AS child
+        FROM orchestration_v2_projection_subagents
+        WHERE thread_id IN (SELECT value FROM json_each(${ids})) AND child_thread_id IS NULL
+          AND json_extract(payload_json, '$.routing.requirements.role') = 'reviewer'
+          AND json_extract(payload_json, '$.remoteChild.threadId') IS NOT NULL
+      `;
+      const remoteOf = Map.groupBy(remote, (row) => row.thread_id);
       const rows = yield* sql<{ readonly thread_id: string; readonly turn: string }>`
         SELECT thread_id, json_object(
           'status', status, 'startedAt', started_at, 'completedAt', completed_at,
@@ -13453,10 +13461,18 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           AND (completed_at IS NULL OR julianday(completed_at) > julianday(${since}))
         ORDER BY started_at
       `;
-      const found: Record<string, { role?: string; turns: Array<unknown> }> = {};
+      const found: Record<
+        string,
+        { role?: string; remoteReviewThreadIds?: Array<string>; turns: Array<unknown> }
+      > = {};
       for (const { thread_id, turn } of rows) {
         const role = roleOf.get(thread_id);
-        found[thread_id] ??= { ...(role !== undefined && { role }), turns: [] };
+        const reviews = remoteOf.get(thread_id)?.map((row) => row.child);
+        found[thread_id] ??= {
+          ...(role !== undefined && { role }),
+          ...(reviews && { remoteReviewThreadIds: reviews }),
+          turns: [],
+        };
         // SQL gives null for what the turn did not record.
         const { model, usage, ...rest } = JSON.parse(turn);
         found[thread_id].turns.push({ ...rest, ...(model && { model }), ...(usage && { usage }) });

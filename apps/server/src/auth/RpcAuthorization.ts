@@ -463,6 +463,7 @@ const PERSON_READS: ReadonlySet<string> = new Set([
   ORCHESTRATION_V2_WS_METHODS.getThreadFamily,
   ORCHESTRATION_V2_WS_METHODS.getThreadTitles,
   ORCHESTRATION_V2_WS_METHODS.getThreadLinkMetadata,
+  ORCHESTRATION_V2_WS_METHODS.getThreadTurnUsage,
   ORCHESTRATION_V2_WS_METHODS.getOlderSettledThreads,
   ORCHESTRATION_V2_WS_METHODS.getArchivedShellSnapshot,
   ORCHESTRATION_V2_WS_METHODS.getTurnItem,

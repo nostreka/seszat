@@ -5309,6 +5309,8 @@ export type OrchestrationV2GetThreadTurnUsageInput =
 export const OrchestrationV2ThreadTurnUsage = Schema.Struct({
   /** The role its parent delegated it with. */
   role: DelegationRoutingRequirements.fields.role,
+  /** Threads it delegated as a reviewer to another environment, which does not know their role. */
+  remoteReviewThreadIds: Schema.optional(Schema.Array(ThreadId)),
   turns: Schema.Array(
     Schema.Struct({
       status: OrchestrationV2ProviderTurn.fields.status,
