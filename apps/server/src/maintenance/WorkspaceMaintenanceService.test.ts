@@ -18,7 +18,7 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { SourceRecordingService } from "../sourceRecording/SourceRecordingService.ts";
 import { GitVcsDriver, layer as GitVcsDriverLayer } from "../vcs/GitVcsDriver.ts";
-import { withTurnStartReservation } from "../workspace/workspaceLease.ts";
+import { withTerminalLease, withTurnStartReservation } from "../workspace/workspaceLease.ts";
 import { ensureThreadTempDir, threadTempKey, threadTempRoot } from "../workspace/threadTempDir.ts";
 import { managedStoragePreview, make as makeReservations } from "./WorkspaceStorageReservations.ts";
 import * as ThreadTempRetention from "./ThreadTempRetention.ts";
@@ -863,6 +863,8 @@ it.effect("deletes closed threads' folders whole only when the settings say so",
 /** A repository, settled threads and a service over a fixed clock for one disposable Seszat home. */
 const retentionFixture = Effect.fn(function* (options?: {
   readonly symlinkedBase?: boolean;
+  /** Keeps worktrees and scratch folders in `disk`, as on a machine with a separate work disk. */
+  readonly symlinkedFolders?: boolean;
   readonly beforeRemove?: (folder: string) => Effect.Effect<void>;
 }) {
   const fs = yield* FileSystem.FileSystem;
@@ -874,6 +876,11 @@ const retentionFixture = Effect.fn(function* (options?: {
     yield* fs.symlink(root, base);
     yield* Effect.addFinalizer(() => fs.remove(base).pipe(Effect.ignore));
   }
+  if (options?.symlinkedFolders)
+    for (const name of ["worktrees", "scratch"]) {
+      yield* fs.makeDirectory(path.join(root, "disk", name), { recursive: true });
+      yield* fs.symlink(path.join(root, "disk", name), path.join(root, name));
+    }
   const git = (cwd: string, ...args: Array<string>) =>
     execFileSync(
       "git",
@@ -1267,5 +1274,52 @@ it.effect("keeps given-up files when the thread is opened again right before the
     });
     expect(reopened).toEqual([worktree, scratch]);
     for (const folder of reopened) expect(yield* fs.exists(folder)).toBe(true);
+  }).pipe(Effect.scoped, Effect.provide(retentionLayer)),
+);
+
+it.effect("cleans worktrees and scratch folders kept on another disk behind a symlink", () =>
+  // Catches: Git names the real folder of a worktree, which then never counts as a managed one.
+  Effect.gen(function* () {
+    const { fs, path, root, repo, git, thread, service } = yield* retentionFixture({
+      symlinkedFolders: true,
+    });
+    const at = (...parts: Array<string>) => path.join(root, ...parts);
+    const folders = [at("worktrees", "old"), at("worktrees", "new"), at("scratch", "idle")];
+    git(repo, "worktree", "add", "-q", "-b", "old", folders[0]!);
+    git(repo, "worktree", "add", "-q", "-b", "new", folders[1]!);
+    yield* fs.makeDirectory(folders[2]!);
+    yield* thread("old", folders[0]!, 72);
+    yield* thread("new", folders[1]!, 1);
+    yield* thread("idle", folders[2]!, 72);
+    const sweep = {
+      managedOnly: true,
+      retention: { finishedHours: 48, discardLocalChanges: true, scratchHours: 48 },
+    };
+    const dry = yield* service.run({ ...sweep, apply: false });
+    expect(dry.entries.flatMap((entry) => (entry.removal ? [entry.path] : [])).toSorted()).toEqual([
+      at("disk", "scratch", "idle"),
+      at("disk", "worktrees", "old"),
+    ]);
+    // A terminal that holds the recorded path holds the removal back.
+    const removal = yield* withTerminalLease(
+      folders[0]!,
+      Effect.gen(function* () {
+        const running = yield* service.run({ ...sweep, apply: true }).pipe(Effect.forkDetach);
+        yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 1500)));
+        expect(yield* fs.exists(folders[0]!)).toBe(true);
+        return running;
+      }),
+    );
+    yield* Fiber.join(removal);
+    expect(yield* Effect.filter(folders, (folder) => fs.exists(folder))).toEqual([folders[1]]);
+    // The path of a deleted thread is the recorded one as well.
+    const owned = yield* service.cleanupOwnedWorkspace({
+      workspacePath: folders[1]!,
+      repositoryRoot: repo,
+      branch: "new",
+      ownerThreadId: ThreadId.make("new"),
+    });
+    expect(owned.status).toBe("removed");
+    expect(yield* fs.exists(folders[1]!)).toBe(false);
   }).pipe(Effect.scoped, Effect.provide(retentionLayer)),
 );

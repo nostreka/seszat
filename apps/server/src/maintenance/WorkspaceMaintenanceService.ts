@@ -709,7 +709,16 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
   const disk = options?.disk ?? worktreeDisk(config.worktreesDir, path);
   const observationsPath = path.join(config.stateDir, OBSERVATIONS_FILE_NAME);
   const homeDir = options?.homeDir ?? NodeOS.homedir();
-  const managedRoot = path.resolve(config.worktreesDir);
+  const realPathOr = (target: string) =>
+    fs.realPath(target).pipe(Effect.orElseSucceed(() => path.resolve(target)));
+  // Git and processes name the real folder, which a symlink may keep on another disk.
+  const managedRoot = yield* realPathOr(config.worktreesDir);
+  const configuredRoot = path.resolve(config.worktreesDir);
+  const moved = (from: string, to: string) => (folder: string) =>
+    isWithinPath(path, folder, from) ? path.join(to, path.relative(from, folder)) : folder;
+  const realWorktree = moved(configuredRoot, managedRoot);
+  /** Threads, terminals and worktree recovery name this path. */
+  const configuredWorktree = moved(managedRoot, configuredRoot);
   const nativeRoots = [
     path.join(homeDir, ".codex", "worktrees"),
     path.join(homeDir, ".seszat", "worktrees"),
@@ -769,9 +778,6 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
   });
 
   const configuredScratchRoot = scratchFolderRoot(config.baseDir, path);
-  const realPathOr = (target: string) =>
-    fs.realPath(target).pipe(Effect.orElseSucceed(() => path.resolve(target)));
-
   const readProjectRoots = Effect.fn("WorkspaceMaintenance.readProjectRoots")(function* () {
     const rows = yield* sql<ProjectRootRow>`
       SELECT workspace_root
@@ -800,7 +806,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
     for (const root of only !== undefined
       ? []
       : [
-          config.worktreesDir,
+          managedRoot,
           ...(managedOnly
             ? []
             : [...nativeRoots, path.join(homeDir, ".local", "share", "agent-worktrees")]),
@@ -838,7 +844,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
         if (only?.every((folder) => !isWithinPath(path, folder, path.resolve(registration.path))))
           continue;
         if (managedOnly) {
-          if (!isWithinPath(path, registration.path, config.worktreesDir)) continue;
+          if (!isWithinPath(path, registration.path, managedRoot)) continue;
           const real = yield* fs.realPath(registration.path).pipe(Effect.option);
           if (Option.isNone(real) || real.value !== path.resolve(registration.path)) continue;
         }
@@ -929,13 +935,10 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
 
     const discarding = new Map(discardingRows.map((row) => [row.thread_id, row.settled_at]));
     const owners = new Map<string, Array<WorkspaceOwnerRecord>>();
-    // Threads record the scratch root as configured; processes and mounts name the real one.
-    const realScratchRoot = yield* realPathOr(configuredScratchRoot);
+    // Threads record these folders as configured; Git, processes and mounts name the real ones.
+    const realScratch = moved(configuredScratchRoot, yield* realPathOr(configuredScratchRoot));
     const append = (workspacePath: string, owner: WorkspaceOwnerRecord) => {
-      const resolved = path.resolve(workspacePath);
-      const normalized = isWithinPath(path, resolved, configuredScratchRoot)
-        ? path.join(realScratchRoot, path.relative(configuredScratchRoot, resolved))
-        : resolved;
+      const normalized = realScratch(realWorktree(path.resolve(workspacePath)));
       let existing = owners.get(normalized);
       if (existing === undefined) {
         existing = [];
@@ -1669,7 +1672,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
       /** Delete local changes, ignored files and unreachable commits with the worktree. */
       readonly discard?: boolean;
     }) {
-      const workspacePath = path.resolve(input.workspacePath);
+      const workspacePath = realWorktree(path.resolve(input.workspacePath));
       const repositoryRoot = path.resolve(input.repositoryRoot);
       const discard = input.discard === true && isWithinPath(path, workspacePath, managedRoot);
       if (workspacePath === repositoryRoot) {
@@ -1745,8 +1748,9 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
           : "The workspace was already missing; stale Git metadata was cleaned.",
       } satisfies WorkspaceCleanupResult;
     },
-    (effect, input) =>
-      Effect.catch(whileUnused(path.resolve(input.workspacePath), effect), (cause) => {
+    (effect, input) => {
+      const folder = realWorktree(path.resolve(input.workspacePath));
+      return Effect.catch(whileUnused(folder, effect, configuredWorktree(folder)), (cause) => {
         // Include only the operation and error class, never SQL or bound values.
         let inner: unknown = cause;
         while (isSourceRecordingError(inner)) inner = inner.cause;
@@ -1759,7 +1763,8 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
           workspacePath: input.workspacePath,
           reason: `Workspace cleanup failed and was preserved for retry: ${detail}`,
         });
-      }),
+      });
+    },
   );
 
   const cleanupOwnedWorkspace: WorkspaceMaintenanceServiceShape["cleanupOwnedWorkspace"] =
@@ -2262,7 +2267,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
         : input.managedOnly
           ? Object.fromEntries(
               Object.entries(observations.workspaces).filter(
-                ([cwd]) => !isWithinPath(path, cwd, config.worktreesDir),
+                ([cwd]) => !isWithinPath(path, cwd, managedRoot),
               ),
             )
           : {};
@@ -2346,7 +2351,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
         const inUseByProcess =
           processes.available && processUsesWorkspace(path, processes.cwds, workspace.path);
 
-        const managed = isWithinPath(path, workspace.path, config.worktreesDir);
+        const managed = isWithinPath(path, workspace.path, managedRoot);
         if (
           input.managedOnly &&
           (owners.length === 0 || owners.some((owner) => owner.kind !== "thread"))
