@@ -335,8 +335,16 @@ const ConnectMcpRpc = Rpc.make(CLIENT_METHODS.mcp_connect, {
   error: AcpSchema.Error,
 });
 
+/** `mcp/message` since ACP dropped `mcp/connect`: every request names its server and MCP 2026-07-28. */
+export const SessionlessMessageMcpRequest = Schema.Struct({
+  serverId: Schema.String,
+  requestId: Schema.String,
+  method: Schema.String,
+  params: Schema.optionalKey(Schema.NullOr(Schema.Record(Schema.String, Schema.Json))),
+});
+
 const MessageMcpRpc = Rpc.make(CLIENT_METHODS.mcp_message, {
-  payload: AcpSchema.MessageMcpRequest,
+  payload: Schema.Union([AcpSchema.MessageMcpRequest, SessionlessMessageMcpRequest]),
   success: AcpSchema.MessageMcpResponse,
   error: AcpSchema.Error,
 });
