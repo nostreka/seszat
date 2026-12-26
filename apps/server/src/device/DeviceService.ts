@@ -1083,10 +1083,20 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
           // A thread here or on another server may have opened it since the sweep.
           const sessions = yield* openSessionsOn(hostId);
           if (sessions.some((session) => session.deviceId === id)) return;
-          yield* runIdleDeviceScript(ready, { type: "confirm", platform, id, boot });
+          yield* runIdleDeviceScript(ready, {
+            type: "confirm",
+            platform,
+            id,
+            boot,
+            idleMs: IDLE_DEVICE_MS,
+          });
           yield* shutdownDevice(ready, id, platform);
           yield* Effect.logInfo("Shut down an idle device", { hostId, deviceId: id });
-        }),
+        }).pipe(
+          Effect.catch((cause) =>
+            Effect.logWarning("Did not shut down an idle device", { hostId, deviceId: id, cause }),
+          ),
+        ),
       );
     }
   });
@@ -1157,7 +1167,11 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
             booting,
           ],
         }));
-        const bootedId = yield* ready.devices.boot(device, context).pipe(
+        const { platform } = device;
+        const onStarted = context?.byAgent
+          ? (id: string) => recordDeviceUse(ready, "booted", { platform, id })
+          : undefined;
+        const bootedId = yield* ready.devices.boot(device, context, onStarted).pipe(
           Effect.ensuring(
             publish((current) => ({
               ...current,
@@ -1167,8 +1181,6 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
             })),
           ),
         );
-        if (context?.byAgent)
-          yield* recordDeviceUse(ready, "booted", { platform: device.platform, id: bootedId });
         state = yield* refresh(ready);
         const bootedPlatform = device.platform;
         const status = state.hostStatuses[host.id];

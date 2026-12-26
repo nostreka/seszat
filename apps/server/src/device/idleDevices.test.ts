@@ -143,12 +143,14 @@ it.layer(NodeServices.layer)("idle device records", (it) => {
       yield* host.setSimulator(process.pid);
       host.run({ type: "booted", platform: "ios", id: simulator });
       const { boot } = host.sweep(0).expired[0]!;
-      const confirm = { type: "confirm", platform: "ios", id: simulator, boot } as const;
+      const confirm = { type: "confirm", platform: "ios", id: simulator, boot, idleMs: 0 } as const;
       host.run(confirm);
       expect(() => host.run({ ...confirm, boot: "1:other" })).toThrow("in use again");
       host.run({ type: "used", platform: "ios", id: simulator });
       expect(() => host.run(confirm)).toThrow("in use again");
       expect(host.sweep(1)).toEqual({ remaining: 1, expired: [] });
+      // The other server's own sweep counted the use, which must not hide it.
+      expect(() => host.run({ ...confirm, idleMs: 1 })).toThrow("in use again");
     }),
   );
 
@@ -210,7 +212,11 @@ const makeService = Effect.gen(function* () {
         ],
         detail: undefined,
       })),
-      boot: () => Effect.sync(() => ((booted = true), simulator)),
+      boot: (_device, _context, onStarted) =>
+        Effect.sync(() => void (booted = true)).pipe(
+          Effect.andThen(onStarted?.(simulator) ?? Effect.void),
+          Effect.as(simulator),
+        ),
       attach: () => Effect.void,
       shutdown: () => Effect.sync(() => ((booted = false), void shutdowns++)),
       screenshot: () => Effect.die("unused"),

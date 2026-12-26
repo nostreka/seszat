@@ -26,6 +26,7 @@ export type IdleDeviceRequest =
       readonly platform: string;
       readonly id: string;
       readonly boot: string;
+      readonly idleMs: number;
     };
 
 export const IdleDeviceSweep = Schema.fromJsonString(
@@ -104,7 +105,8 @@ if (request.type === 'booted') {
 } else if (request.type === 'confirm') {
   const file = fileOf(request);
   const record = read(file);
-  if (record?.boot !== request.boot || bootOf(request) !== request.boot || usedSince(file, record.checkedAt))
+  // A later sweep that counted a use has reset the idle time.
+  if (record?.boot !== request.boot || record.idleMs < request.idleMs || bootOf(request) !== request.boot || usedSince(file, record.checkedAt))
     throw Error('Device ' + request.id + ' is in use again');
 } else {
   const expired = [];
