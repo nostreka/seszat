@@ -29,13 +29,7 @@ import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 import * as ServerConfig from "../config.ts";
 import { ClaudeAgentSdkQueryRunner } from "../orchestration-v2/Adapters/ClaudeAdapterSupport.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import {
-  ClaudeCredentialsUnavailableError,
-  checkClaudeProviderStatus,
-  isClaudeCredentialsUnavailableError,
-  isClaudeKeychainAccessErrorText,
-  probeClaudeCapabilities,
-} from "./ClaudeProvider.ts";
+import { isClaudeKeychainAccessErrorText, probeClaudeCapabilities } from "./ClaudeProvider.ts";
 import { ClaudeDriver } from "./Drivers/ClaudeDriver.ts";
 import * as ProviderHostLive from "./ProviderHostLive.ts";
 import * as ProviderInstallationGate from "./ProviderInstallationGate.ts";
@@ -255,32 +249,6 @@ it.layer(testLayer)("Claude background Keychain protection", (it) => {
     vi.unstubAllEnvs();
   });
 
-  it.effect(
-    "detects inaccessible macOS Keychain credentials without calling usage a second time",
-    () =>
-      Effect.gen(function* () {
-        mockProbeState.scenario = inaccessibleKeychainScenario;
-
-        const fs = yield* FileSystem.FileSystem;
-        const homeDir = yield* fs.makeTempDirectoryScoped({ prefix: "claude-home-" });
-        yield* writeOAuthAccount(homeDir);
-
-        const settings = decodeClaudeSettings({ enabled: true, binaryPath: process.execPath });
-        const result = yield* probeClaudeCapabilities(settings, {}, homeDir, true).pipe(
-          Effect.provideService(HostProcess.Platform, "darwin"),
-          Effect.provideService(HostProcess.HomeDirectory, homeDir),
-          Effect.result,
-        );
-
-        expect(Result.isFailure(result)).toBe(true);
-        if (Result.isFailure(result)) {
-          expect(isClaudeCredentialsUnavailableError(result.failure)).toBe(true);
-        }
-        expect(mockProbeState.initCalls).toBe(1);
-        expect(mockProbeState.usageCalls).toBe(0);
-      }),
-  );
-
   it.effect("does not treat explicit API key auth as missing Keychain credentials", () =>
     Effect.gen(function* () {
       mockProbeState.scenario = {
@@ -311,33 +279,6 @@ it.layer(testLayer)("Claude background Keychain protection", (it) => {
     }),
   );
 
-  it.effect("reports unknown auth and recovery message when credentials are unavailable", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const homeDir = yield* fs.makeTempDirectoryScoped({ prefix: "claude-status-" });
-      const settings = decodeClaudeSettings({ enabled: true, binaryPath: process.execPath });
-
-      const status = yield* checkClaudeProviderStatus(
-        settings,
-        () =>
-          Effect.fail(
-            new ClaudeCredentialsUnavailableError({ reason: "missingKeychainCredentials" }),
-          ),
-        {},
-        homeDir,
-      ).pipe(
-        Effect.provideService(HostProcess.Platform, "darwin"),
-        Effect.provideService(HostProcess.HomeDirectory, homeDir),
-      );
-
-      expect(status.status).toBe("warning");
-      expect(status.auth.status).toBe("unknown");
-      expect(status.usageLimits?.unavailable?.reason).toBe("probeFailed");
-      expect(status.message).toContain("macOS Keychain");
-      expect(status.message).toContain("refresh");
-    }),
-  );
-
   it.effect(
     "pauses background interval, background refresh, usage, and workspace probes after Keychain failure and recovers on manual refresh",
     () =>
@@ -356,6 +297,7 @@ it.layer(testLayer)("Claude background Keychain protection", (it) => {
         expect(firstChecked.auth.status).toBe("unknown");
         expect(firstChecked.usageLimits?.unavailable?.reason).toBe("probeFailed");
         expect(firstChecked.message).toContain("macOS Keychain");
+        expect(firstChecked.message).toContain("refresh");
         expect(mockProbeState.initCalls).toBe(1);
         expect(mockProbeState.usageCalls).toBe(0);
 

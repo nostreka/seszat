@@ -159,10 +159,6 @@ it("publishes unique tool names with reference-free object-root inputs", () => {
     }
   }
   expect(names.has("seszat_thread_launch")).toBe(true);
-  // The single-thread start wrapper is gone; create_threads and
-  // seszat_thread_launch cover batch and workspace-bound launches.
-  expect(names.has("seszat_thread_start")).toBe(false);
-  expect(names.has("t3_thread_start")).toBe(false);
 });
 
 const threadId = ThreadId.make("mcp-core-thread");

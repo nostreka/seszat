@@ -125,6 +125,7 @@ import type {
   ProjectionRecordFilter,
 } from "../orchestration-v2/ProjectionStore.ts";
 import {
+  continuationFailedBeforePrompt,
   delegatedTaskRuns,
   delegatedTaskResultRun,
   delegatedTaskAwaitsWork,
@@ -2477,9 +2478,14 @@ const make = Effect.gen(function* () {
     const heldForRestart =
       task.result === null &&
       taskWorkState === "result_available" &&
-      (yield* threadManagement
-        .delegatedTaskResultPending(task.childThreadId, childRun?.delegatedTaskId)
-        .pipe(Effect.mapError(threadManagementFailure)));
+      // A failed start is visible before the retry is queued. The parent records the
+      // definitive failure when the retry budget runs out or scheduling fails.
+      ((task.status === "running" &&
+        taskResultRun !== undefined &&
+        continuationFailedBeforePrompt(taskResultRun, childControls.providerTurns)) ||
+        (yield* threadManagement
+          .delegatedTaskResultPending(task.childThreadId, childRun?.delegatedTaskId)
+          .pipe(Effect.mapError(threadManagementFailure))));
     const terminalRun = latestTerminalResultRun(
       taskControls,
       childRun,
@@ -4160,8 +4166,12 @@ const make = Effect.gen(function* () {
         ThreadManagementService.latestActiveRun(child) === undefined &&
         !child.runs.some(
           (run) =>
-            run.status === "queued" &&
-            (run.delegatedTaskId === input.taskId || run.id === current.childRunId),
+            // A retry between starts has no active turn. Stop still has to reach it.
+            (run.status === "queued" &&
+              (run.delegatedTaskId === input.taskId || run.id === current.childRunId)) ||
+            (run.id === current.childRunId &&
+              run.status === "failed" &&
+              run.restartContinuationOfRunId !== undefined),
         )
       ) {
         if (yield* cancelOrphan) return { taskId: input.taskId, status: "cancelled" };

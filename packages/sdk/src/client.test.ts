@@ -922,6 +922,7 @@ describe("Seszat SDK high-level client", () => {
           initialMessage: { text: "Hello" },
         });
 
+        expect(launches).toHaveLength(2);
         expect(launches[0]?.generateTitle).toBe(true);
         expect(launches[1]?.generateTitle).toBeUndefined();
       }),
