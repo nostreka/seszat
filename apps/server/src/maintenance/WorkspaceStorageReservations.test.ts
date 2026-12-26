@@ -6,6 +6,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Scope from "effect/Scope";
+import * as TestClock from "effect/testing/TestClock";
 import { layerTest as configLayer } from "../config.ts";
 import { make } from "./WorkspaceStorageReservations.ts";
 
@@ -115,7 +116,37 @@ it.effect("retries after reclaiming on the managed volume only for a real shorta
     assert.deepEqual(recoveries, ["/managed"]);
     assert.deepEqual(yield* (yield* make(options)).volumes, []);
     freeBytes = GiB;
+    yield* TestClock.adjust("1 minute");
     assert.isFalse((yield* Effect.flip(attempt("/still-low"))).waitsForOthers);
     assert.deepEqual(recoveries, ["/managed", "/still-low"]);
   }).pipe(Effect.scoped, Effect.provide(layer)),
+);
+
+it.effect("does not queue more disk sweeps during a long recovery or the minute after it", () =>
+  Effect.gen(function* () {
+    const started = yield* Deferred.make<void>();
+    const finish = yield* Deferred.make<void>();
+    let sweeps = 0;
+    const { recover } = yield* make({
+      volume: () => Effect.succeed(1n),
+      recover: () =>
+        Effect.gen(function* () {
+          sweeps++;
+          yield* Deferred.succeed(started, undefined);
+          if (sweeps === 1) yield* Deferred.await(finish);
+        }),
+    });
+    const first = yield* recover("/work").pipe(Effect.forkChild);
+    yield* Deferred.await(started);
+    yield* TestClock.adjust("6 minutes");
+    yield* recover("/home");
+    assert.equal(sweeps, 1);
+    yield* Deferred.succeed(finish, undefined);
+    yield* Fiber.join(first);
+    yield* recover("/work");
+    assert.equal(sweeps, 1);
+    yield* TestClock.adjust("1 minute");
+    yield* recover("/work");
+    assert.equal(sweeps, 2);
+  }).pipe(Effect.provide(layer)),
 );

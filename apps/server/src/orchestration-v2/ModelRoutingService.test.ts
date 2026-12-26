@@ -6,6 +6,7 @@ import * as NodePath from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   DEFAULT_SERVER_SETTINGS,
+  CheckpointScopeId,
   EnvironmentId,
   MODEL_ROUTING_PATHS,
   ModelRoutingPolicy,
@@ -862,36 +863,87 @@ it.effect("waiting for model capacity does not spend the durable effect retry bu
   }),
 );
 
-// Catches a waiting model allocation in backoff blocking later effects on the same thread.
-it.effect("lets later thread effects pass an allocation waiting for model capacity", () =>
+const allocationTestLayer = outboxLayer.pipe(
+  Layer.provideMerge(SqlitePersistence.layerMemory.pipe(Layer.provide(NodeServices.layer))),
+);
+
+const claimAllocation = Effect.gen(function* () {
+  const outbox = yield* EffectOutboxV2;
+  const workerId = "allocation-wait-worker";
+  const threadId = ThreadId.make("thread:allocation-wait");
+  yield* outbox.enqueue([
+    {
+      id: "effect:allocation-wait:allocate",
+      commandId: CommandId.make("command:allocation-wait:delegate"),
+      threadId,
+      request: {
+        type: "model-routing.allocate",
+        parentRunId: RunId.make("run:allocation-wait"),
+        parentNodeId: NodeId.make("node:allocation-wait:parent"),
+        taskId: NodeId.make("node:allocation-wait:task"),
+        sourceCommandId: CommandId.make("command:allocation-wait:delegate"),
+        requirements: {
+          role: "implementer",
+          complexity: "complex",
+          excludeFamilies: ["anthropic", "google"],
+          differentFromTaskIds: [],
+        },
+        runtimeMode: "auto",
+        interactionMode: "default",
+      },
+    },
+  ]);
+  const allocate = yield* outbox.claimNext({ workerId });
+  expect(Option.getOrUndefined(allocate)?.id).toBe("effect:allocation-wait:allocate");
+  return { outbox, workerId, threadId };
+});
+
+it.effect("unblocks the parent when a task is cancelled during allocation", () =>
   Effect.gen(function* () {
-    const outbox = yield* EffectOutboxV2;
-    const workerId = "allocation-wait-worker";
-    const threadId = ThreadId.make("thread:allocation-wait");
+    const { outbox, workerId, threadId } = yield* claimAllocation;
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`INSERT INTO orchestration_v2_projection_subagents
+      (subagent_id, thread_id, parent_node_id, provider, origin, status, updated_at, payload_json)
+      VALUES ('node:allocation-wait:task', ${threadId}, 'node:allocation-wait:parent', 'codex',
+              'app_owned', 'pending', '2026-12-26T09:31:12Z', '{}')`;
     yield* outbox.enqueue([
       {
-        id: "effect:allocation-wait:allocate",
-        commandId: CommandId.make("command:allocation-wait:delegate"),
+        id: "effect:allocation-wait:location",
+        commandId: CommandId.make("command:allocation-wait:location"),
         threadId,
         request: {
-          type: "model-routing.allocate",
-          parentRunId: RunId.make("run:allocation-wait"),
-          parentNodeId: NodeId.make("node:allocation-wait:parent"),
-          taskId: NodeId.make("node:allocation-wait:task"),
-          sourceCommandId: CommandId.make("command:allocation-wait:delegate"),
-          requirements: {
-            role: "implementer",
-            complexity: "complex",
-            excludeFamilies: ["anthropic", "google"],
-            differentFromTaskIds: [],
-          },
-          runtimeMode: "auto",
-          interactionMode: "default",
+          type: "conversation.location.change",
+          operationId: CommandId.make("command:allocation-wait:location"),
+        },
+      },
+      {
+        id: "effect:allocation-wait:capture",
+        commandId: CommandId.make("command:allocation-wait:capture"),
+        threadId,
+        request: {
+          type: "checkpoint.capture",
+          runId: RunId.make("run:allocation-wait"),
+          scopeId: CheckpointScopeId.make("scope:allocation-wait"),
         },
       },
     ]);
-    const allocate = yield* outbox.claimNext({ workerId });
-    expect(Option.getOrUndefined(allocate)?.id).toBe("effect:allocation-wait:allocate");
+    expect(Option.isNone(yield* outbox.claimNext({ workerId }))).toBe(true);
+    yield* sql`UPDATE orchestration_v2_projection_subagents SET status = 'cancelled'
+      WHERE subagent_id = 'node:allocation-wait:task'`;
+    const location = yield* outbox.claimNext({ workerId, lane: "turns" });
+    expect(Option.getOrUndefined(location)?.id).toBe("effect:allocation-wait:location");
+    expect(Option.isNone(yield* outbox.claimNext({ workerId, lane: "housekeeping" }))).toBe(true);
+    yield* outbox.succeed({ effectId: "effect:allocation-wait:location", workerId });
+    const capture = yield* outbox.claimNext({ workerId, lane: "housekeeping" });
+    expect(Option.getOrUndefined(capture)?.id).toBe("effect:allocation-wait:capture");
+    yield* outbox.succeed({ effectId: "effect:allocation-wait:capture", workerId });
+  }).pipe(Effect.provide(allocationTestLayer)),
+);
+
+// Catches a waiting model allocation in backoff blocking later effects on the same thread.
+it.effect("lets later thread effects pass an allocation waiting for model capacity", () =>
+  Effect.gen(function* () {
+    const { outbox, workerId, threadId } = yield* claimAllocation;
     yield* outbox.retry({
       effectId: "effect:allocation-wait:allocate",
       workerId,
@@ -915,13 +967,7 @@ it.effect("lets later thread effects pass an allocation waiting for model capaci
       effectTypes: ["model-routing.allocate"],
       reason: "Test cleanup.",
     });
-  }).pipe(
-    Effect.provide(
-      outboxLayer.pipe(
-        Layer.provide(SqlitePersistence.layerMemory.pipe(Layer.provide(NodeServices.layer))),
-      ),
-    ),
-  ),
+  }).pipe(Effect.provide(allocationTestLayer)),
 );
 
 // Catches preview advancing rotation, zero-config default tiers missing effort scaling, or pinned auto-send failing to rotate or silently substituting an exhausted model.
