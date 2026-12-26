@@ -225,6 +225,27 @@ it.effect("uses the palette for delegation but keeps the user's exact thread mod
       expect(yield* manual).toEqual(parentSelection);
       snapshots = limited;
       expect(yield* manual).toEqual(parentSelection);
+
+      // A schedule can name a model outside the palette even after the plan is spent.
+      const pin = { ...parentSelection, model: "outside-standard" };
+      const scheduled = routing.checkThreadModel({
+        ...threadChoice,
+        pin,
+        context: { ...threadChoice.context, budgetCheckAt: Date.parse(provider.checkedAt) },
+      });
+      const spentPlan = (exhausted: boolean) => ({
+        ...provider,
+        models: [{ ...provider.models[0]!, slug: pin.model }],
+        usageLimits: {
+          checkedAt: provider.checkedAt,
+          windows: [{ ...provider.usageLimits!.windows[0]!, usedPercent: 100, exhausted }],
+        },
+      });
+      snapshots = [spentPlan(true)];
+      expect((yield* scheduled.pipe(Effect.flip)).message).toContain("exhausted");
+      snapshots = [spentPlan(false)]; // Paid credits remain.
+      expect(yield* scheduled).toEqual(pin);
+
       snapshots = [other];
       expect((yield* manual.pipe(Effect.flip)).retryable).toBe(false);
 

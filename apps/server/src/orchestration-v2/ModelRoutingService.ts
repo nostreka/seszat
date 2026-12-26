@@ -597,7 +597,7 @@ const make = Effect.gen(function* () {
     (store) => store.readState(environmentId),
     "GET",
   );
-  // A person chose the account, model and options. Check that exact offer without
+  // The caller chose the account, model and options. Check that exact offer without
   // consulting a task tier or advancing the coordinator's rotation.
   const checkThreadModel = Effect.fn("ModelRoutingService.checkThreadModel")(function* (
     job: IndependentJob & {
@@ -609,11 +609,7 @@ const make = Effect.gen(function* () {
     const { offer, skipped } = buildDefaultModelRoutingOffer({
       providers: jobProviders(job, yield* providers.getProviders, now),
       parentSelection: job.pin,
-      // Only automatic allocation consults usage. A manual selection may use credits.
-      context: {
-        repositoryFree: job.context.repositoryFree,
-        locationContext: job.context.locationContext,
-      },
+      context: job.context,
     });
     if (offer.length === 0)
       return yield* routingError(
