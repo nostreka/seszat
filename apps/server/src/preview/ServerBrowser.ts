@@ -637,6 +637,7 @@ interface ServerTab {
   /** A desktop app was connected but did not take the tab, so it runs without the user's profile. */
   readonly desktopMissed: boolean;
   readonly profileId: string | undefined;
+  readonly effectiveProfileId: string | undefined;
   readonly openerTabId: string | undefined;
 
   readonly downloads: Array<ServerDownload>;
@@ -933,7 +934,12 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
   const closedPendingTabs = new Set<string>();
   const adoptedPages = new Map<
     string,
-    { readonly page: Page; readonly openerTabId: string; readonly desktopMissed: boolean }
+    {
+      readonly page: Page;
+      readonly openerTabId: string;
+      readonly desktopMissed: boolean;
+      readonly effectiveProfileId: string | undefined;
+    }
   >();
   const closedSessions = new Set<string>();
   let hostConnectionId: string | null = null;
@@ -1633,6 +1639,10 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
       desktop: desktop === null ? null : { close: desktop.close },
       desktopMissed: adopted?.desktopMissed ?? (desktopChannel.available && desktop === null),
       profileId: snapshot.profileId,
+      effectiveProfileId:
+        adopted !== undefined
+          ? adopted.effectiveProfileId
+          : (snapshot.profileId ?? (isolatedContext ? undefined : DEFAULT_BROWSER_PROFILE_ID)),
       openerTabId: adopted?.openerTabId,
       downloads: [],
       fileChooser: null,
@@ -2282,6 +2292,7 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
             page: popup,
             openerTabId: opener.tabId,
             desktopMissed: opener.desktopMissed,
+            effectiveProfileId: opener.effectiveProfileId,
           }),
       }),
     ).then(
@@ -3506,6 +3517,11 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
               : "The requested server preview tab does not exist.",
           });
         }
+        if (found && request.tabIdExplicit && !found.control.agentMayAct(request.agentSessionId))
+          throw new BrowserControlInterrupted({
+            message: "This tab belongs to another agent.",
+            reason: "agentMismatch",
+          });
         // A published page stays in the user's catalog. Background work must never
         // navigate it or make it eligible for idle cleanup.
         const needsBackgroundTab =
@@ -3515,15 +3531,31 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
             message: "This tab is already shared. Use reuseExistingTab=false for a background tab.",
             reason: "tabRequired",
           });
+        const requestedProfileId = resolveOpenProfile(open.profileId);
+        const profileMismatch =
+          found !== undefined &&
+          requestedProfileId !== undefined &&
+          found.effectiveProfileId !== requestedProfileId;
+        if (profileMismatch && request.tabIdExplicit) {
+          const currentProfile =
+            found.effectiveProfileId === undefined
+              ? "an isolated profile"
+              : `profile "${found.effectiveProfileId}"`;
+          throw new ServerBrowserPage.ServerBrowserOperationError({
+            tag: "PreviewAutomationProfileConflictError",
+            message: `Tab ${found.tabId} uses ${currentProfile}, not profile "${requestedProfileId}". Omit tabId and pass reuseExistingTab=false to open a tab in profile "${requestedProfileId}".`,
+          });
+        }
         const existing =
           found &&
           !needsBackgroundTab &&
+          !profileMismatch &&
           (request.tabIdExplicit || found.control.agentId === request.agentSessionId)
             ? found
             : undefined;
         const navigationTimeout = Math.min(request.timeoutMs, NAVIGATION_TIMEOUT_MS);
         if (!existing) requirePage(undefined, request.pageGuard);
-        const profileId = existing ? undefined : resolveOpenProfile(open.profileId);
+        const profileId = existing ? undefined : requestedProfileId;
         const tab =
           existing ??
           (await runPromise(
