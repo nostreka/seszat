@@ -114,6 +114,7 @@ jobs:
         if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref_type == 'tag')
         with:
           name: packages
+          compression-level: 0
           path: |
             artifacts/*.tgz
             artifacts/*-source.tar.gz
