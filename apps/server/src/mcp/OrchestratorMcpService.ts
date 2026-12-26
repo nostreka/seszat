@@ -2271,27 +2271,32 @@ const make = Effect.gen(function* () {
       operation: string,
     ) {
       const key = yield* requestKey(undefined);
-      const { runs } = yield* loadCallerRecords(scope.thread.threadId, ["runs"]);
-      const observingRun = ThreadManagementService.latestActiveRun({
-        runs: runs.filter((run) => run.providerInstanceId === scope.thread.providerInstanceId),
-      });
-      yield* threadManagement
-        .dispatch({
+      // A transient acknowledgement failure must not hide an already-available result or
+      // alter the task's delivery state; the next read or wake still sees it intact.
+      yield* Effect.gen(function* () {
+        const { runs } = yield* loadCallerRecords(scope.thread.threadId, ["runs"]);
+        const observingRun = ThreadManagementService.latestActiveRun({
+          runs: runs.filter((run) => run.providerInstanceId === scope.thread.providerInstanceId),
+        });
+        yield* threadManagement.dispatch({
           type: "delegated_task.completion-delivery.acknowledge",
           commandId: stableCommandId({ scope, requestKey: key, operation }),
           parentThreadId: scope.thread.threadId,
           taskId,
           ...(sourceRunId === undefined ? {} : { sourceRunId }),
           observedByRunId: observingRun?.id ?? null,
-        })
-        .pipe(
-          Effect.mapError((error) =>
-            failure(
-              "orchestration_error",
-              `Unable to acknowledge delegated task ${taskId}: ${errorMessage(error)}`,
-            ),
-          ),
-        );
+        });
+      }).pipe(
+        Effect.catch((error) =>
+          Effect.logWarning("orchestrator-mcp.delegated-task.acknowledge-failed", {
+            parentThreadId: scope.thread.threadId,
+            taskId,
+            ...(sourceRunId === undefined ? {} : { sourceRunId }),
+            operation,
+            error,
+          }),
+        ),
+      );
     },
   );
 
@@ -2362,19 +2367,25 @@ const make = Effect.gen(function* () {
         task.status === "failed" &&
         task.routing?.state === "unavailable"
       ) {
+        const key = yield* requestKey(undefined);
         yield* threadManagement
           .dispatch({
             type: "delegated_task.routing.acknowledge",
-            commandId: CommandId.make(`command:routing-failure-acknowledge:${task.id}`),
+            commandId: stableCommandId({
+              scope,
+              requestKey: key,
+              operation: "task-status-routing-acknowledge",
+            }),
             parentThreadId: scope.thread.threadId,
             taskId: task.id,
           })
           .pipe(
-            Effect.mapError((error) =>
-              failure(
-                "orchestration_error",
-                `Unable to acknowledge delegated task ${task.id}: ${errorMessage(error)}`,
-              ),
+            Effect.catch((error) =>
+              Effect.logWarning("orchestrator-mcp.delegated-task.routing-acknowledge-failed", {
+                parentThreadId: scope.thread.threadId,
+                taskId: task.id,
+                error,
+              }),
             ),
           );
       }
