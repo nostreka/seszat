@@ -999,12 +999,15 @@ it.effect.each([
     });
     const dry = yield* service.run({ ...settings, apply: false, managedOnly: true });
     const applied = yield* service.run({ ...settings, apply: true, managedOnly: true });
-    const whole = dry.entries.flatMap((entry) =>
-      entry.removal?.kind === "worktree" ? [entry.path] : [],
-    );
+    // The preview inspects checkouts concurrently, so its entries come in no fixed order.
+    const whole = dry.entries
+      .flatMap((entry) => (entry.removal?.kind === "worktree" ? [entry.path] : []))
+      .toSorted();
     expect(whole).toEqual(removable.map(wt));
     expect(
-      applied.entries.flatMap((entry) => (entry.status === "removed" ? [entry.path] : [])),
+      applied.entries
+        .flatMap((entry) => (entry.status === "removed" ? [entry.path] : []))
+        .toSorted(),
     ).toEqual(whole);
     expect(yield* fs.exists(path.join(wt("project"), "node_modules", "package"))).toBe(true);
   }).pipe(Effect.scoped, Effect.provide(retentionLayer)),
