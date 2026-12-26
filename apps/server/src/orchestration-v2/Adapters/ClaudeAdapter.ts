@@ -40,6 +40,11 @@ import {
   isUnchangedSinceRemovedWrite,
 } from "./claudeAutoMemoryRollback.ts";
 import {
+  claudeOutdatedToolsNote,
+  createClaudeLoadedToolsCollector,
+  listCurrentClaudeTools,
+} from "./claudeOutdatedTools.ts";
+import {
   CLAUDE_COMPACTION_TITLE,
   claudeCompactionCutPoint,
   claudeCopyOf,
@@ -2788,7 +2793,28 @@ function guidanceHooks(preview: string): NonNullable<ClaudeQueryOptions["hooks"]
   };
 }
 
+function firstPromptContextHook(read: () => Promise<string | undefined>): HookCallback {
+  let pending = true;
+  return async (input) => {
+    if (
+      !pending ||
+      input.hook_event_name !== "UserPromptSubmit" ||
+      input.agent_id ||
+      (input.source && input.source !== "sdk")
+    ) {
+      return {};
+    }
+    pending = false;
+    const additionalContext = await read();
+    return additionalContext === undefined
+      ? {}
+      : { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext } };
+  };
+}
+
 export function makeClaudeQueryOptions(input: {
+  /** Context for the first prompt this process receives. */
+  readonly firstPromptContext?: () => Promise<string | undefined>;
   readonly guidancePreview?: string;
   readonly locationContext?: ProviderAdapter.ProviderAdapterRuntimePolicy["locationContext"];
   readonly modelSelection: ModelSelection;
@@ -2927,6 +2953,8 @@ export function makeClaudeQueryOptions(input: {
     input.claudeInChrome === true && browserInstructions && input.environment !== undefined
       ? { ...input.environment, CLAUDE_CODE_ENABLE_CFC: "1" }
       : input.environment;
+  const guidance =
+    input.guidancePreview === undefined ? undefined : guidanceHooks(input.guidancePreview);
   const options: ClaudeAgentSdkQueryOptions = {
     model: compiledSelection.apiModelId,
     // Seszat names threads; a supplied title skips Claude's redundant naming request.
@@ -3012,10 +3040,19 @@ export function makeClaudeQueryOptions(input: {
     browserInstructions ||
     input.ownerInstructions !== undefined ||
     input.onStop !== undefined ||
-    input.guidancePreview !== undefined
+    input.guidancePreview !== undefined ||
+    input.firstPromptContext !== undefined
       ? {
           hooks: {
-            ...(input.guidancePreview === undefined ? {} : guidanceHooks(input.guidancePreview)),
+            ...guidance,
+            ...(input.firstPromptContext === undefined
+              ? {}
+              : {
+                  UserPromptSubmit: [
+                    ...(guidance?.UserPromptSubmit ?? []),
+                    { hooks: [firstPromptContextHook(input.firstPromptContext)] },
+                  ],
+                }),
             ...(deviceInstructions || browserInstructions || input.ownerInstructions !== undefined
               ? {
                   SubagentStart: [
@@ -15606,6 +15643,41 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             ),
         );
 
+        const outdatedToolsNote = Effect.fn("ClaudeAdapter.outdatedToolsNote")(
+          function* (
+            nativeThreadId: string,
+            headUuid: string | undefined,
+            mcpSession: McpProviderSession.McpProviderSessionConfig,
+          ) {
+            const transcriptPath = yield* locateClaudeTranscript(nativeThreadId);
+            if (transcriptPath === undefined) return undefined;
+            const collector = createClaudeLoadedToolsCollector();
+            // Large chunks halve the time a long conversation takes.
+            yield* fileSystem.stream(transcriptPath, { chunkSize: 1024 * 1024 }).pipe(
+              Stream.decodeText(),
+              Stream.splitLines,
+              Stream.runForEach((line) => Effect.sync(() => collector.push(line))),
+            );
+            const loaded = collector.loaded(headUuid);
+            if (loaded.size === 0) return undefined;
+            return claudeOutdatedToolsNote(
+              loaded,
+              yield* listCurrentClaudeTools({
+                endpoint: mcpSession.endpoint,
+                authorizationHeader: mcpSession.authorizationHeader,
+                qualifiedName: qualifiedT3McpToolName,
+              }),
+            );
+          },
+          // The prompt waits for this, and old definitions still work.
+          Effect.timeout("10 seconds"),
+          Effect.catchCause((cause) =>
+            Effect.logWarning("orchestration-v2.claude-outdated-tools-note-failed", { cause }).pipe(
+              Effect.as(undefined),
+            ),
+          ),
+        );
+
         // A failed read keeps the process: replacing it is only right when the file proves a miss.
         const liveProcessMissedTranscriptMessages = Effect.fn(
           "ClaudeAdapter.liveProcessMissedTranscriptMessages",
@@ -16028,6 +16100,22 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             nativeThreadId,
             title: turnInput.appThread.title,
             resume: shouldResume,
+            ...(shouldResume && mcpSession !== undefined
+              ? {
+                  firstPromptContext: () =>
+                    runPromise(
+                      Effect.gen(function* () {
+                        const active =
+                          (yield* Ref.get(queryContext))?.nativeThreadId ?? nativeThreadId;
+                        return yield* outdatedToolsNote(
+                          active,
+                          active === nativeThreadId ? resumeSessionAt : undefined,
+                          mcpSession,
+                        );
+                      }),
+                    ),
+                }
+              : {}),
             ...(resumeSessionAt === undefined ? {} : { resumeSessionAt }),
             cwd: turnInput.runtimePolicy.cwd,
             ...(turnInput.runtimePolicy.workspace === undefined
