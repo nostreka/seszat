@@ -3331,25 +3331,25 @@ const make = Effect.gen(function* () {
         );
       }
       const delivery = input.fields === undefined ? input.delivery : "file";
-      // A secret the user already pasted needs no card: it goes straight to a file.
+      // A secret the user already pasted needs no card: it goes straight to a file, or to a
+      // one-use ref when the agent asks for one.
       if (input.value !== undefined) {
-        if (input.delivery === "secretRef") {
-          return yield* failure(
-            "invalid_request",
-            'A pasted `value` is saved as a file. Leave out `delivery: "secretRef"`.',
-          );
-        }
-        const file = yield* secretRequests
-          .savePasted({
-            threadId,
-            requestNamespace: scope.requestNamespace,
-            requestKey: yield* requestKey(input.clientRequestId),
-            value: input.value,
-          })
-          .pipe(Effect.mapError((error) => failure("orchestration_error", error.message)));
+        const pasted = {
+          threadId,
+          requestNamespace: scope.requestNamespace,
+          requestKey: yield* requestKey(input.clientRequestId),
+          value: input.value,
+        };
+        const saved = yield* Effect.gen(function* () {
+          if (input.delivery !== "secretRef") {
+            return { file: yield* secretRequests.savePasted(pasted) };
+          }
+          const projectId = parent.thread.projectId;
+          return { secretRef: yield* secretRequests.savePastedRef({ ...pasted, projectId }) };
+        }).pipe(Effect.mapError((error) => failure("orchestration_error", error.message)));
         yield* Effect.annotateCurrentSpan({ "secret_request.status": "saved_pasted" });
         yield* Metrics.increment(Metrics.secretRequestsTotal, { status: "saved_pasted" });
-        return { status: "saved" as const, file };
+        return { status: "saved" as const, ...saved };
       }
       const runId = run.id;
       const nodeId = run.rootNodeId;
