@@ -48,6 +48,15 @@ export const continueAsRepository = (
   },
 });
 
+/** Keeps a location whose instructions cannot be read, and records why for the agent. */
+export const readOrExplain = (
+  read: ReturnType<LocationInstructions["Service"]["read"]>,
+): Effect.Effect<Pick<ConversationContextLocation, "instructions" | "instructionsError">> =>
+  read.pipe(
+    Effect.map((instructions) => ({ instructions })),
+    Effect.catch((error) => Effect.succeed({ instructions: [], instructionsError: error.message })),
+  );
+
 export class ConversationContextService extends Context.Service<
   ConversationContextService,
   {
@@ -108,8 +117,14 @@ export const layer = Layer.effect(
             const location = removed
               ? yield* registry.adopt({ cwd: entry.location.cwd, mode: "working" })
               : yield* registry.resolveCurrent(entry.location, entry.role);
-            if (location.id === entry.location.id)
-              return { ...entry, instructions: yield* instructions.read(location) };
+            const { instructionsError, ...known } = entry;
+            const read = instructions.read(location);
+            // A location accepted without readable instructions must not block the thread later.
+            const captured =
+              instructionsError === undefined
+                ? { instructions: yield* read }
+                : yield* readOrExplain(read);
+            if (location.id === entry.location.id) return { ...known, ...captured };
             const next = continueAsRepository(attachment, location, now);
             attachments.push(next.detached, next.attachment);
             return {
@@ -117,7 +132,7 @@ export const layer = Layer.effect(
               location,
               role: entry.role,
               baselineId: null,
-              instructions: yield* instructions.read(location),
+              ...captured,
             };
           }),
         { concurrency: 4 },

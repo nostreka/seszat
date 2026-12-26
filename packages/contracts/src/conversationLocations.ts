@@ -53,6 +53,8 @@ export const ConversationContextLocation = Schema.Struct({
   role: ConversationLocationRole,
   baselineId: Schema.NullOr(TrimmedNonEmptyString),
   instructions: Schema.Array(ConversationLocationInstruction),
+  /** Why the instructions of a location attached earlier could not be read. */
+  instructionsError: Schema.optionalKey(TrimmedNonEmptyString),
 });
 export type ConversationContextLocation = typeof ConversationContextLocation.Type;
 
