@@ -383,7 +383,8 @@ export const ServerProvider = Schema.Struct({
   models: Schema.Array(ServerProviderModel),
   // Pickers group `models` under these, in order, by `subProvider`.
   subProviders: Schema.optional(Schema.Array(ServerProviderSubProvider)),
-  // Set for the one failed check that follows a ready one: pickers keep offering `models`.
+  // Set for the one failed check that follows a ready one, and while Codex keeps timing out on its
+  // model list: pickers keep offering `models`.
   modelsRetained: Schema.optionalKey(Schema.Boolean),
   // Set by a ready check whose `models` may lack some the provider still offers, so they are kept.
   modelsIncomplete: Schema.optionalKey(Schema.Boolean),
@@ -794,6 +795,10 @@ export type ServerProviders = typeof ServerProviders.Type;
 
 export const isProviderAvailable = (snapshot: ServerProvider): boolean =>
   snapshot.availability !== "unavailable";
+
+/** Whether `models` can be offered: the last check was ready, or its catalog outlived a failed one. */
+export const offersProviderModels = (snapshot: ServerProvider): boolean =>
+  snapshot.status === "ready" || snapshot.modelsRetained === true;
 
 /** Legacy producers omit this field and support text generation. */
 export const isProviderTextGenerationCapable = (snapshot: ServerProvider): boolean =>
