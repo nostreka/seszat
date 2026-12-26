@@ -930,7 +930,7 @@ it.effect("configure sets the model, then prints what the thread now uses", () =
   ),
 );
 
-it.effect("show --environment reads the thread there and prints why a link refused", () =>
+it.effect("show --environment sends every read there and prints why a link refused", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -965,6 +965,93 @@ it.effect("show --environment reads the thread there and prints why a link refus
     });
     assert.deepStrictEqual(yield* show(["--environment", "env-2"]), ["env-2"]);
     assert.deepStrictEqual(yield* show([]), [undefined]);
+
+    const at = "2026-01-01T00:00:00.000Z";
+    const thread = {
+      threadId,
+      projectId: null,
+      title: "Remote",
+      createdBy: "user",
+      creationSource: "web",
+      status: "failed",
+      latestRunId: runId,
+      activeRunId: null,
+      providerInstanceId: "codex",
+      model: "test",
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      linkedPullRequest: null,
+      pullRequests: [],
+      pullRequestCount: 1,
+      titleRegeneration: null,
+      branch: null,
+      worktreePath: null,
+      parentThreadId: null,
+      relationshipToParent: null,
+      runCount: 1,
+      itemCount: 1,
+      pendingRequestCount: 0,
+      archived: false,
+      settled: false,
+      settledAt: null,
+      snoozed: false,
+      snoozedUntil: null,
+      createdAt: at,
+      updatedAt: at,
+    };
+    const reads: Array<{ readonly tool: string; readonly environmentId: unknown }> = [];
+    yield* Command.runWith(threadCommand, { version: "0.0.0" })([
+      "show",
+      threadId,
+      "--environment",
+      "env-2",
+      "--json",
+      "--base-dir",
+      baseDir,
+    ]).pipe(
+      provideToolSession((tool, args) => {
+        reads.push({ tool, environmentId: args.environmentId });
+        if (tool === "list_thread_pull_requests")
+          return Effect.succeed({ structuredContent: { pullRequests: [], nextCursor: null } });
+        const rest = args.textOffset !== undefined;
+        return Effect.succeed({
+          structuredContent: {
+            thread,
+            recentRuns: [],
+            items: [
+              {
+                position: 0,
+                visibility: "local",
+                sourceThreadId: threadId,
+                itemId: "item-1",
+                runId,
+                messageId: null,
+                createdBy: "agent",
+                creationSource: null,
+                type: args.view === "activity" ? "error" : "assistant_message",
+                status: "completed",
+                title: null,
+                text: rest ? "lo" : "hel",
+                textTruncated: !rest,
+                nextTextOffset: rest ? null : 3,
+                updatedAt: at,
+              },
+            ],
+            nextPosition: 0,
+            hasMore: false,
+          },
+        });
+      }),
+    );
+    const shown = JSON.parse(String((yield* TestConsole.logLines).at(-1))) as {
+      messages: Array<{ text: string }>;
+    };
+    assert.strictEqual(shown.messages[0]?.text, "hello");
+    assert.include(
+      reads.map((read) => read.tool),
+      "list_thread_pull_requests",
+    );
+    assert.deepStrictEqual([...new Set(reads.map((read) => read.environmentId))], ["env-2"]);
   }).pipe(
     Effect.scoped,
     Effect.provide(
@@ -1084,36 +1171,52 @@ it.effect("show widens back to the first item when the thread has fewer messages
   }),
 );
 
-it.effect("a failed run's error is read from the end, without the runs before it", () =>
+it.effect("a failed run's error is read from the end, back to when the run was requested", () =>
   Effect.gen(function* () {
+    const before = "2026-01-01T00:00:00.000Z";
+    const requestedAt = "2026-01-01T01:00:00.000Z";
+    const during = "2026-01-01T02:00:00.000Z";
     const item = { type: "tool_call", status: "completed", text: "", textTruncated: false };
-    const earlier = RunId.make("run-0");
-    const read = (error: boolean) => {
-      const scripted = scriptedTools({
-        t3_thread_read: [
-          { items: [{ ...item, runId }], earlierPosition: 200 },
-          {
-            items: [
-              { ...item, runId: earlier, type: "error", text: "Old" },
-              ...(error ? [{ ...item, runId, type: "error", text: "Limit reached" }] : []),
-              { ...item, runId },
-            ],
-            earlierPosition: 100,
-          },
-        ],
+    const own = { ...item, runId, updatedAt: during };
+    const earlier = { ...item, runId: RunId.make("run-0"), type: "error", text: "Old" };
+    const read = Effect.fn("test.read")(function* (pages: ReadonlyArray<object>) {
+      const { tools, calls } = scriptedTools({
+        t3_thread_read: pages.map((page, index) => ({
+          recentRuns: index === 0 ? [{ runId, requestedAt }] : [],
+          hasMore: index > 0,
+          ...page,
+        })),
       });
-      return Effect.map(runResultText(scripted.tools, threadId, runId, "error"), (text) => ({
-        text,
-        cursors: scripted.calls.map(
-          (call) => (call.args as { readonly beforePosition?: number }).beforePosition,
-        ),
-      }));
-    };
-    assert.deepStrictEqual(yield* read(true), {
-      text: "Limit reached",
-      cursors: [undefined, 200],
+      const text = yield* runResultText(tools, threadId, runId, "error");
+      return { text, reads: calls.length };
     });
-    assert.deepStrictEqual(yield* read(false), { text: null, cursors: [undefined, 200] });
+    // An earlier run's late item does not end the search.
+    const newest = { items: [{ ...earlier, updatedAt: during }, own], earlierPosition: 200 };
+    assert.deepStrictEqual(
+      yield* read([
+        newest,
+        { items: [{ ...own, type: "error", text: "Limit reached" }], earlierPosition: 100 },
+      ]),
+      { text: "Limit reached", reads: 2 },
+    );
+    assert.deepStrictEqual(
+      yield* read([
+        newest,
+        { items: [{ ...earlier, updatedAt: before }, own], earlierPosition: 100 },
+      ]),
+      { text: null, reads: 2 },
+    );
+    // The oldest page has no earlierPosition and needs no second scan.
+    assert.deepStrictEqual(yield* read([newest, { items: [own] }]), { text: null, reads: 2 });
+    // A linked environment that only reads forward starts at the oldest page.
+    assert.deepStrictEqual(
+      yield* read([
+        { items: [own], hasMore: true },
+        { items: [own], nextPosition: 0, hasMore: true },
+        { items: [{ ...own, type: "error", text: "Late" }], nextPosition: 1, hasMore: false },
+      ]),
+      { text: "Late", reads: 3 },
+    );
   }),
 );
 

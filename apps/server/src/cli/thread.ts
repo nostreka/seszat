@@ -723,7 +723,7 @@ export const runResultText = Effect.fn("cli.thread.runResultText")(function* (
     );
   let item: OrchestratorMcpThreadTimelineItem | undefined;
   let beforePosition: number | null | undefined;
-  let reachedRun = false;
+  let requestedAt = Number.NEGATIVE_INFINITY;
   do {
     const page: OrchestratorMcpThreadReadResult = yield* tools.call(
       "t3_thread_read",
@@ -732,22 +732,21 @@ export const runResultText = Effect.fn("cli.thread.runResultText")(function* (
         view,
         limit: READ_PAGE_LIMIT,
         maxCharsPerItem: READ_ITEM_MAX_CHARS,
-        runLimit: 1,
-        ...(beforePosition === undefined ? {} : { beforePosition }),
+        ...(beforePosition === undefined ? { runLimit: 50 } : { runLimit: 1, beforePosition }),
       },
       OrchestratorMcpThreadReadResult,
     );
-    // Older linked environments only read forward.
-    if (page.earlierPosition === undefined) {
+    // Older linked environments only read forward, so their first page is the oldest.
+    if (beforePosition === undefined && page.earlierPosition === undefined && page.hasMore) {
       item = lastMatch((yield* readTimeline(tools, threadId, view)).items);
       break;
     }
     item = lastMatch(page.items);
-    reachedRun ||= page.items.some((candidate) => candidate.runId === runId);
-    const oldestRunId = page.items.find((candidate) => candidate.runId !== null)?.runId;
-    // The page starts in an earlier run, so nothing older belongs to this one.
-    if (reachedRun && oldestRunId !== undefined && oldestRunId !== runId) break;
-    beforePosition = page.earlierPosition;
+    const run = page.recentRuns.find((candidate) => candidate.runId === runId);
+    if (run !== undefined) requestedAt = Date.parse(run.requestedAt);
+    // Nothing older than an item from before the run was requested belongs to the run.
+    if (page.items.some((candidate) => Date.parse(candidate.updatedAt) < requestedAt)) break;
+    beforePosition = page.earlierPosition ?? null;
   } while (item === undefined && beforePosition !== null);
   return item === undefined ? null : yield* readFullText(tools, threadId, item);
 });
