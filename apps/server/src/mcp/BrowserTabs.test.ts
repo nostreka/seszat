@@ -1011,6 +1011,7 @@ it.effect("keeps a conversation's new tabs on the desktop where the person uses 
         ...(tabId ? { tabId: PreviewTabId.make(tabId) } : {}),
       });
     const agent = { input: { profileId: "agent" } };
+    const personal = { input: { profileId: "shared", url: "https://example.test/" } };
     // The desktop has the request, and the broker waits for its answer.
     const asked = Effect.fnUntraced(function* (request: string) {
       for (let i = 0; i < 200 && seen.at(-1) !== request; i++) yield* Effect.yieldNow;
@@ -1025,6 +1026,9 @@ it.effect("keeps a conversation's new tabs on the desktop where the person uses 
     seen.length = 0;
     expect(yield* Effect.flip(invoke("open"))).toMatchObject({ browserReason: "undecided" });
     expect(yield* Effect.flip(invoke("open", agent))).toMatchObject({ browserReason: "undecided" });
+    expect(yield* Effect.flip(invoke("open", personal))).toMatchObject({
+      browserReason: "undecided",
+    });
     expect(seen).toEqual([]);
     // The page that the agent already works on is context enough.
     expect((yield* invoke("open", { session: "alone" })).host).toBe("mac");
@@ -1068,6 +1072,8 @@ it.effect("keeps a conversation's new tabs on the desktop where the person uses 
     const grant = yield* attach("old");
     expect((yield* invoke("open", agent)).host).toBe("old");
     expect((yield* invoke("open")).host).toBe("mac");
+    // The person is asked for a personal tab where they use the conversation.
+    expect((yield* invoke("open", personal)).host).toBe("mac");
     // So does the local desktop that has no operator to name it.
     yield* grant.stop;
     const localReady = yield* Deferred.make<void>();

@@ -1242,18 +1242,16 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
       const lastHost = previous && current.clients.get(previous.clientId);
       // The handler asks for a desktop itself when it sends a development server.
       const asksForDesktop = wantsDesktop && input.loopbackInput === undefined;
-      const byHand = selectedLive
-        ? selected
-        : isSharedOpen(input.input)
-          ? undefined
-          : desktopEnvHost;
+      const asksForPersonal = isSharedOpen(input.input);
+      const byHand = selectedLive ? selected : asksForPersonal ? undefined : desktopEnvHost;
       const opensOnStanding =
         (standing !== undefined || undecided) &&
         input.operation === "open" &&
         input.tabId === undefined &&
-        // What the person allowed by hand serves an explicit request, whoever has the thread.
+        // A personal tab is asked for where the person uses the thread. An isolated tab that they
+        // allowed by hand stays available, whoever has the thread.
         (asksForDesktop
-          ? !(byHand && supportsRequest(byHand))
+          ? (asksForPersonal && standing !== undefined) || !(byHand && supportsRequest(byHand))
           : input.desktop !== undefined &&
             !(input.desktop.website && serverConnection?.remoteFirefox));
 
