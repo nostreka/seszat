@@ -5,7 +5,7 @@ import type { Command, Scene } from "@seszat/sdk/gecko";
 type Request = {
   thread: string;
   run: string | null;
-  op: "hello" | "run" | "catalog" | "open" | "command" | "close" | "outcome";
+  op: "hello" | "run" | "catalog" | "open" | "command" | "close" | "closeUnused" | "outcome";
   previousRun?: string;
   browser?: string;
   worker?: string;
