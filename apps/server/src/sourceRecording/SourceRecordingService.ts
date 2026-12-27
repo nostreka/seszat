@@ -172,7 +172,8 @@ const readOptional = async (path: string) => {
   }
 };
 // Resolve the surviving parent too: removed paths can still arrive through a symlink.
-const canonicalRemovalPath = async (path: string): Promise<string> => {
+/** The real path of a folder that may already be gone. */
+export const canonicalRemovalPath = async (path: string): Promise<string> => {
   try {
     return await NodeFSP.realpath(path);
   } catch (cause) {

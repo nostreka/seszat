@@ -1,5 +1,8 @@
 import { sameRecordedDirectoryIdentity } from "../sourceRecording/SourceLocationRegistry.ts";
-import { SourceRecordingService } from "../sourceRecording/SourceRecordingService.ts";
+import {
+  canonicalRemovalPath,
+  SourceRecordingService,
+} from "../sourceRecording/SourceRecordingService.ts";
 import { ThreadId } from "@seszat/contracts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -483,6 +486,13 @@ export const layer = Layer.effect(
             ? Option.none()
             : yield* projects.get(projection.thread.projectId, { includeDeleted: true });
         const worktreePath = projection.thread.worktreePath;
+        // Locations are registered under the real path, threads may name a symlinked one.
+        const realWorktreePath =
+          worktreePath === null
+            ? null
+            : yield* Effect.tryPromise(() => canonicalRemovalPath(worktreePath)).pipe(
+                Effect.orElseSucceed(() => worktreePath),
+              );
         // A repository-free thread's prepared worktree names its repository only through
         // its registered source location; an ambiguous or missing match stays unavailable.
         const attachedRepositories =
@@ -506,7 +516,7 @@ export const layer = Layer.effect(
                       = json_extract(worktree.payload_json, '$.gitCommonDirectory')
                     AND json_extract(repository.payload_json, '$.gitCommonDirectoryIdentity') IS NOT NULL
                     AND json_extract(worktree.payload_json, '$.gitCommonDirectoryIdentity') IS NOT NULL
-                  WHERE worktree.cwd = ${worktreePath}
+                  WHERE worktree.cwd IN (${worktreePath}, ${realWorktreePath})
                     AND json_extract(worktree.payload_json, '$.kind') = 'git-worktree'
                     AND (
                       EXISTS (SELECT 1 FROM conversation_location_attachments AS attachment
