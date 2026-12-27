@@ -1,7 +1,8 @@
 import {
   ClientSettingsSchema,
   CustomModelSetting,
-  KeybindingsConfig,
+  KeybindingRule,
+  MAX_KEYBINDINGS_COUNT,
   ProviderDriverKind,
   ProviderInstanceId,
   ServerSettings,
@@ -12,6 +13,7 @@ import {
   type ProviderInstanceConfig,
 } from "@seszat/contracts";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 // Execution policy, paths, endpoints, secrets and device identity are intentionally absent.
@@ -59,10 +61,29 @@ function instances(settings: ServerSettings): Record<string, ProviderInstanceCon
   return { ...settings.providerInstances };
 }
 
-export function projectServerPreferences(settings: ServerSettings): SharedPreferenceValues {
+/** An unreadable provider may never have been installed here. Its absence is not a removal. */
+export const knownProviderIds = Effect.fn(function* (values: SharedPreferenceValues) {
+  const ids: ProviderInstanceId[] = [];
+  for (const [key, value] of Object.entries(values)) {
+    if (!key.startsWith("providers.")) continue;
+    const id = yield* decodeProviderId(key.slice(10)).pipe(Effect.option);
+    if (Option.isNone(id)) continue;
+    if (value === null || Option.isSome(yield* decodePortableProvider(value).pipe(Effect.option)))
+      ids.push(id.value);
+  }
+  return ids;
+});
+
+export function projectServerPreferences(
+  settings: ServerSettings,
+  previousProviders: ReadonlyArray<ProviderInstanceId> = [],
+): SharedPreferenceValues {
   const values: Record<string, unknown> = Object.fromEntries(
     PORTABLE_SERVER_KEYS.map((key) => [`server.${key}`, settings[key]]),
   );
+  for (const id of previousProviders) {
+    if (!Object.hasOwn(settings.providerInstances, id)) values[`providers.${id}`] = null;
+  }
   for (const [id, instance] of Object.entries(instances(settings))) {
     // Syncing even the label would create a regular provider on other hosts.
     if (instance.applicationOnly) continue;
@@ -95,7 +116,10 @@ export function changedServerPreferences(
   );
 }
 
-/** Merge portable intent into local execution config; unknown/local fields survive. */
+/**
+ * Merge portable intent into local execution config; unknown/local fields survive.
+ * A value that only a newer server understands is left out, so it cannot hold back the others.
+ */
 export const serverPatchFromPreferences = Effect.fn(function* (
   current: ServerSettings,
   values: SharedPreferenceValues,
@@ -108,7 +132,7 @@ export const serverPatchFromPreferences = Effect.fn(function* (
   for (const key of PORTABLE_SERVER_KEYS) {
     const value = values[`server.${key}`];
     if (value !== undefined && !samePreference(value, currentProjection[`server.${key}`])) {
-      patch[key] =
+      const next =
         key === "usagePriceOverrides"
           ? {
               ...Object.fromEntries(
@@ -117,18 +141,24 @@ export const serverPatchFromPreferences = Effect.fn(function* (
               ...object(value),
             }
           : value;
+      if (Option.isSome(yield* decodePatch({ [key]: next }).pipe(Effect.option))) patch[key] = next;
     }
   }
   for (const [key, value] of Object.entries(values)) {
     if (!key.startsWith("providers.") || samePreference(value, currentProjection[key])) continue;
-    const id = yield* decodeProviderId(key.slice(10));
+    const decodedId = yield* decodeProviderId(key.slice(10)).pipe(Effect.option);
+    if (Option.isNone(decodedId)) continue;
+    const id = decodedId.value;
     if (hydrated[id]?.applicationOnly) continue;
-    providersChanged = true;
     if (value === null) {
+      providersChanged = true;
       delete nextInstances[id];
       continue;
     }
-    const portable = yield* decodePortableProvider(value);
+    const decoded = yield* decodePortableProvider(value).pipe(Effect.option);
+    if (Option.isNone(decoded)) continue;
+    providersChanged = true;
+    const portable = decoded.value;
     const existing = hydrated[id];
     const { displayName: _name, accentColor: _color, ...local } = existing ?? {};
     const { enabled: _legacyEnabled, ...localConfig } = object(existing?.config);
@@ -185,4 +215,67 @@ export const validateClientPreferenceWrite = Effect.fn(function* (changes: Share
   }
 });
 
-export const decodeSharedKeybindings = Schema.decodeUnknownEffect(KeybindingsConfig);
+const decodeKeybindingRule = Schema.decodeUnknownOption(KeybindingRule);
+
+/** Leaves out the rules of commands that only a newer server has. */
+export const readSharedKeybindings = (
+  rules: ReadonlyArray<Schema.Json>,
+): ReadonlyArray<KeybindingRule> =>
+  rules
+    .flatMap((rule) => Option.toArray(decodeKeybindingRule(rule)))
+    .slice(-MAX_KEYBINDINGS_COUNT);
+
+/** Keeps the rules of `shared` that this server cannot read, so editing here does not remove them. */
+export const keybindingPreference = (
+  rules: ReadonlyArray<KeybindingRule>,
+  shared: Schema.Json | undefined = [],
+) =>
+  decodeValues({
+    "keybindings.rules": [
+      ...(Array.isArray(shared) ? shared : []).filter((rule) =>
+        Option.isNone(decodeKeybindingRule(rule)),
+      ),
+      ...rules.map(({ key, command, when }) => ({
+        key,
+        command,
+        ...(when === undefined ? {} : { when }),
+      })),
+    ],
+  });
+
+export interface PreferenceDifference {
+  readonly key: string;
+  readonly shared: Schema.Json;
+  readonly local: Schema.Json;
+}
+
+/**
+ * What a server brings when it joins a shared record. Values the record lacks are added to it.
+ * `differences` are the values both sides have but disagree on, including a provider removed
+ * elsewhere that still exists here. Only the owner can settle those.
+ */
+export function joinPreferences(
+  shared: SharedPreferenceValues,
+  local: SharedPreferenceValues,
+  use: "shared" | "local" | undefined,
+): {
+  readonly differences: ReadonlyArray<PreferenceDifference>;
+  readonly changes: SharedPreferenceValues;
+} {
+  const differences = Object.entries(local).flatMap(([key, value]) => {
+    const other = shared[key];
+    return other === undefined || samePreference(other, value)
+      ? []
+      : [{ key, shared: other, local: value }];
+  });
+  return {
+    differences: use === undefined ? differences : [],
+    changes: Object.fromEntries(
+      Object.entries(local).filter(
+        ([key]) =>
+          shared[key] === undefined ||
+          (use === "local" && differences.some((difference) => difference.key === key)),
+      ),
+    ),
+  };
+}

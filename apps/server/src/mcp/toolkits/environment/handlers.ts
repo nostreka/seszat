@@ -24,6 +24,7 @@ import * as McpSignIn from "../../../mcpApps/McpSignIn.ts";
 import * as Project from "../../../project/ProjectService.ts";
 import * as SecretRequests from "../../../secrets/SecretRequests.ts";
 import * as Settings from "../../../serverSettings.ts";
+import * as SettingsSync from "../../../settingsSync.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { readCaller, unavailable } from "../../threadAccess.ts";
@@ -346,10 +347,9 @@ export const layer = McpToolAccess.toLayer(EnvironmentToolkit, {
       const update = Effect.gen(function* () {
         // The turn may have ended, or the thread's modes changed, while this waited for the lock.
         yield* check;
-        const { settings } = yield* access;
-        return preferences(
-          yield* settings.updateSettings(patch).pipe(Effect.mapError(unavailable)),
-        );
+        yield* access;
+        const sync = yield* SettingsSync.SettingsSync;
+        return preferences(yield* sync.updateServer(patch).pipe(Effect.mapError(unavailable)));
       });
       return yield* scope.thread === undefined
         ? update

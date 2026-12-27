@@ -25,6 +25,12 @@ export const SharedPreferenceWrite = Schema.Struct({
   writerId: Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{1,128}$/)),
   sequence: Schema.Int.check(Schema.isGreaterThan(0)),
   changes: SharedPreferenceValues,
+  /**
+   * When the edit was made (epoch milliseconds) and the last revision its writer had seen. A service
+   * can use them to keep a newer value when an older edit arrives late from an offline computer.
+   */
+  at: Schema.optionalKey(Schema.Int),
+  seen: Schema.optionalKey(Schema.Int),
 }).check(
   Schema.makeFilter((write) => Number.isSafeInteger(write.sequence)),
   Schema.makeFilter(

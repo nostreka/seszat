@@ -31,10 +31,24 @@ export class HostPeerLinks extends Context.Reference<() => ReadonlyArray<HostPee
   { defaultValue: () => () => [] },
 ) {}
 
+/** Where the embedding application serves `/v1/preferences`. The token must not outlive the endpoint. */
+export interface HostSettingsService {
+  /** An http://127.0.0.1 origin. */
+  readonly url: string;
+  readonly token: string;
+}
+
+/** Read for every request, because the endpoint can move. Undefined while it is not running. */
+export class HostSettingsServiceReader extends Context.Reference<
+  () => HostSettingsService | undefined
+>("seszat/HostSettingsServiceReader", { defaultValue: () => () => undefined }) {}
+
 // Only the embedding executable supplies these layers. Standalone launches never
 // resolve code from the user's working directory, environment or saved settings.
 export interface HostLayers {
   readonly peerLinks?: () => ReadonlyArray<HostPeerLink>;
+  /** Used only after the owner runs `settings-sync connect --host`. */
+  readonly settingsService?: () => HostSettingsService | undefined;
   /** Finish locally recorded revocations before recovery starts. Return the shutdown hook. */
   readonly peerSessions?: (sessions: HostPeerSessions) => Promise<() => void>;
   readonly routes?: Layer.Layer<never, never, HostServices | HttpRouter.HttpRouter>;
