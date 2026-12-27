@@ -9,7 +9,17 @@ export type IdleDeviceRequest =
   /** An agent's `device_open` booted the device. */
   | { readonly type: "booted"; readonly platform: string; readonly id: string }
   /** A thread opened a device that was already on. */
-  | { readonly type: "used"; readonly platform: string; readonly id: string }
+  | {
+      readonly type: "used";
+      readonly platform: string;
+      readonly id: string;
+      readonly threadId: string;
+    }
+  /**
+   * Fails unless the simulator is still in the boot `separate` returned and only the thread that
+   * took it has opened it, on any server. Otherwise the idle check decides.
+   */
+  | { readonly type: "release"; readonly id: string; readonly boot: string }
   /**
    * Boots a simulator Seszat created that nobody uses, or a new one of the same model as `like`.
    * One left on belongs to the thread that took it, which gets it back after a server restart.
@@ -53,7 +63,9 @@ export const IdleDeviceSweep = Schema.fromJsonString(
   }),
 );
 
-export const SeparateDevice = Schema.fromJsonString(Schema.Struct({ id: DeviceId }));
+export const SeparateDevice = Schema.fromJsonString(
+  Schema.Struct({ id: DeviceId, boot: Schema.String }),
+);
 
 /**
  * Runs on the device host, where the records live, so every Seszat server using that host sees
@@ -105,6 +117,34 @@ const write = (file, value) => {
 };
 // Kept apart from the record, so another server's sweep cannot overwrite it.
 const usedFile = file => file.replace(/json$/, 'used');
+// Another thread, possibly of another server, opened a simulator that one thread took as its own.
+const sharedFile = file => file.replace(/json$/, 'shared');
+const created = path.join(path.dirname(root), 'created');
+const createdFile = id => path.join(created, id + '.json');
+const wait = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+const forget = file => { for (const name of [file, usedFile(file), sharedFile(file)]) fs.rmSync(name, { force: true }); };
+// A record written before its boot has no boot yet. A process that started right after it is that
+// boot; one that started later is somebody else's. Returns null once the record no longer holds.
+const settle = (file, record) => {
+  if (record.boot) return record;
+  const boot = bootOf(record);
+  if (boot === undefined) return record;
+  if (boot === null) {
+    if (Date.now() - record.bootingAt < 120000) return record;
+    forget(file);
+    return null;
+  }
+  const started = spawnSync('ps', ['-o', 'lstart=', '-p', boot.split(':')[0]], { encoding: 'utf8', timeout: 10000, env: { ...process.env, LC_ALL: 'C' } });
+  const startedAt = Date.parse(started.stdout?.trim() ?? '');
+  if (started.status !== 0 || Number.isNaN(startedAt)) return record;
+  if (startedAt < record.bootingAt - 1000 || startedAt > record.bootingAt + 90000) {
+    forget(file);
+    return null;
+  }
+  const settled = { ...record, boot, checkedAt: Date.now() };
+  write(file, settled);
+  return settled;
+};
 const usedSince = (file, time) => (read(usedFile(file)) ?? 0) >= time;
 const recordBoot = ({ platform, id }) => {
   const boot = bootOf({ platform, id });
@@ -115,16 +155,17 @@ const recordBoot = ({ platform, id }) => {
 const alive = pid => { try { process.kill(pid, 0); return true; } catch (error) { return error.code === 'EPERM'; } };
 // Two threads must not take the same free simulator.
 const lockWhile = (file, work) => {
-  const deadline = Date.now() + 90000;
+  const deadline = Date.now() + 180000;
   for (;;) {
     try { fs.writeFileSync(file, String(process.pid), { flag: 'wx', mode: 0o600 }); break; }
     catch (error) {
       if (error.code !== 'EEXIST') throw error;
       let holder = 0;
       try { holder = Number(fs.readFileSync(file, 'utf8')); } catch {}
-      if (holder > 0 && !alive(holder)) fs.rmSync(file, { force: true });
+      const age = Date.now() - (fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? Date.now());
+      if ((holder > 0 && !alive(holder)) || age > 300000 || (!holder && age > 10000)) fs.rmSync(file, { force: true });
       else if (Date.now() > deadline) throw Error('Another simulator is still being prepared. Lock: ' + file);
-      else Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
+      else wait(200);
     }
   }
   try { return work(); } finally { fs.rmSync(file, { force: true }); }
@@ -135,44 +176,68 @@ const simctl = (args, timeout) => {
   return output.trim();
 };
 const takeSeparate = () => {
-  const created = path.join(path.dirname(root), 'created');
   fs.mkdirSync(created, { recursive: true, mode: 0o700 });
   return lockWhile(path.join(created, 'lock'), () => {
     const simulators = Object.entries(JSON.parse(simctl(['list', 'devices', '--json'], 30000)).devices)
       .flatMap(([runtime, devices]) => devices.map(device => ({ ...device, runtime })));
     const like = simulators.find(({ udid }) => udid === request.like);
     if (!like) throw Error('No simulator ' + request.like);
-    const recordOf = id => path.join(created, id + '.json');
-    const ours = simulators.filter(({ udid }) => fs.existsSync(recordOf(udid)));
+    const ours = simulators.filter(({ udid }) => fs.existsSync(createdFile(udid)));
     const free = ours.filter(({ udid, runtime, deviceTypeIdentifier }) =>
       runtime === like.runtime && deviceTypeIdentifier === like.deviceTypeIdentifier && !request.open.includes(udid));
     const mine = free.find(({ udid, state }) => {
-      if (state !== 'Booted' || read(recordOf(udid))?.threadId !== request.threadId) return false;
-      const device = { platform: 'ios', id: udid };
-      const boot = read(fileOf(device))?.boot;
-      return boot !== undefined && boot === bootOf(device);
+      if (state === 'Shutdown' || read(createdFile(udid))?.threadId !== request.threadId) return false;
+      const file = fileOf({ platform: 'ios', id: udid });
+      const record = read(file);
+      const boot = record && settle(file, record)?.boot;
+      return boot && boot === bootOf(record);
     });
-    if (mine) return mine.udid;
+    if (mine) return { id: mine.udid, boot: read(fileOf({ platform: 'ios', id: mine.udid })).boot };
     let id = free.find(({ state }) => state === 'Shutdown')?.udid;
     if (!id) {
       const model = like.deviceTypeIdentifier.split('.').pop().replaceAll('-', ' ');
       id = simctl(['create', 'Seszat ' + model + ' ' + (ours.length + 1), like.deviceTypeIdentifier, like.runtime], 60000);
     }
-    write(recordOf(id), { id, threadId: request.threadId });
+    write(createdFile(id), { id, threadId: request.threadId });
+    // Written first, so a boot that is cut short still has its owner. See settle.
+    const file = fileOf({ platform: 'ios', id });
+    fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+    forget(file);
+    const now = Date.now();
+    write(file, { platform: 'ios', id, boot: null, bootingAt: now, idleMs: 0, checkedAt: now });
     simctl(['boot', id], 60000);
-    recordBoot({ platform: 'ios', id });
-    return id;
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const boot = settle(file, read(file))?.boot;
+      if (boot) return { id, boot };
+      wait(500);
+    }
+    throw Error('Could not identify the booted simulator ' + id);
   });
 };
 if (request.type === 'booted') {
   recordBoot(request);
 } else if (request.type === 'separate') {
-  const id = takeSeparate();
-  run('xcrun', ['simctl', 'bootstatus', id], 120000);
-  console.log(JSON.stringify({ id }));
+  const taken = takeSeparate();
+  run('xcrun', ['simctl', 'bootstatus', taken.id], 120000);
+  console.log(JSON.stringify(taken));
+} else if (request.type === 'release') {
+  const device = { platform: 'ios', id: request.id };
+  // A Mac that is busy booting can take longer than the timeout to list its processes.
+  let boot = bootOf(device);
+  for (let attempt = 0; boot === undefined && attempt < 2; attempt++) {
+    wait(500);
+    boot = bootOf(device);
+  }
+  if (boot === undefined) throw Error('Could not identify the booted simulator ' + request.id);
+  if (boot !== request.boot || fs.existsSync(sharedFile(fileOf(device))))
+    throw Error('Simulator ' + request.id + ' was restarted or opened by another thread');
 } else if (request.type === 'used') {
   const file = fileOf(request);
-  if (fs.existsSync(file)) write(usedFile(file), Date.now());
+  if (fs.existsSync(file)) {
+    const owner = read(createdFile(request.id))?.threadId;
+    if (owner && owner !== request.threadId) write(sharedFile(file), request.threadId);
+    write(usedFile(file), Date.now());
+  }
 } else if (request.type === 'confirm') {
   const file = fileOf(request);
   const record = read(file);
@@ -185,12 +250,17 @@ if (request.type === 'booted') {
   const names = fs.existsSync(root) ? fs.readdirSync(root).filter(name => name.endsWith('.json')) : [];
   for (const name of names) {
     const file = path.join(root, name);
-    const record = read(file);
+    const found = read(file);
+    if (!found) continue;
+    const record = settle(file, found);
     if (!record) continue;
+    if (!record.boot) {
+      remaining += 1;
+      continue;
+    }
     const boot = bootOf(record);
     if (boot === null || (boot !== undefined && boot !== record.boot)) {
-      fs.rmSync(file, { force: true });
-      fs.rmSync(usedFile(file), { force: true });
+      forget(file);
       continue;
     }
     remaining += 1;

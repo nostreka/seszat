@@ -31,7 +31,11 @@ const makeScriptHost = Effect.gen(function* () {
   yield* fs.makeDirectory(bin);
   const stub = (name: string, body: string) =>
     fs.writeFileString(path.join(bin, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
-  yield* stub("ps", 'if [ "$1" = -o ]; then echo "started $4"; else cat "$HOME/ps"; fi');
+  yield* stub(
+    "ps",
+    `if [ "$1" = -o ]; then cat "$HOME/started" 2>/dev/null || LC_ALL=C date "+%a %b %e %H:%M:%S %Y"; else
+  if [ -e "$HOME/ps-fails" ]; then rm "$HOME/ps-fails"; exit 1; fi; cat "$HOME/ps"; fi`,
+  );
   yield* stub(
     "adb",
     `if [ "$1" = devices ]; then cat "$HOME/adb"; else [ -s "$HOME/emulator" ] && cat "$HOME/emulator"; fi`,
@@ -69,8 +73,11 @@ case "$1" in
       return { udid, state, deviceTypeIdentifier: "type.iPhone-18-Pro" };
     }) } }));' ;;
   create) id="NEW-$(wc -l < "$HOME/sims" | tr -d " ")"; echo "$id Shutdown" >> "$HOME/sims"; echo "$id" ;;
-  boot) sed -i.bak "s/^$2 .*/$2 Booted/" "$HOME/sims"
-    echo "  ${process.pid} launchd_sim /CoreSimulator/Devices/$2/data/x.plist" >> "$HOME/ps" ;;
+  boot) [ -e "$HOME/ps-fails-after-boot" ] && mv "$HOME/ps-fails-after-boot" "$HOME/ps-fails"
+    sed -i.bak "s/^$2 .*/$2 Booted/" "$HOME/sims"
+    echo "  ${process.pid} launchd_sim /CoreSimulator/Devices/$2/data/x.plist" >> "$HOME/ps"
+    [ -e "$HOME/killed-after-boot" ] && rm "$HOME/killed-after-boot" && kill -9 $PPID
+    true ;;
 esac`,
   );
   const turnOff = (id: string) =>
@@ -83,12 +90,13 @@ esac`,
         yield* fs.writeFileString(file, (yield* fs.readFileString(file)).replaceAll(from, to));
       }
     });
-  const separate = (thread: string, open: ReadonlyArray<string> = []) =>
-    (
-      JSON.parse(run({ type: "separate", like: "LIKE", threadId: thread, open })) as {
-        readonly id: string;
-      }
-    ).id;
+  const take = (thread: string, open: ReadonlyArray<string> = []) =>
+    JSON.parse(run({ type: "separate", like: "LIKE", threadId: thread, open })) as {
+      readonly id: string;
+      readonly boot: string;
+    };
+  const separate = (thread: string, open?: ReadonlyArray<string>) => take(thread, open).id;
+  const put = (name: string, text = "") => fs.writeFileString(path.join(home, name), text);
   const run = (request: IdleDeviceRequest) => {
     const result = spawnSync(process.execPath, ["-e", idleDeviceScript, JSON.stringify(request)], {
       encoding: "utf8",
@@ -109,7 +117,7 @@ esac`,
       const record = JSON.parse(yield* fs.readFileString(file)) as Record<string, unknown>;
       yield* fs.writeFileString(file, JSON.stringify({ ...record, ...change }));
     });
-  return { run, sweep, setSimulator, setEmulator, editRecord, separate, turnOff };
+  return { run, sweep, setSimulator, setEmulator, editRecord, separate, take, put, turnOff };
 });
 
 it.layer(NodeServices.layer)("idle device records", (it) => {
@@ -120,7 +128,7 @@ it.layer(NodeServices.layer)("idle device records", (it) => {
       yield* host.setEmulator(process.pid);
       expect(host.sweep(0)).toEqual({ remaining: 0, expired: [] });
       // A person's device stays unrecorded when a thread opens it.
-      host.run({ type: "used", platform: "ios", id: simulator });
+      host.run({ type: "used", platform: "ios", id: simulator, threadId });
       expect(host.sweep(0)).toEqual({ remaining: 0, expired: [] });
 
       host.run({ type: "booted", platform: "ios", id: simulator });
@@ -179,7 +187,7 @@ it.layer(NodeServices.layer)("idle device records", (it) => {
       const confirm = { type: "confirm", platform: "ios", id: simulator, boot, idleMs: 0 } as const;
       host.run(confirm);
       expect(() => host.run({ ...confirm, boot: "1:other" })).toThrow("in use again");
-      host.run({ type: "used", platform: "ios", id: simulator });
+      host.run({ type: "used", platform: "ios", id: simulator, threadId });
       expect(() => host.run(confirm)).toThrow("in use again");
       expect(host.sweep(1)).toEqual({ remaining: 1, expired: [] });
       // The other server's own sweep counted the use, which must not hide it.
@@ -203,6 +211,56 @@ it.layer(NodeServices.layer)("idle device records", (it) => {
       ).toEqual(["NEW-1", "NEW-3"]);
       yield* host.turnOff("NEW-2");
       expect(host.separate("c")).toBe("NEW-2");
+    }),
+  );
+
+  it.effect("releases a separate simulator only in its own boot and with no other thread", () =>
+    Effect.gen(function* () {
+      const host = yield* makeScriptHost;
+      const { id, boot } = host.take("a");
+      const release = { type: "release", id, boot } as const;
+      host.run({ type: "used", platform: "ios", id, threadId: "a" });
+      host.run(release);
+      yield* host.put("ps-fails");
+      host.run(release);
+      // A person turned it off and on again.
+      expect(() => host.run({ ...release, boot: "1:earlier" })).toThrow("restarted or opened");
+      // A thread of another server opened it, which only the host knows.
+      host.run({ type: "used", platform: "ios", id, threadId: "b" });
+      expect(() => host.run(release)).toThrow("restarted or opened");
+      yield* host.turnOff(id);
+      host.run({ ...release, boot: host.take("c").boot });
+    }),
+  );
+
+  it.effect("waits for a booted simulator to show among the processes", () =>
+    Effect.gen(function* () {
+      const host = yield* makeScriptHost;
+      yield* host.put("ps-fails-after-boot");
+      expect(host.take("a")).toEqual({ id: "NEW-1", boot: expect.any(String) });
+    }),
+  );
+
+  it.effect("finds the owner of a boot that was cut short", () =>
+    Effect.gen(function* () {
+      const host = yield* makeScriptHost;
+      yield* host.put("killed-after-boot");
+      expect(() => host.take("a")).toThrow();
+      expect(host.sweep(0).expired.map(({ id }) => id)).toEqual(["NEW-1"]);
+
+      yield* host.put("killed-after-boot");
+      expect(() => host.take("b")).toThrow();
+      expect(host.separate("b")).toBe("NEW-2");
+    }),
+  );
+
+  it.effect("does not take a person's later boot for one that was cut short", () =>
+    Effect.gen(function* () {
+      const host = yield* makeScriptHost;
+      yield* host.put("killed-after-boot");
+      expect(() => host.take("a")).toThrow();
+      yield* host.put("started", "Fri Jan  1 00:00:00 2100");
+      expect(host.sweep(0)).toEqual({ remaining: 0, expired: [] });
     }),
   );
 
@@ -247,10 +305,10 @@ const makeService = Effect.gen(function* () {
         const expired = expires && booted ? [{ platform: "ios", id: simulator, boot: "1" }] : [];
         if (request.type === "separate") {
           booted = true;
-          return { code: 0, stderr: "", stdout: JSON.stringify({ id: simulator }) };
+          return { code: 0, stderr: "", stdout: JSON.stringify({ id: simulator, boot: "1" }) };
         }
         return {
-          code: request.type === "confirm" && !confirms ? 1 : 0,
+          code: (request.type === "confirm" || request.type === "release") && !confirms ? 1 : 0,
           stderr: "",
           stdout: JSON.stringify({ remaining: booted ? 1 : 0, expired }),
         };
@@ -355,6 +413,17 @@ it.layer(
       expect(test.shutdowns()).toBe(0);
       yield* test.service.close({ threadId: other });
       expect(test.shutdowns()).toBe(1);
+    }),
+  );
+
+  it.effect("leaves a separate simulator on when the host does not release it", () =>
+    Effect.gen(function* () {
+      const test = yield* makeService;
+      yield* test.service.open(open, { byAgent: true, separate: true });
+      test.setConfirms(false);
+      yield* test.service.close({ threadId });
+      expect(test.requests.at(-1)).toEqual({ type: "release", id: simulator, boot: "1" });
+      expect(test.shutdowns()).toBe(0);
     }),
   );
 
