@@ -1286,6 +1286,26 @@ it.layer(layerTest)("location changes", (it) => {
   );
 });
 
+// The fake can finish a turn before the orchestration worker subscribes to its live events.
+function makeBufferedAdapter(
+  ...args: Parameters<typeof makeCapturingCodexAdapter>
+): ProviderAdapter.ProviderAdapter["Service"] {
+  const base = makeCapturingCodexAdapter(...args);
+  return {
+    ...base,
+    openSession: (input) =>
+      Effect.gen(function* () {
+        const session = yield* base.openSession(input);
+        const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
+        yield* session.events.pipe(
+          Stream.runForEach((e) => Queue.offer(events, e)),
+          Effect.forkScoped({ startImmediately: true }),
+        );
+        return { ...session, events: Stream.fromQueue(events) };
+      }),
+  };
+}
+
 // A child's reports and completion used to queue when the host withheld the owner's library.
 it.live.each(["isolated", "shared", "linked", "restart", "mixed"] as const)(
   "keeps the delegating sender on reports and completions in %s threads",
@@ -1294,7 +1314,7 @@ it.live.each(["isolated", "shared", "linked", "restart", "mixed"] as const)(
       const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
       const finish = yield* Deferred.make<void>();
       let started = 0;
-      const base = makeCapturingCodexAdapter(turns, {
+      const adapter = makeBufferedAdapter(turns, {
         response: "Done",
         modelSelection,
         holdTurn: Effect.suspend(() =>
@@ -1303,20 +1323,6 @@ it.live.each(["isolated", "shared", "linked", "restart", "mixed"] as const)(
             : Effect.never,
         ),
       });
-      // Retain the running event even if the fake starts the turn before the first subscriber.
-      const adapter: ProviderAdapter.ProviderAdapter["Service"] = {
-        ...base,
-        openSession: (input) =>
-          Effect.gen(function* () {
-            const session = yield* base.openSession(input);
-            const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
-            yield* session.events.pipe(
-              Stream.runForEach((e) => Queue.offer(events, e)),
-              Effect.forkScoped({ startImmediately: true }),
-            );
-            return { ...session, events: Stream.fromQueue(events) };
-          }),
-      };
       yield* Effect.gen(function* () {
         const o = yield* Orchestrator.OrchestratorV2;
         const threadId = ThreadId.make("parent");
@@ -1482,7 +1488,7 @@ it.live.each(["isolated", "shared", "linked", "restart", "mixed"] as const)(
 it.live("a late notification acts for the sender of the run that started its work", () =>
   Effect.gen(function* () {
     const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
-    const adapter = makeCapturingCodexAdapter(turns, { response: "Done", modelSelection });
+    const adapter = makeBufferedAdapter(turns, { response: "Done", modelSelection });
     yield* Effect.gen(function* () {
       const o = yield* Orchestrator.OrchestratorV2;
       const settled = (id: ThreadId, messageId: string) =>
