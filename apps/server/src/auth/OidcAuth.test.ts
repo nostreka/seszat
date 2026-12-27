@@ -379,6 +379,7 @@ it.effect("enables OIDC login only from one complete configuration source", () =
       { SESZAT_OIDC_SESSION_SUBJECT_PREFIX: "custom:" },
       { ...completeEnv, SESZAT_OIDC_AUDIENCE: "" },
       { ...completeEnv, SESZAT_OIDC_CLIENT_IDS: WEB_CLIENT },
+      { ...completeEnv, SESZAT_OIDC_OWNER_USERS: encodeJson({ [MEMBER]: "former" }) },
       { ...completeEnv, SESZAT_OIDC_SESSION_SUBJECT_PREFIX: "peer:" },
       Object.fromEntries(Object.keys(completeEnv).map((name) => [name, ""])),
     ]) {
@@ -386,6 +387,56 @@ it.effect("enables OIDC login only from one complete configuration source", () =
     }
     // A complete environment replaces the file, whose owner list would refuse this token.
     expect((yield* exchange(completeEnv)).token_type).toBe("Bearer");
+  }).pipe(Effect.provide(authLayer)),
+);
+
+it.effect("a local owner keeps prior session identity but disables issuer login", () =>
+  Effect.gen(function* () {
+    const { issuer, sign } = yield* startIssuer;
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const config = yield* ServerConfig.ServerConfig;
+    const env = {
+      SESZAT_OIDC_ISSUER: issuer,
+      SESZAT_OIDC_AUDIENCE: AUDIENCE,
+      SESZAT_OIDC_CLIENT_IDS: encodeJson([WEB_CLIENT]),
+      SESZAT_OIDC_OWNER_SUBJECTS: encodeJson([OWNER]),
+      SESZAT_OIDC_SESSION_SUBJECT_PREFIX: "custom:",
+    };
+    const token = yield* sign();
+    const original = yield* OidcAuth.make(env);
+    const grant = yield* original.exchangeAccessToken({ accessToken: token, client });
+    const owner = {
+      environmentId: "test-environment",
+      ownerSubjects: [OWNER],
+      sessionSubjectPrefix: "custom:",
+      ownerNames: { [OWNER]: "Alex" },
+      ownerProfiles: { [OWNER]: "alex" },
+    };
+    yield* fs.writeFileString(config.environmentIdPath, owner.environmentId);
+    const file = path.join(config.stateDir, OidcAuth.LOCAL_OWNER_FILE);
+    yield* fs.writeFileString(file, encodeJson(owner));
+    const session = yield* (yield* SessionStore.SessionStore).verify(grant.access_token);
+    for (const source of [{}, env]) {
+      const local = yield* OidcAuth.make(source);
+      const exchange = local.exchangeAccessToken({ accessToken: token, client });
+      expect((yield* exchange.pipe(Effect.flip))._tag).toBe("OidcLoginDisabledError");
+      const people = yield* OidcAuth.loadPeople(source);
+      expect(people?.people).toEqual([{ subject: OWNER, name: "Alex" }]);
+      expect(people?.profiles[OWNER]).toBe("alex");
+      expect(OidcAuth.oidcAccountSubject(session, people?.sessionSubjectPrefix)).toBe(OWNER);
+    }
+    for (const change of [
+      { environmentId: "another" },
+      { ownerSubjects: [OWNER, MEMBER] },
+      { ownerNames: { ...owner.ownerNames, [MEMBER]: "Former member" } },
+      { ownerProfiles: { ...owner.ownerProfiles, [MEMBER]: "former" } },
+      { sessionSubjectPrefix: "peer:" },
+      { issuer },
+    ]) {
+      yield* fs.writeFileString(file, encodeJson({ ...owner, ...change }));
+      expect((yield* Effect.exit(OidcAuth.loadPeople(env)))._tag).toBe("Failure");
+    }
   }).pipe(Effect.provide(authLayer)),
 );
 

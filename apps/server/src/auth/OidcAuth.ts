@@ -30,6 +30,7 @@ import {
 import * as SessionStore from "./SessionStore.ts";
 
 export const OIDC_CONFIG_FILE = "oidc.json";
+export const LOCAL_OWNER_FILE = "local-owner.json";
 const DEFAULT_OIDC_SESSION_SUBJECT_PREFIX = "oidc:";
 const DEFAULT_SESSION_LABEL = "OIDC account";
 const RESERVED_SESSION_SUBJECT_PREFIXES = new Set(["peer:", "mcp-approval:"]);
@@ -108,10 +109,10 @@ const checkPeople = Schema.makeFilter(
   }) => {
     const admitted = new Set(settings.ownerSubjects);
     if (settings.environmentOwnerSubject === undefined) {
-      return admitted.size === 1 || "environmentOwnerSubject is required with several owners.";
-    }
-    if (!admitted.has(settings.environmentOwnerSubject))
+      if (admitted.size !== 1) return "environmentOwnerSubject is required with several owners.";
+    } else if (!admitted.has(settings.environmentOwnerSubject)) {
       return "environmentOwnerSubject must be one of ownerSubjects.";
+    }
     if (!Object.keys(settings.ownerNames ?? {}).every((subject) => admitted.has(subject)))
       return "ownerNames may only name ownerSubjects.";
     if (!Object.keys(settings.ownerProfiles ?? {}).every((subject) => admitted.has(subject)))
@@ -136,6 +137,19 @@ const OidcSettings = Schema.Struct({
   sessionLabel: Schema.optional(TrimmedNonEmptyString),
 }).check(checkPeople);
 type OidcSettings = typeof OidcSettings.Type;
+
+// Keep the identity on existing sessions and local profiles without trusting an issuer.
+const LocalOwner = Schema.Struct({
+  environmentId: TrimmedNonEmptyString,
+  ownerSubjects: Schema.Tuple([TrimmedNonEmptyString]),
+  sessionSubjectPrefix: SessionSubjectPrefix,
+  ownerNames: Schema.optional(OwnerNames),
+  ownerProfiles: Schema.optional(OwnerProfiles),
+}).check(checkPeople);
+type LocalOwner = typeof LocalOwner.Type;
+const decodeLocalOwner = Schema.decodeUnknownEffect(Schema.fromJsonString(LocalOwner), {
+  onExcessProperty: "error",
+});
 
 const decodeSettingsFile = Schema.decodeUnknownEffect(Schema.fromJsonString(OidcSettings));
 const decodeSettingsEnv = Schema.decodeUnknownEffect(
@@ -166,7 +180,7 @@ const OIDC_ENV_KEYS = [
   "SESZAT_OIDC_SESSION_LABEL",
 ] as const;
 
-/** The people OIDC login admits; the environment owner is one of them. */
+/** The local owner or the people admitted by the identity provider. */
 export interface OidcPeople {
   readonly environmentOwnerSubject: string;
   readonly people: ReadonlyArray<{ readonly subject: string; readonly name: string | null }>;
@@ -276,7 +290,8 @@ const TOKEN_ERRORS = [
 const isTokenError = (cause: unknown) => TOKEN_ERRORS.some((type) => cause instanceof type);
 
 /**
- * Reads the SESZAT_OIDC_* environment when any of it is set, even to an empty value, or
+ * A local owner disables external login, including stale service environment settings.
+ * Otherwise read SESZAT_OIDC_* when any of it is set, even to an empty value, or
  * else stateDir/oidc.json. Changes apply on the next launch. An incomplete or invalid source
  * disables OIDC login rather than falling back, so other authentication keeps working.
  */
@@ -284,6 +299,18 @@ const loadSettings = Effect.fnUntraced(function* (env: Environment) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const config = yield* ServerConfig.ServerConfig;
+  const localPath = path.join(config.stateDir, LOCAL_OWNER_FILE);
+  if (yield* fs.exists(localPath).pipe(Effect.orDie)) {
+    const owner = yield* fs.readFileString(localPath).pipe(
+      Effect.flatMap(decodeLocalOwner),
+      Effect.catch(() => Effect.die(new Error("Invalid local owner configuration."))),
+    );
+    const id = yield* fs.readFileString(config.environmentIdPath).pipe(Effect.orDie);
+    if (owner.environmentId !== id.trim()) {
+      return yield* Effect.die(new Error("Local owner belongs to another environment."));
+    }
+    return Option.some<LocalOwner | OidcSettings>(owner);
+  }
   // Read directly: Effect's environment provider treats an empty variable as unset.
   if (OIDC_ENV_KEYS.some((key) => env[key] !== undefined)) {
     return yield* decodeSettingsEnv({
@@ -332,7 +359,7 @@ const loadSettings = Effect.fnUntraced(function* (env: Environment) {
   );
 });
 
-function peopleOf(settings: OidcSettings): OidcPeople {
+function peopleOf(settings: Omit<OidcSettings, "issuer" | "audience" | "clientIds">): OidcPeople {
   return {
     // The settings check guarantees a single admitted owner when this is absent.
     environmentOwnerSubject: settings.environmentOwnerSubject ?? settings.ownerSubjects[0],
@@ -346,7 +373,7 @@ function peopleOf(settings: OidcSettings): OidcPeople {
   };
 }
 
-/** Who OIDC login admits, read from the same settings; null when login is not configured. */
+/** Session ownership outlives external login on a converted personal server. */
 export const loadPeople = Effect.fn("OidcAuth.loadPeople")(function* (
   env: Environment = process.env,
 ) {
@@ -358,7 +385,7 @@ export const make = Effect.fn("OidcAuth.make")(function* (env: Environment = pro
   const sessions = yield* SessionStore.SessionStore;
   const http = yield* HttpClient.HttpClient;
   const loaded = yield* loadSettings(env);
-  if (Option.isNone(loaded)) {
+  if (Option.isNone(loaded) || !("issuer" in loaded.value)) {
     return OidcAuth.of({
       exchangeAccessToken: Effect.fn("OidcAuth.exchangeAccessToken")(() =>
         Effect.fail(new OidcLoginDisabledError()),
