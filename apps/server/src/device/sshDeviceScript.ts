@@ -264,7 +264,8 @@ async function install(name, version, entry) {
   }
   if (!daemon) {
     fs.rmSync(daemonFile, { force: true });
-    const env = { ...process.env, AGENT_DEVICE_STATE_DIR: state, AGENT_DEVICE_DAEMON_SERVER_MODE: 'http', AGENT_DEVICE_DAEMON_IDLE_TIMEOUT_MS: '0', AGENT_DEVICE_NO_UPDATE_NOTIFIER: '1' };
+    // A stopping daemon would otherwise leave its XCTest runner for a next one that may never come.
+    const env = { ...process.env, AGENT_DEVICE_IOS_RUNNER_DETACH: '0', AGENT_DEVICE_STATE_DIR: state, AGENT_DEVICE_DAEMON_SERVER_MODE: 'http', AGENT_DEVICE_DAEMON_IDLE_TIMEOUT_MS: '0', AGENT_DEVICE_NO_UPDATE_NOTIFIER: '1' };
     delete env.AGENT_DEVICE_DAEMON_BASE_URL; delete env.AGENT_DEVICE_DAEMON_AUTH_TOKEN; delete env.AGENT_DEVICE_CONFIG;
     run(process.execPath, [agentEntry, 'devices', '--json'], { env });
     daemon = read(daemonFile);
