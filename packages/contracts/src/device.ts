@@ -657,6 +657,12 @@ export const DeviceToolOpenInput = Schema.Struct({
   hostId: Schema.optional(
     DeviceHostId.annotate({ description: "Host from `device_list`. Default local." }),
   ),
+  separate: Schema.optional(
+    Schema.Boolean.annotate({
+      description:
+        "iOS only. True opens a simulator no other thread uses, of the same model as `deviceId`: a free one Seszat made before, or a new one.",
+    }),
+  ),
 });
 export type DeviceToolOpenInput = typeof DeviceToolOpenInput.Type;
 

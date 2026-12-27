@@ -7,6 +7,7 @@ import {
   type DeviceError,
   DeviceHostId,
   DeviceId,
+  DeviceActionUnavailableError,
   DeviceHostUnavailableError,
   DeviceNotFoundError,
   DeviceOperationError,
@@ -88,6 +89,7 @@ import {
   IDLE_DEVICE_MS,
   IdleDeviceSweep,
   idleDeviceScript,
+  SeparateDevice,
   type IdleDeviceRequest,
 } from "./idleDevices.ts";
 import * as Exit from "effect/Exit";
@@ -96,6 +98,7 @@ import * as LocalDeviceHost from "./LocalDeviceHost.ts";
 export const DEVICE_HUB_ROUTE_PREFIX = "/api/device-hub";
 
 const decodeIdleDeviceSweep = Schema.decodeUnknownEffect(IdleDeviceSweep);
+const decodeSeparateDevice = Schema.decodeUnknownEffect(SeparateDevice);
 const BootedDeviceHosts = Schema.fromJsonString(Schema.Array(DeviceHostId));
 
 const isSshCommandError = Schema.is(SshCommandError);
@@ -1016,7 +1019,14 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     const result = yield* ready.run(
       ready.nodePath,
       ["-e", idleDeviceScript, JSON.stringify(request)],
-      { timeoutMs: request.type === "sweep" ? 60_000 : 15_000 },
+      {
+        timeoutMs:
+          request.type === "separate"
+            ? 300_000
+            : request.type === "sweep" || request.type === "release"
+              ? 60_000
+              : 15_000,
+      },
     );
     if (result.code === 0) return result.stdout;
     return yield* new DeviceOperationError({
@@ -1033,9 +1043,15 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     ready: DeviceReadiness,
     type: "booted" | "used",
     device: { readonly platform: DevicePlatform; readonly id: string },
+    threadId: ThreadId,
   ) =>
     keepsDevicesOn(ready)
-      ? runIdleDeviceScript(ready, { type, platform: device.platform, id: device.id }).pipe(
+      ? runIdleDeviceScript(ready, {
+          type,
+          platform: device.platform,
+          id: device.id,
+          ...(type === "used" ? { threadId } : {}),
+        } as IdleDeviceRequest).pipe(
           Effect.andThen(
             type === "booted"
               ? Effect.suspend(() => {
@@ -1055,6 +1071,51 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     SynchronizedRef.get(stateRef).pipe(
       Effect.map(({ state }) => state.sessions.filter((session) => session.hostId === hostId)),
     );
+
+  // The boot of each. Turned off as soon as they close, so the next thread can take one.
+  const separateDevices = new Map<string, string>();
+  const separateKey = (device: { readonly hostId: DeviceHostId; readonly deviceId: string }) =>
+    JSON.stringify([device.hostId, device.deviceId]);
+
+  const takeSeparateDevice = Effect.fn("DeviceService.takeSeparateDevice")(function* (
+    ready: DeviceReadiness,
+    input: DeviceOpenInput,
+  ) {
+    if (input.platform !== "ios" || !keepsDevicesOn(ready))
+      return yield* new DeviceActionUnavailableError({
+        operation: "separate open",
+        platform: input.platform,
+        reason: "unsupported",
+      });
+    const watchHost = Effect.suspend(() => {
+      recordedBoots += 1;
+      bootedHosts.add(ready.hostId);
+      return saveBootedHosts;
+    });
+    // Before, so a restart in between still leads to the idle check. After, because a check that
+    // ran before the host had a record drops the host again.
+    yield* watchHost;
+    const { id, boot } = yield* runIdleDeviceScript(ready, {
+      type: "separate",
+      like: input.deviceId,
+      threadId: input.threadId,
+      open: (yield* openSessionsOn(ready.hostId)).map((session) => session.deviceId),
+    }).pipe(
+      Effect.ensuring(watchHost),
+      Effect.flatMap(decodeSeparateDevice),
+      Effect.catchTag("SchemaError", (cause) =>
+        Effect.fail(
+          new DeviceOperationError({
+            operation: "separate open",
+            reason: "invalid_payload",
+            cause,
+          }),
+        ),
+      ),
+    );
+    separateDevices.set(separateKey({ hostId: ready.hostId, deviceId: id }), boot);
+    return id;
+  });
 
   const shutdownIdleDevicesOn = Effect.fn("DeviceService.shutdownIdleDevicesOn")(function* (
     hostId: DeviceHostId,
@@ -1118,7 +1179,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     );
   }).pipe(Effect.withSpan("DeviceService.shutdownIdleDevices"));
 
-  const open: DeviceService["Service"]["open"] = Effect.fn("DeviceService.open")(
+  const openDevice: DeviceService["Service"]["open"] = Effect.fn("DeviceService.openDevice")(
     function* (input, context) {
       const host = yield* resolveHost(input.hostId);
       yield* ensurePlatform(host, input.platform);
@@ -1169,7 +1230,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
         }));
         const { platform } = device;
         const onStarted = context?.byAgent
-          ? (id: string) => recordDeviceUse(ready, "booted", { platform, id })
+          ? (id: string) => recordDeviceUse(ready, "booted", { platform, id }, input.threadId)
           : undefined;
         const bootedId = yield* ready.devices.boot(device, context, onStarted).pipe(
           Effect.ensuring(
@@ -1194,7 +1255,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
           return yield* missingAfterRefresh(state, host.id, bootedId, bootedPlatform);
         }
       } else if (device.booted) {
-        if (!device.physical) yield* recordDeviceUse(ready, "used", device);
+        if (!device.physical) yield* recordDeviceUse(ready, "used", device, input.threadId);
         yield* ready.devices.attach(device);
       }
       if (hosts.get(host.id) !== host)
@@ -1256,6 +1317,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     platform: DevicePlatform,
   ) {
     yield* ready.devices.shutdown({ id: deviceId, platform });
+    separateDevices.delete(separateKey({ hostId: ready.hostId, deviceId }));
     yield* publish((state) => ({
       ...state,
       devices: state.devices.map((device) =>
@@ -1265,6 +1327,44 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
       ),
     }));
   });
+
+  /** Leaves the simulator to the idle check when somebody else restarted or opened it. */
+  const releaseSeparateDevice = Effect.fn("DeviceService.releaseSeparateDevice")(function* (
+    ready: DeviceReadiness,
+    deviceId: DeviceId,
+  ) {
+    const key = separateKey({ hostId: ready.hostId, deviceId });
+    const boot = separateDevices.get(key);
+    if (boot === undefined) return;
+    separateDevices.delete(key);
+    yield* runIdleDeviceScript(ready, { type: "release", id: deviceId, boot }).pipe(
+      Effect.andThen(shutdownDevice(ready, deviceId, "ios")),
+      Effect.catch((cause) =>
+        Effect.logInfo("Left a separate simulator on", { hostId: ready.hostId, deviceId, cause }),
+      ),
+    );
+  });
+
+  const open: DeviceService["Service"]["open"] = Effect.fn("DeviceService.open")(
+    function* (input, context) {
+      if (!context?.separate) return yield* openDevice(input, context);
+      const host = yield* resolveHost(input.hostId);
+      yield* ensurePlatform(host, input.platform);
+      const ready = yield* readiness(host.id);
+      const deviceId = yield* takeSeparateDevice(ready, input);
+      return yield* openDevice({ ...input, hostId: host.id, deviceId }, context).pipe(
+        Effect.onError(() =>
+          lifecycleLock.withPermit(
+            Effect.gen(function* () {
+              const sessions = yield* openSessionsOn(host.id);
+              if (!sessions.some((session) => session.deviceId === deviceId))
+                yield* releaseSeparateDevice(ready, deviceId);
+            }),
+          ),
+        ),
+      );
+    },
+  );
 
   const close: DeviceService["Service"]["close"] = Effect.fn("DeviceService.close")(
     function* (input) {
@@ -1322,6 +1422,13 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
             ...current,
             sessions: current.sessions.filter((session) => !ending.includes(session)),
           }));
+          for (const session of closing) {
+            const ready = yield* currentReadiness(session.hostId);
+            const stillOpen = (yield* openSessionsOn(session.hostId)).some(
+              (other) => other.deviceId === session.deviceId,
+            );
+            if (ready && !stillOpen) yield* releaseSeparateDevice(ready, session.deviceId);
+          }
           return closing;
         }),
       );

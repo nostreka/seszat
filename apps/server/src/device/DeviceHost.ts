@@ -84,6 +84,8 @@ export interface DeviceOpenContext {
   readonly workspaceRoot?: string | undefined;
   /** An agent opens it. A device it boots is shut down once no thread has used it for a while. */
   readonly byAgent?: boolean | undefined;
+  /** Opens a simulator no other thread uses, of the same model as the given one. */
+  readonly separate?: boolean | undefined;
 }
 
 export type AgentDaemonEndpoint = Pick<AgentDeviceEndpoint, "baseUrl" | "token">;
