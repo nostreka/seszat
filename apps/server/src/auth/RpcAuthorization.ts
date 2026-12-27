@@ -200,6 +200,7 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.pullRequestsDiffFileContents]: AuthFilesystemReadScope,
   [WS_METHODS.pullRequestsFilesViewed]: AuthOrchestrationReadScope,
   [WS_METHODS.pullRequestsChangeBreakdown]: AuthOrchestrationReadScope,
+  [WS_METHODS.pullRequestsBaseState]: AuthOrchestrationReadScope,
   [WS_METHODS.pullRequestsInvalidate]: AuthOrchestrationReadScope,
   [WS_METHODS.pullRequestsReportState]: AuthOrchestrationReadScope,
   [WS_METHODS.pullRequestsSubscribeRefreshes]: AuthOrchestrationReadScope,
