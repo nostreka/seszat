@@ -30,8 +30,9 @@ import { writeFileStringAtomically } from "@seszat/shared/atomicWrite";
 import { ServerConfig } from "../config.ts";
 import {
   managedStoreRoot,
+  managedViewRefState,
   managedViewRoot,
-  readManagedView,
+  readManagedViewRecord,
   removeManagedViewRecord,
   withManagedReferenceLock,
 } from "../conversationLocations/ManagedReferencePaths.ts";
@@ -45,6 +46,7 @@ import { scratchFolderRoot } from "../project/ManagedProjectFolders.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { threadClosedAt, threadsDiscardingFiles } from "./threadClosedAt.ts";
 import { GitVcsDriver, NoGitDownloads, RepositoryHooks } from "../vcs/GitVcsDriver.ts";
+import { removeEmptyDirectory } from "../vcs/removeEmptyDirectory.ts";
 import { hasWorktreeSubmodules } from "../vcs/worktreeRemoval.ts";
 import {
   withCheckpointRestoreReservation,
@@ -2452,7 +2454,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
         cwd: string,
       ): Effect.fn.Return<WorkspaceMaintenanceEntry> {
         const owners = ownersWithin(ownersByPath, cwd);
-        const record = yield* readManagedView(cwd);
+        const record = yield* readManagedViewRecord(cwd);
         const missing = !present.has(path.basename(cwd));
         const dates = [record?.createdAt ?? null, ...owners.map((owner) => owner.updatedAt)];
         const inactiveSince = latestTimestamp(dates);
@@ -2494,8 +2496,9 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
         const inspectAndRemove = Effect.gen(function* () {
           // Do the potentially large walk before taking the publication lock.
           const files = missing
-            ? { logicalBytes: 0, nestedRepository: false }
+            ? { logicalBytes: 0, nestedRepository: false, empty: false }
             : yield* inspectReferenceFiles(path, cwd);
+          const emptyPending = record.pending === true && files.empty;
           const measured = { ...entry, logicalBytes: files.logicalBytes };
           if (files.nestedRepository)
             return {
@@ -2524,16 +2527,23 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
               record,
               discardLocalChanges,
               missing,
+              emptyPending,
             );
             if (reason) return { ...measured, reason };
             // Even when extra files are disposable Git must still refuse tracked changes,
             // locks, submodule repositories and broken registrations. Never force it.
-            if (!missing)
+            if (emptyPending) {
+              if (input.apply && !(yield* removeEmptyDirectory(cwd)))
+                return {
+                  ...measured,
+                  reason: "The pending reference directory is no longer empty.",
+                };
+            } else if (!missing)
               yield* git.removeWorktree({
                 cwd: record.store,
                 path: cwd,
                 force: false,
-                allowUntracked: discardLocalChanges,
+                allowUntracked: discardLocalChanges && !record.pending,
                 dryRun: !input.apply,
               });
             if (missing && !input.apply)
@@ -2554,7 +2564,8 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
               ["update-ref", "--no-deref", "-d", record.ref, record.commitSha],
               "workspace.maintenance.release-reference",
             ).pipe(Effect.isSuccess);
-            if (!released)
+            // The host can stop before retaining a pending view or after releasing an old one.
+            if (!released && (yield* managedViewRefState(git, record)) !== "absent")
               return {
                 ...measured,
                 status: "failed",

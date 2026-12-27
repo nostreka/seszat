@@ -1,6 +1,7 @@
 import {
   CommandId,
   type ConversationLocationChange,
+  type ConversationLocationChangeInput,
   OrchestratorMcpFailure,
 } from "@seszat/contracts";
 import * as Effect from "effect/Effect";
@@ -54,23 +55,42 @@ export const ConversationLocationsHandlersLive = ConversationLocationsToolkit.to
       `command:location:mcp:${encodeURIComponent(caller.id)}:${encodeURIComponent(input.clientRequestId)}`,
     );
     const requested = input.change;
-    const change =
-      "source" in requested && requested.source.type === "repository"
-        ? {
-            ...requested,
-            source:
-              requested.type === "attach"
-                ? yield* (yield* RepositoryCheckouts)
-                    .referenceSource(requested.source.name)
-                    .pipe(Effect.mapError(failure))
-                : {
-                    type: "path" as const,
-                    cwd: yield* (yield* RepositoryCheckouts)
-                      .locate(requested.source.name)
-                      .pipe(Effect.mapError(failure)),
-                  },
-          }
-        : (requested as ConversationLocationChange);
+    let change: ConversationLocationChangeInput["change"];
+    if ("source" in requested && requested.source.type === "repository") {
+      const checkouts = yield* RepositoryCheckouts;
+      const { name } = requested.source;
+      // A name can resolve to another path after an upgrade or once clones change. A retry keeps
+      // the recorded path; any other difference still conflicts with the recorded request.
+      const recorded = (yield* locations
+        .operation(caller.id, commandId)
+        .pipe(Effect.mapError(failure)))?.change;
+      const recordedCwd =
+        recorded?.type === requested.type &&
+        "source" in recorded &&
+        recorded.source.type === "path" &&
+        !("managedRepository" in recorded.source)
+          ? recorded.source.cwd
+          : undefined;
+      change =
+        requested.type === "attach"
+          ? {
+              ...requested,
+              source: yield* checkouts
+                .referenceSource(name, recordedCwd)
+                .pipe(Effect.mapError(failure)),
+            }
+          : {
+              ...requested,
+              source: {
+                type: "path",
+                cwd: yield* checkouts
+                  .locate(name, requested.baseRef, recordedCwd)
+                  .pipe(Effect.mapError(failure)),
+              },
+            };
+    } else {
+      change = requested as ConversationLocationChange;
+    }
     // The tool result carries the context, so the calling run is the one that receives it.
     return yield* locations
       .change({ threadId: caller.id, commandId, change }, caller.activeRunId)

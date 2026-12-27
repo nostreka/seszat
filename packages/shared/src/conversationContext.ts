@@ -117,7 +117,7 @@ export function formatConversationContext(
     if (managed) {
       blocks.push(
         [
-          `Read-only checkout pinned to ${managed.commitSha} (${JSON.stringify(managed.branch)}), checked ${managed.checkedAt}.`,
+          `Read-only checkout${entry.managedRepositoryKey ? " of " + JSON.stringify(entry.managedRepositoryKey) : ""} pinned to ${managed.commitSha} (${JSON.stringify(managed.branch)}), checked ${managed.checkedAt}.`,
           managed.offline
             ? "OFFLINE: the remote could not be contacted. Newer commits may exist."
             : "",

@@ -8,6 +8,7 @@ import * as Layer from "effect/Layer";
 import { layerTest as configLayer } from "../config.ts";
 import { layer as gitLayer } from "../vcs/GitVcsDriver.ts";
 import type { ConversationLocationPreparation } from "@seszat/contracts";
+import { managedViewRef, readManagedView, readManagedViewRecord } from "./ManagedReferencePaths.ts";
 import { makeManagedReferences } from "./ManagedReferences.ts";
 import { namedReferenceSource } from "./RepositoryCheckouts.ts";
 import { isOfflineError } from "./ManagedRepositoryGit.ts";
@@ -328,6 +329,65 @@ test("copies a read commit into an ordinary repository after the remote dropped 
     assert.equal(git(checkout, "status", "--porcelain"), "");
     yield* Effect.flip(managed.transferCommit(store, checkout, "0".repeat(40)));
   }));
+
+// A restart must finish the exact reservation, even when Git already checked out the files.
+for (const stage of ["before", "after"]) {
+  test(`recovers a crash ${stage} worktree add without advancing or replacing the view`, (f) =>
+    Effect.gen(function* () {
+      const { config, fs, path, driver } = f;
+      const name = namedReferenceSource(config.baseDir, REMOTE_URL)!;
+      const sha = yield* f.commit({ source: "original" });
+      const saved: ConversationLocationPreparation[] = [];
+      const save = (value: ConversationLocationPreparation) =>
+        Effect.sync(() => {
+          saved.push(value);
+        });
+      const interrupted = makeManagedReferences({
+        config,
+        fs,
+        path,
+        git: {
+          ...driver,
+          execute: (input) => {
+            if (!input.args.includes("worktree") || !input.args.includes("add"))
+              return driver.execute(input);
+            const crash = Effect.die(new Error("simulated host crash"));
+            return stage === "before" ? crash : driver.execute(input).pipe(Effect.andThen(crash));
+          },
+        },
+      });
+      const result = yield* Effect.exit(interrupted.open(name, null, save));
+      assert.equal(result._tag, "Failure");
+      const prior = saved[0]!;
+      const { cwd } = prior;
+      const pending = yield* readManagedViewRecord(cwd);
+      assert.isTrue(pending?.pending);
+      assert.isNull(yield* readManagedView(cwd));
+      const store = pending!.store;
+      assert.equal(git(store, "rev-parse", managedViewRef(cwd)), sha);
+      assert.equal(yield* fs.exists(path.join(cwd, ".git")), stage === "after");
+
+      yield* f.commit({ source: "advanced" });
+      const resumed = makeManagedReferences({ config, fs, path, git: driver });
+      const moved = cwd + "-moved";
+      yield* fs.rename(cwd, moved);
+      yield* fs.copy(moved, cwd);
+      yield* Effect.flip(resumed.open(name, prior, save));
+      assert.isTrue((yield* readManagedViewRecord(cwd))?.pending);
+      yield* fs.remove(cwd, { recursive: true });
+      yield* fs.rename(moved, cwd);
+      const view = yield* resumed.open(name, prior, save);
+      assert.equal(view.cwd, cwd);
+      assert.equal(view.reference.commitSha, sha);
+      assert.equal(yield* fs.readFileString(path.join(cwd, "source")), "original");
+      assert.equal((yield* readManagedView(cwd))?.directoryIdentity, pending!.directoryIdentity);
+      assert.equal(
+        git(store, "for-each-ref", "--format=%(refname)", "refs/seszat/views"),
+        managedViewRef(cwd),
+      );
+      assert.equal(yield* f.connections, 2);
+    }));
+}
 
 // Catches two racing named reads cloning twice, or a retry advancing to
 // the next default branch tip after the preparation record was persisted.

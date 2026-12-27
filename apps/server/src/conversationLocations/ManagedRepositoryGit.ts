@@ -13,6 +13,7 @@ import {
   RepositoryHooks,
 } from "../vcs/GitVcsDriver.ts";
 import { removeEmptyDirectory } from "../vcs/removeEmptyDirectory.ts";
+import { httpsLoginFingerprint, sshLoginFingerprint } from "./gitLoginFingerprint.ts";
 
 const REMOTE = "origin";
 const COMMIT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
@@ -48,6 +49,8 @@ const NETWORK_ENV = {
   GIT_TERMINAL_PROMPT: "0",
   GCM_INTERACTIVE: "never",
   SSH_ASKPASS_REQUIRE: "never",
+  // Git falls back to this desktop prompt for HTTPS as well.
+  SSH_ASKPASS: "",
   // Failures are recognized by their English diagnostics.
   LC_ALL: "C",
   LANGUAGE: "C",
@@ -141,7 +144,7 @@ export function makeManagedRepositoryGit({
   const run = (
     cwd: string,
     args: ReadonlyArray<string>,
-    options?: Pick<ExecuteGitInput, "env" | "timeoutMs" | "maxOutputBytes">,
+    options?: Pick<ExecuteGitInput, "env" | "stdin" | "timeoutMs" | "maxOutputBytes">,
   ) =>
     git
       .execute({
@@ -185,9 +188,15 @@ export function makeManagedRepositoryGit({
       Effect.map((result) => result.exitCode === 0),
     );
 
-  /** The address after the user's `url.<base>.insteadOf` rules, which choose the credentials. */
-  const fetchAddress = Effect.fnUntraced(function* (store: string) {
-    const result = yield* run(store, [...storeArgs(store), "remote", "get-url", "--all", REMOTE]);
+  /** The URL after the user's `url.<base>.insteadOf` rules. It can carry credentials from them. */
+  const fetchRemote = Effect.fnUntraced(function* (store: string, remote?: string) {
+    // --get-url expands insteadOf without contacting the server or requiring an existing clone.
+    const result = yield* run(
+      store,
+      remote
+        ? ["ls-remote", "--get-url", "--", remote]
+        : [...storeArgs(store), "remote", "get-url", "--all", REMOTE],
+    );
     const [url, ...others] = result.stdout.replace(/\r?\n$/, "").split("\n");
     const effective =
       result.exitCode === 0 && url && others.length === 0 ? remoteAddress(url) : null;
@@ -195,8 +204,10 @@ export function makeManagedRepositoryGit({
       return yield* failure(
         "Git on this host does not fetch this repository from a single SSH or HTTPS address.",
       );
-    return effective.address;
+    return { url: url!, address: effective.address };
   });
+  const fetchAddress = (store: string) =>
+    fetchRemote(store).pipe(Effect.map((remote) => remote.address));
 
   const createStore = Effect.fnUntraced(function* (cwd: string, remoteUrl: string) {
     const parent = path.dirname(cwd);
@@ -297,18 +308,54 @@ export function makeManagedRepositoryGit({
     ),
   );
 
-  /** Bounds how long the user's own OpenSSH waits. Any other SSH program is left as it is. */
-  const sshEnv = Effect.fnUntraced(function* (cwd: string) {
+  /**
+   * The user's own OpenSSH with bounded waits, or null for any other SSH program. A shared
+   * connection could still be signed in with a key that is no longer configured.
+   */
+  const openSshCommand = Effect.fnUntraced(function* (cwd: string) {
     const env = yield* HostProcess.Environment;
-    if (env.GIT_SSH || env.GIT_SSH_VARIANT) return {};
+    if (env.GIT_SSH || env.GIT_SSH_VARIANT) return null;
     const configured =
       env.GIT_SSH_COMMAND || (yield* run(cwd, ["config", "--get", "core.sshCommand"])).stdout;
     const command = configured.trim() || "ssh";
-    if (!/^(?:\S*\/)?ssh(?:\s|$)/.test(command)) return {};
-    return {
-      GIT_SSH_COMMAND: `${command} -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=4`,
-    };
+    if (!/^(?:\S*\/)?ssh(?:\s|$)/.test(command)) return null;
+    return `${command} -o ControlPath=none -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=4`;
   });
+
+  /**
+   * A one-way fingerprint of the login Git on this host uses for the store's remote right now, found
+   * without contacting the remote. Null when that login cannot be told apart from another.
+   */
+  const loginFingerprint = Effect.fn("ManagedRepositoryGit.loginFingerprint")(
+    function* (store: string, remote?: string) {
+      const { url, address } = yield* fetchRemote(store, remote);
+      if (address.startsWith("ssh:")) {
+        const command = yield* openSshCommand(store);
+        return command === null
+          ? null
+          : yield* sshLoginFingerprint({ address, cwd: store, command });
+      }
+      const env = yield* HostProcess.Environment;
+      const filled = yield* run(store, ["credential", "fill"], {
+        // Asks the helpers only; an empty GIT_ASKPASS turns off every prompt program.
+        env: { ...NETWORK_ENV, GIT_ASKPASS: "" },
+        stdin: `capability[]=authtype\nurl=${url}\n\n`,
+        timeoutMs: 15_000,
+      });
+      const httpConfig = yield* run(store, ["config", "--null", "--get-regexp", "^http\\."]);
+      if (httpConfig.exitCode > 1 || httpConfig.stdoutTruncated || filled.stdoutTruncated)
+        return null;
+      const askPass =
+        env.GIT_ASKPASS ?? (yield* run(store, ["config", "--get", "core.askPass"])).stdout.trim();
+      return yield* httpsLoginFingerprint({
+        address,
+        credential: filled.exitCode === 0 ? filled.stdout : null,
+        httpConfig: httpConfig.stdout,
+        hasAskPass: askPass !== "",
+      });
+    },
+    Effect.catch(() => Effect.succeed(null)),
+  );
 
   const readRemoteHead = Effect.fnUntraced(function* (
     cwd: string,
@@ -339,7 +386,11 @@ export function makeManagedRepositoryGit({
     cwd: string,
     remoteName: string,
   ) {
-    const env = { ...NETWORK_ENV, ...(yield* sshEnv(cwd)) };
+    const sshCommand = yield* openSshCommand(cwd);
+    const env = {
+      ...NETWORK_ENV,
+      ...(sshCommand === null ? {} : { GIT_SSH_COMMAND: sshCommand }),
+    };
     // The branch can move or be renamed between the answer and the fetch.
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const head = yield* readRemoteHead(cwd, remoteName, env);
@@ -380,18 +431,13 @@ export function makeManagedRepositoryGit({
     return yield* failure("The remote default branch kept changing while it was read. Try again.");
   });
 
-  /** Checks a commit out in full at a path that must not exist yet. Inspect it before use. */
-  const createView = Effect.fn("ManagedRepositoryGit.createView")(function* (
+  /** The caller has reserved and verified this empty directory. */
+  const addView = Effect.fn("ManagedRepositoryGit.addView")(function* (
     store: string,
     cwd: string,
     commitSha: string,
   ) {
     yield* requireCommitId(commitSha);
-    yield* fs.makeDirectory(path.dirname(cwd), { recursive: true, mode: 0o700 }).pipe(
-      // Fails on an existing path, so no folder is ever adopted or reused.
-      Effect.andThen(fs.makeDirectory(cwd, { mode: 0o700 })),
-      failWith("A new folder for this repository read could not be created."),
-    );
     yield* run(
       store,
       [...storeArgs(store), "worktree", "add", "--quiet", "--detach", "--", cwd, commitSha],
@@ -402,6 +448,22 @@ export function makeManagedRepositoryGit({
         (result) => result.exitCode === 0,
         () => failure("Git could not check out the files of this repository."),
       ),
+    );
+  });
+
+  const createView = Effect.fn("ManagedRepositoryGit.createView")(function* (
+    store: string,
+    cwd: string,
+    commitSha: string,
+  ) {
+    yield* requireCommitId(commitSha);
+    yield* fs
+      .makeDirectory(path.dirname(cwd), { recursive: true, mode: 0o700 })
+      .pipe(
+        Effect.andThen(fs.makeDirectory(cwd, { mode: 0o700 })),
+        failWith("A new folder for this repository read could not be created."),
+      );
+    yield* addView(store, cwd, commitSha).pipe(
       Effect.onError(() => removeEmptyDirectory(cwd).pipe(Effect.ignore)),
     );
   });
@@ -550,5 +612,13 @@ export function makeManagedRepositoryGit({
       );
   });
 
-  return { ensureStore, fetchDefault, createView, inspectView, transferCommit };
+  return {
+    ensureStore,
+    loginFingerprint,
+    fetchDefault,
+    addView,
+    createView,
+    inspectView,
+    transferCommit,
+  };
 }

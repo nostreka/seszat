@@ -31,7 +31,6 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { ServerConfig } from "../config.ts";
-import { parseRemoteNames, parseRemoteRefWithRemoteNames } from "../git/remoteRefs.ts";
 import { ManagedProjectFolders } from "../project/ManagedProjectFolders.ts";
 import { EffectOutboxV2 } from "../orchestration-v2/EffectOutbox.ts";
 import { ProviderAdapterRegistryV2 } from "../orchestration-v2/ProviderAdapterRegistry.ts";
@@ -59,7 +58,11 @@ import { ConversationLocationStore } from "./ConversationLocationStore.ts";
 import { LocationInstructions } from "./LocationInstructions.ts";
 import { makeManagedReferences } from "./ManagedReferences.ts";
 import { withManagedReferenceLock } from "./ManagedReferencePaths.ts";
-import { RepositoryCheckouts, repositoryStorageKey } from "./RepositoryCheckouts.ts";
+import {
+  RepositoryCheckouts,
+  repositoryStorageKey,
+  resolveCheckoutBase,
+} from "./RepositoryCheckouts.ts";
 
 const isLocationError = Schema.is(ConversationLocationError);
 
@@ -197,39 +200,8 @@ export const layer = Layer.effect(
       baseRef: string | undefined,
     ) {
       if (baseRef === undefined) return yield* git.resolvePrimaryRemoteName(cwd);
-      const remotes = yield* git.execute({
-        operation: "ConversationLocationService.baseRemoteName",
-        cwd,
-        args: ["remote"],
-      });
-      const remoteRef = parseRemoteRefWithRemoteNames(baseRef, parseRemoteNames(remotes.stdout));
-      if (remoteRef !== null) return remoteRef.remoteName;
-      const local = yield* git.execute({
-        operation: "ConversationLocationService.baseRemoteName",
-        cwd,
-        args: ["rev-parse", "--verify", "--quiet", "--end-of-options", `${baseRef}^{commit}`],
-        allowNonZeroExit: true,
-      });
-      if (local.exitCode !== 0) return yield* git.resolvePrimaryRemoteName(cwd);
-      const remoteName = yield* git
-        .resolvePrimaryRemoteName(cwd)
-        .pipe(Effect.orElseSucceed(() => undefined));
-      if (
-        remoteName === undefined ||
-        baseRef !== (yield* git.resolveDefaultBranchName(cwd, remoteName))
-      )
-        return undefined;
-      const own = yield* git.execute({
-        operation: "ConversationLocationService.baseRemoteName",
-        cwd,
-        args: [
-          "rev-list",
-          "--count",
-          `refs/remotes/${remoteName}/${baseRef}..refs/heads/${baseRef}`,
-        ],
-        allowNonZeroExit: true,
-      });
-      return own.exitCode === 0 && own.stdout.trim() === "0" ? remoteName : undefined;
+      const base = yield* resolveCheckoutBase(git, cwd, baseRef);
+      return base ? base.remoteName : yield* git.resolvePrimaryRemoteName(cwd);
     });
     const managed = makeManagedReferences({ config, git, fs, path });
     // A reference names the source the caller can see. Writable worktrees and
@@ -262,8 +234,8 @@ export const layer = Layer.effect(
         if (!common || !(yield* fs.exists(common)))
           return yield* fail("The original reference store is unavailable.");
         const storeRoot = path.dirname(common);
-        const named = yield* checkouts.referenceSource(remote);
-        if ((yield* fs.realPath(named.cwd)) !== storeRoot)
+        yield* registry.validateRepository(location);
+        if (!(yield* registry.isForgeMirror(storeRoot)))
           return yield* fail("The reference store changed.");
         yield* managed.driver.ensureStore(storeRoot, remote);
         yield* managed.driver.transferCommit(storeRoot, ordinary.cwd, pin.commitSha);
@@ -464,7 +436,7 @@ export const layer = Layer.effect(
                 attachment.id === operation.change.attachmentId
               )
                 continue;
-              if (operation.change.type === "detach") {
+              if (operation.change.type === "detach" && !attachment.managedReference) {
                 const recorded = current?.locations.find(
                   (entry) => entry.attachmentId === attachment.id,
                 );
@@ -846,15 +818,22 @@ export const layer = Layer.effect(
                 { concurrency: 4 },
               );
               for (const { id, prepared, location } of preparedCheckouts) {
+                const referenceRepository =
+                  role === "reference" && location.gitDirectory !== null
+                    ? yield* repositories.resolve(location.cwd)
+                    : undefined;
                 if (selectedReference) {
+                  if (!referenceRepository)
+                    return yield* fail("Cannot identify the repository of the pinned checkout.");
+                  const key = repositoryStorageKey(referenceRepository.locator.remoteUrl);
                   // Replace only this conversation's named attachment. Other
                   // readers and inherited contexts retain their original pin.
                   attachments = attachments.map((entry) => {
                     if (!entry.managedReference || entry.detachedAt !== null) return entry;
                     if (entry.locationId === location.id)
-                      return { ...entry, managedReference: selectedReference };
-                    return locations.get(entry.locationId)?.gitCommonDirectory ===
-                      location.gitCommonDirectory
+                      return { ...entry, referenceRepository, managedReference: selectedReference };
+                    return entry.referenceRepository &&
+                      repositoryStorageKey(entry.referenceRepository.locator.remoteUrl) === key
                       ? { ...entry, detachedAt: now }
                       : entry;
                   });
@@ -879,9 +858,7 @@ export const layer = Layer.effect(
                   locationId: location.id,
                   role,
                   projectId,
-                  ...(role === "reference" && location.gitDirectory !== null
-                    ? { referenceRepository: yield* repositories.resolve(location.cwd) }
-                    : {}),
+                  ...(referenceRepository !== undefined ? { referenceRepository } : {}),
                   baselineId: prepared.baseline?.id ?? null,
                   worktreePath:
                     prepared.worktreePath ??
@@ -916,6 +893,13 @@ export const layer = Layer.effect(
                       attachmentId: entry.id,
                       ...(entry.managedReference
                         ? { managedReference: entry.managedReference }
+                        : {}),
+                      ...(entry.managedReference && entry.referenceRepository
+                        ? {
+                            managedRepositoryKey: repositoryStorageKey(
+                              entry.referenceRepository.locator.remoteUrl,
+                            ),
+                          }
                         : {}),
                       location,
                       role: entry.role,

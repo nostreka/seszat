@@ -62,7 +62,10 @@ import { ServerEnvironmentIdentity } from "../environment/ServerEnvironment.ts";
 import { SourceRecordingService } from "../sourceRecording/SourceRecordingService.ts";
 import { sourceRecordingTestService } from "../testkit/SourceRecording.ts";
 import { GitVcsDriver, layer as gitLayer } from "../vcs/GitVcsDriver.ts";
-import { RepositoryIdentityResolver } from "../project/RepositoryIdentityResolver.ts";
+import {
+  RepositoryIdentityResolver,
+  layer as repositoryIdentityLayer,
+} from "../project/RepositoryIdentityResolver.ts";
 import { ManagedProjectFolders } from "../project/ManagedProjectFolders.ts";
 import {
   WorkingLocationPreparation,
@@ -72,6 +75,7 @@ import {
 import { ConversationLocationStore, layer as storeLayer } from "./ConversationLocationStore.ts";
 import { ConversationLocationService, layer } from "./ConversationLocationService.ts";
 import { LocationInstructions, layer as realInstructions } from "./LocationInstructions.ts";
+import { inheritConversationLocations } from "./InheritConversationLocations.ts";
 import { makeFixture, git as fixtureGit, REMOTE_URL } from "./managedRepositoryFixture.ts";
 import { RepositoryCheckouts, namedReferenceSource } from "./RepositoryCheckouts.ts";
 import { McpInvocationContext } from "../mcp/McpInvocationContext.ts";
@@ -335,22 +339,20 @@ function makeHarness(
             ]);
           },
         }),
-    Layer.succeed(RepositoryIdentityResolver, {
-      resolve: () =>
-        Effect.succeed({
-          canonicalKey: options.managedCheckout
-            ? "forge.test/team/app"
-            : "forge.example/team/project",
-          displayName: "team/project",
-          locator: {
-            source: "git-remote",
-            remoteName: "origin",
-            remoteUrl: options.managedCheckout
-              ? REMOTE_URL
-              : "https://forge.example/team/project.git",
-          },
+    options.managedCheckout
+      ? repositoryIdentityLayer.pipe(Layer.provide(gitLayer))
+      : Layer.succeed(RepositoryIdentityResolver, {
+          resolve: () =>
+            Effect.succeed({
+              canonicalKey: "forge.example/team/project",
+              displayName: "team/project",
+              locator: {
+                source: "git-remote",
+                remoteName: "origin",
+                remoteUrl: "https://forge.example/team/project.git",
+              },
+            }),
         }),
-    }),
     Layer.effect(
       RepositoryCheckouts,
       Effect.gen(function* () {
@@ -1474,6 +1476,66 @@ it.effect("attaches and prepares locations through MCP while the original run st
       assert.equal(harness.preparations.length, before + 1);
       assert.deepEqual(harness.preparations.at(-1)?.source, { type: "directory", path: cwd });
       assert.notEqual(harness.preparations.at(-1)?.runSetup, false);
+
+      // Catches: a named request recorded with a checkout path conflicting with its own retry
+      // once the name resolves elsewhere, or a request for another repository passing as a retry.
+      const oldAttach = yield* submit("named-before-upgrade", {
+        type: "attach",
+        role: "reference",
+        source: { type: "path", cwd: reference },
+      });
+      yield* applyNextLocation;
+      assert.include(yield* Fiber.join(oldAttach), { status: "ready" });
+      const oldPrepare = {
+        type: "prepare",
+        source: { type: "path", cwd: repo },
+        baseRef: "main",
+        branch: "one",
+      } as const;
+      const preparedBefore = yield* submit("prepare-before-upgrade", oldPrepare);
+      yield* applyNextLocation;
+      assert.include(yield* Fiber.join(preparedBefore), { status: "ready" });
+      const located: Array<string | undefined> = [];
+      const named = (clientRequestId: string, input: Schema.Json) =>
+        toolkit.handle("t3_location_change", { clientRequestId, change: input }).pipe(
+          Stream.unwrap,
+          Stream.runCollect,
+          Effect.provide(caller),
+          Effect.provideService(RepositoryCheckouts, {
+            referenceSource: (name, recordedCwd) =>
+              Effect.succeed(
+                name === "team/app" && recordedCwd === reference
+                  ? { type: "path" as const, cwd: reference }
+                  : namedReferenceSource("/managed", name)!,
+              ),
+            locate: (_name, baseRef, recordedCwd) =>
+              Effect.sync(() => {
+                located.push(baseRef);
+                return recordedCwd ?? "/elsewhere";
+              }),
+            refresh: () => Effect.void,
+            notice: () => Effect.succeed(null),
+          }),
+          Effect.map((results) => results.at(-1)?.result),
+        );
+      const attachNamed = (name: string) =>
+        named("named-before-upgrade", {
+          type: "attach",
+          role: "reference",
+          source: { type: "repository", name },
+        });
+      const prepareNamed = (branch: string) =>
+        named("prepare-before-upgrade", {
+          type: "prepare",
+          source: { type: "repository", name: "team/app" },
+          baseRef: "main",
+          branch,
+        });
+      assert.include(yield* attachNamed("team/app"), { status: "ready" });
+      assert.include(yield* attachNamed("team/other"), { code: "orchestration_error" });
+      assert.include(yield* prepareNamed("one"), { status: "ready" });
+      assert.include(yield* prepareNamed("two"), { code: "orchestration_error" });
+      assert.deepEqual(located, ["main", "main"]);
     }).pipe(Effect.provide(harness.layer));
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
@@ -2100,7 +2162,7 @@ it.live(
           assert.equal(selected.location.cwd, b.cwd);
           // Simulate expiration by removing this owned test worktree. No turn
           // has reconciled its missing attachment when a client asks to prepare.
-          fixtureGit(source.cwd, "worktree", "remove", b.cwd);
+          fixtureGit(b.cwd, "worktree", "remove", b.cwd);
           const expired = yield* service.read(threadId);
           assert.isTrue(expired.attachments.some((x) => x.attachment.managedReference?.expired));
           yield* submit("prepare-read", {
@@ -2121,6 +2183,60 @@ it.live(
           const latest = (yield* submit("read-again")).preparation!;
           assert.notEqual(latest.cwd, b.cwd);
           assert.equal(latest.baseCommit, second);
+
+          const other = yield* submit("attach-other", {
+            type: "attach",
+            role: "reference",
+            source: { type: "path", cwd: yield* fs.makeTempDirectoryScoped() },
+          });
+          fixtureGit(latest.cwd, "worktree", "remove", latest.cwd);
+          yield* submit("detach-other", { type: "detach", attachmentId: other.attachmentId! });
+          const remaining = (yield* store.current(threadId))!;
+          assert.deepEqual(remaining.detachedMissingReferences, [latest.cwd]);
+          assert.deepEqual(
+            remaining.locations.map((entry) => entry.role),
+            ["working"],
+          );
+
+          yield* fs.writeFileString(
+            fixture.globalConfig,
+            '[url "ssh://git@forge.test/"]\n\tinsteadOf = https://forge.test/\n',
+          );
+          const checkouts = yield* RepositoryCheckouts;
+          yield* submit("https", {
+            ...attach,
+            source: yield* checkouts.referenceSource("https://forge.test/team/app.git"),
+          });
+          const parent = (yield* store.current(threadId))!;
+          const childId = ThreadId.make("managed-child");
+          yield* inheritConversationLocations(
+            store,
+            yield* SourceLocationStore,
+            { threadId, revision: parent.revision },
+            childId,
+            parent.createdAt,
+            root,
+          );
+          const third = yield* fixture.commit({ "AGENTS.md": "rule c" });
+          yield* submit("ssh");
+          const ssh = (yield* store.current(threadId))!;
+          assert.deepEqual(
+            ssh.locations.flatMap((entry) => entry.managedReference?.commitSha ?? []),
+            [third],
+          );
+          assert.notInclude(formatConversationContext(ssh), "rule b");
+          const inherited = formatConversationContext((yield* store.current(childId))!);
+          assert.include(inherited, "forge.test/team/app");
+          assert.include(inherited, second);
+          assert.notInclude(inherited, "git@");
+          yield* submit("different-port", {
+            ...attach,
+            source: yield* checkouts.referenceSource("ssh://git@forge.test:2222/team/app.git"),
+          });
+          const keys = (yield* store.current(threadId))!.locations.flatMap(
+            (entry) => entry.managedRepositoryKey ?? [],
+          );
+          assert.deepEqual(keys.sort(), ["forge.test/team/app", "forge.test:2222/team/app"]);
         }).pipe(Effect.provideService(HostProcess.Environment, fixture.env));
       }).pipe(Effect.provide(harness.layer));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),

@@ -1049,14 +1049,19 @@ const referenceFixture = Effect.fn(function* (beforeProcessScan?: () => Effect.E
   git(root, "clone", "-q", "--no-checkout", repo, store);
   const sha = git(store, "rev-parse", "HEAD").trim();
   const ago = (hours: number) => new Date(clock.nowMs - hours * 3_600_000).toISOString();
-  const createView = Effect.fn(function* (name: string) {
+  const createView = Effect.fn(function* (name: string, pending?: "before-add" | "after-add") {
     const cwd = path.join(views, name);
     const ref = managedViewRef(cwd);
     git(store, "update-ref", ref, sha);
-    git(store, "worktree", "add", "-q", "--detach", cwd, sha);
+    if (pending === "before-add") yield* fs.makeDirectory(cwd);
+    else git(store, "worktree", "add", "-q", "--detach", cwd, sha);
     yield* fs.writeFileString(
       cwd + ".json",
       JSON.stringify({
+        ...(pending && {
+          pending: true,
+          reference: { commitSha: sha, branch: "main", checkedAt: ago(96), offline: false },
+        }),
         cwd,
         store,
         ref,
@@ -1205,6 +1210,54 @@ it.effect("rechecks pending publication after the last process scan", () =>
     );
     expect(yield* fs.exists(cwd)).toBe(true);
   }).pipe(Effect.scoped, Effect.provide(retentionLayer)),
+);
+
+it.effect(
+  "retires abandoned preparations after grace while preserving claims and uncertain data",
+  () =>
+    Effect.gen(function* () {
+      const { fs, path, sql, clock, ago, git, sha, store, createView, service } =
+        yield* referenceFixture();
+      const empty = yield* createView("empty", "before-add");
+      const unpinned = yield* createView("unpinned", "before-add");
+      git(store, "update-ref", "-d", managedViewRef(unpinned));
+      const complete = yield* createView("complete", "after-add");
+      const active = yield* createView("active", "before-add");
+      yield* sql`INSERT INTO conversation_location_operations
+      (command_id, thread_id, requested_at, status, request_json, payload_json)
+      VALUES ('change', 'reader', ${ago(96)}, 'preparing', '{}', ${JSON.stringify({ preparation: { cwd: active } })})`;
+      const replaced = yield* createView("replaced", "before-add");
+      yield* fs.rename(replaced, replaced + "-original");
+      yield* fs.makeDirectory(replaced);
+      const redirected = yield* createView("redirected", "before-add");
+      git(store, "symbolic-ref", managedViewRef(redirected), "refs/heads/main");
+      const dirty = yield* createView("dirty", "after-add");
+      yield* fs.writeFileString(path.join(dirty, "user-file"), "keep");
+      const request = {
+        managedOnly: true,
+        retention: { finishedHours: 120, discardLocalChanges: true },
+      };
+      yield* service.run({ ...request, apply: true });
+      for (const cwd of [empty, complete]) {
+        expect(yield* fs.exists(cwd)).toBe(true);
+        expect(git(store, "rev-parse", managedViewRef(cwd)).trim()).toBe(sha);
+      }
+      clock.nowMs += 25 * 3_600_000;
+      yield* service.run({ ...request, apply: false });
+      expect(yield* fs.exists(empty)).toBe(true);
+      yield* service.run({ ...request, apply: true });
+      for (const cwd of [empty, unpinned, complete]) {
+        expect(yield* fs.exists(cwd)).toBe(false);
+        expect(yield* fs.exists(cwd + ".json")).toBe(false);
+        expect(git(store, "for-each-ref", managedViewRef(cwd))).toBe("");
+      }
+      for (const cwd of [active, replaced, redirected, dirty]) {
+        expect(yield* fs.exists(cwd)).toBe(true);
+        expect(yield* fs.exists(cwd + ".json")).toBe(true);
+        expect(git(store, "rev-parse", managedViewRef(cwd)).trim()).toBe(sha);
+      }
+      expect(yield* fs.readFileString(path.join(dirty, "user-file"))).toBe("keep");
+    }).pipe(Effect.scoped, Effect.provide(retentionLayer)),
 );
 
 it.effect("finishes an interrupted ref release only after Git dropped the registration", () =>

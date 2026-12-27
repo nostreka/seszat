@@ -22,6 +22,7 @@ import * as NodeOS from "node:os";
 
 import { ServerConfig } from "../config.ts";
 import { GitWorkflowService } from "../git/GitWorkflowService.ts";
+import { parseRemoteNames, parseRemoteRefWithRemoteNames } from "../git/remoteRefs.ts";
 import { ProjectStoreV2 } from "../orchestration-v2/ProjectStore.ts";
 import { RepositoryIdentityResolver } from "../project/RepositoryIdentityResolver.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
@@ -41,18 +42,30 @@ export class RepositoryCheckouts extends Context.Service<
     readonly refresh: (location: SourceLocation) => Effect.Effect<void>;
     /** What a reader of this checkout should know about its age, as of the last refresh. */
     readonly notice: (location: SourceLocation) => Effect.Effect<string | null>;
-    /** The main checkout of a repository on this machine, cloned when there is none. */
-    readonly referenceSource: (repository: string) => Effect.Effect<
+    /**
+     * The managed store to read a repository from. `recordedCwd` is the path an earlier request
+     * was recorded with; it is kept while it is a checkout of this repository, so a retry stays
+     * the same request.
+     */
+    readonly referenceSource: (
+      repository: string,
+      recordedCwd?: string,
+    ) => Effect.Effect<
       {
         type: "path";
         cwd: string;
-        managedRepository: string;
+        managedRepository?: string;
       },
       ConversationLocationError
     >;
+    /**
+     * The main checkout of a repository on this machine, cloned when there is none. `baseRef`
+     * selects the clone that has it locally; `recordedCwd` works as in `referenceSource`.
+     */
     readonly locate: (
       repository: string,
-      localBase?: string,
+      baseRef?: string,
+      recordedCwd?: string,
     ) => Effect.Effect<string, ConversationLocationError>;
   }
 >()("@seszat/server/conversationLocations/RepositoryCheckouts") {}
@@ -88,7 +101,8 @@ function repositoryCloneUrl(repository: string): string | null {
 // A custom port can name another forge with the same host and paths.
 export function repositoryStorageKey(url: string) {
   const key = sourceControlDefinitions.repositoryKeyFromRemote(url);
-  const port = /^(ssh|https?|git):\/\//i.test(url) && URL.canParse(url) ? new URL(url).port : "";
+  const parsed = /^(ssh|https?|git):\/\//i.test(url) && URL.canParse(url) ? new URL(url) : null;
+  const port = parsed?.protocol === "ssh:" && parsed.port === "22" ? "" : parsed?.port;
   return port ? key.replace("/", ":" + port + "/") : key;
 }
 
@@ -106,6 +120,43 @@ export function namedReferenceSource(baseDir: string, repository: string) {
     managedRepository: remote,
   };
 }
+
+// Both clone selection and worktree preparation must agree which bases are local.
+// Missing names fall back to the primary remote only after choosing the clone.
+export const resolveCheckoutBase = Effect.fn("RepositoryCheckouts.resolveCheckoutBase")(function* (
+  git: GitVcsDriver["Service"],
+  cwd: string,
+  baseRef: string,
+) {
+  const operation = "RepositoryCheckouts.resolveCheckoutBase";
+  const remotes = yield* git.execute({ operation, cwd, args: ["remote"] });
+  const remoteRef = parseRemoteRefWithRemoteNames(
+    baseRef.replace(/^(?:refs\/)?remotes\//u, ""),
+    parseRemoteNames(remotes.stdout),
+  );
+  if (remoteRef) return { remoteName: remoteRef.remoteName, base: baseRef };
+  const local = yield* git.execute({
+    operation,
+    cwd,
+    args: ["rev-parse", "--verify", "--quiet", "--end-of-options", `${baseRef}^{commit}`],
+    allowNonZeroExit: true,
+  });
+  if (local.exitCode !== 0) return null;
+  const remoteName = yield* git
+    .resolvePrimaryRemoteName(cwd)
+    .pipe(Effect.orElseSucceed(() => undefined));
+  if (remoteName && baseRef === (yield* git.resolveDefaultBranchName(cwd, remoteName))) {
+    // Default branches without local commits converge on the same fetched tip.
+    const own = yield* git.execute({
+      operation,
+      cwd,
+      args: ["rev-list", "--count", `refs/remotes/${remoteName}/${baseRef}..refs/heads/${baseRef}`],
+      allowNonZeroExit: true,
+    });
+    if (own.exitCode === 0 && own.stdout.trim() === "0") return { remoteName, base: baseRef };
+  }
+  return { remoteName: undefined, base: local.stdout.trim() };
+});
 
 // Linked worktrees follow the work on their own branch.
 const isMainCheckout = (location: SourceLocation) =>
@@ -126,17 +177,32 @@ export const layer = Layer.effect(
     const path = yield* Path.Path;
     const unreachable = new Set<string>();
     const access = makeForgePathAccess({ fileSystem: fs, path });
-    const referenceSource = (repository: string) => {
+    const isCheckoutOf = (cwd: string, key: string) =>
+      fs.exists(path.join(cwd, ".git")).pipe(
+        Effect.flatMap((exists) => (exists ? identities.resolve(cwd) : Effect.succeed(null))),
+        Effect.map(
+          (identity) =>
+            identity !== null && repositoryStorageKey(identity.locator.remoteUrl) === key,
+        ),
+        Effect.orElseSucceed(() => false),
+      );
+    const referenceSource = Effect.fn("RepositoryCheckouts.referenceSource")(function* (
+      repository: string,
+      recordedCwd?: string,
+    ) {
       const source = namedReferenceSource(config.baseDir, repository);
-      return source === null
-        ? Effect.fail(
-            new ConversationLocationError({
-              message:
-                "This is not a repository name. Use owner/name, host/owner/name or a clone URL without credentials.",
-            }),
-          )
-        : Effect.succeed(source);
-    };
+      if (source === null)
+        return yield* new ConversationLocationError({
+          message:
+            "This is not a repository name. Use owner/name, host/owner/name or a clone URL without credentials.",
+        });
+      if (
+        recordedCwd !== undefined &&
+        (yield* isCheckoutOf(recordedCwd, repositoryStorageKey(source.managedRepository)))
+      )
+        return { type: "path" as const, cwd: recordedCwd };
+      return source;
+    });
 
     const defaultBranch = Effect.fn("RepositoryCheckouts.defaultBranch")(function* (cwd: string) {
       const remoteName = yield* git.resolvePrimaryRemoteName(cwd);
@@ -236,7 +302,7 @@ export const layer = Layer.effect(
     // One at a time, so a second request finds the clone the first one made.
     const locating = yield* Semaphore.make(1);
     const locate = Effect.fn("RepositoryCheckouts.locate")(
-      function* (repository: string, localBase?: string) {
+      function* (repository: string, baseRef?: string, recordedCwd?: string) {
         const cloneUrl = repositoryCloneUrl(repository);
         if (cloneUrl === null)
           return yield* new ConversationLocationError({
@@ -244,24 +310,21 @@ export const layer = Layer.effect(
               "This is not a repository name. Use owner/name for GitHub, host/owner/name or a clone URL without credentials.",
           });
         const key = repositoryStorageKey(cloneUrl);
+        if (recordedCwd !== undefined && (yield* isCheckoutOf(recordedCwd, key)))
+          return recordedCwd;
         const isRepository = (cwd: string) =>
-          fs.exists(path.join(cwd, ".git")).pipe(
-            Effect.flatMap((exists) => (exists ? access.isForgeMirror(cwd) : Effect.succeed(true))),
+          access.isForgeMirror(cwd).pipe(
             Effect.flatMap((protectedRoot) =>
-              protectedRoot ? Effect.succeed(null) : identities.resolve(cwd),
-            ),
-            Effect.map(
-              (identity) =>
-                identity !== null && repositoryStorageKey(identity.locator.remoteUrl) === key,
+              protectedRoot ? Effect.succeed(false) : isCheckoutOf(cwd, key),
             ),
             Effect.orElseSucceed(() => false),
           );
         const { preferred, alternate } = yield* cloneDestinations(key);
-        if (!localBase && preferred && (yield* isRepository(preferred))) return preferred;
-        if (!localBase && (yield* isRepository(alternate))) return alternate;
+        if (!baseRef && preferred && (yield* isRepository(preferred))) return preferred;
+        if (!baseRef && (yield* isRepository(alternate))) return alternate;
 
         const known = new Map<string, string>();
-        if (localBase) {
+        if (baseRef) {
           if (preferred) known.set(preferred, "preferred");
           known.set(alternate, "alternate");
         }
@@ -273,35 +336,30 @@ export const layer = Layer.effect(
           if (isLasting(root) && (known.get(root) ?? "") < location.registeredAt)
             known.set(root, location.registeredAt);
         }
-        const matches = yield* Effect.filter([...known], ([root]) => isRepository(root), {
+        const matches = (yield* Effect.filter([...known], ([root]) => isRepository(root), {
           concurrency: 4,
-        });
-        if (localBase && matches.length > 1) {
-          const found = yield* Effect.filter(matches, ([cwd]) =>
-            git
-              .execute({
-                operation: "RepositoryCheckouts.localBase",
-                cwd,
-                args: [
-                  "rev-parse",
-                  "--verify",
-                  "--quiet",
-                  "--end-of-options",
-                  localBase + "^{commit}",
-                ],
-                allowNonZeroExit: true,
-              })
-              .pipe(Effect.map((result) => result.exitCode === 0)),
+        }))
+          .toSorted(([, left], [, right]) => right.localeCompare(left))
+          .map(([root]) => root);
+        if (baseRef && matches.length > 1) {
+          const bases = yield* Effect.forEach(
+            matches,
+            (cwd) =>
+              resolveCheckoutBase(git, cwd, baseRef).pipe(
+                Effect.map((result) => ({ cwd, base: result?.base ?? null })),
+              ),
+            { concurrency: 4 },
           );
-          if (found.length > 1)
+          const found = bases.filter(({ base }) => base !== null);
+          const first = found[0];
+          const other = found.find(({ base }) => base !== first?.base);
+          if (first && other)
             return yield* new ConversationLocationError({
-              message:
-                "More than one checkout has this base. Prepare from its explicit local path.",
+              message: `${JSON.stringify(first.cwd)} and ${JSON.stringify(other.cwd)} have different commits for ${JSON.stringify(baseRef)}. Prepare from the path of the one you want.`,
             });
-          if (found.length === 1) return found[0]![0];
+          if (first) return first.cwd;
         }
-        const [latest] = matches.toSorted(([, left], [, right]) => right.localeCompare(left));
-        if (latest) return latest[0];
+        if (matches[0]) return matches[0];
 
         const destination =
           preferred &&

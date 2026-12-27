@@ -62,6 +62,7 @@ export type ConversationLocationAttachment = typeof ConversationLocationAttachme
 
 export const ConversationContextLocation = Schema.Struct({
   managedReference: Schema.optionalKey(ManagedReference),
+  managedRepositoryKey: Schema.optionalKey(TrimmedNonEmptyString),
   attachmentId: CommandId,
   location: SourceLocation,
   role: ConversationLocationRole,

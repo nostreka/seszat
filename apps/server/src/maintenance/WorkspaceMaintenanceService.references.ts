@@ -6,9 +6,12 @@ import type * as Path from "effect/Path";
 import type * as SqlClient from "effect/sql/SqlClient";
 
 import {
+  isManagedViewUnregistered,
   managedDirectoryIdentity,
+  managedPathAbsent,
+  managedViewRefState,
   type ManagedViewRecord,
-  readManagedView,
+  readManagedViewRecord,
 } from "../conversationLocations/ManagedReferencePaths.ts";
 import { makeManagedRepositoryGit } from "../conversationLocations/ManagedRepositoryGit.ts";
 import type { GitVcsDriver } from "../vcs/GitVcsDriver.ts";
@@ -68,6 +71,7 @@ export const otherReferenceClaims = (sql: SqlClient.SqlClient, since: string) =>
 export const inspectReferenceFiles = (path: Path.Path, root: string) =>
   Effect.tryPromise(async () => {
     let logicalBytes = 0;
+    let empty = true;
     let nestedRepository = false;
     const first = await NodeFS.lstat(root);
     if (!first.isDirectory() || (await NodeFS.realpath(root)) !== root)
@@ -76,6 +80,7 @@ export const inspectReferenceFiles = (path: Path.Path, root: string) =>
     while (pending.length > 0) {
       const directory = pending.pop()!;
       const names = await NodeFS.readdir(directory);
+      if (names.length > 0) empty = false;
       if (
         (directory !== root && names.some((name) => name.toLowerCase() === ".git")) ||
         (names.includes("HEAD") && names.includes("objects") && names.includes("refs"))
@@ -93,7 +98,7 @@ export const inspectReferenceFiles = (path: Path.Path, root: string) =>
         );
       }
     }
-    return { logicalBytes, nestedRepository };
+    return { logicalBytes, nestedRepository, empty };
   });
 
 /** Only this installation's original detached worktree may release its private ref. */
@@ -105,12 +110,14 @@ export const verifyReference = Effect.fn("WorkspaceMaintenance.verifyReference")
   record: ManagedViewRecord,
   discard: boolean,
   missing: boolean,
+  emptyPending: boolean,
 ) {
   const { cwd, store, ref, commitSha } = record;
-  const current = yield* readManagedView(cwd);
+  const current = yield* readManagedViewRecord(cwd);
   const common = path.join(store, ".git");
   if (
     !current ||
+    current.pending !== record.pending ||
     current.store !== store ||
     current.commitSha !== commitSha ||
     current.createdAt !== record.createdAt ||
@@ -124,32 +131,18 @@ export const verifyReference = Effect.fn("WorkspaceMaintenance.verifyReference")
   )
     return "The managed reference directory or repository identity changed.";
 
-  if (missing) {
+  if (record.pending && (yield* managedViewRefState(git, record)) === "changed")
+    return "The pending reference's retention ref changed.";
+  if (missing || emptyPending) {
     // A previous sweep can stop after Git removes the registration but before
-    // update-ref. An absent folder alone is insufficient to release anything.
-    const listed = yield* git.execute({
-      operation: "workspace.maintenance.verify-missing-reference",
-      cwd: store,
-      args: ["worktree", "list", "--porcelain", "-z"],
-    });
-    const absent = yield* Effect.tryPromise(async () => {
-      try {
-        await NodeFS.lstat(cwd);
-        return false;
-      } catch (cause) {
-        return cause instanceof Error && "code" in cause && cause.code === "ENOENT";
-      }
-    });
-    if (
-      !absent ||
-      listed.exitCode !== 0 ||
-      listed.stdoutTruncated ||
-      listed.stderr ||
-      !listed.stdout.startsWith(`worktree ${store}\0`) ||
-      listed.stdout.split("\0").includes(`worktree ${cwd}`)
-    )
-      return "The missing reference may still have a worktree registration.";
-    return null;
+    // update-ref. Creation can also stop before Git adds the worktree.
+    if (!(yield* isManagedViewUnregistered(git, record)))
+      return "The reference may still have a worktree registration.";
+    if (emptyPending)
+      return (yield* managedDirectoryIdentity(cwd)) === record.directoryIdentity
+        ? null
+        : "The pending reference directory identity changed.";
+    return (yield* managedPathAbsent(cwd)) ? null : "The missing reference directory reappeared.";
   }
   if (
     (yield* fs.realPath(cwd)) !== cwd ||
@@ -183,7 +176,7 @@ export const verifyReference = Effect.fn("WorkspaceMaintenance.verifyReference")
   );
   if (status.state === "invalid")
     return "The detached HEAD, worktree registration, index or tracked files changed.";
-  if (!discard && status.state === "extra")
+  if ((!discard || record.pending) && status.state === "extra")
     return "The managed reference contains untracked or ignored files.";
   return null;
 });

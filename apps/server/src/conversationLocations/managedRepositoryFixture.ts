@@ -34,6 +34,8 @@ export const makeFixture = Effect.gen(function* () {
     [
       "#!/bin/sh",
       `cd '${root}' || exit 1`,
+      // The resolved configuration, which OpenSSH prints without connecting.
+      `case " $* " in *" -G "*) printf 'identityagent none\\nidentityfile %s\\n' '${root}/key'; exit;; esac`,
       "echo x >> connections",
       'if test -f "before-$(grep -c x connections)"; then sh "before-$(grep -c x connections)"; fi',
       "if test -f failure; then cat failure >&2; exit 255; fi",
