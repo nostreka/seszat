@@ -26,6 +26,7 @@ import * as ThreadManagementService from "../../../orchestration-v2/ThreadManage
 import * as Project from "../../../project/ProjectService.ts";
 import * as SecretRequests from "../../../secrets/SecretRequests.ts";
 import * as Settings from "../../../serverSettings.ts";
+import * as SettingsSync from "../../../settingsSync.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 
 const PreferenceFields = {
@@ -49,6 +50,7 @@ const shared = {
     ThreadManagementService.ThreadManagementService,
     ServerEnvironment.ServerEnvironment,
     Settings.ServerSettingsService,
+    SettingsSync.SettingsSync,
     ThreadCommandExecutor.ThreadCommandExecutor,
     HostResources.HostResources,
     McpSignIn.McpSignIn,

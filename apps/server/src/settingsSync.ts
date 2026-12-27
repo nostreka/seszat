@@ -8,6 +8,7 @@ import {
   type ServerUpsertKeybindingInput,
   type ServerRemoveKeybindingInput,
 } from "@seszat/contracts";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
@@ -21,6 +22,7 @@ import * as Semaphore from "effect/Semaphore";
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 import { applyServerSettingsPatch } from "@seszat/shared/serverSettings";
 import { ServerConfig } from "./config.ts";
+import { HostSettingsServiceReader } from "./HostExtension.ts";
 import {
   Keybindings,
   upsertCustomKeybindingRules,
@@ -29,7 +31,10 @@ import {
 import { ServerSettingsService } from "./serverSettings.ts";
 import {
   changedServerPreferences,
-  decodeSharedKeybindings,
+  joinPreferences,
+  keybindingPreference,
+  projectServerPreferences,
+  readSharedKeybindings,
   samePreference,
   serverPatchFromPreferences,
   validateClientPreferenceWrite,
@@ -41,6 +46,20 @@ export const SettingsSyncConnection = Schema.Struct({
   /** False shares preferences only: this server keeps its own model policy and allocations. */
   modelRouting: Schema.optionalKey(Schema.Boolean),
 });
+
+/**
+ * The embedding application keeps the record. A separate file, because a server too old to know it
+ * must stay local and never fall back to the values of an earlier service.
+ */
+export const HOST_CONNECTION_FILE = "settings-sync-host.json";
+export const HOST_STATE_FILE = "settings-sync-host-state.json";
+export const HostSettingsConnection = Schema.Struct({
+  /** Connecting again gives a new ID, and the server joins the record again. */
+  id: Schema.String,
+  /** The owner's choice for values that differ when this server joins. */
+  use: Schema.optionalKey(Schema.Literals(["shared", "local"])),
+});
+
 export function isSafeSettingsSyncUrl(value: string): boolean {
   try {
     const url = new URL(value);
@@ -60,18 +79,27 @@ const Document = Schema.Struct({
   revision: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   values: SharedPreferenceValues,
   acknowledgedSequence: Schema.optionalKey(Schema.Int),
+  /** Identifies a record the embedding application keeps. */
+  record: Schema.optionalKey(Schema.String),
 });
-const LocalState = Schema.Struct({
+export const LocalState = Schema.Struct({
   version: Schema.Literal(1),
   writerId: Schema.String,
   sequence: Schema.Int,
   revision: Schema.Int,
   values: SharedPreferenceValues,
   queue: Schema.Array(SharedPreferenceWrite),
+  // Only for a record the embedding application keeps. `record` is set once this server has joined.
+  connectionId: Schema.optionalKey(Schema.String),
+  record: Schema.optionalKey(Schema.String),
+  /** The host now keeps another record, so this server neither reads nor changes it. */
+  refused: Schema.optionalKey(Schema.Boolean),
+  differences: Schema.optionalKey(
+    Schema.Array(Schema.Struct({ key: Schema.String, shared: Schema.Json, local: Schema.Json })),
+  ),
 });
 type LocalState = typeof LocalState.Type;
 const encodeLocalState = Schema.encodeEffect(Schema.fromJsonString(LocalState));
-const decodeValues = Schema.decodeUnknownEffect(SharedPreferenceValues);
 
 const syncError = (message: string) => new SettingsSyncError({ message });
 
@@ -88,7 +116,7 @@ const make = Effect.gen(function* () {
   const lock = yield* Semaphore.make(1);
   const syncLock = yield* Semaphore.make(1);
   const connectionPath = path.join(config.stateDir, "settings-sync.json");
-  const statePath = path.join(config.stateDir, "settings-sync-state.json");
+  const hostConnectionPath = path.join(config.stateDir, HOST_CONNECTION_FILE);
   const connection = (yield* fs.exists(connectionPath))
     ? yield* fs
         .readFileString(connectionPath)
@@ -100,18 +128,39 @@ const make = Effect.gen(function* () {
     if (!isSafeSettingsSyncUrl(connection.url))
       return yield* syncError("Shared settings require HTTPS or a loopback endpoint.");
   }
-  let state: LocalState = (yield* fs.exists(statePath))
+  const readHostConnection = fs
+    .readFileString(hostConnectionPath)
+    .pipe(
+      Effect.flatMap(Schema.decodeUnknownEffect(Schema.fromJsonString(HostSettingsConnection))),
+    );
+  // Never two sources: a configured service comes first.
+  const host =
+    connection === null && (yield* fs.exists(hostConnectionPath))
+      ? yield* readHostConnection
+      : null;
+  const hostService = yield* HostSettingsServiceReader;
+  const connected = connection !== null || host !== null;
+  const statePath = path.join(
+    config.stateDir,
+    host === null ? "settings-sync-state.json" : HOST_STATE_FILE,
+  );
+  const saved = (yield* fs.exists(statePath))
     ? yield* fs
         .readFileString(statePath)
         .pipe(Effect.flatMap(Schema.decodeUnknownEffect(Schema.fromJsonString(LocalState))))
-    : {
-        version: 1,
-        writerId: yield* random.uuidV4(),
-        sequence: 0,
-        revision: 0,
-        values: {},
-        queue: [],
-      };
+    : null;
+  let state: LocalState =
+    saved !== null && (host === null || saved.connectionId === host.id)
+      ? saved
+      : {
+          version: 1,
+          writerId: yield* random.uuidV4(),
+          sequence: 0,
+          revision: 0,
+          values: {},
+          queue: [],
+          ...(host === null ? {} : { connectionId: host.id }),
+        };
   let error: string | null = null;
 
   // Persist both the immutable requests and their cached acknowledgement before replying to a UI.
@@ -144,16 +193,20 @@ const make = Effect.gen(function* () {
     pending: state.queue.length > 0,
     error,
   });
+  let unapplied = false;
   const applyLocal = Effect.gen(function* () {
+    unapplied = true;
     const values = effectiveValues();
     const patch = yield* serverPatchFromPreferences(yield* settings.getSettings, values);
     if (Object.keys(patch).length > 0) yield* settings.updateSettings(patch);
-    if (values["keybindings.rules"] !== undefined) {
-      const rules = yield* decodeSharedKeybindings(values["keybindings.rules"]);
+    const sharedRules = values["keybindings.rules"];
+    if (Array.isArray(sharedRules)) {
+      const rules = readSharedKeybindings(sharedRules);
       if (!samePreference(rules, yield* keybindings.getCustomRules)) {
         yield* keybindings.replaceCustomRules(rules);
       }
     }
+    unapplied = false;
   });
   let cachedToken: {
     readonly mtimeMs: number;
@@ -175,17 +228,34 @@ const make = Effect.gen(function* () {
     cachedToken = Number.isFinite(mtimeMs) ? { mtimeMs, size: info.size, value } : null;
     return value;
   }, Effect.tapError(() => Effect.sync(() => { cachedToken = null; })));
+  const service = Effect.gen(function* () {
+    if (connection !== null)
+      return { url: connection.url, token: yield* readToken(connection.tokenFile), query: "" };
+    const current = host === null ? undefined : hostService();
+    if (current === undefined) return yield* syncError("Shared settings are not available.");
+    // The host refuses another record, so values never mix after this server is paired elsewhere.
+    const query =
+      state.record === undefined
+        ? ""
+        : `?${new URLSearchParams({ record: state.record, after: String(state.revision) })}`;
+    return { ...current, query };
+  });
+  const guarded = <A, E>(action: Effect.Effect<A, E>) => lock.withPermits(1)(action);
+  /** Null when the record has not changed since the revision this server has. */
   const request = Effect.fn(function* (write?: SharedPreferenceWrite) {
-    if (connection === null) return yield* syncError("Shared settings are not configured.");
-    const token = yield* readToken(connection.tokenFile);
+    const { url, token, query } = yield* service;
     if (!token) return yield* syncError("Shared settings credentials are unavailable.");
-    const endpoint = `${connection.url.replace(/\/$/, "")}/v1/preferences`;
+    const endpoint = `${url.replace(/\/$/, "")}/v1/preferences${query}`;
     const base = (write ? HttpClientRequest.post(endpoint) : HttpClientRequest.get(endpoint)).pipe(
       HttpClientRequest.bearerToken(token),
       HttpClientRequest.acceptJson,
     );
     const req = write ? yield* HttpClientRequest.bodyJson(base, write) : base;
     const response = yield* http.execute(req);
+    const refused = host !== null && response.status === 409;
+    if (refused !== (state.refused ?? false))
+      yield* guarded(Effect.suspend(() => persist({ ...state, refused })));
+    if (host !== null && !write && response.status === 204) return null;
     if (response.status !== 200)
       return yield* syncError(`Shared settings returned HTTP ${response.status}.`);
     const document = yield* HttpClientResponse.schemaBodyJson(Document)(response);
@@ -194,23 +264,71 @@ const make = Effect.gen(function* () {
     }
     return document;
   });
-  const guarded = <A, E>(action: Effect.Effect<A, E>) => lock.withPermits(1)(action);
+  const withChanges = Effect.fn(function* (current: LocalState, changes: SharedPreferenceValues) {
+    if (Object.keys(changes).length === 0) return current;
+    const sequence = current.sequence + 1;
+    const order =
+      host === null ? {} : { at: yield* Clock.currentTimeMillis, seen: current.revision };
+    return {
+      ...current,
+      sequence,
+      queue: [...current.queue, { writerId: current.writerId, sequence, changes, ...order }],
+    };
+  });
+  const queueServerChanges = Effect.fn(function* (changes: SharedPreferenceValues) {
+    // Until this server joins, an edit stays a local value that joining compares with the record.
+    const waiting = host !== null && state.record === undefined;
+    if (!connected || waiting) return;
+    const next = yield* withChanges(state, changes);
+    if (next !== state) yield* persist(next);
+  });
+  /** False while values differ and the owner has not chosen between them. */
+  const join = Effect.fn(function* () {
+    const document = yield* request();
+    // Read the choice again, so that making it needs no restart.
+    const current = yield* readHostConnection;
+    return yield* guarded(
+      Effect.gen(function* () {
+        if (document?.record === undefined)
+          return yield* syncError("The host does not keep shared settings.");
+        const { differences, changes } = joinPreferences(
+          document.values,
+          {
+            ...projectServerPreferences(yield* settings.getSettings),
+            ...keybindingPreference(yield* keybindings.getCustomRules),
+          },
+          current.id === host?.id ? current.use : undefined,
+        );
+        if (differences.length > 0) {
+          if (!samePreference(differences, state.differences))
+            yield* persist({ ...state, differences });
+          return false;
+        }
+        const { differences: _settled, ...rest } = state;
+        // One write: joining without the values to send would let the shared ones replace them.
+        const { record, revision, values } = document;
+        yield* persist(yield* withChanges({ ...rest, record, revision, values }, changes));
+        yield* applyLocal;
+        return true;
+      }),
+    );
+  });
   let syncInFlight = false;
   let refreshScheduled = false;
   const synchronize = syncLock.withPermits(1)(
     Effect.suspend(() => {
       syncInFlight = true;
       return Effect.gen(function* () {
-        if (connection === null) return;
+        if (!connected) return;
+        if (host !== null && state.record === undefined && !(yield* join())) return;
         // Freeze each request until acknowledged: a lost response never turns a retry into a new edit.
         let drained = false;
-        let changed = false;
         while (true) {
           const nextWrite = yield* guarded(Effect.sync(() => state.queue[0]));
           if (nextWrite === undefined) break;
           const document = yield* request(nextWrite);
+          if (document === null) break;
           drained = true;
-          changed = true;
           yield* guarded(
             Effect.gen(function* () {
               const nextQueue =
@@ -221,27 +339,27 @@ const make = Effect.gen(function* () {
                 values: document.values,
                 queue: nextQueue,
               });
+              // Under the same lock, so an edit made here always builds on the values just received.
+              yield* applyLocal;
             }),
           );
         }
         if (!drained) {
           const document = yield* request();
-          const updated = yield* guarded(
+          yield* guarded(
             Effect.gen(function* () {
               if (
-                document.revision !== state.revision ||
-                !samePreference(document.values, state.values)
+                document !== null &&
+                (document.revision !== state.revision ||
+                  !samePreference(document.values, state.values))
               ) {
                 yield* persist({ ...state, revision: document.revision, values: document.values });
-                return true;
+                yield* applyLocal;
+              } else if (unapplied) {
+                yield* applyLocal;
               }
-              return false;
             }),
           );
-          if (updated) changed = true;
-        }
-        if (changed) {
-          yield* guarded(applyLocal);
         }
         yield* guarded(
           Effect.sync(() => {
@@ -249,7 +367,8 @@ const make = Effect.gen(function* () {
           }),
         );
       }).pipe(
-        Effect.timeout("5 seconds"),
+        // The host may have to ask another computer.
+        Effect.timeout(host === null ? "5 seconds" : "20 seconds"),
         Effect.catch(() =>
           guarded(
             Effect.sync(() => {
@@ -291,17 +410,8 @@ const make = Effect.gen(function* () {
     }
     yield* persist({ ...state, queue: [...state.queue, write] });
   });
-  const queueServerChanges = Effect.fn(function* (changes: SharedPreferenceValues) {
-    if (connection === null || Object.keys(changes).length === 0) return;
-    const sequence = state.sequence + 1;
-    yield* persist({
-      ...state,
-      sequence,
-      queue: [...state.queue, { writerId: state.writerId, sequence, changes }],
-    });
-  });
 
-  if (connection !== null) {
+  if (connected) {
     yield* Effect.gen(function* () {
       yield* settings.ready;
       yield* keybindings.ready;
@@ -333,7 +443,7 @@ const make = Effect.gen(function* () {
             yield* queueServerChanges(changedServerPreferences(before, after));
             return after;
           }
-          if (connection !== null) {
+          if (connected) {
             const intended = applyServerSettingsPatch(before, patch);
             yield* queueServerChanges(changedServerPreferences(before, intended));
           }
@@ -346,13 +456,7 @@ const make = Effect.gen(function* () {
         Effect.gen(function* () {
           const rules = upsertCustomKeybindingRules(yield* keybindings.getCustomRules, input);
           yield* queueServerChanges(
-            yield* decodeValues({
-              "keybindings.rules": rules.map(({ key, command, when }) => ({
-                key,
-                command,
-                ...(when === undefined ? {} : { when }),
-              })),
-            }),
+            keybindingPreference(rules, effectiveValues()["keybindings.rules"]),
           );
           return yield* keybindings.replaceCustomRules(rules);
         }),
@@ -362,13 +466,7 @@ const make = Effect.gen(function* () {
         Effect.gen(function* () {
           const rules = removeCustomKeybindingRules(yield* keybindings.getCustomRules, input);
           yield* queueServerChanges(
-            yield* decodeValues({
-              "keybindings.rules": rules.map(({ key, command, when }) => ({
-                key,
-                command,
-                ...(when === undefined ? {} : { when }),
-              })),
-            }),
+            keybindingPreference(rules, effectiveValues()["keybindings.rules"]),
           );
           return yield* keybindings.replaceCustomRules(rules);
         }),

@@ -100,10 +100,80 @@ const readTokenFromStdin = Effect.tryPromise({
   catch: () => new SettingsSyncError({ message: "Could not read the token from stdin." }),
 });
 
+const readHost = Effect.fn(function* (stateDir: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const { HOST_CONNECTION_FILE, HOST_STATE_FILE, HostSettingsConnection, LocalState } =
+    yield* loadSettingsSync;
+  const connectionPath = path.join(stateDir, HOST_CONNECTION_FILE);
+  const statePath = path.join(stateDir, HOST_STATE_FILE);
+  return {
+    connection: (yield* fs.exists(connectionPath))
+      ? yield* fs
+          .readFileString(connectionPath)
+          .pipe(
+            Effect.flatMap(
+              Schema.decodeUnknownEffect(Schema.fromJsonString(HostSettingsConnection)),
+            ),
+          )
+      : null,
+    state: (yield* fs.exists(statePath))
+      ? yield* fs
+          .readFileString(statePath)
+          .pipe(Effect.flatMap(Schema.decodeUnknownEffect(Schema.fromJsonString(LocalState))))
+      : null,
+  };
+});
+
+const connectHost = Effect.fn(function* (
+  paths: { readonly stateDir: string },
+  use: Option.Option<"shared" | "local">,
+) {
+  const path = yield* Path.Path;
+  const random = yield* SecureRandom.SecureRandom;
+  const { HOST_CONNECTION_FILE, HostSettingsConnection } = yield* loadSettingsSync;
+  const { connection, state } = yield* readHost(paths.stateDir);
+  // A server that has not joined yet keeps its connection and picks up the choice while it runs.
+  const waiting =
+    connection !== null && state?.connectionId === connection.id && state.record === undefined;
+  const id = waiting ? connection.id : yield* random.uuidV4();
+  yield* writeFileStringAtomically({
+    filePath: path.join(paths.stateDir, HOST_CONNECTION_FILE),
+    contents: yield* Schema.encodeEffect(Schema.fromJsonString(HostSettingsConnection))({
+      id,
+      ...(Option.isSome(use) ? { use: use.value } : {}),
+    }),
+    mode: 0o600,
+  });
+  yield* Console.log(
+    waiting
+      ? "Choice saved. A running Seszat applies it within a minute."
+      : "Shared settings connected. Restart Seszat to join your other computers.",
+  );
+});
+
+/** A list shows only the entries the other side lacks. */
+function describeDifference(value: Schema.Json, other: Schema.Json): string {
+  if (value === null) return "removed";
+  if (!Array.isArray(value) || !Array.isArray(other)) return JSON.stringify(value);
+  const known = new Set(other.map((entry) => JSON.stringify(entry)));
+  const own = value.map((entry) => JSON.stringify(entry)).filter((entry) => !known.has(entry));
+  return own.length > 0 ? `also ${own.join(", ")}` : "nothing more";
+}
+
 const connect = Command.make("connect", {
   baseDir: baseDirFlag,
-  url: Flag.String("url"),
+  host: Flag.Boolean("host").pipe(
+    Flag.withDescription("Use the settings record of the application that runs this server."),
+    Flag.withDefault(false),
+  ),
+  use: Flag.Literals("use", ["shared", "local"]).pipe(
+    Flag.withDescription("With --host, settle values that differ from your other computers."),
+    Flag.optional,
+  ),
+  url: Flag.String("url").pipe(Flag.optional),
   tokenFile: Flag.String("token-file").pipe(
+    Flag.optional,
     Flag.withDescription(
       "Read the token from a private file, or - for stdin; its value is never printed.",
     ),
@@ -118,11 +188,24 @@ const connect = Command.make("connect", {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const paths = yield* pathsFor(flags.baseDir);
+      const { HOST_CONNECTION_FILE } = yield* loadSettingsSync;
+      const other = flags.host ? "settings-sync.json" : HOST_CONNECTION_FILE;
+      if (yield* fs.exists(path.join(paths.stateDir, other)))
+        return yield* new SettingsSyncError({
+          message:
+            "This server already shares settings another way. Run `settings-sync disconnect` first. It keeps the current settings.",
+        });
+      if (flags.host) return yield* connectHost(paths, flags.use);
+      if (Option.isNone(flags.url) || Option.isNone(flags.tokenFile) || Option.isSome(flags.use))
+        return yield* new SettingsSyncError({
+          message: "Provide --url and --token-file, or --host with an optional --use.",
+        });
+      const url = flags.url.value;
       const token =
-        flags.tokenFile === "-"
+        flags.tokenFile.value === "-"
           ? yield* readTokenFromStdin
-          : (yield* fs.readFileString(flags.tokenFile)).trim();
-      yield* request(flags.url, token);
+          : (yield* fs.readFileString(flags.tokenFile.value)).trim();
+      yield* request(url, token);
       const random = yield* SecureRandom.SecureRandom;
       // A running server retains its original URL and token path until restart.
       // Never replace that credential while enrolling a different service.
@@ -134,7 +217,7 @@ const connect = Command.make("connect", {
       yield* writeFileStringAtomically({ filePath: tokenFile, contents: token, mode: 0o600 });
       yield* fs.chmod(tokenFile, 0o600);
       const contents = yield* encodeConnection({
-        url: flags.url.replace(/\/$/, ""),
+        url: url.replace(/\/$/, ""),
         tokenFile,
         ...(flags.preferencesOnly ? { modelRouting: false } : {}),
       });
@@ -154,8 +237,35 @@ const status = Command.make("status", { baseDir: baseDirFlag }).pipe(
       const path = yield* Path.Path;
       const paths = yield* pathsFor(flags.baseDir);
       const file = path.join(paths.stateDir, "settings-sync.json");
-      if (!(yield* fs.exists(file)))
-        return yield* Console.log("Shared settings are not configured.");
+      if (!(yield* fs.exists(file))) {
+        const { connection, state } = yield* readHost(paths.stateDir);
+        if (connection === null)
+          return yield* Console.log("Shared settings are not configured.");
+        if (state?.connectionId !== connection.id)
+          return yield* Console.log("Restart Seszat to join your other computers.");
+        if (state.refused)
+          return yield* Console.log(
+            "Not sharing. Your computers now keep these settings in a different place. Connect again and restart Seszat to join it.",
+          );
+        if (state.record !== undefined)
+          return yield* Console.log(
+            `Sharing settings with your other computers; ${state.queue.length} changes waiting to be sent.`,
+          );
+        if (!state.differences?.length || connection.use !== undefined)
+          return yield* Console.log("Waiting to reach the shared settings.");
+        yield* Console.log(
+          [
+            "Not sharing yet. These settings differ from your other computers:",
+            ...state.differences.flatMap(({ key, shared, local }) => [
+              `  ${key}`,
+              `    shared: ${describeDifference(shared, local)}`,
+              `    here:   ${describeDifference(local, shared)}`,
+            ]),
+            "Connect again with --use shared to take the shared values, or --use local to send these.",
+          ].join("\n"),
+        );
+        return;
+      }
       const connection = yield* fs.readFileString(file).pipe(Effect.flatMap(decodeConnection));
       const snapshot = yield* request(
         connection.url,
@@ -215,7 +325,9 @@ const disconnect = Command.make("disconnect", { baseDir: baseDirFlag }).pipe(
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const paths = yield* pathsFor(flags.baseDir);
+      const { HOST_CONNECTION_FILE } = yield* loadSettingsSync;
       yield* fs.remove(path.join(paths.stateDir, "settings-sync.json"), { force: true });
+      yield* fs.remove(path.join(paths.stateDir, HOST_CONNECTION_FILE), { force: true });
       if (yield* fs.exists(paths.secretsDir)) {
         for (const name of yield* fs.readDirectory(paths.secretsDir)) {
           if (/^settings-sync-token-[a-f0-9-]{36}$/.test(name)) {

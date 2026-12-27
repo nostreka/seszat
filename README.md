@@ -208,6 +208,10 @@ To link another host, generate a fresh pairing code there. Run `seszat environme
 
 An optional shared service can supply preferences and coordinate allocations. It must implement `/v1/preferences` and the `/v1/model-routing` protocol from `@seszat/contracts`. Configure it with `seszat settings-sync connect --url <https-url> --token-file <private-file>`, then restart the server. Add `--preferences-only` to share preferences while this server keeps its own model policy and allocations. `seszat settings-sync status` checks the connection. `seszat settings-sync disconnect` restores local operation after restart.
 
+An application that embeds Seszat can keep the preferences itself. It passes `settingsService` in its host layers, which returns a loopback origin and a token, and serves `/v1/preferences` there. A response adds `record`, a stable ID, and requests then carry `?record=<id>&after=<revision>`. The application answers 204 when nothing changed and 409 for another record. Writes carry `at` (when the edit was made) and `seen` (the last revision its server had), so a late edit from an offline computer need not replace a newer one.
+
+Nothing is shared until the owner runs `seszat settings-sync connect --host` and restarts the server. The server then compares its provider, model, keybinding and worktree preferences with the record. If any differ, it changes nothing and `settings-sync status` lists them. Connect again with `--use shared` or `--use local` to choose. Disconnect from another service first. Model policy, sign-ins, paths and execution permissions are never part of the record.
+
 ## Personal Work for an assistant
 
 A personal assistant can record an owner's assignments as tasks in a Nostreka Tasks server, read them back and close them. The server offers this only when `userdata/personal-work.json` exists in its data directory when it starts:

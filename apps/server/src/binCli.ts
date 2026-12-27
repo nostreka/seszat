@@ -12,7 +12,12 @@ import * as CliError from "effect/cli/CliError";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 
 import packageJson from "../package.json" with { type: "json" };
-import { HostExtension, HostPeerLinks, type HostLayers } from "./HostExtension.ts";
+import {
+  HostExtension,
+  HostPeerLinks,
+  HostSettingsServiceReader,
+  type HostLayers,
+} from "./HostExtension.ts";
 import type { acpMcpBridgeCommand, acpMcpCallCommand } from "./cli/acpMcpBridge.ts";
 import type { authCommand } from "./cli/auth.ts";
 import type { browserCommand } from "./cli/browser.ts";
@@ -274,6 +279,7 @@ export function runCli(host?: HostLayers) {
     Effect.scoped,
     Effect.provideService(HostExtension, host),
     Effect.provideService(HostPeerLinks, host?.peerLinks ?? (() => [])),
+    Effect.provideService(HostSettingsServiceReader, host?.settingsService ?? (() => undefined)),
     Effect.provide(layerCliRuntime),
     // runMain reports a fatal error with console.log, which corrupts `--json` output on stdout.
     Effect.tapCause((cause) =>
