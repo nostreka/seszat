@@ -219,7 +219,7 @@ An optional shared service can supply preferences and coordinate allocations. It
 
 An application that embeds Seszat can keep the preferences itself. It passes `settingsService` in its host layers, which returns a loopback origin and a token, and serves `/v1/preferences` there. A response adds `record`, a stable ID, and requests then carry `?record=<id>&after=<revision>`. The application answers 204 when nothing changed and 409 for another record. Writes carry `at` (when the edit was made) and `seen` (the last revision its server had), so a late edit from an offline computer need not replace a newer one.
 
-Nothing is shared until the owner runs `seszat settings-sync connect --host` and restarts the server. The server then compares its provider, model, keybinding and worktree preferences with the record. If any differ, it changes nothing and `settings-sync status` lists them. Connect again with `--use shared` or `--use local` to choose. Disconnect from another service first. Model policy, sign-ins, paths and execution permissions are never part of the record.
+Nothing is shared until the owner runs `seszat settings-sync connect --host`. A running server joins within a minute, and stops as soon after `settings-sync disconnect`. When it joins, it compares its provider, model, keybinding and worktree preferences with the record. If any differ, it changes nothing and `settings-sync status` lists them (`--json` for the application). Connect again with `--use shared` or `--use local` to choose. Disconnect from another service first and restart the server once. Model policy, sign-ins, paths and execution permissions are never part of the record.
 
 ## Personal Work for an assistant
 

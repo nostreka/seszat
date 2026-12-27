@@ -25,6 +25,7 @@ import { HostSettingsServiceReader } from "./HostExtension.ts";
 import * as Keybindings from "./keybindings.ts";
 import * as ServerSettings from "./serverSettings.ts";
 import * as SettingsSync from "./settingsSync.ts";
+import { preferenceText } from "./sharedPreferences.ts";
 
 /** What an embedding application does with `/v1/preferences`, in memory. */
 function makeRecord() {
@@ -57,7 +58,8 @@ function makeRecord() {
       return Response.json({
         record: record.id,
         revision: record.revision,
-        values: record.values,
+        // A home answers with an object's fields in another order than a server writes them.
+        values: JSON.parse(preferenceText(record.values)),
         ...(write ? { acknowledgedSequence: write.sequence } : {}),
       });
     },
@@ -521,6 +523,38 @@ it.effect(
         expect(record.values["providers.future"]).toEqual(future);
       }
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("joins and leaves without a restart", () =>
+  Effect.gen(function* () {
+    const record = makeRecord();
+    const a = yield* makeComputer(record, setup);
+    const b = yield* makeComputer(record, setup);
+    yield* a.connect();
+    yield* until(a.state.pipe(Effect.map((s) => s.record === record.id && s.queue.length === 0)));
+
+    // A removal between connecting and the next poll is still a difference, not a missing provider.
+    yield* b.connect();
+    yield* b.sync.updateServer({}, { operation: "remove", instanceId: codex });
+    yield* until(b.state.pipe(Effect.map((s) => s.differences?.length > 0)));
+    expect((yield* b.state).differences).toMatchObject([
+      { key: `providers.${codex}`, local: null },
+    ]);
+    // Connecting again joins again, with the choice.
+    yield* b.connect("local", "second");
+    yield* until(Effect.sync(() => record.values[`providers.${codex}`] === null));
+    yield* until(b.state.pipe(Effect.map((s) => s.connectionId === "second" && !!s.record)));
+
+    yield* b.disconnect;
+    yield* pause;
+    const { length } = record.writes;
+    yield* b.sync.updateServer({ defaultThreadEnvMode: "worktree" });
+    yield* a.sync.updateServer({ sidebarAutoSettleAfterDays: 9 });
+    yield* pause;
+    expect(record.writes).toHaveLength(length + 1);
+    expect(record.values["server.defaultThreadEnvMode"]).toBeNull();
+    expect((yield* b.settings.getSettings).sidebarAutoSettleAfterDays).not.toBe(9);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 it.effect("leaves an earlier service, another record and newer values alone", () =>

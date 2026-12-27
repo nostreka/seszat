@@ -54,8 +54,16 @@ const object = (value: unknown): Record<string, unknown> =>
     ? (value as Record<string, unknown>)
     : {};
 
+/** The order of an object's fields says nothing, and a value comes back from the record in another one. */
+export const preferenceText = (value: unknown): string =>
+  JSON.stringify(value, (_key, part) =>
+    part !== null && typeof part === "object" && !Array.isArray(part)
+      ? Object.fromEntries(Object.entries(part).sort(([a], [b]) => (a < b ? -1 : 1)))
+      : part,
+  );
+
 export const samePreference = (a: unknown, b: unknown): boolean =>
-  JSON.stringify(a) === JSON.stringify(b);
+  preferenceText(a) === preferenceText(b);
 
 function instances(settings: ServerSettings): Record<string, ProviderInstanceConfig> {
   return { ...settings.providerInstances };
