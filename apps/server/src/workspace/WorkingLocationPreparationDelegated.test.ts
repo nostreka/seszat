@@ -8,6 +8,7 @@ import {
   ProviderInstanceId,
   ThreadId,
 } from "@seszat/contracts";
+import * as HostProcess from "@seszat/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -26,7 +27,16 @@ import {
 } from "../conversationLocations/ConversationLocationStore.ts";
 import { inheritConversationLocations } from "../conversationLocations/InheritConversationLocations.ts";
 import { LocationInstructions } from "../conversationLocations/LocationInstructions.ts";
-import { RepositoryCheckouts } from "../conversationLocations/RepositoryCheckouts.ts";
+import {
+  RepositoryCheckouts,
+  namedReferenceSource,
+} from "../conversationLocations/RepositoryCheckouts.ts";
+import { makeManagedReferences } from "../conversationLocations/ManagedReferences.ts";
+import {
+  makeFixture,
+  git as fixtureGit,
+  REMOTE_URL,
+} from "../conversationLocations/managedRepositoryFixture.ts";
 import { ServerEnvironmentIdentity } from "../environment/ServerEnvironment.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
 import { CodexProviderCapabilities } from "../orchestration-v2/Adapters/CodexAdapterSupport.ts";
@@ -71,6 +81,7 @@ const makeTestLayer = (
     never,
     ServerConfig | Path.Path
   > = Layer.mock(WorkspaceStorageReservations)({ reserve: () => Effect.void }),
+  ordinary?: string,
 ) => {
   const git = GitVcsDriver.layer;
   const workflow = Layer.effect(
@@ -120,7 +131,9 @@ const makeTestLayer = (
         recording,
         preparation,
         Layer.mock(LocationInstructions)({ read: () => Effect.succeed([]) }),
-        Layer.mock(RepositoryCheckouts)({}),
+        Layer.mock(RepositoryCheckouts)({
+          locate: () => (ordinary ? Effect.succeed(ordinary) : Effect.die("unexpected lookup")),
+        }),
         Layer.mock(ThreadManagementService)({}),
         layerFromAdapters([adapter]),
         outboxLayer,
@@ -140,7 +153,7 @@ const makeTestLayer = (
     SqlitePersistence.layerMemory,
   ).pipe(
     Layer.provideMerge(SqlitePersistence.layerMemory),
-    Layer.provide(configLayer(process.cwd(), { prefix: "delegated-prep-test-" })),
+    Layer.provideMerge(configLayer(process.cwd(), { prefix: "delegated-prep-test-" })),
     Layer.provide(NodeCrypto.layer),
     Layer.provideMerge(NodeServices.layer),
   );
@@ -280,6 +293,88 @@ for (const existing of [false, true]) {
     },
   );
 }
+
+// A child can start at the parent's pin, its local branch or the latest remote without
+// ever writing its branch, setup files or recording hooks into the private store.
+it.live(
+  "prepares delegated branches in an ordinary clone from a managed reference",
+  () =>
+    Effect.gen(function* () {
+      const system = yield* FileSystem.FileSystem;
+      const ordinary = yield* system.realPath(yield* system.makeTempDirectoryScoped());
+      fixtureGit(ordinary, "init", "-q", "-b", "local");
+      fixtureGit(ordinary, "remote", "add", "origin", REMOTE_URL);
+      fixtureGit(ordinary, "commit", "--allow-empty", "-m", "unpublished");
+      const local = fixtureGit(ordinary, "rev-parse", "HEAD");
+      const layer = makeTestLayer(
+        () => Effect.succeed({ status: "no-script" }),
+        undefined,
+        ordinary,
+      );
+      yield* Effect.gen(function* () {
+        const fixture = yield* makeFixture;
+        const { fs, path, config, driver } = fixture;
+        const refs = makeManagedReferences({ fs, path, config, git: driver });
+        const source = namedReferenceSource(config.baseDir, REMOTE_URL)!;
+        const parentThreadId = ThreadId.make("thread:managed-parent");
+        const attachmentId = CommandId.make("parent-reference");
+        const service = yield* ConversationLocationService;
+        const store = yield* SourceLocationStore;
+        yield* Effect.gen(function* () {
+          const pinned = yield* fixture.commit({ file: "original" });
+          const { cwd, reference } = yield* refs.open(source, null, () => Effect.void);
+          const location = yield* (yield* SourceLocationRegistry).adopt({ cwd, mode: "reference" });
+          const latest = yield* fixture.commit({ file: "new" });
+          const meta = {
+            role: "reference" as const,
+            baselineId: null,
+            managedReference: reference,
+          };
+          yield* (yield* ConversationLocationStore).publish({
+            attachments: [
+              {
+                ...meta,
+                id: attachmentId,
+                threadId: parentThreadId,
+                locationId: location.id,
+                projectId: null,
+                worktreePath: null,
+                attachedAt: reference.checkedAt,
+                detachedAt: null,
+              },
+            ],
+            snapshot: {
+              threadId: parentThreadId,
+              revision: 1,
+              createdAt: reference.checkedAt,
+              executionCwd: fixture.root,
+              locations: [{ ...meta, attachmentId, location, instructions: [] }],
+            },
+          });
+          for (const [label, baseRef, expected] of [
+            ["pinned", pinned, pinned],
+            ["branch", "local", local],
+            ["latest", undefined, latest],
+          ] as const) {
+            const prepared = yield* service.prepareDelegatedWorkspace({
+              operationId: CommandId.make("delegate-managed-" + label),
+              parentThreadId,
+              sourceLocationId: location.id,
+              branch: "child/" + label,
+              baseRef,
+            });
+            assert.equal(prepared.location.gitCommonDirectory, path.join(ordinary, ".git"));
+            assert.equal(fixtureGit(prepared.location.cwd, "rev-parse", "HEAD"), expected);
+            assert.equal((yield* store.baseline(prepared.baselineId!))!.baseCommit, expected);
+          }
+          assert.equal(fixtureGit(cwd, "for-each-ref", "refs/heads"), "");
+          assert.equal(fixtureGit(cwd, "config", "core.hooksPath"), "/dev/null");
+          assert.equal(yield* fs.readFileString(path.join(cwd, "file")), "original");
+        }).pipe(Effect.provideService(HostProcess.Environment, fixture.env));
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  120_000,
+);
 
 // Catches delegated preparation fetching a parent's unpushed base from the remote, which
 // failed every stacked delegation with "couldn't find remote ref".

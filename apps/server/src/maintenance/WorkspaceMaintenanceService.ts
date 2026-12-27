@@ -28,10 +28,25 @@ import { isSqlError } from "effect/sql/SqlError";
 
 import { writeFileStringAtomically } from "@seszat/shared/atomicWrite";
 import { ServerConfig } from "../config.ts";
+import {
+  managedStoreRoot,
+  managedViewRefState,
+  managedViewRoot,
+  readManagedViewRecord,
+  removeManagedViewRecord,
+  withManagedReferenceLock,
+} from "../conversationLocations/ManagedReferencePaths.ts";
+import { MANAGED_REFERENCE_MARKER } from "../workspace/ForgePathAccess.ts";
+import {
+  inspectReferenceFiles,
+  otherReferenceClaims,
+  verifyReference,
+} from "./WorkspaceMaintenanceService.references.ts";
 import { scratchFolderRoot } from "../project/ManagedProjectFolders.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { threadClosedAt, threadsDiscardingFiles } from "./threadClosedAt.ts";
-import { GitVcsDriver } from "../vcs/GitVcsDriver.ts";
+import { GitVcsDriver, NoGitDownloads, RepositoryHooks } from "../vcs/GitVcsDriver.ts";
+import { removeEmptyDirectory } from "../vcs/removeEmptyDirectory.ts";
 import { hasWorktreeSubmodules } from "../vcs/worktreeRemoval.ts";
 import {
   withCheckpointRestoreReservation,
@@ -157,6 +172,8 @@ export interface WorkspaceMaintenanceReport {
   readonly apply: boolean;
   readonly scannedRepositories: number;
   readonly idleLogicalBytes?: number;
+  /** Private clones, measured separately from checkout entries on storage previews. */
+  readonly referenceStoreLogicalBytes?: number;
   readonly entries: ReadonlyArray<WorkspaceMaintenanceEntry>;
   readonly warnings: ReadonlyArray<string>;
 }
@@ -245,6 +262,7 @@ interface ThreadOwnerRow {
   readonly source: "thread" | "child" | "working" | "reference";
   /** When the folder was attached. Null for the thread's own. */
   readonly attached_at: string | null;
+  readonly managed_reference: number;
 }
 
 interface ExternalOwnerRow {
@@ -757,6 +775,10 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
   // Git and processes name the real folder, which a symlink may keep on another disk.
   const managedRoot = yield* realPathOr(config.worktreesDir);
   const configuredRoot = path.resolve(config.worktreesDir);
+  const views = managedViewRoot(managedRoot);
+  const stores = managedStoreRoot(yield* realPathOr(config.baseDir));
+  const isReferencePath = (folder: string) =>
+    isWithinPath(path, folder, views) || isWithinPath(path, folder, stores);
   const moved = (from: string, to: string) => (folder: string) =>
     isWithinPath(path, folder, from) ? path.join(to, path.relative(from, folder)) : folder;
   const realWorktree = moved(configuredRoot, managedRoot);
@@ -802,6 +824,8 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
     ];
     while (queue.length > 0) {
       const current = queue.shift()!;
+      // Private references are discovered from the registry, never from a Git checkout.
+      if (isReferencePath(current.directory)) continue;
       const info = yield* Effect.tryPromise(() => NodeFSP.lstat(current.directory)).pipe(
         Effect.option,
       );
@@ -867,7 +891,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
     const seenWorktreePaths = new Set<string>();
     for (const start of checkoutStarts) {
       const resolvedStart = path.resolve(start);
-      if (seenWorktreePaths.has(resolvedStart)) continue;
+      if (isReferencePath(resolvedStart) || seenWorktreePaths.has(resolvedStart)) continue;
       const listed = yield* executeGit(
         start,
         ["worktree", "list", "--porcelain", "-z"],
@@ -880,14 +904,20 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
         seenWorktreePaths.add(path.resolve(registration.path));
       }
       const primary = registrations[0];
-      if (primary === undefined || primary.bare) continue;
+      if (primary === undefined || primary.bare || isReferencePath(path.resolve(primary.path)))
+        continue;
       repositories.set(path.resolve(primary.path), registrations);
     }
 
     const workspaces: Array<RegisteredWorkspace> = [];
     for (const [repositoryRoot, registrations] of repositories) {
       for (const registration of registrations.slice(1)) {
-        if (registration.bare || registration.locked) continue;
+        if (
+          registration.bare ||
+          registration.locked ||
+          isReferencePath(path.resolve(registration.path))
+        )
+          continue;
         if (only?.every((folder) => !isWithinPath(path, folder, path.resolve(registration.path))))
           continue;
         if (managedOnly) {
@@ -905,7 +935,9 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
     return { repositories: repositories.size, workspaces, warnings };
   });
 
-  const readOwners = Effect.fn("WorkspaceMaintenance.readOwners")(function* () {
+  const readOwners = Effect.fn("WorkspaceMaintenance.readOwners")(function* (
+    referenceSince?: string,
+  ) {
     const pinned = sql`(json_extract(thread.payload_json, '$.pinnedAt') IS NOT NULL
       OR EXISTS (SELECT 1 FROM json_each(thread.payload_json, '$.personalStates') AS person
         WHERE json_extract(person.value, '$.pinnedAt') IS NOT NULL))`;
@@ -940,7 +972,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
           ) AS has_active_run,
           CASE WHEN json_extract(thread.payload_json, '$.lineage.parentThreadId') IS NOT NULL
             THEN 'child' ELSE 'thread' END AS source,
-          NULL AS attached_at
+          NULL AS attached_at, 0 AS managed_reference
         FROM orchestration_v2_projection_threads AS thread
         WHERE json_extract(thread.payload_json, '$.workspaceRoot') IS NOT NULL
         UNION ALL
@@ -955,18 +987,19 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
             COALESCE((SELECT MAX(COALESCE(run.completed_at, run.requested_at))
               FROM orchestration_v2_projection_runs AS run WHERE run.thread_id = attachment.thread_id), json_extract(attachment.payload_json, '$.attachedAt'))
           ) AS activity_at,
-          CASE WHEN json_extract(attachment.payload_json, '$.role') = 'reference'
-            THEN NULL ELSE ${closedAt} END AS closed_at,
-          CASE WHEN json_extract(attachment.payload_json, '$.role') = 'reference'
-            THEN NULL ELSE thread.deleted_at END AS deleted_at,
+          ${closedAt} AS closed_at,
+          thread.deleted_at,
           ${pinned} AS pinned,
           thread.title,
           json_extract(thread.payload_json, '$.ownerSubject') AS owner_subject,
-          (thread.thread_id IS NULL OR json_extract(attachment.payload_json, '$.role') IS NOT 'working' OR EXISTS (SELECT 1 FROM orchestration_v2_projection_runs AS run
+          (thread.thread_id IS NULL OR
+           (location.release_pending <> 0 AND json_extract(attachment.payload_json, '$.role') = 'reference')
+           OR EXISTS (SELECT 1 FROM orchestration_v2_projection_runs AS run
             WHERE run.thread_id = attachment.thread_id
               AND run.status IN ('queued', 'preparing', 'starting', 'running', 'waiting'))) AS has_active_run,
           json_extract(attachment.payload_json, '$.role') AS source,
-          json_extract(attachment.payload_json, '$.attachedAt') AS attached_at
+          json_extract(attachment.payload_json, '$.attachedAt') AS attached_at,
+          json_type(attachment.payload_json, '$.managedReference') IS 'object' AS managed_reference
         FROM conversation_location_attachments AS attachment
         JOIN source_locations AS location ON location.location_id = attachment.location_id
         LEFT JOIN source_baselines AS baseline ON baseline.baseline_id = json_extract(attachment.payload_json, '$.baselineId')
@@ -995,8 +1028,14 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
     };
     for (const row of threadRows) {
       if (row.workspace_root === null) continue;
-      const state =
-        row.deleted_at !== null
+      const managedReference =
+        row.source === "reference" &&
+        row.managed_reference === 1 &&
+        isWithinPath(path, realWorktree(row.workspace_root), views);
+      const ordinaryReference = row.source === "reference" && !managedReference;
+      const state = ordinaryReference
+        ? "active"
+        : row.deleted_at !== null
           ? "deleted"
           : row.closed_at !== null
             ? "finished"
@@ -1011,10 +1050,11 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
         updatedAt: row.activity_at,
         branch: row.branch,
         threadId: ThreadId.make(row.thread_id),
-        active: row.has_active_run === 1 || row.pinned === 1,
+        active: ordinaryReference || row.has_active_run === 1 || row.pinned === 1,
         pinned: row.pinned === 1,
-        // A `reference` attachment counts as open, and a folder attached later was not given up.
+        // A shared reference always waits for the full finished-worktree interval.
         discards:
+          row.source !== "reference" &&
           row.closed_at !== null &&
           discardedAt !== undefined &&
           (row.attached_at === null || row.attached_at < discardedAt),
@@ -1023,6 +1063,21 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
         ownerSubject: row.owner_subject,
       };
       append(row.workspace_root, owner);
+    }
+    if (referenceSince !== undefined) {
+      for (const claim of yield* otherReferenceClaims(sql, referenceSince)) {
+        if (!claim.cwd || !isWithinPath(path, realWorktree(claim.cwd), views)) continue;
+        append(claim.cwd, {
+          kind: "thread",
+          id: claim.thread_id,
+          threadId: ThreadId.make(claim.thread_id),
+          source: "reference",
+          state: claim.released_at === null ? "active" : "finished",
+          updatedAt: claim.released_at,
+          active: claim.released_at === null,
+          branch: null,
+        });
+      }
     }
     // Never active, so only the inactivity threshold and source checks decide their cleanup.
     for (const row of externalRows) {
@@ -1063,8 +1118,12 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
   ];
 
   // A thread can resume or pin the checkout while Git or the process scan runs.
-  const ownershipChanged = (folder: string, initial: ReadonlyArray<WorkspaceOwnerRecord>) =>
-    readOwners().pipe(
+  const ownershipChanged = (
+    folder: string,
+    initial: ReadonlyArray<WorkspaceOwnerRecord>,
+    referenceSince?: string,
+  ) =>
+    readOwners(referenceSince).pipe(
       Effect.map((owners) => {
         const current = ownersWithin(owners, folder);
         return (
@@ -1740,6 +1799,16 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
     }) {
       const workspacePath = realWorktree(path.resolve(input.workspacePath));
       const repositoryRoot = path.resolve(input.repositoryRoot);
+      if (
+        isReferencePath(yield* realPathOr(workspacePath)) ||
+        isReferencePath(yield* realPathOr(repositoryRoot))
+      ) {
+        return {
+          status: "protected",
+          workspacePath,
+          reason: "Managed references require an independent ownership and revision check.",
+        } satisfies WorkspaceCleanupResult;
+      }
       const discard = input.discard === true && isWithinPath(path, workspacePath, managedRoot);
       if (workspacePath === repositoryRoot) {
         return {
@@ -2261,7 +2330,42 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
       const currentMs = yield* nowMs;
       const currentIso = DateTime.formatIso(DateTime.makeUnsafe(currentMs));
       const observations = yield* readObservations();
-      const ownersByPath = yield* readOwners().pipe(
+      const {
+        dependencyHours = 24,
+        buildHours = 24,
+        finishedHours = 24,
+        inactiveHours = 168,
+        discardLocalChanges = false,
+        scratchHours = null,
+      } = input.retention ?? {};
+      const hours = (value: number) => Duration.toMillis(Duration.hours(value));
+      const finishedMs = hours(finishedHours);
+      const referenceWarnings: string[] = [];
+      // The standalone CLI shares neither the host's publication lock nor its retention settings.
+      // Only a host sweep or its storage preview can decide to expire these directories.
+      const viewNames =
+        !input.managedOnly || input.discardedOnly
+          ? []
+          : yield* fs.readDirectory(views).pipe(
+              Effect.catch((cause) => {
+                if (cause.reason._tag !== "NotFound")
+                  referenceWarnings.push("Could not inspect managed reference directories.");
+                return Effect.succeed([]);
+              }),
+            );
+      const present = new Set(viewNames);
+      const viewPaths = new Set(
+        viewNames
+          .filter((name) => name !== MANAGED_REFERENCE_MARKER)
+          .map((name) => name.replace(/\.json$/, ""))
+          .filter((name) => name !== "" && name !== "." && name !== "..")
+          .map((name) => path.join(views, name)),
+      );
+      const referenceSince =
+        viewPaths.size === 0
+          ? undefined
+          : DateTime.formatIso(DateTime.makeUnsafe(currentMs - finishedMs));
+      const ownersByPath = yield* readOwners(referenceSince).pipe(
         Effect.mapError((cause) =>
           fail(
             "read-ownership",
@@ -2294,6 +2398,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
             : fail("discover", "Could not discover registered Git worktrees.", cause),
         ),
       );
+      discovery.warnings.push(...referenceWarnings);
       const snapshot = yield* input.apply ? processCwds : previewStep(processCwds);
       const processes = {
         ...snapshot,
@@ -2336,16 +2441,6 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
         inactiveMs: number;
         ids: ThreadId[];
       }> = [];
-      const {
-        dependencyHours = 24,
-        buildHours = 24,
-        finishedHours = 24,
-        inactiveHours = 168,
-        discardLocalChanges = false,
-        scratchHours = null,
-      } = input.retention ?? {};
-      const hours = (value: number) => Duration.toMillis(Duration.hours(value));
-      const finishedMs = hours(finishedHours);
       const inactiveLimitMs = hours(inactiveHours);
       const shortestLimitMs = hours(
         Math.min(dependencyHours, buildHours, finishedHours, inactiveHours),
@@ -2355,6 +2450,185 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
           fail("read-projects", "Could not read project folders; nothing was removed.", cause),
         ),
       );
+      const inspectView = Effect.fnUntraced(function* (
+        cwd: string,
+      ): Effect.fn.Return<WorkspaceMaintenanceEntry> {
+        const owners = ownersWithin(ownersByPath, cwd);
+        const record = yield* readManagedViewRecord(cwd);
+        const missing = !present.has(path.basename(cwd));
+        const dates = [record?.createdAt ?? null, ...owners.map((owner) => owner.updatedAt)];
+        const inactiveSince = latestTimestamp(dates);
+        const entry: WorkspaceMaintenanceEntry = {
+          path: cwd,
+          repositoryRoot: record?.store ?? stores,
+          branch: null,
+          owner: owners.find((owner) => owner.active || isOpenThread(owner)) ??
+            owners[0] ?? { kind: "manual", id: null, state: "unknown", updatedAt: null },
+          inactiveSince,
+          status: "protected",
+          reason: "Managed reference ownership could not be verified.",
+        };
+        if (!record) return entry;
+        if (
+          owners.some(
+            (owner) => owner.source !== "reference" || owner.active || isOpenThread(owner),
+          )
+        )
+          return {
+            ...entry,
+            reason: "An active reader or another workspace owner still needs the reference.",
+          };
+        if (dates.some((at) => timestampMs(at) === null)) return entry;
+        if (currentMs - (timestampMs(inactiveSince) ?? currentMs) < finishedMs)
+          return {
+            ...entry,
+            status: "retained",
+            reason: "The managed reference has not reached its retention limit.",
+          };
+        if (!processes.available || processUsesWorkspace(path, processes.cwds, cwd))
+          return {
+            ...entry,
+            reason: processes.reason ?? "A process may still be using the managed reference.",
+          };
+        if (projectRoots.some((root) => isWithinPath(path, root, cwd)))
+          return { ...entry, reason: "The managed reference holds a project folder." };
+
+        const inspectAndRemove = Effect.gen(function* () {
+          // Do the potentially large walk before taking the publication lock.
+          const files = missing
+            ? { logicalBytes: 0, nestedRepository: false, empty: false }
+            : yield* inspectReferenceFiles(path, cwd);
+          const emptyPending = record.pending === true && files.empty;
+          const measured = { ...entry, logicalBytes: files.logicalBytes };
+          if (files.nestedRepository)
+            return {
+              ...measured,
+              reason: "The managed reference contains another Git repository.",
+            };
+          if (input.apply) {
+            const inUse = yield* folderInUse(cwd, undefined);
+            if (inUse) return { ...measured, reason: inUse };
+          }
+          const finish = Effect.gen(function* (): Effect.fn.Return<
+            WorkspaceMaintenanceEntry,
+            unknown
+          > {
+            if (
+              input.apply &&
+              ((yield* ownershipChanged(cwd, owners, referenceSince)) ||
+                (yield* readProjectRoots()).some((root) => isWithinPath(path, root, cwd)))
+            )
+              return { ...measured, reason: "Managed reference ownership changed during cleanup." };
+            const reason = yield* verifyReference(
+              path,
+              fs,
+              git,
+              stores,
+              record,
+              discardLocalChanges,
+              missing,
+              emptyPending,
+            );
+            if (reason) return { ...measured, reason };
+            // Even when extra files are disposable Git must still refuse tracked changes,
+            // locks, submodule repositories and broken registrations. Never force it.
+            if (emptyPending) {
+              if (input.apply && !(yield* removeEmptyDirectory(cwd)))
+                return {
+                  ...measured,
+                  reason: "The pending reference directory is no longer empty.",
+                };
+            } else if (!missing)
+              yield* git.removeWorktree({
+                cwd: record.store,
+                path: cwd,
+                force: false,
+                allowUntracked: discardLocalChanges && !record.pending,
+                dryRun: !input.apply,
+              });
+            if (missing && !input.apply)
+              return {
+                ...measured,
+                status: "missing",
+                reason: "The expired reference has no worktree left.",
+              };
+            if (!input.apply)
+              return {
+                ...measured,
+                status: "eligible",
+                reason: "The managed reference has expired.",
+                removal: removal("worktree", owners),
+              };
+            const released = yield* executeGit(
+              record.store,
+              ["update-ref", "--no-deref", "-d", record.ref, record.commitSha],
+              "workspace.maintenance.release-reference",
+            ).pipe(Effect.isSuccess);
+            // The host can stop before retaining a pending view or after releasing an old one.
+            if (!released && (yield* managedViewRefState(git, record)) !== "absent")
+              return {
+                ...measured,
+                status: "failed",
+                reason: "The worktree is gone but its private ref could not be released.",
+              };
+            yield* removeManagedViewRecord(cwd);
+            return {
+              ...measured,
+              status: missing ? "missing" : "removed",
+              reason: missing
+                ? "Released the private ref of a removed worktree."
+                : "Removed the expired managed reference.",
+            };
+          }).pipe(
+            Effect.provideService(RepositoryHooks, { _tag: "none" }),
+            Effect.provideService(NoGitDownloads, true),
+            Effect.catch(() =>
+              Effect.succeed({
+                ...measured,
+                reason: "Managed reference verification or Git cleanup failed.",
+              }),
+            ),
+          );
+          return yield* input.apply ? withManagedReferenceLock(finish) : finish;
+        });
+        return yield* (
+          input.apply
+            ? whileUnused(cwd, inspectAndRemove, worktreeSpellings(cwd))
+            : inspectAndRemove
+        ).pipe(
+          Effect.orElseSucceed(() => ({
+            ...entry,
+            reason: "Could not safely inspect the managed reference.",
+          })),
+        );
+      });
+      for (const cwd of viewPaths) {
+        const entry = yield* input.apply ? inspectView(cwd) : previewStep(inspectView(cwd));
+        if (
+          !input.apply &&
+          input.measureGenerated &&
+          entry.logicalBytes === undefined &&
+          present.has(path.basename(cwd))
+        ) {
+          const files = yield* previewStep(inspectReferenceFiles(path, cwd)).pipe(Effect.option);
+          if (Option.isSome(files)) {
+            entries.push({ ...entry, logicalBytes: files.value.logicalBytes });
+            continue;
+          }
+          discovery.warnings.push(`Could not measure the managed reference at ${cwd}.`);
+        }
+        entries.push(entry);
+      }
+      const referenceStoreLogicalBytes =
+        input.measureGenerated && (yield* pathExists(stores))
+          ? yield* inspectReferenceFiles(path, stores).pipe(
+              Effect.map((files) => files.logicalBytes),
+              Effect.catch(() => {
+                discovery.warnings.push("Could not measure private reference repositories.");
+                return Effect.succeed(undefined);
+              }),
+            )
+          : undefined;
       const trim = (
         workspacePath: string,
         dependencyBefore: number,
@@ -2777,6 +3051,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
         status: entries.some((entry) => entry.status === "failed") ? "failed" : "completed",
         apply: input.apply,
         scannedRepositories: discovery.repositories,
+        ...(referenceStoreLogicalBytes !== undefined && { referenceStoreLogicalBytes }),
         idleLogicalBytes,
         entries,
         warnings: processes.available

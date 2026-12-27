@@ -21,7 +21,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import { SourceControlRepositoryService } from "../sourceControl/SourceControlRepositoryService.ts";
 import { SourceLocationStore } from "../sourceRecording/SourceLocationStore.ts";
 import { GitVcsDriver, layer as gitLayer } from "../vcs/GitVcsDriver.ts";
-import { layer, RepositoryCheckouts } from "./RepositoryCheckouts.ts";
+import { layer, RepositoryCheckouts, namedReferenceSource } from "./RepositoryCheckouts.ts";
 
 const git = (cwd: string, ...args: Array<string>) =>
   execFileSync(
@@ -126,6 +126,45 @@ it.effect(
         );
         // Private forges reject an HTTPS clone without credentials, and only SSH falls back.
         assert.equal(clones[1], "ssh://git@git.example.com/team/app");
+        // A protected root must never win ordinary discovery, even at the
+        // preferred destination. Existing linked worktrees keep using it.
+        yield* fs.writeFileString(path.join(expected, ".git", "seszat-forge.json"), "{}");
+        const replacement = yield* checkouts.locate("team/app");
+        assert.notEqual(replacement, expected);
+        assert.equal(yield* checkouts.locate("team/app"), replacement);
+        assert.equal(git(expected, "rev-parse", "HEAD"), git(replacement, "rev-parse", "HEAD"));
+        // Catches: preparing by name from a clone that lacks the base, or silently picking one of
+        // two clones that disagree on it.
+        yield* fs.remove(path.join(expected, ".git", "seszat-forge.json"));
+        const locate = (baseRef: string) => checkouts.locate("team/app", baseRef);
+        assert.equal(yield* locate("missing"), expected);
+        git(replacement, "switch", "-q", "-c", "topic");
+        assert.equal(yield* locate("topic"), replacement);
+        assert.equal(yield* locate("origin/topic"), expected);
+        git(expected, "branch", "topic");
+        assert.equal(yield* locate("topic"), expected);
+        git(replacement, "commit", "-q", "--allow-empty", "-m", "topic");
+        const ambiguous = (yield* Effect.flip(locate("topic"))).message;
+        assert.include(ambiguous, expected);
+        assert.include(ambiguous, replacement);
+        // A clone that was fetched earlier is only behind; preparation fetches the branch.
+        git(expected, "commit", "-q", "--allow-empty", "-m", "two");
+        git(expected, "update-ref", "refs/remotes/origin/main", "HEAD");
+        for (const base of ["main", "origin/main", "refs/remotes/origin/main"])
+          assert.equal(yield* locate(base), expected);
+        git(replacement, "update-ref", "refs/heads/main", "topic");
+        assert.include((yield* Effect.flip(locate("main"))).message, "different commits");
+        assert.equal(yield* locate("origin/main"), expected);
+        // A retry keeps its recorded checkout, but only for the repository it belongs to.
+        assert.equal(yield* checkouts.locate("team/app", "topic", replacement), replacement);
+        assert.deepEqual(yield* checkouts.referenceSource("team/app", replacement), {
+          type: "path",
+          cwd: replacement,
+        });
+        assert.equal(
+          (yield* checkouts.referenceSource("team/other", replacement)).managedRepository,
+          "https://github.com/team/other",
+        );
         // A repository can also be the namespace of another repository on the same forge.
         for (const childFirst of [true, false]) {
           const parent = `git.example.com/team/${childFirst ? "service" : "library"}`;
@@ -186,3 +225,26 @@ it.effect(
       );
     }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
 );
+
+it("separates Git accounts and authorities before naming a private store", () => {
+  const storage = (remote: string) => namedReferenceSource("home", remote)?.cwd;
+  assert.equal(storage("Team/App"), storage("https://github.com/team/app.git"));
+  assert.equal(storage("git@forge.test:team/app"), storage("ssh://git@forge.test/team/app.git"));
+  assert.notEqual(
+    storage("ssh://me@forge.test/team/app"),
+    storage("ssh://other@forge.test/team/app"),
+  );
+  assert.notEqual(
+    storage("https://forge.test/team/app"),
+    storage("https://forge.test:8443/team/app"),
+  );
+  assert.notEqual(storage("https://forge.test/team/app"), storage("ssh://git@forge.test/team/app"));
+  for (const name of [
+    "https://user@forge.test/a/b",
+    "https://forge.test/a/b?query",
+    "file:///local/team/app",
+    "../foo/bar",
+    "http://forge.test/team/app",
+  ])
+    assert.isUndefined(storage(name));
+});
