@@ -8,6 +8,7 @@ import {
   type SharedPreferenceValues,
   type SharedPreferenceWrite,
 } from "@seszat/contracts";
+import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
@@ -15,8 +16,10 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Scope from "effect/Scope";
 import * as TestClock from "effect/testing/TestClock";
+import { Command } from "effect/cli";
 import { HttpClient, HttpClientResponse } from "effect/http";
 
+import { settingsSyncCommand } from "./cli/settingsSync.ts";
 import * as ServerConfig from "./config.ts";
 import { HostSettingsServiceReader } from "./HostExtension.ts";
 import * as Keybindings from "./keybindings.ts";
@@ -123,6 +126,7 @@ const makeComputer = Effect.fn(function* (
   return {
     network,
     settings,
+    baseDir,
     stateDir,
     get sync() {
       return running.sync;
@@ -317,17 +321,148 @@ it.effect("changes nothing while values differ, then follows the owner's choice"
 
       yield* b.connect(use);
       yield* until(b.state.pipe(Effect.map((s) => s.record === record.id && s.queue.length === 0)));
-      yield* pause;
       const mode = use === "shared" ? "worktree" : null;
       for (const computer of [a, b]) {
+        // The settings update can finish before the shortcut file is written.
         yield* until(
-          computer.settings.getSettings.pipe(Effect.map((s) => s.defaultThreadEnvMode === mode)),
+          Effect.gen(function* () {
+            const settings = yield* computer.settings.getSettings;
+            const rules = yield* computer.keybindings.getCustomRules;
+            return (
+              settings.defaultThreadEnvMode === mode &&
+              rules.some((rule) => rule.key === shortcut.key) === (use === "local")
+            );
+          }),
         );
-        const rules = yield* computer.keybindings.getCustomRules;
-        expect(rules.some((rule) => rule.key === shortcut.key)).toBe(use === "local");
       }
     }
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("uses a choice made through the CLI after starting offline without another restart", () =>
+  Effect.gen(function* () {
+    const record = makeRecord();
+    const a = yield* makeComputer(record, { defaultThreadEnvMode: "worktree" });
+    yield* a.connect();
+    yield* a.restart;
+    yield* until(Effect.sync(() => record.writes.length === 1));
+    record.online = false;
+    const b = yield* makeComputer(record);
+    const output: string[] = [];
+    const run = Command.runWith(settingsSyncCommand, { version: "0.0.0" });
+    const cli = (...args: string[]) =>
+      run([...args, "--base-dir", b.baseDir]).pipe(
+        Effect.provideService(Console.Console, {
+          ...globalThis.console,
+          log: (s: string) => output.push(s),
+        }),
+      );
+    yield* b.connect();
+    yield* b.restart;
+    yield* cli("status");
+    expect(output.at(-1)).toBe("Waiting to reach the shared settings.");
+    expect((yield* b.state).connectionId).toBe("first");
+    yield* cli("connect", "--host", "--use", "local");
+    record.online = true;
+    yield* until(Effect.sync(() => record.values["server.defaultThreadEnvMode"] === null));
+    expect((yield* b.state).record).toBe(record.id);
+  }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+for (const removedFirst of [true, false]) {
+  it.effect(
+    `keeps a queued provider removal when its computer joins ${removedFirst ? "first" : "last"}`,
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const record = makeRecord();
+        const removed = yield* makeComputer(record);
+        const other = yield* makeComputer(record, setup);
+        const legacy = path.join(removed.stateDir, "settings-sync-state.json");
+        const key = `providers.${codex}`;
+        const waiting = JSON.stringify({
+          version: 1,
+          writerId: "earlier",
+          sequence: 1,
+          revision: 0,
+          values: {},
+          queue: [{ writerId: "earlier", sequence: 1, changes: { [key]: null } }],
+        });
+        yield* fs.writeFileString(legacy, waiting);
+        const [first, last] = removedFirst ? [removed, other] : [other, removed];
+        yield* first.connect();
+        yield* first.restart;
+        yield* until(Effect.sync(() => record.writes.length === 1));
+        if (removedFirst) expect(record.values[key]).toBeNull();
+        yield* last.connect();
+        yield* last.restart;
+        yield* until(last.state.pipe(Effect.map((s) => !!s.record || !!s.differences)));
+        expect((yield* last.state).differences).toEqual([
+          {
+            key,
+            shared: removedFirst ? null : expect.any(Object),
+            local: removedFirst ? expect.any(Object) : null,
+          },
+        ]);
+        expect((yield* removed.settings.getSettings).providerInstances[codex]).toBeUndefined();
+        yield* last.connect(removedFirst ? "shared" : "local");
+        yield* until(
+          other.settings.getSettings.pipe(Effect.map((s) => !s.providerInstances[codex])),
+        );
+        expect(record.values[key]).toBeNull();
+        expect(yield* fs.readFileString(legacy)).toBe(waiting);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+}
+
+it.effect(
+  "remembers a provider removed while disconnected until the owner settles the difference",
+  () =>
+    Effect.gen(function* () {
+      for (const use of ["local", "shared"] as const) {
+        const record = makeRecord();
+        const computer = yield* makeComputer(record, setup);
+        const future = { driver: "codex", unknown: true };
+        record.handle(new URL("http://record/"), {
+          writerId: "newer",
+          sequence: 1,
+          changes: { "providers.future": future },
+          at: 1,
+          seen: 0,
+        });
+        yield* computer.connect();
+        yield* computer.restart;
+        yield* until(computer.state.pipe(Effect.map((s) => !!s.record && s.queue.length === 0)));
+        yield* computer.disconnect;
+        yield* computer.restart;
+        yield* computer.sync.updateServer({}, { operation: "remove", instanceId: codex });
+        yield* computer.connect(undefined, "again");
+        record.online = false;
+        yield* computer.restart;
+        record.online = true;
+        yield* computer.restart;
+        yield* until(
+          computer.state.pipe(
+            Effect.map((s) => s.connectionId === "again" && (!!s.record || !!s.differences)),
+          ),
+        );
+        const key = `providers.${codex}`;
+        expect((yield* computer.state).differences).toEqual([
+          { key, shared: record.values[key], local: null },
+        ]);
+        yield* computer.restart;
+        yield* computer.connect(use, "again");
+        yield* until(computer.state.pipe(Effect.map((s) => !!s.record && s.queue.length === 0)));
+        yield* until(
+          computer.settings.getSettings.pipe(
+            Effect.map((s) => !!s.providerInstances[codex] === (use === "shared")),
+          ),
+        );
+        expect(record.values[key] === null).toBe(use === "local");
+        expect(record.values["providers.future"]).toEqual(future);
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 it.effect("leaves an earlier service, another record and newer values alone", () =>

@@ -1,4 +1,5 @@
 import {
+  ProviderInstanceId,
   SettingsSyncError,
   SettingsSyncSnapshot,
   SharedPreferenceValues,
@@ -33,6 +34,7 @@ import {
   changedServerPreferences,
   joinPreferences,
   keybindingPreference,
+  knownProviderIds,
   projectServerPreferences,
   readSharedKeybindings,
   samePreference,
@@ -91,6 +93,8 @@ export const LocalState = Schema.Struct({
   queue: Schema.Array(SharedPreferenceWrite),
   // Only for a record the embedding application keeps. `record` is set once this server has joined.
   connectionId: Schema.optionalKey(Schema.String),
+  /** Until joining succeeds, distinguish removed providers from ones never seen here. */
+  previousProviders: Schema.optionalKey(Schema.Array(ProviderInstanceId)),
   record: Schema.optionalKey(Schema.String),
   /** The host now keeps another record, so this server neither reads nor changes it. */
   refused: Schema.optionalKey(Schema.Boolean),
@@ -140,15 +144,15 @@ const make = Effect.gen(function* () {
       : null;
   const hostService = yield* HostSettingsServiceReader;
   const connected = connection !== null || host !== null;
-  const statePath = path.join(
-    config.stateDir,
-    host === null ? "settings-sync-state.json" : HOST_STATE_FILE,
-  );
-  const saved = (yield* fs.exists(statePath))
-    ? yield* fs
-        .readFileString(statePath)
-        .pipe(Effect.flatMap(Schema.decodeUnknownEffect(Schema.fromJsonString(LocalState))))
-    : null;
+  const legacyPath = path.join(config.stateDir, "settings-sync-state.json");
+  const statePath = host === null ? legacyPath : path.join(config.stateDir, HOST_STATE_FILE);
+  const readState = Effect.fn(function* (file: string) {
+    if (!(yield* fs.exists(file))) return null;
+    return yield* fs
+      .readFileString(file)
+      .pipe(Effect.flatMap(Schema.decodeUnknownEffect(Schema.fromJsonString(LocalState))));
+  });
+  const saved = yield* readState(statePath);
   let state: LocalState =
     saved !== null && (host === null || saved.connectionId === host.id)
       ? saved
@@ -184,8 +188,18 @@ const make = Effect.gen(function* () {
     );
     state = next;
   }, Effect.uninterruptible);
-  const effectiveValues = (): SharedPreferenceValues =>
-    Object.assign({}, state.values, ...state.queue.map((write) => write.changes));
+  const effectiveValues = (source: LocalState = state): SharedPreferenceValues =>
+    Object.assign({}, source.values, ...source.queue.map((write) => write.changes));
+  if (host !== null && saved?.connectionId !== host.id) {
+    // Keep only the provider IDs, never reapply values from a disconnected service.
+    const previousProviders = new Set(saved?.previousProviders);
+    for (const source of [saved, yield* readState(legacyPath)]) {
+      if (source === null) continue;
+      for (const id of yield* knownProviderIds(effectiveValues(source))) previousProviders.add(id);
+    }
+    // The CLI needs the running connection ID even if the first request cannot reach the host.
+    yield* persist({ ...state, previousProviders: [...previousProviders] });
+  }
   const snapshot = (): SettingsSyncSnapshot => ({
     enabled: connection !== null,
     revision: state.revision,
@@ -294,7 +308,7 @@ const make = Effect.gen(function* () {
         const { differences, changes } = joinPreferences(
           document.values,
           {
-            ...projectServerPreferences(yield* settings.getSettings),
+            ...projectServerPreferences(yield* settings.getSettings, state.previousProviders),
             ...keybindingPreference(yield* keybindings.getCustomRules),
           },
           current.id === host?.id ? current.use : undefined,
@@ -304,7 +318,7 @@ const make = Effect.gen(function* () {
             yield* persist({ ...state, differences });
           return false;
         }
-        const { differences: _settled, ...rest } = state;
+        const { differences: _settled, previousProviders: _previous, ...rest } = state;
         // One write: joining without the values to send would let the shared ones replace them.
         const { record, revision, values } = document;
         yield* persist(yield* withChanges({ ...rest, record, revision, values }, changes));

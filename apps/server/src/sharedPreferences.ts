@@ -61,10 +61,29 @@ function instances(settings: ServerSettings): Record<string, ProviderInstanceCon
   return { ...settings.providerInstances };
 }
 
-export function projectServerPreferences(settings: ServerSettings): SharedPreferenceValues {
+/** An unreadable provider may never have been installed here. Its absence is not a removal. */
+export const knownProviderIds = Effect.fn(function* (values: SharedPreferenceValues) {
+  const ids: ProviderInstanceId[] = [];
+  for (const [key, value] of Object.entries(values)) {
+    if (!key.startsWith("providers.")) continue;
+    const id = yield* decodeProviderId(key.slice(10)).pipe(Effect.option);
+    if (Option.isNone(id)) continue;
+    if (value === null || Option.isSome(yield* decodePortableProvider(value).pipe(Effect.option)))
+      ids.push(id.value);
+  }
+  return ids;
+});
+
+export function projectServerPreferences(
+  settings: ServerSettings,
+  previousProviders: ReadonlyArray<ProviderInstanceId> = [],
+): SharedPreferenceValues {
   const values: Record<string, unknown> = Object.fromEntries(
     PORTABLE_SERVER_KEYS.map((key) => [`server.${key}`, settings[key]]),
   );
+  for (const id of previousProviders) {
+    if (!Object.hasOwn(settings.providerInstances, id)) values[`providers.${id}`] = null;
+  }
   for (const [id, instance] of Object.entries(instances(settings))) {
     // Syncing even the label would create a regular provider on other hosts.
     if (instance.applicationOnly) continue;
