@@ -19,7 +19,7 @@ import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } fr
 import { writeFileStringAtomically } from "@seszat/shared/atomicWrite";
 import { deriveServerPaths } from "../config.ts";
 import { resolveBaseDir } from "../os-jank.ts";
-import { projectServerPreferences } from "../sharedPreferences.ts";
+import { preferenceText, projectServerPreferences } from "../sharedPreferences.ts";
 import { baseDirFlag } from "./config.ts";
 
 const loadSettingsSync = Effect.promise(() => import("../settingsSync.ts"));
@@ -148,17 +148,56 @@ const connectHost = Effect.fn(function* (
   yield* Console.log(
     waiting
       ? "Choice saved. A running Seszat applies it within a minute."
-      : "Shared settings connected. Restart Seszat to join your other computers.",
+      : "Shared settings connected. A running Seszat joins your other computers within a minute. If it still uses a service of its own, restart it first.",
   );
 });
 
 /** A list shows only the entries the other side lacks. */
-function describeDifference(value: Schema.Json, other: Schema.Json): string {
-  if (value === null) return "removed";
+function describeDifference(key: string, value: Schema.Json, other: Schema.Json): string {
+  if (value === null) return key.startsWith("providers.") ? "removed" : "not set";
   if (!Array.isArray(value) || !Array.isArray(other)) return JSON.stringify(value);
-  const known = new Set(other.map((entry) => JSON.stringify(entry)));
-  const own = value.map((entry) => JSON.stringify(entry)).filter((entry) => !known.has(entry));
-  return own.length > 0 ? `also ${own.join(", ")}` : "nothing more";
+  const known = new Set(other.map(preferenceText));
+  const own = value.filter((entry) => !known.has(preferenceText(entry)));
+  return own.length > 0
+    ? `also ${own.map((entry) => JSON.stringify(entry)).join(", ")}`
+    : "nothing more";
+}
+
+/** Where sharing through the host's record stands. The application that runs this server shows it too. */
+const hostStatus = Effect.fn(function* (stateDir: string) {
+  const { connection, state } = yield* readHost(stateDir);
+  if (connection === null) return { state: "off" } as const;
+  if (state?.connectionId !== connection.id) return { state: "joining" } as const;
+  if (state.refused) return { state: "refused" } as const;
+  if (state.record !== undefined) return { state: "sharing", pending: state.queue.length } as const;
+  if (!state.differences?.length || connection.use !== undefined)
+    return { state: "waiting" } as const;
+  return { state: "differs", differences: state.differences } as const;
+});
+
+function describeStatus(status: Effect.Success<ReturnType<typeof hostStatus>>): string {
+  switch (status.state) {
+    case "off":
+      return "Shared settings are not configured.";
+    case "joining":
+      return "A running Seszat joins your other computers within a minute. If it still uses a service of its own, restart it first.";
+    case "refused":
+      return "Not sharing. Your computers now keep these settings in a different place. Connect again to join it.";
+    case "sharing":
+      return `Sharing settings with your other computers; ${status.pending} changes waiting to be sent.`;
+    case "waiting":
+      return "Waiting to reach the shared settings.";
+    case "differs":
+      return [
+        "Not sharing yet. These settings differ from your other computers:",
+        ...status.differences.flatMap(({ key, shared, local }) => [
+          `  ${key}`,
+          `    shared: ${describeDifference(key, shared, local)}`,
+          `    here:   ${describeDifference(key, local, shared)}`,
+        ]),
+        "Connect again with --use shared to take the shared values, or --use local to send these.",
+      ].join("\n");
+  }
 }
 
 const connect = Command.make("connect", {
@@ -230,42 +269,25 @@ const connect = Command.make("connect", {
   ),
 );
 
-const status = Command.make("status", { baseDir: baseDirFlag }).pipe(
+const status = Command.make("status", {
+  baseDir: baseDirFlag,
+  json: Flag.Boolean("json").pipe(
+    Flag.withDescription("Print the state as JSON, without contacting a service."),
+    Flag.withDefault(false),
+  ),
+}).pipe(
   Command.withHandler((flags) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const paths = yield* pathsFor(flags.baseDir);
       const file = path.join(paths.stateDir, "settings-sync.json");
-      if (!(yield* fs.exists(file))) {
-        const { connection, state } = yield* readHost(paths.stateDir);
-        if (connection === null)
-          return yield* Console.log("Shared settings are not configured.");
-        if (state?.connectionId !== connection.id)
-          return yield* Console.log("Restart Seszat to join your other computers.");
-        if (state.refused)
-          return yield* Console.log(
-            "Not sharing. Your computers now keep these settings in a different place. Connect again and restart Seszat to join it.",
-          );
-        if (state.record !== undefined)
-          return yield* Console.log(
-            `Sharing settings with your other computers; ${state.queue.length} changes waiting to be sent.`,
-          );
-        if (!state.differences?.length || connection.use !== undefined)
-          return yield* Console.log("Waiting to reach the shared settings.");
-        yield* Console.log(
-          [
-            "Not sharing yet. These settings differ from your other computers:",
-            ...state.differences.flatMap(({ key, shared, local }) => [
-              `  ${key}`,
-              `    shared: ${describeDifference(shared, local)}`,
-              `    here:   ${describeDifference(local, shared)}`,
-            ]),
-            "Connect again with --use shared to take the shared values, or --use local to send these.",
-          ].join("\n"),
+      const service = yield* fs.exists(file);
+      if (flags.json)
+        return yield* Console.log(
+          JSON.stringify(service ? { state: "service" } : yield* hostStatus(paths.stateDir)),
         );
-        return;
-      }
+      if (!service) return yield* Console.log(describeStatus(yield* hostStatus(paths.stateDir)));
       const connection = yield* fs.readFileString(file).pipe(Effect.flatMap(decodeConnection));
       const snapshot = yield* request(
         connection.url,
@@ -349,7 +371,9 @@ const disconnect = Command.make("disconnect", { baseDir: baseDirFlag }).pipe(
         }
       }
       yield* Console.log(
-        "Shared settings disconnected. Restart Seszat; existing preferences and pending changes are retained locally.",
+        legacy
+          ? "Shared settings disconnected. Restart Seszat; existing preferences and pending changes are retained locally."
+          : "Shared settings disconnected. A running Seszat stops sharing within a minute; existing preferences and pending changes are retained locally.",
       );
       if (unsent.length > 0)
         yield* Console.log(

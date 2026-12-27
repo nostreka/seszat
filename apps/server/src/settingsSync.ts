@@ -56,7 +56,7 @@ export const SettingsSyncConnection = Schema.Struct({
 export const HOST_CONNECTION_FILE = "settings-sync-host.json";
 export const HOST_STATE_FILE = "settings-sync-host-state.json";
 export const HostSettingsConnection = Schema.Struct({
-  /** Connecting again gives a new ID, and the server joins the record again. */
+  /** Connecting again gives a new ID, and a running server joins the record again. */
   id: Schema.String,
   /** The owner's choice for values that differ when this server joins. */
   use: Schema.optionalKey(Schema.Literals(["shared", "local"])),
@@ -138,33 +138,28 @@ const make = Effect.gen(function* () {
       Effect.flatMap(Schema.decodeUnknownEffect(Schema.fromJsonString(HostSettingsConnection))),
     );
   // Never two sources: a configured service comes first.
-  const host =
-    connection === null && (yield* fs.exists(hostConnectionPath))
-      ? yield* readHostConnection
-      : null;
+  let host: typeof HostSettingsConnection.Type | null = null;
   const hostService = yield* HostSettingsServiceReader;
-  const connected = connection !== null || host !== null;
+  const connected = () => connection !== null || host !== null;
   const legacyPath = path.join(config.stateDir, "settings-sync-state.json");
-  const statePath = host === null ? legacyPath : path.join(config.stateDir, HOST_STATE_FILE);
+  const statePath = connection !== null ? legacyPath : path.join(config.stateDir, HOST_STATE_FILE);
   const readState = Effect.fn(function* (file: string) {
     if (!(yield* fs.exists(file))) return null;
     return yield* fs
       .readFileString(file)
       .pipe(Effect.flatMap(Schema.decodeUnknownEffect(Schema.fromJsonString(LocalState))));
   });
-  const saved = yield* readState(statePath);
-  let state: LocalState =
-    saved !== null && (host === null || saved.connectionId === host.id)
-      ? saved
-      : {
-          version: 1,
-          writerId: yield* random.uuidV4(),
-          sequence: 0,
-          revision: 0,
-          values: {},
-          queue: [],
-          ...(host === null ? {} : { connectionId: host.id }),
-        };
+  const emptyState = Effect.gen(function* () {
+    return {
+      version: 1,
+      writerId: yield* random.uuidV4(),
+      sequence: 0,
+      revision: 0,
+      values: {},
+      queue: [],
+    } satisfies LocalState;
+  });
+  let state: LocalState = (yield* readState(legacyPath)) ?? (yield* emptyState);
   let error: string | null = null;
 
   // Persist both the immutable requests and their cached acknowledgement before replying to a UI.
@@ -190,16 +185,42 @@ const make = Effect.gen(function* () {
   }, Effect.uninterruptible);
   const effectiveValues = (source: LocalState = state): SharedPreferenceValues =>
     Object.assign({}, source.values, ...source.queue.map((write) => write.changes));
-  if (host !== null && saved?.connectionId !== host.id) {
-    // Keep only the provider IDs, never reapply values from a disconnected service.
-    const previousProviders = new Set(saved?.previousProviders);
-    for (const source of [saved, yield* readState(legacyPath)]) {
-      if (source === null) continue;
-      for (const id of yield* knownProviderIds(effectiveValues(source))) previousProviders.add(id);
+  /** Providers removed after the owner connected, before this server noticed. */
+  const removedBeforeJoining = new Set<ProviderInstanceId>();
+  /** Takes up what `settings-sync connect --host` and `disconnect` saved, also while running. */
+  const followHost = Effect.gen(function* () {
+    if (connection !== null) return;
+    const next = (yield* fs.exists(hostConnectionPath)) ? yield* readHostConnection : null;
+    if (next?.id === host?.id) return;
+    if (next === null) {
+      host = null;
+      error = null;
+      return;
     }
-    // The CLI needs the running connection ID even if the first request cannot reach the host.
-    yield* persist({ ...state, previousProviders: [...previousProviders] });
-  }
+    const saved = yield* readState(statePath);
+    if (saved?.connectionId === next.id) state = saved;
+    else {
+      // Keep only the provider IDs, never reapply values from a disconnected service.
+      const previousProviders = new Set([
+        ...(saved?.previousProviders ?? []),
+        ...removedBeforeJoining,
+      ]);
+      for (const source of [saved, yield* readState(legacyPath)]) {
+        if (source === null) continue;
+        for (const id of yield* knownProviderIds(effectiveValues(source)))
+          previousProviders.add(id);
+      }
+      // The CLI needs the running connection ID even if the first request cannot reach the host.
+      yield* persist({
+        ...(yield* emptyState),
+        connectionId: next.id,
+        previousProviders: [...previousProviders],
+      });
+    }
+    removedBeforeJoining.clear();
+    host = next;
+  });
+  yield* followHost;
   const snapshot = (): SettingsSyncSnapshot => ({
     enabled: connection !== null,
     revision: state.revision,
@@ -290,7 +311,14 @@ const make = Effect.gen(function* () {
     };
   });
   const queueServerChanges = Effect.fn(function* (changes: SharedPreferenceValues) {
-    if (!connected) return;
+    if (!connected()) {
+      if (yield* fs.exists(hostConnectionPath)) {
+        for (const id of yield* knownProviderIds(changes)) {
+          if (changes[`providers.${id}`] === null) removedBeforeJoining.add(id);
+        }
+      }
+      return;
+    }
     if (host !== null && state.record === undefined) {
       // Joining compares the current settings. Only a removal leaves no local value to compare.
       const previousProviders = new Set(state.previousProviders);
@@ -341,7 +369,8 @@ const make = Effect.gen(function* () {
     Effect.suspend(() => {
       syncInFlight = true;
       return Effect.gen(function* () {
-        if (!connected) return;
+        yield* guarded(followHost);
+        if (!connected()) return;
         if (host !== null && state.record === undefined && !(yield* join())) return;
         // Freeze each request until acknowledged: a lost response never turns a retry into a new edit.
         let drained = false;
@@ -390,7 +419,7 @@ const make = Effect.gen(function* () {
         );
       }).pipe(
         // The host may have to ask another computer.
-        Effect.timeout(host === null ? "5 seconds" : "20 seconds"),
+        Effect.timeout(connection !== null ? "5 seconds" : "20 seconds"),
         Effect.catch(() =>
           guarded(
             Effect.sync(() => {
@@ -433,14 +462,12 @@ const make = Effect.gen(function* () {
     yield* persist({ ...state, queue: [...state.queue, write] });
   });
 
-  if (connected) {
-    yield* Effect.gen(function* () {
-      yield* settings.ready;
-      yield* keybindings.ready;
-      yield* guarded(applyLocal).pipe(Effect.ignore);
-      yield* synchronize.pipe(Effect.repeat(Schedule.spaced("15 seconds")));
-    }).pipe(Effect.forkScoped);
-  }
+  yield* Effect.gen(function* () {
+    yield* settings.ready;
+    yield* keybindings.ready;
+    if (connected()) yield* guarded(applyLocal).pipe(Effect.ignore);
+    yield* synchronize.pipe(Effect.repeat(Schedule.spaced("15 seconds")));
+  }).pipe(Effect.forkScoped);
   return {
     get: guarded(Effect.sync(snapshot)).pipe(Effect.tap(() => triggerBackgroundRefresh)),
     update: (write: SharedPreferenceWrite) =>
@@ -465,10 +492,8 @@ const make = Effect.gen(function* () {
             yield* queueServerChanges(changedServerPreferences(before, after));
             return after;
           }
-          if (connected) {
-            const intended = applyServerSettingsPatch(before, patch);
-            yield* queueServerChanges(changedServerPreferences(before, intended));
-          }
+          const intended = applyServerSettingsPatch(before, patch);
+          yield* queueServerChanges(changedServerPreferences(before, intended));
           const after = yield* settings.updateSettings(patch);
           return after;
         }),
