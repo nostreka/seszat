@@ -325,7 +325,20 @@ const disconnect = Command.make("disconnect", { baseDir: baseDirFlag }).pipe(
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const paths = yield* pathsFor(flags.baseDir);
-      const { HOST_CONNECTION_FILE } = yield* loadSettingsSync;
+      const { HOST_CONNECTION_FILE, HOST_STATE_FILE, LocalState } = yield* loadSettingsSync;
+      const legacy = yield* fs.exists(path.join(paths.stateDir, "settings-sync.json"));
+      const statePath = path.join(
+        paths.stateDir,
+        legacy ? "settings-sync-state.json" : HOST_STATE_FILE,
+      );
+      const unsent = (yield* fs.exists(statePath))
+        ? yield* fs.readFileString(statePath).pipe(
+            Effect.flatMap(Schema.decodeUnknownEffect(Schema.fromJsonString(LocalState))),
+            Effect.map(({ queue }) => [
+              ...new Set(queue.flatMap(({ changes }) => Object.keys(changes))),
+            ]),
+          )
+        : [];
       yield* fs.remove(path.join(paths.stateDir, "settings-sync.json"), { force: true });
       yield* fs.remove(path.join(paths.stateDir, HOST_CONNECTION_FILE), { force: true });
       if (yield* fs.exists(paths.secretsDir)) {
@@ -338,6 +351,10 @@ const disconnect = Command.make("disconnect", { baseDir: baseDirFlag }).pipe(
       yield* Console.log(
         "Shared settings disconnected. Restart Seszat; existing preferences and pending changes are retained locally.",
       );
+      if (unsent.length > 0)
+        yield* Console.log(
+          `Not sent to your other computers, still in effect here: ${unsent.join(", ")}.`,
+        );
     }),
   ),
 );

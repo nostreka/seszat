@@ -132,6 +132,7 @@ const makeComputer = Effect.fn(function* (
     },
     connect: (use?: "shared" | "local", id = "first") =>
       fs.writeFileString(connection, JSON.stringify({ id, ...(use ? { use } : {}) })),
+    disconnect: fs.remove(connection),
     restart: Effect.gen(function* () {
       yield* Scope.close(scope, Exit.void);
       scope = yield* Scope.make();
@@ -263,6 +264,27 @@ it.effect("keeps two computers together through edits, resets, a restart and tim
       }),
     );
 
+    // Disconnected, a computer keeps its settings, takes edits and neither sends nor receives.
+    yield* b.disconnect;
+    yield* b.restart;
+    const sent = record.writes.length;
+    yield* b.sync.updateServer({ sidebarAutoSettleAfterDays: 11 });
+    yield* b.sync.upsertKeybinding(shortcut);
+    yield* a.sync.updateServer({ sidebarAutoSettleAfterDays: 4 });
+    yield* until(Effect.sync(() => record.writes.length > sent));
+    yield* pause;
+    expect(record.writes.length).toBe(sent + 1);
+    expect((yield* b.settings.getSettings).sidebarAutoSettleAfterDays).toBe(11);
+    expect((yield* b.keybindings.getCustomRules).at(-1)).toMatchObject(shortcut);
+    // Coming back, its own edits are differences for the owner to settle.
+    yield* b.connect(undefined, "again");
+    yield* b.restart;
+    yield* until(b.state.pipe(Effect.map((state) => state.differences?.length === 2)));
+    yield* b.connect("shared", "again");
+    yield* until(
+      b.settings.getSettings.pipe(Effect.map((s) => s.sidebarAutoSettleAfterDays === 4)),
+    );
+
     // Removing a provider removes it everywhere.
     yield* a.sync.updateServer({}, { operation: "remove", instanceId: codex });
     yield* until(
@@ -335,11 +357,15 @@ it.effect("leaves an earlier service, another record and newer values alone", ()
     yield* pause;
     expect(record.writes).toEqual([]);
 
+    // The earlier client had already applied its unsent edit here, so joining carries it over.
     yield* fs.remove(legacy);
-    yield* a.settings.updateSettings({ defaultThreadEnvMode: "local" });
     yield* a.restart;
     yield* until(Effect.sync(() => record.writes.length === 1));
+    expect(record.values["server.sidebarAutoSettleAfterDays"]).toBe(8);
+    yield* a.sync.updateServer({ defaultThreadEnvMode: "local" });
+    yield* until(Effect.sync(() => record.values["server.defaultThreadEnvMode"] === "local"));
     // The earlier service's values are not applied again.
+    yield* a.restart;
     expect((yield* a.settings.getSettings).defaultThreadEnvMode).toBe("local");
     expect(yield* fs.readFileString(legacyState)).toBe(waiting);
 
