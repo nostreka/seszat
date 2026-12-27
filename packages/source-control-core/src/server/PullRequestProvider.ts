@@ -14,6 +14,7 @@ import type {
   PullRequestBaseComparison,
   PullRequestCapabilities,
   PullRequestChecksState,
+  PullRequestBaseState,
   PullRequestCheck,
   PullRequestChecks,
   PullRequestFileViewed,
@@ -505,6 +506,14 @@ export interface PullRequestProviderApi {
       readonly mergeCommitSha?: string | undefined;
     },
   ) => Effect.Effect<ProviderMergeCommitChecks | null, PullRequestProviderError>;
+
+  /** Where the change stands against its base branch right now. */
+  readonly getBaseState?: (
+    input: ProviderRepositoryRef & {
+      readonly number: number;
+      readonly sinceBaseSha?: string | undefined;
+    },
+  ) => Effect.Effect<PullRequestBaseState, PullRequestProviderError>;
 
   readonly getChangeRequest: (
     input: ProviderRepositoryRef & { readonly number: number },

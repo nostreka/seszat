@@ -582,6 +582,9 @@ export const make = Effect.gen(function* () {
             Effect.mapError(fail("getMergeCommitChecks")),
           ),
 
+    getBaseState: (input) =>
+      cli.getPullRequestBaseState(input).pipe(Effect.mapError(fail("getBaseState"))),
+
     getChangeRequest: (input) =>
       readChecks(input).pipe(
         Effect.map((pullRequest): ProviderChangeRequestDetail => ({
@@ -940,6 +943,7 @@ export const make = Effect.gen(function* () {
     getChangeRequestPreview: inRepository(provider.getChangeRequestPreview),
     getChangeRequestChecks: inRepository(provider.getChangeRequestChecks),
     getMergeCommitChecks: inRepository(provider.getMergeCommitChecks),
+    getBaseState: inRepository(provider.getBaseState),
     getChangeRequest: inRepository(provider.getChangeRequest),
     getChangeRequestActivity: inRepository(provider.getChangeRequestActivity),
     getReviewThreadComments: inRepository(provider.getReviewThreadComments),

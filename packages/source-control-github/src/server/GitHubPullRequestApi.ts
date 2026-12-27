@@ -33,6 +33,7 @@ import {
   PullRequestMergeMethod,
   TrimmedNonEmptyString,
   type PullRequestAction,
+  type PullRequestBaseState,
   type PullRequestCheck,
   type PullRequestStackHead,
   type PullRequestActor,
@@ -152,6 +153,7 @@ import {
   type GitHubViewerAccess,
   IMMEDIATELY_MERGEABLE,
 } from "./gitHubPullRequestJson.ts";
+import { readGitHubBaseState } from "./gitHubBaseState.ts";
 import {
   gitHubActionsJobId,
   tailLogLines,
@@ -935,6 +937,13 @@ export class GitHubPullRequestApi extends Context.Service<
       readonly repository: string;
       readonly checks: ReadonlyArray<ProviderCheckReference>;
     }) => Effect.Effect<ReadonlyArray<ProviderCheckRerun>, GitHubPullRequestApiError>;
+    readonly getPullRequestBaseState: (input: {
+      readonly cwd: string;
+      readonly repository: string;
+      readonly host: string;
+      readonly number: number;
+      readonly sinceBaseSha?: string | undefined;
+    }) => Effect.Effect<PullRequestBaseState, GitHubPullRequestApiError>;
     readonly runPullRequestAction: (input: {
       readonly cwd: string;
       readonly repository: string;
@@ -1698,6 +1707,69 @@ export const make = Effect.gen(function* () {
           decodeWith(input.cwd, input.operation, input.decode, response.body),
         ),
       );
+
+  // Fresh head and merge-queue state, which decide a mutation's revision and route.
+  const readActionState = Effect.fn("GitHubPullRequestApi.readActionState")(function* (
+    target: {
+      readonly cwd: string;
+      readonly host: string;
+      readonly repository: string;
+      readonly number: number;
+      readonly operation: string;
+    },
+    branchRules: boolean,
+  ) {
+    const { owner, name } = parseRepositorySelector(target.repository);
+    const variables = {
+      owner,
+      name,
+      number: target.number,
+      headRef: `refs/pull/${target.number}/head`,
+    };
+    const read =
+      target.host.toLowerCase() === "github.com"
+        ? client
+            .PullRequestActionState({ ...variables, branchRules })
+            .pipe(toleratingMissingPullRef(decodePullRequestActionState))
+        : client
+            .PullRequestActionStateEnterprise(variables)
+            .pipe(toleratingMissingPullRef(decodePullRequestActionStateEnterprise));
+    return yield* read.pipe(
+      graphql({ ...target, allowReserve: true }),
+      Effect.map((result: PullRequestActionState.Result) => result.repository),
+      Effect.flatMap(found(target)),
+    );
+  });
+
+  const listCommitChecks: GitHubPullRequestApi["Service"]["listCommitChecks"] = Effect.fn(
+    "GitHubPullRequestApi.listCommitChecks",
+  )(function* (input) {
+    const { owner, name } = parseRepositorySelector(input.repository);
+    const operation = "listCommitChecks";
+    const root = `repos/${owner}/${name}/commits/${encodeURIComponent(input.commitSha)}`;
+    const read = <A>(path: string, decode: RestReadInput<A>["decode"]) =>
+      restRead({ cwd: "", host: input.host, operation, path: `${root}/${path}`, decode });
+    const runs = Effect.gen(function* () {
+      const found: Array<GitHubCommitCheckRun> = [];
+      for (let page = 1; ; page++) {
+        const { check_runs, total_count } = yield* read(
+          `check-runs?per_page=100&page=${page}`,
+          decodeCommitCheckRuns,
+        );
+        found.push(...check_runs);
+        if (check_runs.length === 0 || found.length >= total_count) return found;
+      }
+    });
+    const [check_runs, { check_suites }, { statuses }] = yield* Effect.all(
+      [
+        runs,
+        read("check-suites?per_page=100", decodeCommitCheckSuites),
+        read("status?per_page=100", decodeCommitStatus),
+      ],
+      { concurrency: 3 },
+    );
+    return toCommitChecks({ runs: check_runs, suites: check_suites, statuses });
+  });
 
   // The last ETag and body of each polled REST read, so an unchanged answer comes back as a
   // 304, which GitHub does not charge. Keyed by the credential the request is pinned to, so a
@@ -2670,33 +2742,7 @@ export const make = Effect.gen(function* () {
       },
     ),
 
-    listCommitChecks: Effect.fn("GitHubPullRequestApi.listCommitChecks")(function* (input) {
-      const { owner, name } = parseRepositorySelector(input.repository);
-      const operation = "listCommitChecks";
-      const root = `repos/${owner}/${name}/commits/${encodeURIComponent(input.commitSha)}`;
-      const read = <A>(path: string, decode: RestReadInput<A>["decode"]) =>
-        restRead({ cwd: "", host: input.host, operation, path: `${root}/${path}`, decode });
-      const runs = Effect.gen(function* () {
-        const found: Array<GitHubCommitCheckRun> = [];
-        for (let page = 1; ; page++) {
-          const { check_runs, total_count } = yield* read(
-            `check-runs?per_page=100&page=${page}`,
-            decodeCommitCheckRuns,
-          );
-          found.push(...check_runs);
-          if (check_runs.length === 0 || found.length >= total_count) return found;
-        }
-      });
-      const [check_runs, { check_suites }, { statuses }] = yield* Effect.all(
-        [
-          runs,
-          read("check-suites?per_page=100", decodeCommitCheckSuites),
-          read("status?per_page=100", decodeCommitStatus),
-        ],
-        { concurrency: 3 },
-      );
-      return toCommitChecks({ runs: check_runs, suites: check_suites, statuses });
-    }),
+    listCommitChecks,
 
     getPullRequestStack: Effect.fn("GitHubPullRequestApi.getPullRequestStack")(function (input) {
       const { owner, name } = parseRepositorySelector(input.repository);
@@ -3249,6 +3295,32 @@ export const make = Effect.gen(function* () {
       );
     }),
 
+    getPullRequestBaseState: Effect.fn("GitHubPullRequestApi.getPullRequestBaseState")(
+      function* (input) {
+        const operation = "getPullRequestBaseState";
+        const { owner, name } = parseRepositorySelector(input.repository);
+        const base = yield* readGitHubBaseState({
+          repository: `${owner}/${name}`,
+          number: input.number,
+          since: input.sinceBaseSha,
+          read: (path) =>
+            api.rest({ host: input.host, operation, path }).pipe(Effect.map(({ body }) => body)),
+          checks: (commitSha) => listCommitChecks({ ...input, commitSha }),
+        }).pipe(
+          Effect.catchTag(
+            "SchemaError",
+            (cause) => new GitHubPullRequestReadError({ cwd: input.cwd, operation, cause }),
+          ),
+        );
+        const { pullRequest } = yield* readActionState({ ...input, operation }, false);
+        return {
+          ...base,
+          mergeState: pullRequest?.mergeStateStatus.toLowerCase() ?? "unknown",
+          mergeQueue: pullRequest?.isMergeQueueEnabled ?? false,
+        };
+      },
+    ),
+
     runPullRequestAction: Effect.fn("GitHubPullRequestApi.runPullRequestAction")(function (input) {
       if (input.action === "delete-branch") {
         return Effect.gen(function* () {
@@ -3498,29 +3570,10 @@ export const make = Effect.gen(function* () {
       }
       return Effect.gen(function* () {
         const { owner, name } = parseRepositorySelector(input.repository);
-        // Fresh head and merge-queue state determine the mutation's revision and route.
         const target = { ...input, operation: "runPullRequestAction" };
-        const variables = {
-          owner,
-          name,
-          number: input.number,
-          headRef: `refs/pull/${input.number}/head`,
-        };
-        const read =
-          input.host.toLowerCase() === "github.com"
-            ? client
-                .PullRequestActionState({
-                  ...variables,
-                  branchRules: action === "merge" || action === "enable-auto-merge",
-                })
-                .pipe(toleratingMissingPullRef(decodePullRequestActionState))
-            : client
-                .PullRequestActionStateEnterprise(variables)
-                .pipe(toleratingMissingPullRef(decodePullRequestActionStateEnterprise));
-        const repository = yield* read.pipe(
-          graphql({ ...target, allowReserve: true }),
-          Effect.map((result: PullRequestActionState.Result) => result.repository),
-          Effect.flatMap(found(target)),
+        const repository = yield* readActionState(
+          target,
+          action === "merge" || action === "enable-auto-merge",
         );
         const state = yield* found(target)(repository.pullRequest);
         if (

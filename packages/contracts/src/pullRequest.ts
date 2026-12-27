@@ -915,6 +915,35 @@ export const PullRequestRerunChecksInput = Schema.Struct({
 });
 export type PullRequestRerunChecksInput = typeof PullRequestRerunChecksInput.Type;
 
+/** Only hosts advertising pullRequestBaseState answer this. */
+export const PullRequestBaseStateInput = Schema.Struct({
+  ...PullRequestRef.fields,
+  /** The base commit looked at last. Without it the comparison starts where the head forked off. */
+  sinceBaseSha: Schema.optional(TrimmedNonEmptyString.check(Schema.isPattern(/^[0-9a-f]{40}$/))),
+});
+export type PullRequestBaseStateInput = typeof PullRequestBaseStateInput.Type;
+
+/** What a merge depends on beyond the pull request itself, read afresh. */
+export const PullRequestBaseState = Schema.Struct({
+  state: PullRequestState,
+  headSha: TrimmedNonEmptyString,
+  headParents: Schema.Array(TrimmedNonEmptyString),
+  baseBranch: GitRefName,
+  /** The tip of the base branch, or once merged the commit the merge was put on. */
+  baseSha: TrimmedNonEmptyString,
+  baseChecks: Schema.Array(PullRequestCheck),
+  /** Files that both the pull request and the base branch changed. */
+  overlap: Schema.Array(Schema.String),
+  /** False when the host did not list every changed file, so `overlap` can lack some. */
+  overlapComplete: Schema.Boolean,
+  /** GitHub's own word in lower case, such as "clean", "behind" or "blocked". */
+  mergeState: Schema.String,
+  mergeQueue: Schema.Boolean,
+  mergeCommitSha: Schema.optional(TrimmedNonEmptyString),
+  mergeChecks: Schema.optional(Schema.Array(PullRequestCheck)),
+});
+export type PullRequestBaseState = typeof PullRequestBaseState.Type;
+
 export const PullRequestActionInput = Schema.Struct({
   /** Guard an immediate GitHub merge or update against retargeting. Requires account and full head. */
   expectedBaseBranch: Schema.optional(TrimmedNonEmptyString),

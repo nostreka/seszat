@@ -4653,6 +4653,8 @@ export const layerWsRpc = (
           withPullRequestViewer(input, pullRequests.filesViewed(input)),
         [WS_METHODS.pullRequestsChangeBreakdown]: (input) =>
           withPullRequestViewer(input, pullRequests.changeBreakdown(input)),
+        [WS_METHODS.pullRequestsBaseState]: (input) =>
+          withPullRequestViewer(input, pullRequests.baseState(input)),
         [WS_METHODS.pullRequestsSetFilesViewed]: (input) =>
           withPullRequestViewer(input, pullRequests.setFilesViewed(input)),
         [WS_METHODS.pullRequestsRerunChecks]: (input) =>

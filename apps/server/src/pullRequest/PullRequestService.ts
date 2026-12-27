@@ -27,6 +27,8 @@ import {
   ProjectId,
   type PullRequestAction,
   type PullRequestActionInput,
+  type PullRequestBaseState,
+  type PullRequestBaseStateInput,
   type PullRequestRerunChecksInput,
   type PullRequestActivity,
   type PullRequestArtifactsInput,
@@ -320,6 +322,9 @@ export class PullRequestService extends Context.Service<
     readonly mergeCommitChecks: (
       input: PullRequestRef & { readonly mergeCommitSha?: string | undefined },
     ) => Effect.Effect<ProviderMergeCommitChecks | null, PullRequestError>;
+    readonly baseState: (
+      input: PullRequestBaseStateInput,
+    ) => Effect.Effect<PullRequestBaseState, PullRequestError>;
     readonly readsMergeCommitChecks: (kind: SourceControlProviderKind) => boolean;
     readonly watchFingerprint: (
       input: PullRequestRef,
@@ -768,6 +773,9 @@ function withRateLimitBackoff(
     ...(api.getMergeCommitChecks === undefined
       ? {}
       : { getMergeCommitChecks: wrap("getMergeCommitChecks", api.getMergeCommitChecks) }),
+    ...(api.getBaseState === undefined
+      ? {}
+      : { getBaseState: wrap("getBaseState", api.getBaseState) }),
     ...(api.getChangeRequestSummary === undefined
       ? {}
       : {
@@ -4180,6 +4188,27 @@ const make = Effect.gen(function* () {
       .pipe(Effect.mapError(toPullRequestError("mergeCommitChecks")));
   });
 
+  const baseState: PullRequestService["Service"]["baseState"] = Effect.fn(
+    "PullRequestService.baseState",
+  )(function* (input) {
+    const project = yield* requireProject(input);
+    if (project.api.getBaseState === undefined) {
+      return yield* new PullRequestOperationError({
+        operation: "baseState",
+        detail: "This host cannot compare a pull request with its base branch.",
+      });
+    }
+    return yield* project.api
+      .getBaseState({
+        cwd: project.project.workspaceRoot,
+        repository: project.repository,
+        host: project.host,
+        number: input.number,
+        sinceBaseSha: input.sinceBaseSha,
+      })
+      .pipe(Effect.mapError(toPullRequestError("baseState")));
+  });
+
   const watchFingerprintCache = yield* Cache.makeWith(
     (key: string) => {
       const input = refOfCacheKey(key);
@@ -5447,6 +5476,7 @@ const make = Effect.gen(function* () {
             api.getChangeRequestChecks !== undefined,
         ),
     mergeCommitChecks,
+    baseState,
     readsMergeCommitChecks: (kind) =>
       registry.loaded().some((api) => api.kind === kind && api.getMergeCommitChecks !== undefined),
     watchFingerprint: credentialCached((input) =>
