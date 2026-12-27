@@ -1465,6 +1465,10 @@ it.effect(
         serverSockets.add(sock);
         sock.once("close", () => serverSockets.delete(sock));
         sock.on("data", (chunk) => {
+          if (chunk.toString("utf8") === "WAIT") {
+            sock.once("end", () => sock.end("after EOF"));
+            return;
+          }
           sock.write(Buffer.concat([Buffer.from("echo:"), chunk]));
           if (chunk.toString("utf8").includes("CLOSE")) sock.end();
         });
@@ -1496,6 +1500,7 @@ it.effect(
           () =>
             new Promise<string>((resolve, reject) => {
               const client = createConnection({ path: socketPath });
+              client.setTimeout(3000, () => client.destroy(new Error("Missing tunnel response")));
               const chunks: Buffer[] = [];
               client.on("error", reject);
               client.on("data", (c) => chunks.push(c));
@@ -1555,11 +1560,9 @@ it.effect(
       // Without devServers:true advertised in hello, dev open is refused and no socket is created.
       state.devServers = undefined;
       expect(
-        (
-          yield* Effect.flip(
-            call("open", { target: { kind: "environment-port", port: devPort, path: "/app" } }),
-          )
-        ).message,
+        (yield* Effect.flip(
+          call("open", { target: { kind: "environment-port", port: devPort, path: "/app" } }),
+        )).message,
       ).toContain("Remote Firefox");
       expect(commands.some((q) => q.op === "open")).toBe(false);
 
@@ -1570,15 +1573,14 @@ it.effect(
 
       // Reject servedPort and HTTPS loopback before opening a remote tab.
       expect(
-        (yield* Effect.flip(call("open", { target: { kind: "environment-port", port: servedPort } })))
-          .message,
+        (yield* Effect.flip(
+          call("open", { target: { kind: "environment-port", port: servedPort } }),
+        )).message,
       ).toContain("own port");
       expect(
-        (
-          yield* Effect.flip(
-            call("open", { target: { kind: "environment-port", port: devPort, protocol: "https" } }),
-          )
-        ).message,
+        (yield* Effect.flip(
+          call("open", { target: { kind: "environment-port", port: devPort, protocol: "https" } }),
+        )).message,
       ).toContain("HTTP");
       expect(commands.some((q) => q.op === "open")).toBe(false);
 
@@ -1631,6 +1633,7 @@ it.effect(
 
       // Raw bytes pump through PreviewTunnel across multiple streams including half-close.
       expect(yield* roundTrip(first.socketPath, "hello CLOSE")).toBe("echo:hello CLOSE");
+      expect(yield* roundTrip(first.socketPath, "WAIT")).toBe("after EOF");
 
       // Same-origin navigate on the dev tab works; environment-port & loopback navigate are rejected.
       yield* call("navigate", { url: `${devOrigin}/other?a=2` }, devTabId);
@@ -1645,11 +1648,9 @@ it.effect(
         );
       }
       expect(
-        (
-          yield* Effect.flip(
-            call("open", { target: { kind: "environment-port", port: devPort } }, devTabId),
-          )
-        ).message,
+        (yield* Effect.flip(
+          call("open", { target: { kind: "environment-port", port: devPort } }, devTabId),
+        )).message,
       ).toContain("new tab");
 
       // Ordinary owner takeover and end-of-turn keep the dev listener & active stream alive.

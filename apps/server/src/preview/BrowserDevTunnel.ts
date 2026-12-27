@@ -157,7 +157,7 @@ export const openBrowserDevTunnel = Effect.fn("BrowserDevTunnel.open")(function*
           while (true) {
             yield* upstream.writer.writeAll(yield* clientReader.pull);
           }
-        }).pipe(Effect.catchIf(isCleanSocketClose, () => Effect.void));
+        }).pipe(Effect.catchIf(isCleanSocketClose, () => upstream.endWrite));
 
         yield* Effect.raceFirst(
           Effect.all([upstreamToClient, clientToUpstream], { concurrency: 2 }),

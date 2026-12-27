@@ -6,10 +6,11 @@ import { allowsPreviewTunnel, AuthTerminalOperateScope } from "@seszat/contracts
 import type * as NodeNet from "node:net";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import type * as Scope from "effect/Scope";
+import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import type * as Socket from "effect/socket/Socket";
@@ -70,7 +71,11 @@ export class PreviewTunnel extends Context.Service<
       readonly port: number;
       readonly servedPort: number | undefined;
     }) => Effect.Effect<
-      { readonly reader: Socket.Reader; readonly writer: Socket.Writer },
+      {
+        readonly reader: Socket.Reader;
+        readonly writer: Socket.Writer;
+        readonly endWrite: Effect.Effect<void>;
+      },
       PreviewTunnelDisabledError | PreviewTunnelPortRefusedError | PreviewTunnelConnectError,
       Scope.Scope
     >;
@@ -105,7 +110,11 @@ const make = Effect.gen(function* () {
 
   const dial = Effect.fnUntraced(function* (host: string, port: number) {
     const socket = yield* NodeSocket.makeNet({ host, port, openTimeout: CONNECT_TIMEOUT });
-    return { reader: yield* socket.reader, writer: yield* socket.writer };
+    const reader = yield* socket.reader;
+    // Releasing just the writer sends FIN while the reader can still receive a reply.
+    const writerScope = yield* Scope.fork(yield* Effect.scope);
+    const writer = yield* socket.writer.pipe(Scope.provide(writerScope));
+    return { reader, writer, endWrite: Scope.close(writerScope, Exit.void) };
   });
 
   const assertAllowed: PreviewTunnel["Service"]["assertAllowed"] = Effect.fn(
