@@ -299,6 +299,7 @@ import {
 import { PullRequestReviewGuideResult } from "./pullRequestReviewGuide.ts";
 import {
   PullRequestActionInput,
+  PullRequestRerunChecksInput,
   PullRequestActivity,
   PullRequestArtifacts,
   PullRequestArtifactsInput,
@@ -820,6 +821,7 @@ export const WS_METHODS = {
   pullRequestsFilesViewed: "pullRequests.filesViewed",
   pullRequestsChangeBreakdown: "pullRequests.changeBreakdown",
   pullRequestsSetFilesViewed: "pullRequests.setFilesViewed",
+  pullRequestsRerunChecks: "pullRequests.rerunChecks",
   pullRequestsRunAction: "pullRequests.runAction",
   pullRequestsUpdate: "pullRequests.update",
   pullRequestsComment: "pullRequests.comment",
@@ -1589,6 +1591,12 @@ const WsPullRequestsChangeBreakdownRpc = Rpc.make(WS_METHODS.pullRequestsChangeB
 
 const WsPullRequestsSetFilesViewedRpc = Rpc.make(WS_METHODS.pullRequestsSetFilesViewed, {
   payload: PullRequestSetFilesViewedInput,
+  success: Schema.Void,
+  error: PullRequestRpcError,
+});
+
+const WsPullRequestsRerunChecksRpc = Rpc.make(WS_METHODS.pullRequestsRerunChecks, {
+  payload: PullRequestRerunChecksInput,
   success: Schema.Void,
   error: PullRequestRpcError,
 });
@@ -3176,6 +3184,7 @@ export const WsPullRequestRpcGroup = RpcGroup.make(
   WsPullRequestsFilesViewedRpc,
   WsPullRequestsChangeBreakdownRpc,
   WsPullRequestsSetFilesViewedRpc,
+  WsPullRequestsRerunChecksRpc,
   WsPullRequestsRunActionRpc,
   WsPullRequestsUpdateRpc,
   WsPullRequestsCommentRpc,

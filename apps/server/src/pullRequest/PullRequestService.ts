@@ -27,6 +27,7 @@ import {
   ProjectId,
   type PullRequestAction,
   type PullRequestActionInput,
+  type PullRequestRerunChecksInput,
   type PullRequestActivity,
   type PullRequestArtifactsInput,
   type PullRequestCommentInput,
@@ -186,9 +187,46 @@ const VIEWER_CACHE_CAPACITY = 32;
 export type PullRequestError = PullRequestUnavailableError | PullRequestOperationError;
 
 const routingCredential = Context.Reference<{
+  readonly accountId: string;
   readonly credentialFingerprint: string;
   readonly viewer: string;
 } | null>("t3/PullRequestService/routingCredential", { defaultValue: () => null });
+
+export function confirmedGitHubMerge(
+  input: Pick<PullRequestActionInput, "expectedHeadSha" | "expectedBaseBranch">,
+  summary: Pick<PullRequestSummary, "state" | "baseBranch" | "headSha">,
+) {
+  return (
+    summary.state === "merged" &&
+    summary.baseBranch === input.expectedBaseBranch &&
+    summary.headSha !== undefined &&
+    summary.headSha === input.expectedHeadSha
+  );
+}
+
+export function selectGitHubRetry(
+  input: PullRequestRerunChecksInput,
+  accountId: string | undefined,
+  current: Pick<
+    ProviderChangeRequestDetail,
+    "state" | "isDraft" | "headSha" | "baseBranch" | "checks" | "canRerunChecks"
+  >,
+) {
+  const selected = current.checks.filter((check) => check.url === input.checkUrl);
+  const check = selected[0];
+  return accountId === input.expectedAccountId &&
+    current.state === "open" &&
+    !current.isDraft &&
+    current.headSha === input.expectedHeadSha &&
+    current.baseBranch === input.expectedBaseBranch &&
+    selected.length === 1 &&
+    check?.status === "failure" &&
+    !check.placeholder &&
+    current.canRerunChecks === true
+    ? check
+    : undefined;
+}
+
 const credentialNamespace = Symbol("pullRequestCredentialNamespace");
 type CredentialRef = PullRequestRef & { readonly [credentialNamespace]?: string };
 
@@ -330,7 +368,7 @@ export class PullRequestService extends Context.Service<
     ) => Effect.Effect<ReadonlyArray<ProviderCheckLog>, PullRequestError>;
     /** Re-runs the failing checks, or only the named check. */
     readonly rerunChecks: (
-      input: PullRequestRef & { readonly check?: string },
+      input: (PullRequestRef & { readonly check?: string }) | PullRequestRerunChecksInput,
     ) => Effect.Effect<ReadonlyArray<ProviderCheckRerun>, PullRequestError>;
     readonly update: (input: PullRequestUpdateInput) => Effect.Effect<void, PullRequestError>;
     readonly comment: (input: PullRequestCommentInput) => Effect.Effect<void, PullRequestError>;
@@ -2725,6 +2763,21 @@ const make = Effect.gen(function* () {
   ): Effect.Effect<ActionOutcome, PullRequestError> =>
     requireProject(input).pipe(
       Effect.flatMap((project): Effect.Effect<ActionOutcome, PullRequestError> => {
+        if (
+          input.expectedBaseBranch !== undefined &&
+          (project.api.kind !== "github" ||
+            !input.expectedAccountId ||
+            !input.host ||
+            !/^[0-9a-f]{40}$/.test(input.expectedHeadSha ?? "") ||
+            input.stackNumber !== undefined ||
+            !["merge", "update-branch"].includes(input.action))
+        )
+          return Effect.fail(
+            new PullRequestOperationError({
+              operation: "runAction",
+              detail: "Expected a scoped GitHub merge or branch update.",
+            }),
+          );
         if (input.action === "delete-branch" && project.api.capabilities.deleteBranch !== true) {
           return Effect.fail(
             new PullRequestOperationError({
@@ -2851,6 +2904,9 @@ const make = Effect.gen(function* () {
                     ...(input.expectedStackHeads === undefined
                       ? {}
                       : { expectedStackHeads: input.expectedStackHeads }),
+                    ...(input.expectedBaseBranch === undefined
+                      ? {}
+                      : { expectedBaseBranch: input.expectedBaseBranch }),
                     ...(expectedHeadSha === undefined ? {} : { expectedHeadSha }),
                     ...(input.mergeMethod === undefined ? {} : { mergeMethod: input.mergeMethod }),
                     ...(input.updateMethod === undefined
@@ -2881,6 +2937,19 @@ const make = Effect.gen(function* () {
                           ? undefined
                           : toSummary(project, value, observedAt, true),
                     })),
+                    Effect.catch((error) => {
+                      if (input.expectedBaseBranch === undefined || input.action !== "merge")
+                        return Effect.fail(error);
+                      // A lost mutation reply must never cause a second merge request.
+                      return summaryUncached(input).pipe(
+                        Effect.mapError(() => error),
+                        Effect.flatMap((summary) =>
+                          confirmedGitHubMerge(input, summary)
+                            ? Effect.succeed({ repository: project.repository, summary })
+                            : Effect.fail(error),
+                        ),
+                      );
+                    }),
                   ),
               ),
             );
@@ -2907,7 +2976,12 @@ const make = Effect.gen(function* () {
   // Hosts that cannot pin a write to a commit still refuse a head that already moved.
   const pinnedHead = (
     project: SupportedProject,
-    input: { readonly number: number; readonly expectedHeadSha?: string | undefined },
+    input: {
+      readonly number: number;
+      readonly expectedHeadSha?: string | undefined;
+      readonly expectedBaseBranch?: string | undefined;
+      readonly action?: string | undefined;
+    },
     operation: string,
   ): Effect.Effect<string | undefined, PullRequestError> => {
     const expected = input.expectedHeadSha;
@@ -2922,16 +2996,33 @@ const make = Effect.gen(function* () {
           })
           .pipe(
             Effect.mapError(toPullRequestError(operation)),
-            Effect.flatMap((current) =>
-              typeof current.headSha === "string" && isHeadSha(current.headSha, expected)
+            Effect.flatMap((current) => {
+              if (
+                input.expectedBaseBranch !== undefined &&
+                (current.state !== "open" ||
+                  current.isDraft ||
+                  current.baseBranch !== input.expectedBaseBranch ||
+                  (input.action === "update-branch" &&
+                    current.headRepositoryNameWithOwner?.toLowerCase() !==
+                      project.repository.toLowerCase()))
+              ) {
+                return Effect.fail(
+                  new PullRequestOperationError({
+                    operation,
+                    detail:
+                      "Expected an open, ready PR on the selected base. Fork branches must be updated by their author.",
+                  }),
+                );
+              }
+              return typeof current.headSha === "string" && isHeadSha(current.headSha, expected)
                 ? Effect.succeed(current.headSha)
                 : Effect.fail(
                     new PullRequestOperationError({
                       operation,
                       detail: `The head is now ${current.headSha ?? "unknown"}, not ${expected}. Review the new commits first.`,
                     }),
-                  ),
-            ),
+                  );
+            }),
           );
   };
 
@@ -5049,7 +5140,35 @@ const make = Effect.gen(function* () {
         number: input.number,
       }) ?? Effect.void
     );
-    const checks = yield* selectChecks(project, input, "rerunChecks");
+    const guarded = "checkUrl" in input;
+    const checks = guarded
+      ? yield* Effect.gen(function* () {
+          const identity = yield* routingCredential;
+          if (project.api.kind !== "github" || identity === null) {
+            return yield* new PullRequestOperationError({
+              operation: "rerunChecks",
+              detail: "A verified GitHub account is required.",
+            });
+          }
+          const current = yield* project.api
+            .getChangeRequest({
+              cwd: project.project.workspaceRoot,
+              repository: project.repository,
+              host: project.host,
+              number: input.number,
+            })
+            .pipe(Effect.mapError(toPullRequestError("rerunChecks")));
+          const check = selectGitHubRetry(input, identity.accountId, current);
+          if (!check) {
+            return yield* new PullRequestOperationError({
+              operation: "rerunChecks",
+              detail:
+                "Expected a current failed check on the specified open pull request with GitHub write access.",
+            });
+          }
+          return [check];
+        })
+      : yield* selectChecks(project, input, "rerunChecks");
     if (checks.length === 0) return [];
     const ref = {
       ...input,
@@ -5058,7 +5177,8 @@ const make = Effect.gen(function* () {
       repository: project.repository,
     };
     // A failure can follow a run that already restarted, so readers refresh either way.
-    return yield* rerun({
+    const outcomes = yield* rerun({
+      ...(guarded ? { expectedHeadSha: input.expectedHeadSha } : {}),
       cwd: project.project.workspaceRoot,
       repository: project.repository,
       host: project.host,
@@ -5073,6 +5193,13 @@ const make = Effect.gen(function* () {
         }),
       ),
     );
+    if (guarded && (outcomes.length !== 1 || !outcomes[0]?.rerun)) {
+      return yield* new PullRequestOperationError({
+        operation: "rerunChecks",
+        detail: outcomes[0]?.detail ?? "GitHub did not confirm the retry.",
+      });
+    }
+    return outcomes;
   });
 
   const runActionAndInvalidate: PullRequestService["Service"]["runAction"] = Effect.fn(

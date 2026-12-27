@@ -355,7 +355,17 @@ class GitHubMergeMethodUnavailableError extends Schema.TaggedError<GitHubMergeMe
   }
 }
 
+export class GitHubDeliveryRefusedError extends Schema.TaggedError<GitHubDeliveryRefusedError>()(
+  "GitHubDeliveryRefusedError",
+  { detail: Schema.String },
+) {
+  override get message() {
+    return this.detail;
+  }
+}
+
 export type GitHubPullRequestApiError =
+  | GitHubDeliveryRefusedError
   | GitHubBranchDeletionRefusedError
   | GitHubMergeMethodUnavailableError
   | GitHubStackActionError
@@ -920,6 +930,7 @@ export class GitHubPullRequestApi extends Context.Service<
       readonly tailLines: number;
     }) => Effect.Effect<ReadonlyArray<ProviderCheckLog>, GitHubPullRequestApiError>;
     readonly rerunChecks: (input: {
+      readonly expectedHeadSha?: string;
       readonly host: string;
       readonly repository: string;
       readonly checks: ReadonlyArray<ProviderCheckReference>;
@@ -933,6 +944,7 @@ export class GitHubPullRequestApi extends Context.Service<
       readonly stackNumber?: number;
       readonly expectedStackHeads?: ReadonlyArray<PullRequestStackHead>;
       readonly expectedHeadSha?: string;
+      readonly expectedBaseBranch?: string;
       readonly removeAgentCreditsOnMerge?: boolean;
       readonly mergeMethod?: PullRequestMergeMethod;
       readonly updateMethod?: PullRequestUpdateMethod;
@@ -1009,6 +1021,131 @@ export class GitHubPullRequestApi extends Context.Service<
 
 const CHECK_LOG_MAX_BYTES = 16 * 1024 * 1024;
 const NOT_A_JOB = "This check is not a GitHub Actions job, so GitHub cannot re-run it.";
+const decodeRetryJob = Schema.decodeEffect(
+  Schema.fromJsonString(
+    Schema.Struct({
+      html_url: Schema.String,
+      run_id: Schema.Int,
+      run_attempt: Schema.Int,
+      head_sha: Schema.String,
+      conclusion: Schema.NullOr(Schema.String),
+    }),
+  ),
+);
+const decodeAttemptJobs = Schema.decodeEffect(
+  Schema.fromJsonString(
+    Schema.Struct({
+      total_count: Schema.Int,
+      jobs: Schema.Array(
+        Schema.Struct({
+          id: Schema.Int,
+          name: Schema.String,
+          run_attempt: Schema.Int,
+          started_at: Schema.NullOr(Schema.String),
+          head_sha: Schema.String,
+        }),
+      ),
+    }),
+  ),
+);
+const decodeRetryRun = Schema.decodeEffect(
+  Schema.fromJsonString(
+    Schema.Struct({
+      run_attempt: Schema.Int,
+      head_sha: Schema.String,
+      status: Schema.String,
+      conclusion: Schema.NullOr(Schema.String),
+    }),
+  ),
+);
+
+const postRerun = (rest: GitHubRest.GitHubRest["Service"]["rest"], host: string, path: string) =>
+  rest({ host, operation: "rerunChecks", method: "POST", path });
+
+export function makeGitHubJobRetry(rest: GitHubRest.GitHubRest["Service"]["rest"]) {
+  // Jobs of the same workflow share a retry. The embedding executor owns durable operation IDs.
+  const submitted = new Set<string>();
+  return Effect.fn("GitHubPullRequestApi.retryJob")(function* (
+    host: string,
+    root: string,
+    jobId: string,
+    head: string,
+    checkUrl: string,
+  ) {
+    const refuse = () =>
+      new GitHubDeliveryRefusedError({
+        detail: "The job is not a current failed first attempt on the expected commit.",
+      });
+    const read = (path: string) =>
+      rest({ host, operation: "readCheckJob", path }).pipe(Effect.map((response) => response.body));
+    const job = yield* read(`${root}/jobs/${jobId}`).pipe(
+      Effect.flatMap(decodeRetryJob),
+      Effect.mapError(refuse),
+    );
+    if (
+      job.html_url !== checkUrl ||
+      job.head_sha !== head ||
+      job.run_attempt !== 1 ||
+      job.conclusion !== "failure"
+    )
+      return yield* refuse();
+    const path = `${root}/runs/${job.run_id}`;
+    const run = read(path).pipe(Effect.flatMap(decodeRetryRun));
+    const before = yield* run.pipe(Effect.mapError(refuse));
+    const key = `${host}/${path}`.toLowerCase();
+    if (
+      before.head_sha !== head ||
+      before.run_attempt !== 1 ||
+      before.status !== "completed" ||
+      before.conclusion !== "failure" ||
+      submitted.has(key)
+    )
+      return yield* refuse();
+    // Bound the in-process replay guard. GitHub records the attempt on the run.
+    if (submitted.size >= 4096) submitted.delete(submitted.values().next().value ?? "");
+    submitted.add(key);
+    const result = yield* postRerun(rest, host, `${root}/jobs/${jobId}/rerun`).pipe(Effect.result);
+    if (Result.isSuccess(result)) return;
+    if (result.failure._tag !== "GitHubApiRequestError" && !isGitHubServerError(result.failure))
+      return yield* result.failure;
+
+    const after = yield* run.pipe(Effect.option);
+    if (Option.isSome(after) && after.value.head_sha === head && after.value.run_attempt === 2) {
+      // Job IDs change between attempts. Only a unique name in both complete lists identifies the job.
+      const jobsOf = (attempt: number) =>
+        read(`${path}/attempts/${attempt}/jobs?per_page=100`).pipe(
+          Effect.flatMap(decodeAttemptJobs),
+          Effect.map(({ total_count, jobs }) =>
+            total_count === jobs.length &&
+            jobs.every((j) => j.run_attempt === attempt && j.head_sha === head)
+              ? jobs
+              : [],
+          ),
+          Effect.catch(() => Effect.succeed([])),
+        );
+      const original = yield* jobsOf(1);
+      const selected = original.find((j) => String(j.id) === jobId);
+      if (selected && original.filter((j) => j.name === selected.name).length === 1) {
+        const matches = (yield* jobsOf(2)).filter((j) => j.name === selected.name);
+        // GitHub assigns new IDs even to jobs carried over without running again.
+        const retry = matches[0];
+        if (
+          matches.length === 1 &&
+          retry?.started_at &&
+          selected.started_at &&
+          retry.id !== selected.id &&
+          Date.parse(retry.started_at) > Date.parse(selected.started_at)
+        )
+          return;
+      }
+    }
+    return yield* new GitHubDeliveryRefusedError({
+      detail:
+        "GitHub did not confirm the retry. Check the workflow run before taking further action.",
+    });
+  });
+}
+
 const decodeActionsJob = Schema.decodeEffect(
   Schema.fromJsonString(Schema.Struct({ run_id: Schema.Number })),
 );
@@ -1256,6 +1393,7 @@ interface RestReadInput<A> {
 /** @public */
 export const make = Effect.gen(function* () {
   const api = yield* GitHubRest.GitHubRest;
+  const retryJob = makeGitHubJobRetry(api.rest);
   const appAccess = yield* GitHubAppAccess.GitHubAppAccess;
   const policy = yield* GitHubRequestPolicy.GitHubRequestPolicy;
   const httpClient = yield* HttpClient.HttpClient;
@@ -3385,6 +3523,16 @@ export const make = Effect.gen(function* () {
           Effect.flatMap(found(target)),
         );
         const state = yield* found(target)(repository.pullRequest);
+        if (
+          input.expectedBaseBranch !== undefined &&
+          (state.baseRefName !== input.expectedBaseBranch ||
+            state.headRefOid !== input.expectedHeadSha ||
+            (action === "merge" && state.isMergeQueueEnabled))
+        ) {
+          return yield* new GitHubDeliveryRefusedError({
+            detail: "The PR changed or requires a merge queue. Refresh before continuing.",
+          });
+        }
         if (action === "disable-auto-merge") {
           return yield* actionSummary(
             state.isInMergeQueue
@@ -3403,7 +3551,7 @@ export const make = Effect.gen(function* () {
           return yield* client
             .UpdatePullRequestBranch({
               pullRequestId: state.id,
-              expectedHeadOid: state.headRefOid,
+              expectedHeadOid: input.expectedHeadSha ?? state.headRefOid,
               updateMethod: input.updateMethod === "rebase" ? "REBASE" : "MERGE",
             })
             .pipe(
@@ -3583,6 +3731,17 @@ export const make = Effect.gen(function* () {
     rerunChecks: Effect.fn("GitHubPullRequestApi.rerunChecks")(function* (input) {
       const { owner, name } = parseRepositorySelector(input.repository);
       const root = `repos/${owner}/${name}/actions`;
+      if (input.expectedHeadSha !== undefined) {
+        const check = input.checks[0];
+        const jobId = gitHubActionsJobId(check?.url ?? null);
+        if (!check?.url || !jobId || input.checks.length !== 1) {
+          return yield* new GitHubDeliveryRefusedError({
+            detail: "Select one GitHub Actions job.",
+          });
+        }
+        yield* retryJob(input.host, root, jobId, input.expectedHeadSha, check.url);
+        return [{ name: check.name, rerun: true, detail: null }];
+      }
       const located = yield* Effect.forEach(
         input.checks,
         (check): Effect.Effect<LocatedCheckJob, GitHubPullRequestApiError> => {
@@ -3612,7 +3771,7 @@ export const make = Effect.gen(function* () {
         byRun.set(entry.runId, [...(byRun.get(entry.runId) ?? []), entry]);
       }
       const post = (path: string) =>
-        api.rest({ host: input.host, operation: "rerunChecks", method: "POST", path }).pipe(
+        postRerun(api.rest, input.host, path).pipe(
           Effect.as<string | null>(null),
           Effect.catchTags({
             GitHubApiNotFoundError: (error) => Effect.succeed(error.withinRepository),

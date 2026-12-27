@@ -274,6 +274,7 @@ export interface ProviderChangeRequestStat {
 }
 
 export interface ProviderChangeRequestDetail extends ProviderChangeRequest {
+  readonly canRerunChecks?: boolean;
   readonly maintainerCanModify?: boolean;
   readonly headSha?: string | null;
   readonly body: string;
@@ -647,6 +648,7 @@ export interface PullRequestProviderApi {
       readonly expectedStackHeads?: ReadonlyArray<PullRequestStackHead>;
       /** Hosts that can pin a merge to a head commit do; the caller has already checked it. */
       readonly expectedHeadSha?: string;
+      readonly expectedBaseBranch?: string;
       readonly removeAgentCreditsOnMerge?: boolean;
       readonly mergeMethod?: PullRequestMergeMethod;
       readonly updateMethod?: PullRequestUpdateMethod;
@@ -663,7 +665,10 @@ export interface PullRequestProviderApi {
 
   /** Re-runs the named checks' jobs. A check the host cannot re-run gets a `detail`. */
   readonly rerunChecks?: (
-    input: ProviderRepositoryRef & { readonly checks: ReadonlyArray<ProviderCheckReference> },
+    input: ProviderRepositoryRef & {
+      readonly checks: ReadonlyArray<ProviderCheckReference>;
+      readonly expectedHeadSha?: string;
+    },
   ) => Effect.Effect<ReadonlyArray<ProviderCheckRerun>, PullRequestProviderError>;
 
   /** Requires edit capability and at least one field. */
