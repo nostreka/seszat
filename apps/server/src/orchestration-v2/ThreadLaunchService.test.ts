@@ -997,7 +997,10 @@ it.effect("revokes only the work that still belongs to the link session", () => 
       createdBy: "agent",
       creationSource: "mcp",
     });
-    const before = yield* threads.getThreadProjection(target.threadId);
+    // Launch acknowledges the message before its workspace is ready. Revoke
+    // the link with the same set of running and queued turns on every host.
+    for (const { threadId } of [other, adopted, owner]) yield* preparationSettled(threadId);
+    const before = yield* preparationSettled(target.threadId);
     assert.deepEqual(
       before.runs.map((run) => run.status),
       ["starting", "queued"],
