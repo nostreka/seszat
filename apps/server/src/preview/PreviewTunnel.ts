@@ -60,6 +60,11 @@ export class PreviewTunnelConnectError extends Schema.TaggedError<PreviewTunnelC
 export class PreviewTunnel extends Context.Service<
   PreviewTunnel,
   {
+    /** Checks whether tunnelling to `port` is currently permitted (enabled and not `servedPort`). */
+    readonly assertAllowed: (input: {
+      readonly port: number;
+      readonly servedPort: number | undefined;
+    }) => Effect.Effect<void, PreviewTunnelDisabledError | PreviewTunnelPortRefusedError>;
     /** Connects to a loopback port. `servedPort` is the port the request arrived on. */
     readonly connect: (input: {
       readonly port: number;
@@ -103,14 +108,20 @@ const make = Effect.gen(function* () {
     return { reader: yield* socket.reader, writer: yield* socket.writer };
   });
 
+  const assertAllowed: PreviewTunnel["Service"]["assertAllowed"] = Effect.fn(
+    "PreviewTunnel.assertAllowed",
+  )(function* ({ port, servedPort }) {
+    if (!(yield* enabled)) return yield* new PreviewTunnelDisabledError();
+    // Tunnelling to this server would hand the page an unauthenticated loopback client.
+    if (port === servedPort) {
+      return yield* new PreviewTunnelPortRefusedError({ port });
+    }
+  });
+
   const connect: PreviewTunnel["Service"]["connect"] = Effect.fn("PreviewTunnel.connect")(
     function* ({ port, servedPort }) {
       yield* Effect.annotateCurrentSpan({ port });
-      if (!(yield* enabled)) return yield* new PreviewTunnelDisabledError();
-      // Tunnelling to this server would hand the page an unauthenticated loopback client.
-      if (port === servedPort) {
-        return yield* new PreviewTunnelPortRefusedError({ port });
-      }
+      yield* assertAllowed({ port, servedPort });
       return yield* dial("127.0.0.1", port).pipe(
         Effect.catch(() => dial("::1", port)),
         Effect.mapError((cause) => new PreviewTunnelConnectError({ port, cause })),
@@ -118,7 +129,7 @@ const make = Effect.gen(function* () {
     },
   );
 
-  return PreviewTunnel.of({ connect, watchTurnedOff });
+  return PreviewTunnel.of({ assertAllowed, connect, watchTurnedOff });
 });
 
 export const layer = Layer.effect(PreviewTunnel, make);

@@ -1,5 +1,6 @@
 import {
   CommandId,
+  EnvironmentPortTarget,
   type PreviewRequestTakeoverInput,
   type RemoteBrowserDescriptor,
   RunId,
@@ -9,20 +10,27 @@ import {
   type PreviewAutomationRequest as Request,
   type PreviewAutomationStatus,
 } from "@seszat/contracts";
-import { normalizePreviewUrl } from "@seszat/shared/preview";
-import { Effect, Stream } from "effect";
+import { isLoopbackUrl, normalizePreviewUrl } from "@seszat/shared/preview";
+import { Effect, Schema, Stream } from "effect";
 import { authorizeOwnerBrowser } from "../mcp/BrowserTabs.ts";
+import type { McpThreadInvocationScope } from "../mcp/McpInvocationContext.ts";
 import { PreviewAutomationBroker } from "../mcp/PreviewAutomationBroker.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
 import {
   browserCatalog,
   browserOrigin,
   controls,
+  isDevOrigin,
   origin,
   navStatus,
   type Tab,
 } from "./BrowserCatalog.ts";
 import { BrowserRefused, connectBrowser, LostReply, TabClosed } from "./BrowserConnection.ts";
+import {
+  type BrowserDevTunnel,
+  normalizeDevServerPath,
+  openBrowserDevTunnel,
+} from "./BrowserDevTunnel.ts";
 import { browserDownloads } from "./BrowserDownloads.ts";
 import {
   changed,
@@ -35,6 +43,7 @@ import {
 } from "./GeckoAutomation.ts";
 import { pageRequests, type Command } from "@seszat/sdk/gecko";
 import { PreviewManager } from "./Manager.ts";
+import { PreviewTunnel } from "./PreviewTunnel.ts";
 import { type ServerBrowser, ServerBrowserTabNotFoundError } from "./ServerBrowser.ts";
 import { BrowserControlInterrupted } from "./SessionControl.ts";
 import {
@@ -45,12 +54,24 @@ import {
 
 type Channel = ReturnType<typeof connectBrowser>;
 type Binding = { run: RunId; channel: Channel };
+const MAX_DEV_TUNNELS = 36;
+const isPortTarget = Schema.is(EnvironmentPortTarget);
 const offline = () => new Error("Browser is offline. Reconnect and check preview_status.");
 const inactive = () => new BrowserControlInterrupted({ reason: "interrupted" });
 const publicOnly = () =>
   unsupported(
-    "Remote Firefox opens only public HTTPS pages. For a development server on this host, call preview_open with target:{kind:'environment-port',port} and no tabId.",
+    "Remote Firefox opens public HTTPS pages, or HTTP dev servers on a new tab when supported. For a development server on this host, call preview_open with target:{kind:'environment-port',port} and no tabId.",
   );
+const devNavigateUnsupported = () =>
+  unsupported(
+    "Remote Firefox cannot navigate a tab to an environment-port or loopback URL. Call preview_open without tabId to open a dev server in a new tab, or navigate within a dev-server tab using its http://nostreka-....localhost:<port> URL.",
+  );
+const devExistingTabUnsupported = () =>
+  unsupported(
+    "Remote Firefox opens a development server only in a new tab. Call preview_open without tabId.",
+  );
+const devHttpsUnsupported = () =>
+  unsupported("Remote Firefox tunnels only HTTP development servers, not HTTPS loopback.");
 const held = () => new BrowserControlInterrupted({ reason: "humanControl" });
 
 function passkeyStatus(tab?: Tab) {
@@ -102,10 +123,13 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
   environment: EnvironmentId,
   path: string,
   dir: string,
+  servedPort?: number,
 ) {
   const broker = yield* PreviewAutomationBroker;
   const manager = yield* PreviewManager;
   const threads = yield* ThreadManagementService;
+  const tunnel = yield* PreviewTunnel;
+  const serviceScope = yield* Effect.scope;
   const run = Effect.runPromiseWith(yield* Effect.context<never>());
   const catalog = yield* Effect.promise(() => browserCatalog(dir, environment));
   const downloads = yield* browserDownloads;
@@ -115,6 +139,64 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
   const active = new Map<ThreadId, Binding>();
   const cancelling = new Map<ThreadId, Promise<void>>();
   const queue = new Map<ThreadId, Promise<void>>();
+  const devTunnels = new Map<string, BrowserDevTunnel>();
+  const inFlightDevTunnels = new Set<BrowserDevTunnel>();
+
+  function closeDevTunnel(tabId: string) {
+    const entry = devTunnels.get(tabId);
+    if (!entry) return;
+    devTunnels.delete(tabId);
+    void entry.close();
+  }
+  function closeThreadDevTunnels(thread: ThreadId) {
+    for (const [tabId, entry] of devTunnels) {
+      if (entry.threadId === thread) closeDevTunnel(tabId);
+    }
+  }
+  function closeAllDevTunnels() {
+    for (const entry of inFlightDevTunnels) void entry.close();
+    inFlightDevTunnels.clear();
+    for (const tabId of devTunnels.keys()) closeDevTunnel(tabId);
+  }
+  function checkDevTab(tab: Tab, sceneUrl?: string) {
+    const tabId = tab.descriptor.tab;
+    const entry = devTunnels.get(tabId);
+    if (!entry) return;
+    const record = tab.record;
+    if (entry.isClosed() || tab.state === "expired" || record?.private) {
+      closeDevTunnel(tabId);
+      return;
+    }
+    if (!record) return;
+    const matchOrigin = (reported: string) => {
+      if (!isDevOrigin(reported)) return false;
+      const parsed = browserOrigin(reported)!;
+      if (entry.origin === null) entry.origin = parsed;
+      return entry.origin === parsed;
+    };
+    if (record.origin !== null) {
+      if (!matchOrigin(record.origin)) {
+        closeDevTunnel(tabId);
+        return;
+      }
+    } else if (tab.state === "live" && entry.origin !== null) {
+      closeDevTunnel(tabId);
+      return;
+    }
+    if (typeof sceneUrl === "string" && sceneUrl.length > 0 && !matchOrigin(sceneUrl)) {
+      closeDevTunnel(tabId);
+    }
+  }
+  function syncDevTunnels() {
+    for (const tabId of devTunnels.keys()) {
+      const tab = catalog.tabs.get(tabId);
+      if (!tab || tab.state === "expired") {
+        closeDevTunnel(tabId);
+        continue;
+      }
+      checkDevTab(tab, tab.automation?.scene.url);
+    }
+  }
 
   // A tab can outlive a provider run and even the server. Look up its question on the
   // owning thread, never the parent where the tab happens to be displayed.
@@ -241,6 +323,7 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
   // The parent of a deleted subagent can no longer be looked up, so find the row by its tab.
   async function dropRow(descriptor: RemoteBrowserDescriptor) {
     const { tab: tabId, thread } = descriptor;
+    closeDevTunnel(tabId);
     await dismissPage(descriptor);
     await downloads.discard(tabId);
     const { sessions } = await run(manager.list({}));
@@ -294,11 +377,34 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
       channel = connectBrowser(path, environment, { thread, run }, () => {
         channel = undefined;
         active.clear();
+        closeAllDevTunnels();
         catalog.offline();
         if (!stopped) for (const id of projected) void project(id).catch(() => {});
       });
     return channel;
   }
+  const probeDevServers = (scope: McpThreadInvocationScope) =>
+    Effect.promise(async () => {
+      if (stopped) return false;
+      const existing = channel;
+      if (existing) {
+        try {
+          await existing.ready;
+          return existing === channel && existing.devServers;
+        } catch {
+          return false;
+        }
+      }
+      const thread = scope.thread.threadId;
+      const runId = scope.thread.previewExecutor?.runId ?? null;
+      try {
+        const socket = connect(thread, runId);
+        await socket.ready;
+        return socket === channel && socket.devServers;
+      } catch {
+        return false;
+      }
+    });
 
   // Retire authority immediately, independently of any in-flight Gecko command.
   // A successor waits for the host's ordered cancellation or a dead channel.
@@ -338,6 +444,7 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
     Effect.catch(() =>
       Effect.sync(() => {
         stopped = true;
+        closeAllDevTunnels();
         channel?.close();
       }),
     ),
@@ -346,6 +453,7 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
   yield* Effect.addFinalizer(() =>
     Effect.sync(() => {
       stopped = true;
+      closeAllDevTunnels();
       channel?.close();
     }),
   );
@@ -400,28 +508,70 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
     if (open && input.profileId !== undefined)
       throw unsupported("Remote Firefox has no server profiles. Omit profileId.");
     const target = input.target as { kind?: string; url?: string } | undefined;
-    if (
-      (open || operation === "navigate") &&
-      target !== undefined &&
-      (target?.kind !== "url" || typeof target.url !== "string")
-    )
-      throw publicOnly();
-    const requestedUrl = target?.url ?? input.url;
-    const url = typeof requestedUrl === "string" ? normalizePreviewUrl(requestedUrl) : undefined;
-    if (url && URL.parse(url)?.protocol !== "https:") throw publicOnly();
+    let devRequest: { readonly port: number; readonly path: string } | undefined;
+    let url: string | undefined;
+    if (open || operation === "navigate") {
+      if (target !== undefined) {
+        if (target.kind === "url" && typeof target.url === "string") {
+          url = normalizePreviewUrl(target.url);
+        } else if (isPortTarget(target)) {
+          if (operation === "navigate") throw devNavigateUnsupported();
+          if (target.protocol !== undefined && target.protocol !== "http")
+            throw devHttpsUnsupported();
+          if (req.tabIdExplicit === true) throw devExistingTabUnsupported();
+          const devPath = normalizeDevServerPath(target.path);
+          if (devPath === null) throw unsupported("Invalid development server path.");
+          devRequest = { port: target.port, path: devPath };
+        } else {
+          throw operation === "navigate" ? devNavigateUnsupported() : publicOnly();
+        }
+      } else if (typeof input.url === "string") {
+        url = normalizePreviewUrl(input.url);
+      }
+      if (url !== undefined) {
+        const parsed = URL.parse(url);
+        if (parsed?.protocol === "https:") {
+          // Public HTTPS page.
+        } else if (isDevOrigin(url)) {
+          // Allowed only when targeting an existing tab with the exact same dev origin.
+        } else if (
+          parsed?.protocol === "http:" &&
+          isLoopbackUrl(parsed) &&
+          !parsed.hostname.endsWith(".localhost")
+        ) {
+          if (operation === "navigate") throw devNavigateUnsupported();
+          if (req.tabIdExplicit === true) throw devExistingTabUnsupported();
+          if (parsed.username !== "" || parsed.password !== "") throw publicOnly();
+          const devPort = Number(parsed.port) || 80;
+          const devPath = normalizeDevServerPath(parsed.pathname + parsed.search + parsed.hash);
+          if (devPath === null) throw unsupported("Invalid development server path.");
+          devRequest = { port: devPort, path: devPath };
+          url = undefined;
+        } else {
+          throw publicOnly();
+        }
+      }
+    }
+    const freshDevOpen = devRequest !== undefined;
     const submitted = channel;
     // Opening an address must not navigate the person's own page unless the agent names it.
     const reusable = (t: Tab) => !open || !t.personal || req.tabIdExplicit === true;
     const requested = (tabs: Tab[]) =>
-      tabs.some((t) => t.descriptor.tab === req.tabId && !reusable(t)) ? undefined : req.tabId;
+      freshDevOpen
+        ? undefined
+        : tabs.some((t) => t.descriptor.tab === req.tabId && !reusable(t))
+          ? undefined
+          : req.tabId;
     const previouslyAvailable = catalog.owned(thread).filter((t) => t.state !== "expired");
     const priorId = requested(previouslyAvailable);
     const candidates = previouslyAvailable.filter(reusable);
-    const prior = priorId
-      ? candidates.find((t) => t.descriptor.tab === priorId)
-      : candidates.length === 1 && !(open && input.reuseExistingTab === false)
-        ? candidates[0]
-        : undefined;
+    const prior = freshDevOpen
+      ? undefined
+      : priorId
+        ? candidates.find((t) => t.descriptor.tab === priorId)
+        : candidates.length === 1 && !(open && input.reuseExistingTab === false)
+          ? candidates[0]
+          : undefined;
     const generation = prior?.record?.generation;
     return enqueue(thread, async () => {
       const binding = await bind(req);
@@ -438,8 +588,15 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
         return reply;
       };
       try {
+        if (devRequest !== undefined) {
+          if (!socket.devServers) throw publicOnly();
+          if (devTunnels.size + inFlightDevTunnels.size >= MAX_DEV_TUNNELS)
+            throw new Error("Too many open development server tabs.");
+          await run(tunnel.assertAllowed({ port: devRequest.port, servedPort }));
+        }
         const { meta } = await send({ op: "catalog" });
         const online = catalog.reconcile(thread, meta);
+        syncDevTunnels();
         for (const t of previouslyAvailable) {
           if (t.state === "expired") await downloads.discard(t.descriptor.tab);
         }
@@ -450,7 +607,7 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
         const wanted = requested(all);
         let tab = wanted ? all.find((t) => t.descriptor.tab === wanted) : undefined;
         if (wanted && (!tab || tab.state === "expired")) throw missing();
-        if (!wanted && (!open || input.reuseExistingTab !== false)) {
+        if (!freshDevOpen && !wanted && (!open || input.reuseExistingTab !== false)) {
           if (available.length > 1 && operation !== "status")
             throw new BrowserControlInterrupted({ reason: "tabRequired" });
           tab = available.find(controls) ?? available.find((t) => t.record) ?? available[0];
@@ -460,15 +617,68 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
           if (operation === "status") return { ...status(all), available: online };
           if (!open || req.pageGuard) throw missing();
           if (prior || (submitted && submitted !== socket)) throw changed();
-          const reply = await send({ op: "open", ...(url ? { url } : {}) });
-          tab = catalog.accept(thread, reply.meta.record);
-          await catalog.flush();
-          if (controls(tab)) {
-            tab.automation = geckoAutomation(tab.descriptor.tab, crypto.randomUUID() + "-");
-            tab.automation.update({ op: "go" }, reply.meta);
+          if (url !== undefined && isDevOrigin(url)) throw devNavigateUnsupported();
+          if (devRequest !== undefined) {
+            const devTunnel = await run(
+              openBrowserDevTunnel({
+                tunnel,
+                port: devRequest.port,
+                servedPort,
+                threadId: thread,
+                parentScope: serviceScope,
+                onClosed: () => {
+                  inFlightDevTunnels.delete(devTunnel);
+                  for (const [id, entry] of devTunnels) {
+                    if (entry === devTunnel) devTunnels.delete(id);
+                  }
+                },
+              }),
+            );
+            inFlightDevTunnels.add(devTunnel);
+            let reply: Awaited<ReturnType<typeof send>>;
+            try {
+              reply = await send({
+                op: "open",
+                dev: {
+                  socket: devTunnel.socketPath,
+                  port: devRequest.port,
+                  path: devRequest.path,
+                },
+              });
+              tab = catalog.accept(thread, reply.meta.record);
+            } catch (error) {
+              inFlightDevTunnels.delete(devTunnel);
+              await devTunnel.close();
+              throw error;
+            }
+            inFlightDevTunnels.delete(devTunnel);
+            if (!devTunnel.isClosed()) {
+              devTunnels.set(tab.descriptor.tab, devTunnel);
+              checkDevTab(tab, reply.meta.url);
+            }
+            await catalog.flush();
+            if (controls(tab)) {
+              tab.automation = geckoAutomation(tab.descriptor.tab, crypto.randomUUID() + "-");
+              tab.automation.update({ op: "go" }, reply.meta);
+            }
+          } else {
+            const reply = await send({ op: "open", ...(url ? { url } : {}) });
+            tab = catalog.accept(thread, reply.meta.record);
+            await catalog.flush();
+            if (controls(tab)) {
+              tab.automation = geckoAutomation(tab.descriptor.tab, crypto.randomUUID() + "-");
+              tab.automation.update({ op: "go" }, reply.meta);
+            }
           }
         } else {
           const t = tab;
+          if (url !== undefined && isDevOrigin(url)) {
+            const activeDevOrigin =
+              devTunnels.get(t.descriptor.tab)?.origin ??
+              (isDevOrigin(origin(t)) ? origin(t) : null);
+            if (!activeDevOrigin || browserOrigin(url) !== activeDevOrigin)
+              throw devNavigateUnsupported();
+          }
           if (
             !read &&
             (submitted !== socket || !prior || prior !== t || t.record?.generation !== generation)
@@ -486,6 +696,7 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
             const { meta } = await send({ op: "close", ...identity });
             if (meta.closed !== true || meta.tab !== tabId)
               throw new Error("Browser did not confirm closure.");
+            closeDevTunnel(tabId);
             await dismissPage(t.descriptor);
             catalog.discard(t);
             await downloads.discard(tabId);
@@ -499,6 +710,7 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
             const commandReply = async (command: Command) => {
               const reply = await send({ op: "command", ...identity, command });
               catalog.accept(thread, reply.meta.record, t);
+              checkDevTab(t, reply.meta.url);
               if (!controls(t) || t.record?.generation !== identity.generation) {
                 await project(thread);
                 throw inactive();
@@ -534,7 +746,7 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
                   if (error.code !== "request") throw error;
                 }
               }
-              if (!site) throw unsupported("Open a public HTTPS page before asking for help.");
+              if (!site) throw unsupported("Open a page in remote Firefox before asking for help.");
               await current();
               await run(
                 threads.dispatch({
@@ -568,6 +780,7 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
                 );
                 if (list) entries = reply.meta.downloads;
                 automation.update(command, reply.meta);
+                checkDevTab(t, reply.meta.url);
                 return reply;
               },
             );
@@ -606,6 +819,8 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
         // Only this tab is gone. The others stay as they are.
         // The person can also end an invitation during an action.
         const refused = error instanceof BrowserRefused;
+        if (refused && (error.code === "revoked" || error.code === "expired") && prior)
+          closeDevTunnel(prior.descriptor.tab);
         if (error instanceof TabClosed || (refused && prior?.personal)) await refresh(thread);
         else if (refused) {
           catalog.offline(thread);
@@ -637,6 +852,7 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
           if (!snapshot || replacement !== active.get(thread)) throw error;
           await check(req);
           catalog.reconcile(thread, snapshot.meta);
+          syncDevTunnels();
           await catalog.flush();
           await project(thread);
           if (outcome?.meta.disposition === "completed")
@@ -651,7 +867,12 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
 
   yield* serveGeckoAutomation(
     environment,
-    { personalBrowser: true, authorize: authorizeOwnerBrowser(threads.getThreadShell, "browser") },
+    {
+      personalBrowser: true,
+      authorize: authorizeOwnerBrowser(threads.getThreadShell, "browser"),
+      devServers: () => channel?.devServers === true,
+      probeDevServers,
+    },
     execute,
     (id) => {
       connectionId = id;
@@ -682,6 +903,7 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
         const identity = { browser, worker, tab: tabId, generation };
         const { meta } = await socket.send({ op: "close", thread, run: runId, ...identity });
         if (meta.closed !== true || meta.tab !== tabId) continue;
+        closeDevTunnel(tabId);
         catalog.discard(t);
         await dropRow(t.descriptor);
       }
@@ -700,6 +922,7 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
       shell.delegatedFrom != null
     ) {
       ownerHoldingPage.delete(thread);
+      closeThreadDevTunnels(thread);
       if (shell) return;
     }
     const closing = !shell?.activeRunId && (await abandoned(shell));
@@ -720,6 +943,7 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
       const { meta } = await socket.send({ op: "catalog", thread, run: runId });
       if (socket !== channel || binding !== active.get(thread)) return;
       catalog.reconcile(thread, meta);
+      syncDevTunnels();
       if (closing) await closeTabs(thread, socket);
       await catalog.flush();
     } catch {
@@ -761,6 +985,7 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
         await enqueue(tab.descriptor.thread, async () => {
           await refresh(tab.descriptor.thread);
           if (tab.state !== "expired") return;
+          closeDevTunnel(tab.descriptor.tab);
           catalog.discard(tab);
           if (!catalog.owned(tab.descriptor.thread).length)
             refreshExpired.delete(tab.descriptor.thread);
