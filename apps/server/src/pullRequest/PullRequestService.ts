@@ -194,13 +194,13 @@ const routingCredential = Context.Reference<{
 
 export function confirmedGitHubMerge(
   input: Pick<PullRequestActionInput, "expectedHeadSha" | "expectedBaseBranch">,
-  summary: Pick<PullRequestSummary, "state" | "baseBranch" | "headSha">,
+  current: Pick<ProviderChangeRequestDetail, "state" | "baseBranch" | "headSha">,
 ) {
   return (
-    summary.state === "merged" &&
-    summary.baseBranch === input.expectedBaseBranch &&
-    summary.headSha !== undefined &&
-    summary.headSha === input.expectedHeadSha
+    current.state === "merged" &&
+    current.baseBranch === input.expectedBaseBranch &&
+    current.headSha !== undefined &&
+    current.headSha === input.expectedHeadSha
   );
 }
 
@@ -2941,14 +2941,26 @@ const make = Effect.gen(function* () {
                       if (input.expectedBaseBranch === undefined || input.action !== "merge")
                         return Effect.fail(error);
                       // A lost mutation reply must never cause a second merge request.
-                      return summaryUncached(input).pipe(
-                        Effect.mapError(() => error),
-                        Effect.flatMap((summary) =>
-                          confirmedGitHubMerge(input, summary)
-                            ? Effect.succeed({ repository: project.repository, summary })
-                            : Effect.fail(error),
-                        ),
-                      );
+                      // GitHub's summary read has no head commit, so confirm from the full read.
+                      return project.api
+                        .getChangeRequest({
+                          cwd: project.project.workspaceRoot,
+                          repository: project.repository,
+                          host: project.host,
+                          number: input.number,
+                        })
+                        .pipe(
+                          observeRead,
+                          Effect.mapError(() => error),
+                          Effect.flatMap(({ value, observedAt }) =>
+                            confirmedGitHubMerge(input, value)
+                              ? Effect.succeed({
+                                  repository: project.repository,
+                                  summary: toSummary(project, value, observedAt),
+                                })
+                              : Effect.fail(error),
+                          ),
+                        );
                     }),
                   ),
               ),
