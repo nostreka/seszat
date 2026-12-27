@@ -98,6 +98,7 @@ export const layer = Layer.effect(
         .pipe(Effect.orElseSucceed(() => null));
       const now = DateTime.formatIso(yield* DateTime.now);
       const attachments: Array<ConversationLocationAttachment> = [];
+      const detachedMissingReferences: string[] = [];
       const currentAttachments = yield* store.attachments(snapshot.threadId);
       const locations = yield* Effect.forEach(
         snapshot.locations,
@@ -119,7 +120,17 @@ export const layer = Layer.effect(
             }
             const location = removed
               ? yield* registry.adopt({ cwd: entry.location.cwd, mode: "working" })
-              : yield* registry.resolveCurrent(entry.location, entry.role);
+              : yield* registry.resolveCurrent(entry.location, entry.role).pipe(
+                  Effect.catchIf(
+                    (error) => entry.role === "reference" && error.directoryMissing,
+                    () => Effect.succeed(null),
+                  ),
+                );
+            if (location === null) {
+              attachments.push({ ...attachment, detachedAt: now });
+              detachedMissingReferences.push(entry.location.cwd);
+              return null;
+            }
             const { instructionsError: _, ...known } = entry;
             // A slow disk or an outgrown folder must not cost the thread its message. What was
             // recorded for a removed folder says nothing about the one recreated in its place.
@@ -140,7 +151,11 @@ export const layer = Layer.effect(
           }),
         { concurrency: 4 },
       );
-      return { locations: locations.filter((entry) => entry !== null), attachments };
+      return {
+        locations: locations.filter((entry) => entry !== null),
+        attachments,
+        detachedMissingReferences,
+      };
     });
 
     return ConversationContextService.of({
@@ -159,7 +174,11 @@ export const layer = Layer.effect(
               const refreshed = yield* refresh(snapshot);
               if (!locationsEqual(refreshed.locations, snapshot.locations)) {
                 snapshot = {
-                  ...snapshot,
+                  threadId: snapshot.threadId,
+                  executionCwd: snapshot.executionCwd,
+                  ...(refreshed.detachedMissingReferences.length > 0
+                    ? { detachedMissingReferences: refreshed.detachedMissingReferences }
+                    : {}),
                   locations: refreshed.locations,
                   revision: snapshot.revision + 1,
                   createdAt: DateTime.formatIso(yield* DateTime.now),

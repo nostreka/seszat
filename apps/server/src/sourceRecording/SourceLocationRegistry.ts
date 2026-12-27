@@ -12,6 +12,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
@@ -25,7 +26,16 @@ import { SourceLocationStore } from "./SourceLocationStore.ts";
 export class SourceLocationRegistryError extends Schema.TaggedError<SourceLocationRegistryError>()(
   "SourceLocationRegistryError",
   { operation: Schema.String, cwd: Schema.String, message: Schema.String, cause: Schema.Defect() },
-) {}
+) {
+  /** A missing Git directory or marker does not mean the checkout itself is gone. */
+  get directoryMissing(): boolean {
+    return (
+      PlatformError.isPlatformError(this.cause) &&
+      this.cause.reason._tag === "NotFound" &&
+      this.cause.reason.pathOrDescriptor === this.cwd
+    );
+  }
+}
 
 export class SourceLocationRegistry extends Context.Service<
   SourceLocationRegistry,
