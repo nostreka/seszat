@@ -1902,14 +1902,22 @@ it.live(
   "delegated continuation exposes CodexAppServerRequestError in task_status and timeline and retries on the same child",
   () =>
     Effect.gen(function* () {
-      const server = yield* restartedServer(2);
+      const server = yield* restartedServer(1);
       yield* Effect.gen(function* () {
         const engine = yield* Orchestrator.OrchestratorV2;
         const mcp = yield* OrchestratorMcp.OrchestratorMcpService;
         yield* EffectWorker.runDaemon.pipe(Effect.forkScoped);
 
-        // Initial delegation completes on the child thread.
+        // Finish the parent first so the child result always wakes it in a new turn.
+        // A separate user message could race that wake for the second provider turn.
+        yield* server.holdNext;
         const { childThreadId } = yield* delegate(server);
+        yield* server.releaseNext;
+        const parent = engine.getThreadProjection(threadId);
+        yield* server.eventually(parent, (projection) => projection.runs[0]?.checkpointId != null);
+
+        // Keep the wake running while the parent retries the same child.
+        yield* server.holdNext;
         yield* server.release;
         const child = engine.getThreadProjection(childThreadId);
         const initialChild = yield* server.eventually(
@@ -1917,19 +1925,11 @@ it.live(
           (projection) =>
             projection.runs[0]?.status === "completed" && projection.runs[0]?.checkpointId != null,
         );
-        yield* server.eventually(
-          engine.getThreadProjection(threadId),
-          (projection) => projection.runs[0]?.checkpointId != null,
-        );
-
-        // Hold the parent in an active run while it retries the delegated child.
-        yield* server.holdNext;
-        yield* server.send(threadId, "second", "user");
-        yield* server.eventually(
-          engine.getThreadProjection(threadId),
+        const activeParent = yield* server.eventually(
+          parent,
           (projection) => projection.providerTurns[1]?.status === "running",
         );
-        const taskId = (yield* engine.getThreadProjection(threadId)).subagents[0]!.id;
+        const taskId = activeParent.subagents[0]!.id;
         const initialProviderThreadId = initialChild.runs[0]!.providerThreadId;
 
         // Fail the next turn start on the child with a CodexAppServerRequestError.
@@ -2005,10 +2005,7 @@ it.live(
         assert.deepEqual(recoveredChild.thread.modelSelection, modelSelection);
 
         yield* server.releaseNext;
-        yield* server.eventually(
-          engine.getThreadProjection(threadId),
-          (projection) => projection.runs[1]?.checkpointId != null,
-        );
+        yield* server.eventually(parent, (projection) => projection.runs[1]?.checkpointId != null);
       }).pipe(Effect.scoped, Effect.provide(taskMcp), Effect.provide(server.layer));
     }),
   30_000,

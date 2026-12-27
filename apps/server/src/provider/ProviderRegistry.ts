@@ -442,7 +442,11 @@ const carrySavedAntigravityAccount = (
   return { auth, status };
 };
 
-/** One failed check after a ready one is often transient, so its retained catalog stays offered. */
+/**
+ * One failed check after a ready one is often transient, so its retained catalog stays offered.
+ * Codex warns only when it answered but its model list timed out, as on a busy machine, so its
+ * catalog also outlives repeated warnings. Other drivers can warn about a lost sign-in.
+ */
 const retainsReadyCatalog = (
   previousProvider: ServerProvider,
   nextProvider: ServerProvider,
@@ -455,9 +459,10 @@ const retainsReadyCatalog = (
   nextProvider.auth.status !== "unauthenticated" &&
   models.length > 0 &&
   (previousProvider.status === "ready" ||
-    // Usage and metadata updates republish the same check.
     (previousProvider.modelsRetained === true &&
-      previousProvider.checkedAt === nextProvider.checkedAt));
+      ((nextProvider.driver === ProviderDriverKind.make("codex") && status === "warning") ||
+        // Usage and metadata updates republish the same check.
+        previousProvider.checkedAt === nextProvider.checkedAt)));
 
 export const mergeProviderSnapshot = (
   previousProvider: ServerProvider | undefined,

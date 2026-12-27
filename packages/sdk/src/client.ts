@@ -816,6 +816,8 @@ export const makeSeszatEffectClient = Effect.fn("SeszatSdk.makeSeszatEffectClien
         connection.request(ORCHESTRATION_V2_WS_METHODS.getThreadTitles, { threadIds }),
       getLinkMetadata: (threadIds: ReadonlyArray<ThreadId>) =>
         connection.request(ORCHESTRATION_V2_WS_METHODS.getThreadLinkMetadata, { threadIds }),
+      getTurnUsage: (input: SdkRpcInput<typeof ORCHESTRATION_V2_WS_METHODS.getThreadTurnUsage>) =>
+        connection.request(ORCHESTRATION_V2_WS_METHODS.getThreadTurnUsage, input),
       create: createThread,
       send: sendMessage,
       wait: waitForThread,
@@ -1412,6 +1414,9 @@ export interface SeszatClient {
     readonly getLinkMetadata: (
       threadIds: ReadonlyArray<ThreadId>,
     ) => Promise<SdkRpcSuccess<typeof ORCHESTRATION_V2_WS_METHODS.getThreadLinkMetadata>>;
+    readonly getTurnUsage: (
+      input: SdkRpcInput<typeof ORCHESTRATION_V2_WS_METHODS.getThreadTurnUsage>,
+    ) => Promise<SdkRpcSuccess<typeof ORCHESTRATION_V2_WS_METHODS.getThreadTurnUsage>>;
     readonly create: (input?: CreateThreadInput) => Promise<CreateThreadResult>;
     readonly send: (threadId: ThreadId, input: SendMessageInput) => Promise<SendMessageResult>;
     readonly wait: (
@@ -1896,6 +1901,7 @@ export function createSeszatClient(options: SeszatClientOptions): SeszatClient {
       getFamily: (threadId) => run((client) => client.threads.getFamily(threadId)),
       getTitles: (threadIds) => run((client) => client.threads.getTitles(threadIds)),
       getLinkMetadata: (threadIds) => run((client) => client.threads.getLinkMetadata(threadIds)),
+      getTurnUsage: (input) => run((client) => client.threads.getTurnUsage(input)),
       create: async (input) => {
         if (input?.applicationAgentId !== undefined) {
           const entry = registrations.get(input.applicationAgentId);

@@ -539,6 +539,7 @@ export const layer = Layer.effect(
 
             const change = operation.change;
             const requestedAttachments = new Set<CommandId>();
+            const newAttachments = new Set<CommandId>();
             if (change.type === "detach") {
               const target = attachments.find((entry) => entry.id === change.attachmentId);
               if (!target)
@@ -747,7 +748,10 @@ export const layer = Layer.effect(
                   attachedAt: now,
                   detachedAt: null,
                 };
-                if (!existing) attachments.push(attachment);
+                if (!existing) {
+                  attachments.push(attachment);
+                  newAttachments.add(attachment.id);
+                }
                 requestedAttachments.add(attachment.id);
                 locations.set(location.id, location);
                 if (id === operationId) yield* update({ attachmentId: attachment.id });
@@ -806,7 +810,15 @@ export const layer = Layer.effect(
                 };
                 // Publishing selects the revision for later turns. The run active now is
                 // bound only when its agent receives the context, see `change`.
-                yield* store.publish({ operation, attachments, snapshot: published });
+                // Preparing takes minutes. A thread settled meanwhile did not have this folder yet.
+                const attachedAt = DateTime.formatIso(yield* DateTime.now);
+                yield* store.publish({
+                  operation,
+                  attachments: attachments.map((entry) =>
+                    newAttachments.has(entry.id) ? { ...entry, attachedAt } : entry,
+                  ),
+                  snapshot: published,
+                });
               }),
             );
             yield* store.notify(threadId);

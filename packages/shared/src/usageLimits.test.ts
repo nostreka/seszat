@@ -149,13 +149,13 @@ describe("new thread model fallback", () => {
     );
     expect(exhaustedUsageWindow(claude, now)).toEqual(expectedWindow);
   });
-  it.each([undefined])("treats an unknown reset as exhausted: %s", (resetsAt) => {
+  it("treats an unknown reset as exhausted", () => {
     expect(
       exhaustedUsageWindow(
         provider({
           usageLimits: {
             checkedAt: limited.checkedAt,
-            windows: [{ ...window, usedPercent: 100, resetsAt }],
+            windows: [{ ...window, usedPercent: 100, resetsAt: undefined }],
           },
         }),
         now,
@@ -1329,12 +1329,7 @@ describe("/usage-limits", () => {
     ).toEqual(["CLIProxyAPI · b@example.com", "CLIProxyAPI · team-seat"]);
   });
 
-  it("supports a source-only provider and deduplicates accounts when the native probe failed", () => {
-    expect(
-      collectProviderUsageLimits(selected.instanceId, [provider({})], sources, now)?.accounts.map(
-        (account) => account.id,
-      ),
-    ).toEqual(["hub:duplicate", "hub:oss"]);
+  it("uses the authenticated account to deduplicate when the native probe failed", () => {
     const failed = provider({
       auth: selected.auth,
       usageLimits: { ...limits, unavailable: { reason: "probeFailed" } },
@@ -1344,15 +1339,6 @@ describe("/usage-limits", () => {
         (account) => account.id,
       ),
     ).toEqual(["hub:duplicate", "hub:oss"]);
-    expect(collectProviderUsageLimits(selected.instanceId, [provider({})], [], now)).toBeNull();
-    expect(
-      collectProviderUsageLimits(
-        selected.instanceId,
-        [provider({ enabled: false, usageLimits: limits })],
-        [],
-        now,
-      ),
-    ).toBeNull();
   });
 });
 

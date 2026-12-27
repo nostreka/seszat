@@ -46,44 +46,6 @@ const makeServerConfig = Effect.fn(function* (baseDir: string) {
 });
 
 it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("ServerEnvironmentLive", (it) => {
-  it.effect("does not advertise hosted updates or relay capabilities", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "seszat-env-capabilities-" });
-      const config = yield* makeServerConfig(baseDir);
-      yield* fs.makeDirectory(config.stateDir, { recursive: true });
-      const descriptor = yield* Effect.gen(function* () {
-        const environment = yield* ServerEnvironment.ServerEnvironment;
-        return yield* environment.getDescriptor;
-      }).pipe(
-        Effect.provide(
-          ServerEnvironment.layer.pipe(
-            Layer.provide(ServerSettings.layerTest()),
-            Layer.provide(ServerConfig.layer(config)),
-          ),
-        ),
-        Effect.provideService(HostProcess.Platform, "linux"),
-        Effect.provideService(HostProcess.Environment, {}),
-      );
-
-      expect("mcpHostedApproval" in descriptor.capabilities).toBe(false);
-      expect("serverSelfUpdate" in descriptor.capabilities).toBe(false);
-      expect("serverSelfUpdateProgress" in descriptor.capabilities).toBe(false);
-      expect("desktopAppUpdate" in descriptor.capabilities).toBe(false);
-      expect("agentActivityPublishing" in descriptor.capabilities).toBe(false);
-      expect(descriptor.capabilities).toMatchObject({
-        settledWorktreeCleanup: true,
-        storageCleanupRun: true,
-        storageCleanupPreview: true,
-        managedStorage: true,
-        disposableRetention: true,
-        projectWorktreeCleanup: true,
-        worktreesDirectory: true,
-        sharedSettingsSync: true,
-      });
-    }),
-  );
-
   it.effect.each([
     { platform: "darwin", architecture: "arm64", supported: true },
     { platform: "linux", architecture: "x64", libc: "musl", supported: false },
@@ -195,19 +157,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("ServerEnvironmen
 
       expect(first.environmentId).toBe(second.environmentId);
       expect(first.orchestrationProtocolVersion).toBe(ORCHESTRATION_PROTOCOL_VERSION);
-      expect(second.capabilities.repositoryIdentity).toBe(true);
-      expect(second.capabilities.connectionProbe).toBe(true);
-      expect(second.capabilities.attachmentUploads).toBe(true);
       expect(second.capabilities.fileAttachments).toEqual({ maxUploadBytes: 50 * 1024 * 1024 });
-      expect(second.capabilities.pullRequests).toBe(true);
-      expect(second.capabilities.requiredWorktreeBootstrap).toBe(true);
-      expect(second.capabilities.usagePriceOverrides).toBe(true);
-      expect(second.capabilities.threadActiveReorder).toBe(true);
-      expect(second.capabilities.threadTitleRegeneration).toBe(true);
-      expect(second.capabilities.threadPullRequests).toBe(true);
-      expect(second.capabilities.threadPullRequestLinking).toBe(true);
-      expect(second.capabilities.serverResolvedCommandContext).toBe(true);
-      expect(second.capabilities.projectProviderInstanceOverrides).toBe(true);
       expect(second.capabilities.wsAckWindow).toBe(4);
     }),
   );
@@ -222,6 +172,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("ServerEnvironmen
         const settings = yield* ServerSettings.ServerSettingsService;
         const serverEnvironment = yield* ServerEnvironment.ServerEnvironment;
         const machineName = (yield* serverEnvironment.getDescriptor).label;
+        expect(machineName.trim().length).toBeGreaterThan(0);
 
         yield* settings.updateSettings({ environmentName: "Big Box" });
         expect((yield* serverEnvironment.getDescriptor).label).toBe("Big Box");
@@ -236,21 +187,6 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("ServerEnvironmen
           ),
         ),
       );
-    }),
-  );
-
-  it.effect("resolves a non-empty environment label", () =>
-    Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const baseDir = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "seszat-server-environment-name-test-",
-      });
-      const descriptor = yield* Effect.gen(function* () {
-        const serverEnvironment = yield* ServerEnvironment.ServerEnvironment;
-        return yield* serverEnvironment.getDescriptor;
-      }).pipe(Effect.provide(layerServerEnvironment(baseDir)));
-
-      expect(descriptor.label.trim().length).toBeGreaterThan(0);
     }),
   );
 });

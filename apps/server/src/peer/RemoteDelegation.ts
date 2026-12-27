@@ -1028,19 +1028,85 @@ const make = Effect.gen(function* () {
     Effect.orElseSucceed(() => null),
   );
 
+  // Follow-ups share one thread there. Closing it before every result arrived
+  // would stop the next run. Recheck the parent on every retry after a lost link.
+  const closing = yield* KeyedLock.make<ThreadId>();
+  const closeFinished = Effect.fn("RemoteDelegation.closeFinished")(function* (
+    parentThreadId: ThreadId,
+  ) {
+    const { thread, subagents } = yield* threads.getThreadRecords(parentThreadId, ["subagents"], {
+      remoteTasksForClosureOnly: true,
+    });
+    const children = Map.groupBy(subagents, ({ remoteChild }) =>
+      JSON.stringify([remoteChild!.environmentId, remoteChild!.threadId]),
+    );
+    let retry: OrchestratorMcpFailure | undefined;
+    for (const rows of children.values()) {
+      if (rows.some((row) => row.result === null || row.remoteChild?.stoppedThere === false))
+        continue;
+      const remote = rows[0]!.remoteChild!;
+      const scope = followScope(
+        { threadId: parentThreadId, providerInstanceId: thread.providerInstanceId },
+        remote,
+      );
+      const response = yield* Effect.result(close(scope, remote));
+      if (response._tag === "Failure") {
+        if (!isFinal(response.failure)) retry = response.failure;
+        continue;
+      }
+      for (const task of rows)
+        yield* threads.dispatch({
+          type: "delegated_task.close",
+          parentThreadId,
+          taskId: task.id,
+          commandId: CommandId.make(`command:remote-parent-close:${task.id}`),
+        });
+    }
+    if (retry) return yield* retry;
+  });
+
+  const closeForParent = (id: ThreadId) =>
+    closing
+      .withLock(
+        id,
+        closeFinished(id).pipe(
+          Effect.retry({
+            schedule: followRetry,
+            while: (error) => error._tag === "OrchestratorMcpFailure",
+          }),
+        ),
+      )
+      .pipe(Effect.ignoreCause({ log: true }), Effect.forkIn(followers));
+
   const start: RemoteDelegation["Service"]["start"] = () =>
     forkParked(
       Effect.gen(function* () {
         // A finished task's follower has ended, so a Stop here that owes its
         // thread there a stop starts it again. Started before the scan below;
         // a Stop that slips between the two stays owed for the next start.
-        yield* Stream.runForEach(threads.streamDomainEvents, (event) =>
-          event.type === "subagent.updated" && event.payload.remoteChild?.stoppedThere === false
-            ? followOne(event.threadId, event.payload.id).pipe(Effect.forkIn(followers))
-            : Effect.void,
-        ).pipe(
+        yield* Stream.runForEach(threads.streamDomainEvents, (event) => {
+          if (
+            event.type === "subagent.updated" &&
+            event.payload.remoteChild?.stoppedThere === false
+          )
+            return followOne(event.threadId, event.payload.id).pipe(Effect.forkIn(followers));
+          if (
+            event.type === "thread.settled" ||
+            event.type === "thread.archived" ||
+            (event.type === "subagent.updated" &&
+              event.payload.remoteChild !== undefined &&
+              event.payload.result !== null &&
+              event.payload.closedAt === undefined)
+          )
+            return closeForParent(event.threadId);
+          return Effect.void;
+        }).pipe(
           Effect.ignoreCause({ log: true }),
           Effect.forkIn(followers, { startImmediately: true }),
+        );
+        yield* projections.getClosedParentsWithRemoteTasks.pipe(
+          Effect.flatMap((parents) => Effect.forEach(parents, closeForParent, { discard: true })),
+          Effect.ignoreCause({ log: true }),
         );
         const open = yield* projections.getOpenRemoteDelegatedTasks;
         yield* Effect.forEach(
