@@ -512,6 +512,7 @@ it.effect("only expires a known private temp directory after a fresh owner and p
         "git",
         "link",
         "socket",
+        "pipe",
         "open",
         "resuming",
         "unknown",
@@ -541,6 +542,7 @@ it.effect("only expires a known private temp directory after a fresh owner and p
         { cwd: folder("socket") },
       );
       expect((yield* fs.stat(path.join(folder("socket"), "test.sock"))).type).toBe("Socket");
+      execFileSync("mkfifo", [path.join(folder("pipe"), "connect")]);
       yield* fs.symlink(folder("parent"), path.join(folder("link"), "symlink"));
       const old = new Date(at);
       for (const id of ["git", "link"]) yield* fs.utimes(folder(id), old, old);
@@ -572,10 +574,15 @@ it.effect("only expires a known private temp directory after a fresh owner and p
       // Rebuild the service to simulate restarting after a failed scan.
       const restarted = yield* make;
       const expired = { ...apply, now: now + 31 * 60_000 };
-      expect((yield* restarted(expired)).removed.sort()).toEqual(["child", "link", "socket"]);
+      expect((yield* restarted(expired)).removed.sort()).toEqual([
+        "child",
+        "link",
+        "pipe",
+        "socket",
+      ]);
       for (const id of ids)
         expect(yield* fs.exists(path.join(folder(id), "data"))).toBe(
-          !["child", "link", "socket"].includes(id),
+          !["child", "link", "pipe", "socket"].includes(id),
         );
       expect(yield* fs.readFileString(path.join(folder("parent"), "data"))).toBe("temp");
       expect(
