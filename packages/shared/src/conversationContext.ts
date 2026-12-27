@@ -101,6 +101,11 @@ export function formatConversationContext(
       `Reference ${JSON.stringify(cwd)} was detached because its folder was missing when this revision was captured.`,
     );
   }
+  for (const cwd of snapshot.invalidatedReferences ?? []) {
+    blocks.push(
+      `Reference ${JSON.stringify(cwd)} was detached because its pinned files or identity changed. Attach by repository name to read a clean copy.`,
+    );
+  }
   // Several worktrees of one repository carry byte-identical guidance. Emit that
   // text once and list every source and scope it governs; a scope never widens.
   const inline = new Map<string, InlineGroup>();
@@ -108,6 +113,24 @@ export function formatConversationContext(
     blocks.push(
       `Location ${entry.location.id}: ${JSON.stringify(entry.location.cwd)} (${entry.role}).`,
     );
+    const managed = entry.managedReference;
+    if (managed) {
+      blocks.push(
+        [
+          `Read-only checkout pinned to ${managed.commitSha} (${JSON.stringify(managed.branch)}), checked ${managed.checkedAt}.`,
+          managed.offline
+            ? "OFFLINE: the remote could not be contacted. Newer commits may exist."
+            : "",
+          managed.extraFiles
+            ? "Extra local files are present. Only tracked files belong to this revision."
+            : "",
+          managed.incomplete ? "Submodules or LFS contents are not fully materialized." : "",
+          "Read tracked files directly here. To work on this exact revision, prepare from this location with its full SHA as baseRef. Omit baseRef for the latest default branch.",
+        ]
+          .filter(Boolean)
+          .join(" "),
+      );
+    }
     if (entry.instructionsError !== undefined) {
       blocks.push(
         entry.instructions.length === 0

@@ -16,6 +16,8 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
+import { GitVcsDriver } from "../vcs/GitVcsDriver.ts";
+import { makeManagedReferences } from "./ManagedReferences.ts";
 import { ServerConfig } from "../config.ts";
 import { isScratchFolder } from "../project/ManagedProjectFolders.ts";
 import { SourceLocationRegistry } from "../sourceRecording/SourceLocationRegistry.ts";
@@ -79,7 +81,9 @@ export const layer = Layer.effect(
     const instructions = yield* LocationInstructions;
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const { baseDir } = yield* ServerConfig;
+    const config = yield* ServerConfig;
+    const { baseDir } = config;
+    const managed = makeManagedReferences({ config, git: yield* GitVcsDriver, fs, path });
     const wrap = <A, E>(effect: Effect.Effect<A, E>) =>
       effect.pipe(
         Effect.mapError((error) =>
@@ -99,6 +103,7 @@ export const layer = Layer.effect(
       const now = DateTime.formatIso(yield* DateTime.now);
       const attachments: Array<ConversationLocationAttachment> = [];
       const detachedMissingReferences: string[] = [];
+      const invalidatedReferences: string[] = [];
       const currentAttachments = yield* store.attachments(snapshot.threadId);
       const locations = yield* Effect.forEach(
         snapshot.locations,
@@ -118,6 +123,16 @@ export const layer = Layer.effect(
               attachments.push({ ...attachment, detachedAt: now });
               return null;
             }
+            const checked = entry.managedReference
+              ? yield* managed.inspect(entry.location.cwd, entry.managedReference)
+              : undefined;
+            if (checked === null) {
+              attachments.push({ ...attachment, detachedAt: now });
+              if (yield* managed.missing(entry.location.cwd))
+                detachedMissingReferences.push(entry.location.cwd);
+              else invalidatedReferences.push(entry.location.cwd);
+              return null;
+            }
             const location = removed
               ? yield* registry.adopt({ cwd: entry.location.cwd, mode: "working" })
               : yield* registry.resolveCurrent(entry.location, entry.role).pipe(
@@ -135,10 +150,13 @@ export const layer = Layer.effect(
             // A slow disk or an outgrown folder must not cost the thread its message. What was
             // recorded for a removed folder says nothing about the one recreated in its place.
             const captured = yield* readOrExplain(
-              instructions.read(location),
+              instructions.read(location, !!checked),
               removed ? [] : entry.instructions,
             );
-            if (location.id === entry.location.id) return { ...known, ...captured };
+            if (location.id === entry.location.id) {
+              if (checked) attachments.push({ ...attachment, managedReference: checked });
+              return { ...known, ...captured, ...(checked ? { managedReference: checked } : {}) };
+            }
             const next = continueAsRepository(attachment, location, now);
             attachments.push(next.detached, next.attachment);
             return {
@@ -155,6 +173,7 @@ export const layer = Layer.effect(
         locations: locations.filter((entry) => entry !== null),
         attachments,
         detachedMissingReferences,
+        invalidatedReferences,
       };
     });
 
@@ -179,6 +198,9 @@ export const layer = Layer.effect(
                   ...(refreshed.detachedMissingReferences.length > 0
                     ? { detachedMissingReferences: refreshed.detachedMissingReferences }
                     : {}),
+                  ...(refreshed.invalidatedReferences.length
+                    ? { invalidatedReferences: refreshed.invalidatedReferences }
+                    : {}),
                   locations: refreshed.locations,
                   revision: snapshot.revision + 1,
                   createdAt: DateTime.formatIso(yield* DateTime.now),
@@ -195,6 +217,17 @@ export const layer = Layer.effect(
                 Effect.gen(function* () {
                   if (entry.role === "reference") {
                     if (recorded === null) return;
+                    if (entry.managedReference) {
+                      const state = yield* managed.inspect(
+                        entry.location.cwd,
+                        entry.managedReference,
+                      );
+                      if (!state)
+                        return yield* new ConversationLocationError({
+                          message:
+                            "The pinned repository changed while the run was suspended. Start a new turn to reattach it.",
+                        });
+                    }
                     return yield* registry.validate(entry.location);
                   }
                   // The recorder revalidates the working instance under the repository lock.

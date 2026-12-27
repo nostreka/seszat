@@ -58,12 +58,17 @@ export const ConversationLocationsHandlersLive = ConversationLocationsToolkit.to
       "source" in requested && requested.source.type === "repository"
         ? {
             ...requested,
-            source: {
-              type: "path" as const,
-              cwd: yield* (yield* RepositoryCheckouts)
-                .locate(requested.source.name)
-                .pipe(Effect.mapError(failure)),
-            },
+            source:
+              requested.type === "attach"
+                ? yield* (yield* RepositoryCheckouts)
+                    .referenceSource(requested.source.name)
+                    .pipe(Effect.mapError(failure))
+                : {
+                    type: "path" as const,
+                    cwd: yield* (yield* RepositoryCheckouts)
+                      .locate(requested.source.name)
+                      .pipe(Effect.mapError(failure)),
+                  },
           }
         : (requested as ConversationLocationChange);
     // The tool result carries the context, so the calling run is the one that receives it.

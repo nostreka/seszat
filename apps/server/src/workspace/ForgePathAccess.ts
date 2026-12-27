@@ -5,8 +5,14 @@ import type * as FileSystem from "effect/FileSystem";
 import type * as Path from "effect/Path";
 import type { PlatformError } from "effect/PlatformError";
 import * as Schema from "effect/Schema";
+import { ServerConfig } from "../config.ts";
+import {
+  managedStoreRoot,
+  managedViewRoot,
+} from "../conversationLocations/ManagedReferencePaths.ts";
 
 const FORGE_CHECKOUT_MARKER_FILE = ".git/seszat-forge.json";
+export const MANAGED_REFERENCE_MARKER = ".seszat-managed-references";
 
 export class ForgeMirrorReadOnlyError extends Schema.TaggedError<ForgeMirrorReadOnlyError>()(
   "ForgeMirrorReadOnlyError",
@@ -75,8 +81,44 @@ export function makeForgePathAccess({
       return path.join(yield* resolveTarget(parent, depth, nextVisited), path.basename(absolute));
     }).pipe(Effect.withSpan("ForgePathAccess.resolveTarget"));
 
+  const contains = (root: string, target: string) => {
+    const relative = path.relative(root, target);
+    return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+  };
+  const hasMarker = Effect.fnUntraced(function* (target: string) {
+    let directory = target;
+    while (true) {
+      for (const name of [MANAGED_REFERENCE_MARKER, FORGE_CHECKOUT_MARKER_FILE]) {
+        const marker = yield* fs.stat(path.join(directory, name)).pipe(
+          Effect.catchIf(
+            (error) => error.reason._tag === "NotFound" || error.reason._tag === "BadResource",
+            () => Effect.succeed(null),
+          ),
+        );
+        if (marker !== null) return true;
+      }
+      const parent = path.dirname(directory);
+      if (parent === directory) return false;
+      directory = parent;
+    }
+  });
   const isForgeMirror = Effect.fn("ForgePathAccess.isForgeMirror")(function* (target: string) {
     const canonical = yield* resolveTarget(target);
+    const requested = path.resolve(target);
+    // Both ends matter: deleting an outbound symlink changes the view itself.
+    if (yield* hasMarker(canonical)) return true;
+    if (requested !== canonical && (yield* hasMarker(requested))) return true;
+    // Even a missing marker must not open up this installation's private roots.
+    const config = yield* Effect.serviceOption(ServerConfig);
+    if (Option.isSome(config)) {
+      for (const directory of [
+        managedViewRoot(config.value.worktreesDir),
+        managedStoreRoot(config.value.baseDir),
+      ]) {
+        if (contains(directory, requested) || contains(yield* resolveTarget(directory), canonical))
+          return true;
+      }
+    }
     const root = yield* Config.String("SESZAT_READ_ONLY_ROOT").pipe(Config.option, Effect.orDie);
     if (Option.isSome(root) && root.value !== "") {
       const resolvedRoot =
@@ -89,33 +131,9 @@ export function makeForgePathAccess({
                 }),
               ),
             );
-      const relative = path.relative(resolvedRoot, canonical);
-      if (
-        relative === "" ||
-        (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
-      )
-        return true;
+      if (contains(resolvedRoot, canonical)) return true;
     }
-    let directory = canonical;
-    const targetStat = yield* fs.stat(directory).pipe(
-      Effect.catchIf(
-        (error) => error.reason._tag === "NotFound" || error.reason._tag === "BadResource",
-        () => Effect.succeed(null),
-      ),
-    );
-    if (targetStat !== null && targetStat.type !== "Directory") directory = path.dirname(directory);
-    while (true) {
-      const marker = yield* fs.stat(path.join(directory, FORGE_CHECKOUT_MARKER_FILE)).pipe(
-        Effect.catchIf(
-          (error) => error.reason._tag === "NotFound" || error.reason._tag === "BadResource",
-          () => Effect.succeed(null),
-        ),
-      );
-      if (marker !== null) return true;
-      const parent = path.dirname(directory);
-      if (parent === directory) return false;
-      directory = parent;
-    }
+    return false;
   });
   const assertWritable = Effect.fn("ForgePathAccess.assertWritable")(function* (target: string) {
     if (yield* isForgeMirror(target)) return yield* new ForgeMirrorReadOnlyError({ path: target });

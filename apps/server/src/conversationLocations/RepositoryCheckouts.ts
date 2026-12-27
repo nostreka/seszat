@@ -1,5 +1,11 @@
 import { ConversationLocationError, type SourceLocation } from "@seszat/contracts";
-import { normalizeGitRemoteUrl, parseGitRemoteRepository } from "@seszat/shared/git";
+import * as NodePath from "node:path";
+import { withoutRemoteUrlCredentials } from "@seszat/shared/cloneUrl";
+import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
+import { makeForgePathAccess } from "../workspace/ForgePathAccess.ts";
+import { remoteAddress } from "./ManagedRepositoryGit.ts";
+import { managedStoreRoot } from "./ManagedReferencePaths.ts";
+import { parseGitRemoteRepository } from "@seszat/shared/git";
 import * as HostProcess from "@seszat/shared/HostProcess";
 import { expandHomePath } from "@seszat/provider-core/server/pathExpansion";
 import { resolveProjectSettings } from "@seszat/shared/projectSettings";
@@ -36,7 +42,18 @@ export class RepositoryCheckouts extends Context.Service<
     /** What a reader of this checkout should know about its age, as of the last refresh. */
     readonly notice: (location: SourceLocation) => Effect.Effect<string | null>;
     /** The main checkout of a repository on this machine, cloned when there is none. */
-    readonly locate: (repository: string) => Effect.Effect<string, ConversationLocationError>;
+    readonly referenceSource: (repository: string) => Effect.Effect<
+      {
+        type: "path";
+        cwd: string;
+        managedRepository: string;
+      },
+      ConversationLocationError
+    >;
+    readonly locate: (
+      repository: string,
+      localBase?: string,
+    ) => Effect.Effect<string, ConversationLocationError>;
   }
 >()("@seszat/server/conversationLocations/RepositoryCheckouts") {}
 
@@ -46,6 +63,12 @@ export class RepositoryCheckouts extends Context.Service<
  */
 function repositoryCloneUrl(repository: string): string | null {
   const value = repository.trim();
+  if (
+    value.startsWith("-") ||
+    /[\u0000-\u001f?#]/u.test(value) ||
+    withoutRemoteUrlCredentials(value) !== value
+  )
+    return null;
   // The name also becomes a folder path.
   if (value.split(/[/:]/u).some((segment) => segment === "." || segment === "..")) return null;
   if (parseGitRemoteRepository(value) !== null) return value;
@@ -60,6 +83,28 @@ function repositoryCloneUrl(repository: string): string | null {
         ? `https://github.com/${value}`
         : null;
   return url !== null && parseGitRemoteRepository(url) !== null ? url : null;
+}
+
+// A custom port can name another forge with the same host and paths.
+export function repositoryStorageKey(url: string) {
+  const key = sourceControlDefinitions.repositoryKeyFromRemote(url);
+  const port = /^(ssh|https?|git):\/\//i.test(url) && URL.canParse(url) ? new URL(url).port : "";
+  return port ? key.replace("/", ":" + port + "/") : key;
+}
+
+export function namedReferenceSource(baseDir: string, repository: string) {
+  const remote = repositoryCloneUrl(repository);
+  if (remote === null) return null;
+  const address = remoteAddress(remote);
+  if (!address || address.hasCredentials) return null;
+  const key = NodeCrypto.createHash("sha256")
+    .update(repositoryStorageKey(remote) + "\0" + address.address)
+    .digest("hex");
+  return {
+    type: "path" as const,
+    cwd: NodePath.join(managedStoreRoot(baseDir), key, "repository"),
+    managedRepository: remote,
+  };
 }
 
 // Linked worktrees follow the work on their own branch.
@@ -80,6 +125,18 @@ export const layer = Layer.effect(
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const unreachable = new Set<string>();
+    const access = makeForgePathAccess({ fileSystem: fs, path });
+    const referenceSource = (repository: string) => {
+      const source = namedReferenceSource(config.baseDir, repository);
+      return source === null
+        ? Effect.fail(
+            new ConversationLocationError({
+              message:
+                "This is not a repository name. Use owner/name, host/owner/name or a clone URL without credentials.",
+            }),
+          )
+        : Effect.succeed(source);
+    };
 
     const defaultBranch = Effect.fn("RepositoryCheckouts.defaultBranch")(function* (cwd: string) {
       const remoteName = yield* git.resolvePrimaryRemoteName(cwd);
@@ -179,24 +236,35 @@ export const layer = Layer.effect(
     // One at a time, so a second request finds the clone the first one made.
     const locating = yield* Semaphore.make(1);
     const locate = Effect.fn("RepositoryCheckouts.locate")(
-      function* (repository: string) {
+      function* (repository: string, localBase?: string) {
         const cloneUrl = repositoryCloneUrl(repository);
         if (cloneUrl === null)
           return yield* new ConversationLocationError({
-            message: `'${repository}' is not a repository name. Use owner/name for GitHub, host/owner/name or a clone URL.`,
+            message:
+              "This is not a repository name. Use owner/name for GitHub, host/owner/name or a clone URL without credentials.",
           });
-        const key = normalizeGitRemoteUrl(cloneUrl);
+        const key = repositoryStorageKey(cloneUrl);
         const isRepository = (cwd: string) =>
           fs.exists(path.join(cwd, ".git")).pipe(
-            Effect.flatMap((exists) => (exists ? identities.resolve(cwd) : Effect.succeed(null))),
-            Effect.map((identity) => identity?.canonicalKey === key),
+            Effect.flatMap((exists) => (exists ? access.isForgeMirror(cwd) : Effect.succeed(true))),
+            Effect.flatMap((protectedRoot) =>
+              protectedRoot ? Effect.succeed(null) : identities.resolve(cwd),
+            ),
+            Effect.map(
+              (identity) =>
+                identity !== null && repositoryStorageKey(identity.locator.remoteUrl) === key,
+            ),
             Effect.orElseSucceed(() => false),
           );
         const { preferred, alternate } = yield* cloneDestinations(key);
-        if (preferred && (yield* isRepository(preferred))) return preferred;
-        if (yield* isRepository(alternate)) return alternate;
+        if (!localBase && preferred && (yield* isRepository(preferred))) return preferred;
+        if (!localBase && (yield* isRepository(alternate))) return alternate;
 
         const known = new Map<string, string>();
+        if (localBase) {
+          if (preferred) known.set(preferred, "preferred");
+          known.set(alternate, "alternate");
+        }
         for (const { location, releasePending } of yield* locations.list()) {
           if (releasePending || location.kind !== "git-worktree") continue;
           const common = location.gitCommonDirectory;
@@ -208,6 +276,30 @@ export const layer = Layer.effect(
         const matches = yield* Effect.filter([...known], ([root]) => isRepository(root), {
           concurrency: 4,
         });
+        if (localBase && matches.length > 1) {
+          const found = yield* Effect.filter(matches, ([cwd]) =>
+            git
+              .execute({
+                operation: "RepositoryCheckouts.localBase",
+                cwd,
+                args: [
+                  "rev-parse",
+                  "--verify",
+                  "--quiet",
+                  "--end-of-options",
+                  localBase + "^{commit}",
+                ],
+                allowNonZeroExit: true,
+              })
+              .pipe(Effect.map((result) => result.exitCode === 0)),
+          );
+          if (found.length > 1)
+            return yield* new ConversationLocationError({
+              message:
+                "More than one checkout has this base. Prepare from its explicit local path.",
+            });
+          if (found.length === 1) return found[0]![0];
+        }
         const [latest] = matches.toSorted(([, left], [, right]) => right.localeCompare(left));
         if (latest) return latest[0];
 
@@ -216,6 +308,10 @@ export const layer = Layer.effect(
           (!(yield* fs.exists(preferred)) || (yield* fs.readDirectory(preferred)).length === 0)
             ? preferred
             : alternate;
+        if (yield* access.isForgeMirror(destination))
+          return yield* new ConversationLocationError({
+            message: "The clone destination is read-only.",
+          });
         const cloned = yield* sourceControl.cloneRepository(
           { remoteUrl: cloneUrl, destinationPath: destination },
           { timeoutMs: null },
@@ -230,6 +326,6 @@ export const layer = Layer.effect(
       (effect) => locating.withPermits(1)(effect),
     );
 
-    return RepositoryCheckouts.of({ refresh, notice, locate });
+    return RepositoryCheckouts.of({ refresh, notice, locate, referenceSource });
   }),
 );

@@ -14,6 +14,13 @@ import * as Path from "effect/Path";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerConfig from "../config.ts";
+import {
+  managedDirectoryIdentity,
+  managedStoreRoot,
+  managedViewRef,
+  managedViewRoot,
+} from "../conversationLocations/ManagedReferencePaths.ts";
+import { MANAGED_REFERENCE_MARKER } from "../workspace/ForgePathAccess.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { SourceRecordingService } from "../sourceRecording/SourceRecordingService.ts";
@@ -963,6 +970,7 @@ const retentionFixture = Effect.fn(function* (options?: {
   /** Keeps worktrees and scratch folders in `disk`, as on a machine with a separate work disk. */
   readonly symlinkedFolders?: boolean;
   readonly beforeRemove?: (folder: string) => Effect.Effect<void>;
+  readonly beforeProcessScan?: () => Effect.Effect<void>;
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -1001,7 +1009,10 @@ const retentionFixture = Effect.fn(function* (options?: {
   const service = yield* WorkspaceMaintenanceService.make({
     homeDir: root,
     nowMs: Effect.sync(() => clock.nowMs),
-    processCwds: Effect.sync(() => ({ available: true, cwds: [...busy], reason: null })),
+    processCwds: Effect.gen(function* () {
+      yield* options?.beforeProcessScan?.() ?? Effect.void;
+      return { available: true, cwds: [...busy], reason: null };
+    }),
     disk: Effect.succeed({ freeBytes: 1, totalBytes: 2, used: 0.5 }),
   }).pipe(
     Effect.provide(
@@ -1020,6 +1031,241 @@ const retentionLayer = Layer.mergeAll(
   ProcessRunner.layer.pipe(Layer.provideMerge(NodeServices.layer)),
   NodeCrypto.layer,
   SqlitePersistence.layerMemory,
+);
+
+const referenceFixture = Effect.fn(function* (beforeProcessScan?: () => Effect.Effect<void>) {
+  const fixture = yield* retentionFixture({
+    symlinkedFolders: true,
+    ...(beforeProcessScan && { beforeProcessScan }),
+  });
+  const { root, repo, fs, path, sql, clock, git } = fixture;
+  const views = managedViewRoot(yield* fs.realPath(path.join(root, "worktrees")));
+  const stores = managedStoreRoot(root);
+  const store = path.join(stores, "key", "repository");
+  for (const dir of [views, stores]) {
+    yield* fs.makeDirectory(dir);
+    yield* fs.writeFileString(path.join(dir, MANAGED_REFERENCE_MARKER), "");
+  }
+  git(root, "clone", "-q", "--no-checkout", repo, store);
+  const sha = git(store, "rev-parse", "HEAD").trim();
+  const ago = (hours: number) => new Date(clock.nowMs - hours * 3_600_000).toISOString();
+  const createView = Effect.fn(function* (name: string) {
+    const cwd = path.join(views, name);
+    const ref = managedViewRef(cwd);
+    git(store, "update-ref", ref, sha);
+    git(store, "worktree", "add", "-q", "--detach", cwd, sha);
+    yield* fs.writeFileString(
+      cwd + ".json",
+      JSON.stringify({
+        cwd,
+        store,
+        ref,
+        commitSha: sha,
+        createdAt: ago(96),
+        directoryIdentity: yield* managedDirectoryIdentity(cwd),
+        gitCommonDirectoryIdentity: yield* managedDirectoryIdentity(path.join(store, ".git")),
+      }),
+    );
+    yield* sql`INSERT INTO source_locations (location_id, environment_id, cwd, payload_json, health_json)
+      VALUES (${name}, 'local', ${cwd}, '{}', '{}')`;
+    return cwd;
+  });
+  const attach = (name: string, id: string, detachedAt: string | null = null) =>
+    sql`INSERT INTO conversation_location_attachments
+      (attachment_id, thread_id, location_id, detached_at, payload_json)
+      VALUES (${id + "-" + name}, ${id}, ${name}, ${detachedAt},
+        ${JSON.stringify({ role: "reference", attachedAt: ago(90), managedReference: { commitSha: sha } })})`;
+  return { ...fixture, views, store, sha, ago, createView, attach };
+});
+
+it.effect(
+  "expires only released managed reads, keeping the offline ref and all location history",
+  () =>
+    Effect.gen(function* () {
+      const { fs, path, root, thread, git, sha, sql, store, createView, attach, ago, service } =
+        yield* referenceFixture();
+      const old = yield* createView("old");
+      const shared = yield* createView("shared");
+      const recent = yield* createView("recent");
+      const unused = yield* createView("unused");
+      const inherited = yield* createView("inherited");
+      const legacy = yield* createView("legacy");
+      yield* thread("settled", root, 72);
+      yield* thread("open", root, 72, false);
+      yield* thread("child", root, 72, false);
+      yield* sql`UPDATE orchestration_v2_projection_threads SET payload_json =
+        json_set(payload_json, '$.lineage', json_object('parentThreadId','settled','relationshipToParent','subagent'))
+        WHERE thread_id = 'child'`;
+      yield* attach("inherited", "child");
+      yield* attach("legacy", "settled");
+      yield* sql`UPDATE conversation_location_attachments
+        SET payload_json = json_remove(payload_json, '$.managedReference') WHERE location_id = 'legacy'`;
+      yield* attach("old", "settled");
+      yield* attach("shared", "settled");
+      yield* attach("shared", "open");
+      yield* attach("recent", "open", ago(47));
+      yield* attach("unused", "open", ago(49));
+      // A force-push left the old commit reachable only through its detached views and pins.
+      const next = git(store, "commit-tree", "HEAD^{tree}", "-m", "unrelated").trim();
+      for (const ref of [
+        "refs/heads/main",
+        "refs/remotes/origin/main",
+        "refs/seszat/last-verified",
+      ])
+        git(store, "update-ref", ref, next);
+      const request = { managedOnly: true, retention: { finishedHours: 48 }, budgetGiB: 0 };
+      const preview = yield* service.run({ ...request, apply: false, measureGenerated: true });
+      expect(preview.referenceStoreLogicalBytes).toBeGreaterThan(0);
+      expect(
+        preview.entries
+          .filter((e) => e.status === "eligible")
+          .map((e) => e.path)
+          .sort(),
+      ).toEqual([inherited, old, unused]);
+      expect(yield* fs.exists(old)).toBe(true);
+      // The standalone maintenance command cannot synchronize with server publications.
+      yield* service.run({ apply: true });
+      expect(yield* fs.exists(old)).toBe(true);
+      const applied = yield* service.run({ ...request, apply: true });
+      expect(
+        applied.entries
+          .filter((e) => e.status === "removed")
+          .map((e) => e.path)
+          .sort(),
+      ).toEqual([inherited, old, unused]);
+      expect(yield* fs.exists(legacy)).toBe(true);
+      expect(yield* fs.exists(old + ".json")).toBe(false);
+      expect(yield* fs.exists(unused)).toBe(false);
+      expect(yield* fs.exists(path.join(shared, ".git"))).toBe(true);
+      expect(yield* fs.exists(recent)).toBe(true);
+      expect(git(store, "worktree", "list", "--porcelain")).not.toContain(old);
+      expect(git(store, "for-each-ref", managedViewRef(old))).toBe("");
+      expect(git(store, "rev-parse", managedViewRef(shared)).trim()).toBe(sha);
+      expect(git(store, "rev-parse", "refs/seszat/last-verified").trim()).toBe(next);
+      expect(
+        yield* sql`SELECT detached_at FROM conversation_location_attachments AS a
+      JOIN source_locations AS l ON l.location_id = a.location_id WHERE l.cwd = ${old}`,
+      ).toEqual([{ detached_at: null }]);
+    }).pipe(Effect.scoped, Effect.provide(retentionLayer)),
+);
+
+it.effect(
+  "old run snapshots and pending inheritance protect detached reads until the last release",
+  () =>
+    Effect.gen(function* () {
+      const { root, thread, sql, createView, attach, ago, service, clock, fs } =
+        yield* referenceFixture();
+      yield* thread("parent", root, 72);
+      const cwd = yield* createView("prior");
+      yield* attach("prior", "parent", ago(70));
+      yield* sql`INSERT INTO conversation_context_snapshots
+      (thread_id, revision, payload_json, publication_json)
+      VALUES ('parent', 1, ${JSON.stringify({ locations: [{ location: { cwd, id: "prior" } }] })}, '{}')`;
+      yield* sql`INSERT INTO conversation_context_runs (thread_id, run_id, revision)
+      VALUES ('parent', 'run', 1)`;
+      yield* sql`INSERT INTO orchestration_v2_projection_runs
+      (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+      VALUES ('run', 'parent', 1, 'codex', 'running', ${ago(75)}, '{}')`;
+      const sweep = service.run({ managedOnly: true, apply: true });
+      yield* sweep;
+      expect(yield* fs.exists(cwd)).toBe(true);
+      yield* sql`UPDATE orchestration_v2_projection_runs SET status='completed', completed_at=${ago(1)}`;
+      yield* sweep;
+      expect(yield* fs.exists(cwd)).toBe(true);
+      yield* sql`INSERT INTO orchestration_v2_projection_subagents
+      (subagent_id, thread_id, parent_node_id, provider, origin, status, updated_at, payload_json)
+      VALUES ('task','parent','node','codex','app_owned','pending',${ago(1)},
+        ${JSON.stringify({ contextRevision: 1, locationIds: ["prior"] })})`;
+      clock.nowMs += 48 * 3_600_000;
+      yield* sweep;
+      expect(yield* fs.exists(cwd)).toBe(true);
+      yield* sql`UPDATE orchestration_v2_projection_subagents SET status='cancelled', completed_at=${ago(25)}`;
+      yield* sweep;
+      expect(yield* fs.exists(cwd)).toBe(false);
+    }).pipe(Effect.scoped, Effect.provide(retentionLayer)),
+);
+
+it.effect("rechecks pending publication after the last process scan", () =>
+  Effect.gen(function* () {
+    let scan = 0;
+    let publish = Effect.void;
+    const { createView, sql, service, ago, fs } = yield* referenceFixture(() =>
+      ++scan === 2 ? publish : Effect.void,
+    );
+    const cwd = yield* createView("racing");
+    publish = sql`INSERT INTO conversation_location_operations
+      (command_id, thread_id, requested_at, status, request_json, payload_json)
+      VALUES ('change', 'reader', ${ago(0)}, 'preparing', '{}', ${JSON.stringify({ preparation: { cwd } })})`.pipe(
+      Effect.asVoid,
+      Effect.orDie,
+    );
+    const result = yield* service.run({ apply: true, managedOnly: true });
+    expect(result.entries.find((entry) => entry.path === cwd)?.reason).toContain(
+      "ownership changed",
+    );
+    expect(yield* fs.exists(cwd)).toBe(true);
+  }).pipe(Effect.scoped, Effect.provide(retentionLayer)),
+);
+
+it.effect("finishes an interrupted ref release only after Git dropped the registration", () =>
+  Effect.gen(function* () {
+    const { fs, git, sha, store, createView, service } = yield* referenceFixture();
+    const removed = yield* createView("removed");
+    const registered = yield* createView("registered");
+    git(store, "worktree", "remove", "--", removed);
+    yield* fs.rename(registered, registered + "-moved");
+    yield* service.run({ apply: true, managedOnly: true });
+    expect(yield* fs.exists(removed + ".json")).toBe(false);
+    expect(git(store, "for-each-ref", managedViewRef(removed))).toBe("");
+    expect(yield* fs.exists(registered + ".json")).toBe(true);
+    expect(git(store, "rev-parse", managedViewRef(registered)).trim()).toBe(sha);
+  }).pipe(Effect.scoped, Effect.provide(retentionLayer)),
+);
+
+it.effect(
+  "discard permits only extra files, preserving nested repositories, replaced views and edits",
+  () =>
+    Effect.gen(function* () {
+      const { root, fs, path, git, createView, service, busy, store } = yield* referenceFixture();
+      const extra = yield* createView("extra");
+      const external = path.join(root, "outside");
+      yield* fs.writeFileString(external, "keep");
+      yield* fs.makeDirectory(path.join(extra, "node_modules"));
+      yield* fs.writeFileString(path.join(extra, "node_modules", "ignored"), "x".repeat(4096));
+      yield* fs.symlink(external, path.join(extra, "node_modules", "link"));
+      const nested = yield* createView("nested");
+      git(nested, "init", "-q", "--bare", "node_modules/inner");
+      const modified = yield* createView("modified");
+      yield* fs.writeFileString(path.join(modified, ".gitignore"), "edit");
+      const staged = yield* createView("staged");
+      yield* fs.writeFileString(path.join(staged, "file"), "edit");
+      git(staged, "add", "file");
+      const replaced = yield* createView("replaced");
+      yield* fs.rename(replaced, path.join(root, "original"));
+      yield* fs.copy(path.join(root, "original"), replaced);
+      const orphan = yield* createView("orphan");
+      yield* fs.remove(orphan + ".json");
+      const inUse = yield* createView("in-use");
+      busy.push(path.join(inUse, "file"));
+      const missingRef = yield* createView("missing-ref");
+      git(store, "update-ref", "-d", managedViewRef(missingRef));
+      const first = yield* service.run({ apply: true, managedOnly: true });
+      const kept = first.entries.find((entry) => entry.path === extra);
+      expect(kept?.reason).toContain("ignored");
+      expect(kept?.logicalBytes).toBeGreaterThanOrEqual(4096);
+      const applied = yield* service.run({
+        apply: true,
+        managedOnly: true,
+        retention: { discardLocalChanges: true },
+      });
+      expect(
+        applied.entries.filter((entry) => entry.status === "removed").map((e) => e.path),
+      ).toEqual([extra]);
+      expect(yield* fs.exists(extra)).toBe(false);
+      expect(yield* fs.readFileString(external)).toBe("keep");
+      for (const folder of [modified, staged, nested, replaced, orphan, inUse, missingRef])
+        expect(yield* fs.exists(folder)).toBe(true);
+    }).pipe(Effect.scoped, Effect.provide(retentionLayer)),
 );
 
 it.effect("keeps a folder whose thread resumes before the removal and holds later turns back", () =>

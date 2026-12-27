@@ -31,6 +31,18 @@ export const ConversationLocationInstruction = Schema.Struct({
 });
 export type ConversationLocationInstruction = typeof ConversationLocationInstruction.Type;
 
+/** A read pinned at the last successful remote check. Never a working baseline. */
+export const ManagedReference = Schema.Struct({
+  commitSha: TrimmedNonEmptyString,
+  branch: TrimmedNonEmptyString,
+  checkedAt: IsoDateTime,
+  offline: Schema.Boolean,
+  extraFiles: Schema.optionalKey(Schema.Boolean),
+  incomplete: Schema.optionalKey(Schema.Boolean),
+  expired: Schema.optionalKey(Schema.Boolean),
+});
+export type ManagedReference = typeof ManagedReference.Type;
+
 /** The accepting command identifies this attachment, independently of the directory instance. */
 export const ConversationLocationAttachment = Schema.Struct({
   id: CommandId,
@@ -42,12 +54,14 @@ export const ConversationLocationAttachment = Schema.Struct({
   worktreePath: Schema.NullOr(TrimmedNonEmptyString),
   /** Reference locations have no baseline from which to read the repository. */
   referenceRepository: Schema.optionalKey(Schema.NullOr(RepositoryIdentity)),
+  managedReference: Schema.optionalKey(ManagedReference),
   attachedAt: IsoDateTime,
   detachedAt: Schema.NullOr(IsoDateTime),
 });
 export type ConversationLocationAttachment = typeof ConversationLocationAttachment.Type;
 
 export const ConversationContextLocation = Schema.Struct({
+  managedReference: Schema.optionalKey(ManagedReference),
   attachmentId: CommandId,
   location: SourceLocation,
   role: ConversationLocationRole,
@@ -67,6 +81,7 @@ export const ConversationContextSnapshot = Schema.Struct({
   locations: Schema.Array(ConversationContextLocation),
   /** Reference folders missing when this revision was captured, outside the active scope. */
   detachedMissingReferences: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
+  invalidatedReferences: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
 });
 export type ConversationContextSnapshot = typeof ConversationContextSnapshot.Type;
 
@@ -113,6 +128,16 @@ export type ConversationLocationChange = typeof ConversationLocationChange.Type;
 const locationRequestChange = Schema.Union([
   Schema.Struct({
     ...attachLocation.fields,
+    // The host resolves a named request before enqueueing. Public path requests
+    // cannot opt themselves into managed storage.
+    source: Schema.Union([
+      Schema.Struct({
+        type: Schema.Literal("path"),
+        cwd: TrimmedNonEmptyString,
+        managedRepository: Schema.optionalKey(TrimmedNonEmptyString),
+      }),
+      Schema.Struct({ type: Schema.Literal("location"), locationId: LocationId }),
+    ]),
     preparedWorktree: Schema.optional(Schema.Boolean),
     /** Other already prepared checkouts of the same task folder, published together. */
     additionalCheckouts: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
@@ -134,6 +159,8 @@ export const ConversationLocationPreparation = Schema.Struct({
   branch: Schema.NullOr(TrimmedNonEmptyString),
   baseCommit: Schema.NullOr(TrimmedNonEmptyString),
   targetRef: Schema.optional(TrimmedNonEmptyString),
+  managedReference: Schema.optionalKey(ManagedReference),
+  workingRepository: Schema.optionalKey(TrimmedNonEmptyString),
 });
 export type ConversationLocationPreparation = typeof ConversationLocationPreparation.Type;
 

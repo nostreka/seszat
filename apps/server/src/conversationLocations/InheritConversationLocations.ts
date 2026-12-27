@@ -134,6 +134,7 @@ export const inheritConversationLocations = Effect.fn("inheritConversationLocati
       locationId: entry.location.id,
       role: entry.role,
       projectId: original?.projectId ?? null,
+      ...(entry.managedReference ? { managedReference: entry.managedReference } : {}),
       ...(entry.role === "reference" && original?.referenceRepository !== undefined
         ? { referenceRepository: original.referenceRepository }
         : {}),

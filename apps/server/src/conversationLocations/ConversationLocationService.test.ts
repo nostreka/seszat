@@ -32,7 +32,7 @@ import * as Path from "effect/Path";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
-import { layerTest as configLayer } from "../config.ts";
+import { ServerConfig, layerTest as configLayer } from "../config.ts";
 import { CodexProviderCapabilities } from "../orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import { EffectOutboxV2, layer as outboxLayer } from "../orchestration-v2/EffectOutbox.ts";
 import type * as ProviderAdapter from "@seszat/provider-core/server/ProviderAdapter";
@@ -71,8 +71,9 @@ import {
 } from "../workspace/WorkingLocationPreparation.ts";
 import { ConversationLocationStore, layer as storeLayer } from "./ConversationLocationStore.ts";
 import { ConversationLocationService, layer } from "./ConversationLocationService.ts";
-import { LocationInstructions } from "./LocationInstructions.ts";
-import { RepositoryCheckouts } from "./RepositoryCheckouts.ts";
+import { LocationInstructions, layer as realInstructions } from "./LocationInstructions.ts";
+import { makeFixture, git as fixtureGit, REMOTE_URL } from "./managedRepositoryFixture.ts";
+import { RepositoryCheckouts, namedReferenceSource } from "./RepositoryCheckouts.ts";
 import { McpInvocationContext } from "../mcp/McpInvocationContext.ts";
 import { ConversationLocationsHandlersLive } from "../mcp/toolkits/conversationLocations/handlers.ts";
 import { ConversationLocationsToolkit } from "../mcp/toolkits/conversationLocations/tools.ts";
@@ -98,6 +99,7 @@ function makeHarness(
   options: {
     readonly preparedPaths?: ReadonlyMap<string, string>;
     readonly recordSources?: boolean;
+    readonly managedCheckout?: string;
     readonly gitCommonDirectoryIdentities?: ReadonlyMap<string, string>;
   } = {},
 ) {
@@ -298,67 +300,83 @@ function makeHarness(
         });
       }),
     ),
-    Layer.mock(LocationInstructions)({
-      read: (location) => {
-        instructionPaths.push(location.cwd);
-        if (unreadableInstructions.has(location.cwd))
-          return Effect.fail(
-            new ConversationLocationError({
-              message: `Instruction discovery in ${location.cwd} exceeded the folder limit (25000 entries, depth 64). Attach a narrower directory.`,
-            }),
-          );
-        return Effect.as(whileReading, [
-          {
-            sourcePath: `${location.cwd}/AGENTS.md`,
-            scopePath: location.cwd,
-            content: instructionText,
-            kind: "agents" as const,
-            paths: [],
-            importedFrom: null,
+    options.managedCheckout
+      ? realInstructions.pipe(Layer.provide(gitLayer))
+      : Layer.mock(LocationInstructions)({
+          read: (location) => {
+            instructionPaths.push(location.cwd);
+            if (unreadableInstructions.has(location.cwd))
+              return Effect.fail(
+                new ConversationLocationError({
+                  message: `Instruction discovery in ${location.cwd} exceeded the folder limit (25000 entries, depth 64). Attach a narrower directory.`,
+                }),
+              );
+            return Effect.as(whileReading, [
+              {
+                sourcePath: `${location.cwd}/AGENTS.md`,
+                scopePath: location.cwd,
+                content: instructionText,
+                kind: "agents" as const,
+                paths: [],
+                importedFrom: null,
+              },
+              ...(options.recordSources
+                ? [
+                    {
+                      sourcePath: `${location.cwd}/subtree/AGENTS.md`,
+                      scopePath: `${location.cwd}/subtree`,
+                      content: "Subtree instructions",
+                      kind: "agents" as const,
+                      paths: [],
+                      importedFrom: null,
+                    },
+                  ]
+                : []),
+            ]);
           },
-          ...(options.recordSources
-            ? [
-                {
-                  sourcePath: `${location.cwd}/subtree/AGENTS.md`,
-                  scopePath: `${location.cwd}/subtree`,
-                  content: "Subtree instructions",
-                  kind: "agents" as const,
-                  paths: [],
-                  importedFrom: null,
-                },
-              ]
-            : []),
-        ]);
-      },
-    }),
+        }),
     Layer.succeed(RepositoryIdentityResolver, {
       resolve: () =>
         Effect.succeed({
-          canonicalKey: "forge.example/team/project",
+          canonicalKey: options.managedCheckout
+            ? "forge.test/team/app"
+            : "forge.example/team/project",
           displayName: "team/project",
           locator: {
             source: "git-remote",
             remoteName: "origin",
-            remoteUrl: "https://forge.example/team/project.git",
+            remoteUrl: options.managedCheckout
+              ? REMOTE_URL
+              : "https://forge.example/team/project.git",
           },
         }),
     }),
-    Layer.mock(RepositoryCheckouts)({
-      refresh: () => Effect.void,
-      notice: () => Effect.succeed(null),
-    }),
-    Layer.mock(GitVcsDriver)({
-      execute: () =>
-        Effect.succeed({
-          exitCode: ChildProcessSpawner.ExitCode(128),
-          stdout: "",
-          stderr: "fatal: not a git repository",
-          stdoutTruncated: false,
-          stderrTruncated: false,
+    Layer.effect(
+      RepositoryCheckouts,
+      Effect.gen(function* () {
+        const config = yield* ServerConfig;
+        return RepositoryCheckouts.of({
+          referenceSource: (name) => Effect.succeed(namedReferenceSource(config.baseDir, name)!),
+          locate: () => Effect.succeed(options.managedCheckout ?? "/prepared"),
+          refresh: () => Effect.void,
+          notice: () => Effect.succeed(null),
+        });
+      }),
+    ),
+    options.managedCheckout
+      ? gitLayer
+      : Layer.mock(GitVcsDriver)({
+          execute: () =>
+            Effect.succeed({
+              exitCode: ChildProcessSpawner.ExitCode(128),
+              stdout: "",
+              stderr: "fatal: not a git repository",
+              stdoutTruncated: false,
+              stderrTruncated: false,
+            }),
+          resolvePrimaryRemoteName: () => Effect.succeed("upstream"),
+          resolveDefaultBranchName: () => Effect.succeed("main"),
         }),
-      resolvePrimaryRemoteName: () => Effect.succeed("upstream"),
-      resolveDefaultBranchName: () => Effect.succeed("main"),
-    }),
   ).pipe(Layer.provideMerge(persistence));
   return {
     preparations,
@@ -394,7 +412,8 @@ function makeHarness(
     },
     layer: Layer.merge(layer, contextLayer).pipe(
       Layer.provideMerge(dependencies),
-      Layer.provide(configLayer(process.cwd(), { prefix: "location-service-" })),
+      Layer.provideMerge(configLayer(process.cwd(), { prefix: "location-service-" })),
+      Layer.provide(NodeCrypto.layer),
       Layer.provideMerge(NodeServices.layer),
     ),
   };
@@ -1975,4 +1994,135 @@ it.effect(
       );
     }).pipe(Effect.provide(harness.layer), Effect.provideService(HostProcess.Platform, "linux"));
   },
+);
+
+// Exercise the real Git store, source registry, instruction reader and durable
+// snapshots together. Capture the target of writes at the preparation boundary.
+it.live(
+  "pins named reads across publication, offline checks and working recovery",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+      const ordinary = path.join(root, "ordinary");
+      yield* fs.makeDirectory(ordinary);
+      fixtureGit(ordinary, "init", "-q", "-b", "main");
+      fixtureGit(ordinary, "remote", "add", "origin", REMOTE_URL);
+      const harness = makeHarness({
+        managedCheckout: ordinary,
+        recordSources: true,
+        preparedPaths: new Map([["topic", ordinary]]),
+      });
+      yield* Effect.gen(function* () {
+        const fixture = yield* makeFixture;
+        const threads = yield* ThreadManagementService;
+        const service = yield* ConversationLocationService;
+        const store = yield* ConversationLocationStore;
+        const context = yield* ConversationContextService;
+        const source = yield* (yield* RepositoryCheckouts).referenceSource(REMOTE_URL);
+        const attach = { type: "attach" as const, source, role: "reference" as const };
+        const submit = (
+          id: string,
+          change: typeof attach | typeof ConversationLocationChange.Type = attach,
+        ) =>
+          Effect.gen(function* () {
+            const commandId = CommandId.make(id);
+            yield* service.request({ commandId, threadId, change });
+            yield* service.execute(commandId);
+            return (yield* service.operation(threadId, commandId))!;
+          });
+        yield* threads.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("managed-create"),
+          threadId,
+          projectId: null,
+          workspaceRoot: root,
+          title: "Read",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* Effect.gen(function* () {
+          const first = yield* fixture.commit({
+            "AGENTS.md": "rule a",
+            "sub/AGENTS.md": "nested a",
+            file: "a",
+            ".gitignore": "cache/\n",
+          });
+          const initial = yield* submit("named-a");
+          const a = initial.preparation!;
+          assert.equal(a.managedReference?.commitSha, first);
+          const snapshot = (yield* store.current(threadId))!;
+          const original = snapshot.locations[0]!;
+          assert.isTrue(original.instructions.some((x) => x.content === "nested a"));
+          assert.include(formatConversationContext(snapshot), first);
+          assert.equal(original.location.kind, "forge-mirror");
+          assert.equal((yield* submit("read-unchanged")).preparation?.cwd, a.cwd);
+          yield* fs.writeFileString(path.join(a.cwd, "AGENTS.override.md"), "untracked override");
+          const refreshed = (yield* context.captureForRun({
+            threadId,
+            runId: RunId.make("managed-extra"),
+          }))!;
+          assert.isTrue(refreshed.locations[0]?.managedReference?.extraFiles);
+          assert.isFalse(
+            refreshed.locations[0]!.instructions.some((x) => x.content === "untracked override"),
+          );
+          const sibling = (yield* submit("named-clean")).preparation!;
+          assert.notEqual(sibling.cwd, a.cwd);
+          assert.equal(sibling.baseCommit, first);
+          const second = yield* fixture.commit({ "AGENTS.md": "rule b", file: "b" });
+          const b = (yield* submit("named-b")).preparation!;
+          assert.equal(b.baseCommit, second);
+          assert.equal(yield* fs.readFileString(path.join(a.cwd, "file")), "a");
+          assert.equal(yield* fs.readFileString(path.join(b.cwd, "file")), "b");
+          assert.equal((yield* store.current(threadId))!.locations.length, 1);
+          assert.equal((yield* submit("named-a")).preparation!.cwd, a.cwd);
+          assert.equal((yield* store.current(threadId))!.locations[0]!.location.cwd, b.cwd);
+          const failure = path.join(fixture.root, "failure");
+          yield* fs.writeFileString(
+            failure,
+            "ssh: Could not resolve hostname forge.test: failure\n",
+          );
+          const offline = (yield* submit("named-offline")).preparation!;
+          assert.equal(offline.cwd, b.cwd);
+          assert.isTrue(offline.managedReference?.offline);
+          assert.equal(offline.managedReference?.checkedAt, b.managedReference?.checkedAt);
+          assert.include(formatConversationContext((yield* store.current(threadId))!), "OFFLINE");
+          yield* fs.writeFileString(failure, "Permission denied (publickey).\n");
+          assert.include((yield* submit("denied").pipe(Effect.flip)).message, "denied");
+          yield* fs.remove(failure);
+          const selected = (yield* store.current(threadId))!.locations[0]!;
+          assert.equal(selected.location.cwd, b.cwd);
+          // Simulate expiration by removing this owned test worktree. No turn
+          // has reconciled its missing attachment when a client asks to prepare.
+          fixtureGit(source.cwd, "worktree", "remove", b.cwd);
+          const expired = yield* service.read(threadId);
+          assert.isTrue(expired.attachments.some((x) => x.attachment.managedReference?.expired));
+          yield* submit("prepare-read", {
+            type: "prepare",
+            sourceLocationId: selected.location.id,
+            baseRef: second,
+            sourceOnly: true,
+            branch: "topic",
+          });
+          const prepared = harness.preparations.at(-1)!;
+          assert.equal(prepared.source.type, "worktree");
+          if (prepared.source.type === "worktree")
+            assert.equal(prepared.source.repositoryRoot, ordinary);
+          assert.equal(fixtureGit(ordinary, "rev-parse", "--verify", second + "^{commit}"), second);
+          assert.isFalse(
+            (yield* store.current(threadId))!.locations.some((x) => x.location.cwd === b.cwd),
+          );
+          const latest = (yield* submit("read-again")).preparation!;
+          assert.notEqual(latest.cwd, b.cwd);
+          assert.equal(latest.baseCommit, second);
+        }).pipe(Effect.provideService(HostProcess.Environment, fixture.env));
+      }).pipe(Effect.provide(harness.layer));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  120_000,
 );

@@ -22,6 +22,7 @@ export class LocationInstructions extends Context.Service<
   {
     readonly read: (
       location: SourceLocation,
+      managed?: boolean,
     ) => Effect.Effect<ReadonlyArray<ConversationLocationInstruction>, ConversationLocationError>;
   }
 >()("@seszat/server/conversationLocations/LocationInstructions") {}
@@ -44,7 +45,7 @@ export const layer = Layer.effect(
     const git = yield* GitVcsDriver;
 
     const read = Effect.fn("LocationInstructions.read")(
-      function* (location: SourceLocation) {
+      function* (location: SourceLocation, managed = false) {
         const fail = (message: string) => new ConversationLocationError({ message });
         const candidates = new Map<
           string,
@@ -132,8 +133,7 @@ export const layer = Layer.effect(
                 args: [
                   "ls-files",
                   "--cached",
-                  "--others",
-                  "--exclude-standard",
+                  ...(managed ? [] : ["--others", "--exclude-standard"]),
                   "-z",
                   "--",
                   ...[...instructionNames].map((name) => `:(glob)**/${name}`),
@@ -142,23 +142,25 @@ export const layer = Layer.effect(
                 ],
                 maxOutputBytes: 8 * 1024 * 1024,
               }),
-              git.execute({
-                cwd: location.cwd,
-                operation: "conversation.instructions.local",
-                args: [
-                  "ls-files",
-                  "--others",
-                  "--ignored",
-                  "--exclude-standard",
-                  "--directory",
-                  "-z",
-                  "--",
-                  ":(glob)**/CLAUDE.local.md",
-                  ":(glob)**/AGENTS.override.md",
-                  ...excludeArgs,
-                ],
-                maxOutputBytes: 8 * 1024 * 1024,
-              }),
+              managed
+                ? Effect.succeed({ stdout: "", stdoutTruncated: false })
+                : git.execute({
+                    cwd: location.cwd,
+                    operation: "conversation.instructions.local",
+                    args: [
+                      "ls-files",
+                      "--others",
+                      "--ignored",
+                      "--exclude-standard",
+                      "--directory",
+                      "-z",
+                      "--",
+                      ":(glob)**/CLAUDE.local.md",
+                      ":(glob)**/AGENTS.override.md",
+                      ...excludeArgs,
+                    ],
+                    maxOutputBytes: 8 * 1024 * 1024,
+                  }),
             ],
             { concurrency: 2 },
           );
@@ -201,6 +203,39 @@ export const layer = Layer.effect(
           if (stat === null || stat.type !== "File") {
             fileCache.set(sourcePath, null);
             return null;
+          }
+          if (managed) {
+            // Check overrides and imported files too. A generated local file
+            // must never become part of the authority of a pinned revision.
+            const actual = yield* fs.realPath(sourcePath);
+            for (const candidate of new Set([sourcePath, actual])) {
+              const relative = path.relative(location.cwd, candidate);
+              if (
+                relative === ".." ||
+                relative.startsWith(".." + path.sep) ||
+                path.isAbsolute(relative)
+              )
+                continue;
+              const tracked = yield* git
+                .execute({
+                  cwd: location.cwd,
+                  operation: "conversation.instructions.tracked",
+                  args: [
+                    "--literal-pathspecs",
+                    "ls-files",
+                    "--cached",
+                    "--error-unmatch",
+                    "--",
+                    relative,
+                  ],
+                  allowNonZeroExit: true,
+                })
+                .pipe(Effect.orElseSucceed(() => null));
+              if (tracked?.exitCode !== 0) {
+                fileCache.set(sourcePath, null);
+                return null;
+              }
+            }
           }
           const size = Number(stat.size);
           if (size > MAX_INSTRUCTION_BYTES) {
