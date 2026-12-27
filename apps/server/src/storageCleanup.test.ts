@@ -337,9 +337,13 @@ const cleanupFixture = (
     const repo = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: "cleanup-repo-" }));
     const command = (cwd: string, args: string[]) =>
       git.execute({ operation: "cleanup-test", cwd, args });
-    yield* command(repo, ["init", "-b", "main"]);
-    yield* command(repo, ["config", "user.email", "cleanup@example.test"]);
-    yield* command(repo, ["config", "user.name", "Cleanup test"]);
+    // Keep each repository independent without copying sample hooks or spawning two config processes.
+    yield* command(repo, ["init", "--template=", "-b", "main"]);
+    yield* fs.writeFileString(
+      `${repo}/.git/config`,
+      "\n[user]\n  name = Cleanup test\n  email = cleanup@example.test\n[commit]\n  gpgsign = false\n",
+      { flag: "a" },
+    );
     yield* fs.writeFileString(`${repo}/tracked.txt`, "original\n");
     yield* fs.writeFileString(`${repo}/.gitignore`, ".env\ndist/\nnode_modules/\n");
     yield* command(repo, ["add", "."]);
@@ -791,7 +795,12 @@ const checkpointCleanupFixture = Effect.fn("test.checkpointCleanupFixture")(func
           yield* checkpointRefForScopeOrdinal({ scopeId, ordinalWithinScope: 1 }),
           legacyCheckpointRef(id, 0),
         ];
-    for (const ref of refs) yield* command(repo, ["update-ref", ref, "HEAD"]);
+    yield* git.execute({
+      operation: "cleanup-test",
+      cwd: repo,
+      args: ["update-ref", "--stdin"],
+      stdin: refs.map((ref) => `update ${ref} HEAD\n`).join(""),
+    });
     return refs;
   });
   const listRefs = () =>
