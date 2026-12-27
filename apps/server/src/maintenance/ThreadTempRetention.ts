@@ -141,7 +141,11 @@ export const make = Effect.fn("ThreadTempRetention.make")(function* (input: {
             info.dev !== first.dev ||
             info.uid !== first.uid ||
             info.mtimeMs > cutoff ||
-            (!info.isFile() && !info.isDirectory() && !info.isSymbolicLink() && !info.isSocket())
+            (!info.isFile() &&
+              !info.isDirectory() &&
+              !info.isSymbolicLink() &&
+              !info.isSocket() &&
+              !info.isFIFO())
           )
             return null;
           if (!info.isDirectory()) continue;
