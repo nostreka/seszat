@@ -119,6 +119,15 @@ Worktrees that Seszat creates share one pnpm store, `.pnpm-store-<user>-<umask>`
 
 Run `seszat pair` on the server machine. Treat full access to a host as shell access under the account running Seszat. Its pairing URL is a one-time credential. Give it only to the client you intend to authorize. The default loopback address works on the same machine. For another device, use an address it can reach and protect the connection with HTTPS. Use `seszat auth --help` to inspect and revoke access.
 
+A personal server moving off OIDC can keep its existing owner, sessions and local profile.
+On the stopped copy, replace `userdata/oidc.json` with a private `userdata/local-owner.json`.
+Use the original `environmentId` from `userdata/environment-id`, the single original
+`ownerSubjects` entry and its exact `sessionSubjectPrefix` (default `oidc:`).
+Only `ownerNames` and `ownerProfiles` for that subject are optional. Keep the database
+and signing key together. The local file disables OIDC login even if old service
+variables remain. Existing sessions retain their own expiry and revocation rules.
+Verify pairing access before the move so you can reconnect after those sessions expire.
+
 The local installation already includes the SDK and contracts. Save this example as `client.mjs` in `seszat-client`, run `node client.mjs` and supply the pairing URL on standard input, followed by end of input. For subsequent connections keep the returned credential in the client's private credential store.
 
 ```js

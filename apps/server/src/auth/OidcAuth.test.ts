@@ -389,6 +389,54 @@ it.effect("enables OIDC login only from one complete configuration source", () =
   }).pipe(Effect.provide(authLayer)),
 );
 
+it.effect("a local owner keeps prior session identity but disables issuer login", () =>
+  Effect.gen(function* () {
+    const { issuer, sign } = yield* startIssuer;
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const config = yield* ServerConfig.ServerConfig;
+    const env = {
+      SESZAT_OIDC_ISSUER: issuer,
+      SESZAT_OIDC_AUDIENCE: AUDIENCE,
+      SESZAT_OIDC_CLIENT_IDS: encodeJson([WEB_CLIENT]),
+      SESZAT_OIDC_OWNER_SUBJECTS: encodeJson([OWNER]),
+      SESZAT_OIDC_SESSION_SUBJECT_PREFIX: "custom:",
+    };
+    const token = yield* sign();
+    const original = yield* OidcAuth.make(env);
+    const grant = yield* original.exchangeAccessToken({ accessToken: token, client });
+    const owner = {
+      environmentId: "test-environment",
+      ownerSubjects: [OWNER],
+      sessionSubjectPrefix: "custom:",
+      ownerNames: { [OWNER]: "Alex" },
+      ownerProfiles: { [OWNER]: "alex" },
+    };
+    yield* fs.writeFileString(config.environmentIdPath, owner.environmentId);
+    const file = path.join(config.stateDir, OidcAuth.LOCAL_OWNER_FILE);
+    yield* fs.writeFileString(file, encodeJson(owner));
+    const session = yield* (yield* SessionStore.SessionStore).verify(grant.access_token);
+    for (const source of [{}, env]) {
+      const local = yield* OidcAuth.make(source);
+      const exchange = local.exchangeAccessToken({ accessToken: token, client });
+      expect((yield* exchange.pipe(Effect.flip))._tag).toBe("OidcLoginDisabledError");
+      const people = yield* OidcAuth.loadPeople(source);
+      expect(people?.people).toEqual([{ subject: OWNER, name: "Alex" }]);
+      expect(people?.profiles[OWNER]).toBe("alex");
+      expect(OidcAuth.oidcAccountSubject(session, people?.sessionSubjectPrefix)).toBe(OWNER);
+    }
+    for (const change of [
+      { environmentId: "another" },
+      { ownerSubjects: [OWNER, MEMBER] },
+      { sessionSubjectPrefix: "peer:" },
+      { issuer },
+    ]) {
+      yield* fs.writeFileString(file, encodeJson({ ...owner, ...change }));
+      expect((yield* Effect.exit(OidcAuth.loadPeople(env)))._tag).toBe("Failure");
+    }
+  }).pipe(Effect.provide(authLayer)),
+);
+
 it.effect("serves /api/auth/oidc/session over HTTP when configured and refuses when disabled", () =>
   Effect.gen(function* () {
     const { issuer, sign } = yield* startIssuer;
