@@ -290,9 +290,17 @@ const make = Effect.gen(function* () {
     };
   });
   const queueServerChanges = Effect.fn(function* (changes: SharedPreferenceValues) {
-    // Until this server joins, an edit stays a local value that joining compares with the record.
-    const waiting = host !== null && state.record === undefined;
-    if (!connected || waiting) return;
+    if (!connected) return;
+    if (host !== null && state.record === undefined) {
+      // Joining compares the current settings. Only a removal leaves no local value to compare.
+      const previousProviders = new Set(state.previousProviders);
+      for (const id of yield* knownProviderIds(changes)) {
+        if (changes[`providers.${id}`] === null) previousProviders.add(id);
+      }
+      if (previousProviders.size !== (state.previousProviders?.length ?? 0))
+        yield* persist({ ...state, previousProviders: [...previousProviders] });
+      return;
+    }
     const next = yield* withChanges(state, changes);
     if (next !== state) yield* persist(next);
   });

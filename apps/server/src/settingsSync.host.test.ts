@@ -342,12 +342,12 @@ it.effect("changes nothing while values differ, then follows the owner's choice"
 it.effect("uses a choice made through the CLI after starting offline without another restart", () =>
   Effect.gen(function* () {
     const record = makeRecord();
-    const a = yield* makeComputer(record, { defaultThreadEnvMode: "worktree" });
+    const a = yield* makeComputer(record, { ...setup, defaultThreadEnvMode: "worktree" });
     yield* a.connect();
     yield* a.restart;
     yield* until(Effect.sync(() => record.writes.length === 1));
     record.online = false;
-    const b = yield* makeComputer(record);
+    const b = yield* makeComputer(record, setup);
     const output: string[] = [];
     const run = Command.runWith(settingsSyncCommand, { version: "0.0.0" });
     const cli = (...args: string[]) =>
@@ -362,10 +362,68 @@ it.effect("uses a choice made through the CLI after starting offline without ano
     yield* cli("status");
     expect(output.at(-1)).toBe("Waiting to reach the shared settings.");
     expect((yield* b.state).connectionId).toBe("first");
+    yield* b.sync.updateServer({}, { operation: "remove", instanceId: codex });
     yield* cli("connect", "--host", "--use", "local");
     record.online = true;
     yield* until(Effect.sync(() => record.values["server.defaultThreadEnvMode"] === null));
+    expect(record.values[`providers.${codex}`]).toBeNull();
     expect((yield* b.state).record).toBe(record.id);
+  }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect("keeps a provider removal made while joining until the owner chooses a side", () =>
+  Effect.gen(function* () {
+    for (const use of ["local", "shared"] as const) {
+      const record = makeRecord();
+      const key = `providers.${codex}`;
+      const shared = {
+        driver: "codex",
+        displayName: "Other",
+        accentColor: null,
+        enabled: true,
+        customModels: [],
+      };
+      record.handle(new URL("http://record/"), {
+        writerId: "other",
+        sequence: 1,
+        changes: { [key]: shared },
+        at: 1,
+        seen: 0,
+      });
+      const computer = yield* makeComputer(record, setup);
+      yield* computer.connect();
+      yield* computer.restart;
+      yield* until(computer.state.pipe(Effect.map((s) => s.differences?.[0]?.key === key)));
+      yield* computer.sync.updateServer({}, { operation: "remove", instanceId: codex });
+      yield* until(
+        computer.state.pipe(Effect.map((s) => !!s.record || s.differences?.[0]?.local === null)),
+      );
+      expect((yield* computer.state).differences).toEqual([{ key, shared, local: null }]);
+      yield* computer.restart;
+      yield* pause;
+      expect((yield* computer.state).differences).toEqual([{ key, shared, local: null }]);
+      expect((yield* computer.settings.getSettings).providerInstances[codex]).toBeUndefined();
+      expect(record.writes).toHaveLength(1);
+      yield* Command.runWith(settingsSyncCommand, { version: "0.0.0" })([
+        "connect",
+        "--host",
+        "--use",
+        use,
+        "--base-dir",
+        computer.baseDir,
+      ]);
+      yield* until(computer.state.pipe(Effect.map((s) => !!s.record && s.queue.length === 0)));
+      expect(record.values[key]).toEqual(use === "local" ? null : shared);
+      yield* until(
+        computer.settings.getSettings.pipe(
+          Effect.map((s) =>
+            use === "shared"
+              ? s.providerInstances[codex]?.displayName === "Other"
+              : s.providerInstances[codex] === undefined,
+          ),
+        ),
+      );
+    }
   }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
 
