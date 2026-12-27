@@ -8,15 +8,17 @@ const head = "a".repeat(40);
 const root = "repos/example/project/actions";
 const url = "https://github.com/example/project/actions/runs/42/job/19";
 
-const a = { id: 19, name: "A", run_attempt: 1, head_sha: head };
+const a = { started_at: "2026-12-27T10:00:00Z", id: 19, name: "A", run_attempt: 1, head_sha: head };
 const b = { ...a, id: 20, name: "B" };
-const retriedA = { ...a, id: 21, run_attempt: 2 };
-const retriedB = { ...b, id: 22, run_attempt: 2 };
+const retriedA = { ...a, id: 21, run_attempt: 2, started_at: "2026-12-27T10:05:00Z" };
+const retriedB = { ...b, id: 22, run_attempt: 2, started_at: "2026-12-27T10:05:00Z" };
+
+type AttemptJob = Omit<typeof a, "started_at"> & { started_at: string | null };
 
 function fixture(
   options: {
-    first?: (typeof a)[];
-    second?: (typeof a)[];
+    first?: AttemptJob[];
+    second?: AttemptJob[];
     job?: object;
     run?: object;
     response?: number;
@@ -115,7 +117,11 @@ it("preserves a 404 without consulting a concurrent retry", async () => {
 });
 
 it("does not confirm A when only independent job B ran again", async () => {
-  const f = fixture({ response: 502, after: { run_attempt: 2 }, second: [retriedB] });
+  const f = fixture({
+    response: 502,
+    after: { run_attempt: 2 },
+    second: [retriedB, { ...retriedA, started_at: a.started_at }],
+  });
   await expect(f.execute()).rejects.toThrow("did not confirm");
   expect(f.posts).toHaveLength(1);
 });
@@ -124,6 +130,11 @@ it("requires a unique match in both attempts on the same head", async () => {
   for (const options of [
     { first: [a, { ...b, name: "A" }] },
     { second: [retriedA, { ...retriedB, name: "A" }] },
+    { first: [{ ...a, started_at: null }] },
+    { second: [{ ...retriedA, started_at: null }] },
+    { second: [{ ...retriedA, started_at: "" }] },
+    { second: [{ ...retriedA, started_at: "2026-12-27T09:59:59Z" }] },
+    { second: [retriedB] },
     { second: [] },
     { second: [a] },
     { second: [{ ...retriedA, head_sha: "old" }] },

@@ -1041,6 +1041,7 @@ const decodeAttemptJobs = Schema.decodeEffect(
           id: Schema.Int,
           name: Schema.String,
           run_attempt: Schema.Int,
+          started_at: Schema.NullOr(Schema.String),
           head_sha: Schema.String,
         }),
       ),
@@ -1126,7 +1127,16 @@ export function makeGitHubJobRetry(rest: GitHubRest.GitHubRest["Service"]["rest"
       const selected = original.find((j) => String(j.id) === jobId);
       if (selected && original.filter((j) => j.name === selected.name).length === 1) {
         const matches = (yield* jobsOf(2)).filter((j) => j.name === selected.name);
-        if (matches.length === 1 && matches[0]?.id !== selected.id) return;
+        // GitHub assigns new IDs even to jobs carried over without running again.
+        const retry = matches[0];
+        if (
+          matches.length === 1 &&
+          retry?.started_at &&
+          selected.started_at &&
+          retry.id !== selected.id &&
+          Date.parse(retry.started_at) > Date.parse(selected.started_at)
+        )
+          return;
       }
     }
     return yield* new GitHubDeliveryRefusedError({
