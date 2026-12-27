@@ -340,7 +340,20 @@ const handlers = {
         });
       }
       const hostId = yield* resolveHostId(state.hosts, input.hostId);
-      const target = yield* pickDevice(state, { ...input, hostId });
+      const separate = input.separate === true;
+      const target = yield* pickDevice(state, {
+        ...input,
+        hostId,
+        ...(separate && input.deviceId === undefined ? { platform: "ios" as const } : {}),
+      });
+      if (separate) {
+        const kind = state.hosts.find((host) => host.id === target.hostId)?.kind;
+        if (target.platform !== "ios" || kind === "eas" || kind === "simlock")
+          return yield* new DeviceToolUnavailableError({
+            reason:
+              "separate works only for iOS Simulators on this machine or an SSH host. Call device_open without it.",
+          });
+      }
       // Resolve consent and agent connectivity before booting or registering a session.
       if (!(yield* devices.agentReadinessIfSupported(target.hostId))) {
         return yield* new DeviceToolUnavailableError({
@@ -356,7 +369,11 @@ const handlers = {
             deviceId: target.id,
             platform: target.platform,
           },
-          { workspaceRoot: yield* threadWorkspaceRoot(scope.thread.threadId), byAgent: true },
+          {
+            workspaceRoot: yield* threadWorkspaceRoot(scope.thread.threadId),
+            byAgent: true,
+            separate,
+          },
         )
         .pipe(
           Effect.mapError((error) =>
@@ -400,11 +417,16 @@ const handlers = {
         device,
         agentDevice: { command, targetArgs, session: agent.session },
         quickStart: [
+          ...(separate
+            ? [
+                "This simulator is yours until you call device_close, which turns it off for the next thread. It may still hold apps and data from an earlier test.",
+              ]
+            : []),
           ...(holders.length > 0
             ? [
                 holders.length === 1
-                  ? `Thread ${holders[0]} also has this device open and may be driving it. If a command fails with DEVICE_IN_USE, open another device from device_list or wait for that thread.`
-                  : `Threads ${holders.join(", ")} also have this device open and may be driving it. If a command fails with DEVICE_IN_USE, open another device from device_list or wait for those threads.`,
+                  ? `Thread ${holders[0]} also has this device open and may be driving it. If a command fails with DEVICE_IN_USE, open another device from device_list, pass separate: true for an iOS Simulator of your own, or wait for that thread.`
+                  : `Threads ${holders.join(", ")} also have this device open and may be driving it. If a command fails with DEVICE_IN_USE, open another device from device_list, pass separate: true for an iOS Simulator of your own, or wait for those threads.`,
               ]
             : []),
           agentDeviceQuickStart(

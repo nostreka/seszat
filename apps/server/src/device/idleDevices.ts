@@ -11,6 +11,16 @@ export type IdleDeviceRequest =
   /** A thread opened a device that was already on. */
   | { readonly type: "used"; readonly platform: string; readonly id: string }
   /**
+   * Boots a simulator Seszat created that nobody uses, or a new one of the same model as `like`.
+   * One left on belongs to the thread that took it, which gets it back after a server restart.
+   */
+  | {
+      readonly type: "separate";
+      readonly like: string;
+      readonly threadId: string;
+      readonly open: ReadonlyArray<string>;
+    }
+  /**
    * Adds the time since the last sweep to each device's idle time, at most `maxStepMs`. A host that
    * slept would otherwise wake with every device expired, before other servers report theirs open.
    */
@@ -43,6 +53,8 @@ export const IdleDeviceSweep = Schema.fromJsonString(
   }),
 );
 
+export const SeparateDevice = Schema.fromJsonString(Schema.Struct({ id: DeviceId }));
+
 /**
  * Runs on the device host, where the records live, so every Seszat server using that host sees
  * when a device was last open. A record names the process of one boot: a device that a person
@@ -55,8 +67,8 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const request = JSON.parse(process.argv[1]);
 const root = path.join(os.homedir(), '.seszat', 'device', 'booted');
-const run = (command, args) => {
-  const result = spawnSync(command, args, { encoding: 'utf8', timeout: 10000, maxBuffer: 16 * 1024 * 1024 });
+const run = (command, args, timeout = 10000) => {
+  const result = spawnSync(command, args, { encoding: 'utf8', timeout, maxBuffer: 16 * 1024 * 1024 });
   return result.status === 0 ? result.stdout : undefined;
 };
 // The process of the running device, null once it is off, undefined when that cannot be told.
@@ -94,11 +106,70 @@ const write = (file, value) => {
 // Kept apart from the record, so another server's sweep cannot overwrite it.
 const usedFile = file => file.replace(/json$/, 'used');
 const usedSince = (file, time) => (read(usedFile(file)) ?? 0) >= time;
-if (request.type === 'booted') {
-  const boot = bootOf(request);
-  if (!boot) throw Error('Could not identify the booted device ' + request.id);
+const recordBoot = ({ platform, id }) => {
+  const boot = bootOf({ platform, id });
+  if (!boot) throw Error('Could not identify the booted device ' + id);
   fs.mkdirSync(root, { recursive: true, mode: 0o700 });
-  write(fileOf(request), { platform: request.platform, id: request.id, boot, idleMs: 0, checkedAt: Date.now() });
+  write(fileOf({ platform, id }), { platform, id, boot, idleMs: 0, checkedAt: Date.now() });
+};
+const alive = pid => { try { process.kill(pid, 0); return true; } catch (error) { return error.code === 'EPERM'; } };
+// Two threads must not take the same free simulator.
+const lockWhile = (file, work) => {
+  const deadline = Date.now() + 90000;
+  for (;;) {
+    try { fs.writeFileSync(file, String(process.pid), { flag: 'wx', mode: 0o600 }); break; }
+    catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      let holder = 0;
+      try { holder = Number(fs.readFileSync(file, 'utf8')); } catch {}
+      if (holder > 0 && !alive(holder)) fs.rmSync(file, { force: true });
+      else if (Date.now() > deadline) throw Error('Another simulator is still being prepared. Lock: ' + file);
+      else Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
+    }
+  }
+  try { return work(); } finally { fs.rmSync(file, { force: true }); }
+};
+const simctl = (args, timeout) => {
+  const output = run('xcrun', ['simctl', ...args], timeout);
+  if (output === undefined) throw Error('simctl ' + args[0] + ' failed');
+  return output.trim();
+};
+const takeSeparate = () => {
+  const created = path.join(path.dirname(root), 'created');
+  fs.mkdirSync(created, { recursive: true, mode: 0o700 });
+  return lockWhile(path.join(created, 'lock'), () => {
+    const simulators = Object.entries(JSON.parse(simctl(['list', 'devices', '--json'], 30000)).devices)
+      .flatMap(([runtime, devices]) => devices.map(device => ({ ...device, runtime })));
+    const like = simulators.find(({ udid }) => udid === request.like);
+    if (!like) throw Error('No simulator ' + request.like);
+    const recordOf = id => path.join(created, id + '.json');
+    const ours = simulators.filter(({ udid }) => fs.existsSync(recordOf(udid)));
+    const free = ours.filter(({ udid, runtime, deviceTypeIdentifier }) =>
+      runtime === like.runtime && deviceTypeIdentifier === like.deviceTypeIdentifier && !request.open.includes(udid));
+    const mine = free.find(({ udid, state }) => {
+      if (state !== 'Booted' || read(recordOf(udid))?.threadId !== request.threadId) return false;
+      const device = { platform: 'ios', id: udid };
+      const boot = read(fileOf(device))?.boot;
+      return boot !== undefined && boot === bootOf(device);
+    });
+    if (mine) return mine.udid;
+    let id = free.find(({ state }) => state === 'Shutdown')?.udid;
+    if (!id) {
+      const model = like.deviceTypeIdentifier.split('.').pop().replaceAll('-', ' ');
+      id = simctl(['create', 'Seszat ' + model + ' ' + (ours.length + 1), like.deviceTypeIdentifier, like.runtime], 60000);
+    }
+    write(recordOf(id), { id, threadId: request.threadId });
+    simctl(['boot', id], 60000);
+    recordBoot({ platform: 'ios', id });
+    return id;
+  });
+};
+if (request.type === 'booted') {
+  recordBoot(request);
+} else if (request.type === 'separate') {
+  const id = takeSeparate();
+  run('xcrun', ['simctl', 'bootstatus', id], 120000);
+  console.log(JSON.stringify({ id }));
 } else if (request.type === 'used') {
   const file = fileOf(request);
   if (fs.existsSync(file)) write(usedFile(file), Date.now());

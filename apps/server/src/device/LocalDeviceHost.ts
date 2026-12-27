@@ -633,6 +633,8 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
       AGENT_DEVICE_DAEMON_SERVER_MODE: "http",
       // Disable the five-minute idle timeout; the server owns shutdown.
       AGENT_DEVICE_DAEMON_IDLE_TIMEOUT_MS: "0",
+      // A stopping daemon would otherwise leave its XCTest runner for a next one that may never come.
+      AGENT_DEVICE_IOS_RUNNER_DETACH: "0",
       AGENT_DEVICE_NO_UPDATE_NOTIFIER: "1",
       FORCE_COLOR: "0",
       NO_COLOR: "1",

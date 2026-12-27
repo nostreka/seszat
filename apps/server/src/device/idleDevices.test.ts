@@ -56,6 +56,39 @@ const makeScriptHost = Effect.gen(function* () {
     ]);
   yield* setSimulator(null);
   yield* setEmulator(null);
+  // Simulators as "udid state" lines; each boot runs under this test's pid.
+  yield* fs.writeFileString(path.join(home, "sims"), "LIKE Shutdown\n");
+  yield* stub(
+    "xcrun",
+    `shift
+case "$1" in
+  list) node -e '
+    const sims = require("fs").readFileSync(process.env.HOME + "/sims", "utf8").trim().split("\\n");
+    console.log(JSON.stringify({ devices: { "iOS-27": sims.map(line => {
+      const [udid, state] = line.split(" ");
+      return { udid, state, deviceTypeIdentifier: "type.iPhone-18-Pro" };
+    }) } }));' ;;
+  create) id="NEW-$(wc -l < "$HOME/sims" | tr -d " ")"; echo "$id Shutdown" >> "$HOME/sims"; echo "$id" ;;
+  boot) sed -i.bak "s/^$2 .*/$2 Booted/" "$HOME/sims"
+    echo "  ${process.pid} launchd_sim /CoreSimulator/Devices/$2/data/x.plist" >> "$HOME/ps" ;;
+esac`,
+  );
+  const turnOff = (id: string) =>
+    Effect.gen(function* () {
+      for (const [name, from, to] of [
+        ["sims", `${id} Booted`, `${id} Shutdown`],
+        ["ps", `/Devices/${id}/`, "/Devices/off/"],
+      ] as const) {
+        const file = path.join(home, name);
+        yield* fs.writeFileString(file, (yield* fs.readFileString(file)).replaceAll(from, to));
+      }
+    });
+  const separate = (thread: string, open: ReadonlyArray<string> = []) =>
+    (
+      JSON.parse(run({ type: "separate", like: "LIKE", threadId: thread, open })) as {
+        readonly id: string;
+      }
+    ).id;
   const run = (request: IdleDeviceRequest) => {
     const result = spawnSync(process.execPath, ["-e", idleDeviceScript, JSON.stringify(request)], {
       encoding: "utf8",
@@ -76,7 +109,7 @@ const makeScriptHost = Effect.gen(function* () {
       const record = JSON.parse(yield* fs.readFileString(file)) as Record<string, unknown>;
       yield* fs.writeFileString(file, JSON.stringify({ ...record, ...change }));
     });
-  return { run, sweep, setSimulator, setEmulator, editRecord };
+  return { run, sweep, setSimulator, setEmulator, editRecord, separate, turnOff };
 });
 
 it.layer(NodeServices.layer)("idle device records", (it) => {
@@ -154,6 +187,25 @@ it.layer(NodeServices.layer)("idle device records", (it) => {
     }),
   );
 
+  it.effect("reuses simulators Seszat created and never a person's", () =>
+    Effect.gen(function* () {
+      const host = yield* makeScriptHost;
+      expect(host.separate("a")).toBe("NEW-1");
+      expect(host.separate("b")).toBe("NEW-2");
+      // After a server restart no session is open, and a thread gets its own back.
+      expect(host.separate("a")).toBe("NEW-1");
+      expect(host.separate("a", ["NEW-1"])).toBe("NEW-3");
+      expect(
+        host
+          .sweep(0, ["NEW-2"])
+          .expired.map(({ id }) => id)
+          .sort(),
+      ).toEqual(["NEW-1", "NEW-3"]);
+      yield* host.turnOff("NEW-2");
+      expect(host.separate("c")).toBe("NEW-2");
+    }),
+  );
+
   it.effect("keeps a device it cannot identify right now", () =>
     Effect.gen(function* () {
       const host = yield* makeScriptHost;
@@ -173,6 +225,7 @@ const makeService = Effect.gen(function* () {
   let shutdowns = 0;
   let expires = false;
   let confirms = true;
+  let attaches = true;
   let saved: ReadonlyArray<DeviceHostId> = [];
   const requests: Array<IdleDeviceRequest> = [];
   const summary: DeviceHostSummary = {
@@ -192,6 +245,10 @@ const makeService = Effect.gen(function* () {
         const request = JSON.parse(args[2]!) as IdleDeviceRequest;
         requests.push(request);
         const expired = expires && booted ? [{ platform: "ios", id: simulator, boot: "1" }] : [];
+        if (request.type === "separate") {
+          booted = true;
+          return { code: 0, stderr: "", stdout: JSON.stringify({ id: simulator }) };
+        }
         return {
           code: request.type === "confirm" && !confirms ? 1 : 0,
           stderr: "",
@@ -217,7 +274,7 @@ const makeService = Effect.gen(function* () {
           Effect.andThen(onStarted?.(simulator) ?? Effect.void),
           Effect.as(simulator),
         ),
-      attach: () => Effect.void,
+      attach: () => (attaches ? Effect.void : Effect.die("no stream")),
       shutdown: () => Effect.sync(() => ((booted = false), void shutdowns++)),
       screenshot: () => Effect.die("unused"),
     },
@@ -248,6 +305,7 @@ const makeService = Effect.gen(function* () {
     saved: () => saved,
     shutdowns: () => shutdowns,
     expire: () => (expires = true),
+    failAttach: () => (attaches = false),
     setConfirms: (value: boolean) => (confirms = value),
   };
 });
@@ -283,6 +341,29 @@ it.layer(
 
       yield* test.shutdownIdleDevices;
       expect(test.saved()).toEqual([]);
+    }),
+  );
+
+  it.effect("turns a separate simulator off when its last thread closes it", () =>
+    Effect.gen(function* () {
+      const test = yield* makeService;
+      const other = ThreadId.make("thread-2");
+      yield* test.service.open(open, { byAgent: true, separate: true });
+      expect(test.saved()).toEqual([LOCAL_DEVICE_HOST_ID]);
+      yield* test.service.open({ ...open, threadId: other });
+      yield* test.service.close({ threadId });
+      expect(test.shutdowns()).toBe(0);
+      yield* test.service.close({ threadId: other });
+      expect(test.shutdowns()).toBe(1);
+    }),
+  );
+
+  it.effect("turns a separate simulator off when opening it fails", () =>
+    Effect.gen(function* () {
+      const test = yield* makeService;
+      test.failAttach();
+      yield* test.service.open(open, { byAgent: true, separate: true }).pipe(Effect.exit);
+      expect(test.shutdowns()).toBe(1);
     }),
   );
 

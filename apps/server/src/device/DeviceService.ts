@@ -88,6 +88,7 @@ import {
   IDLE_DEVICE_MS,
   IdleDeviceSweep,
   idleDeviceScript,
+  SeparateDevice,
   type IdleDeviceRequest,
 } from "./idleDevices.ts";
 import * as Exit from "effect/Exit";
@@ -96,6 +97,7 @@ import * as LocalDeviceHost from "./LocalDeviceHost.ts";
 export const DEVICE_HUB_ROUTE_PREFIX = "/api/device-hub";
 
 const decodeIdleDeviceSweep = Schema.decodeUnknownEffect(IdleDeviceSweep);
+const decodeSeparateDevice = Schema.decodeUnknownEffect(SeparateDevice);
 const BootedDeviceHosts = Schema.fromJsonString(Schema.Array(DeviceHostId));
 
 const isSshCommandError = Schema.is(SshCommandError);
@@ -1016,7 +1018,10 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     const result = yield* ready.run(
       ready.nodePath,
       ["-e", idleDeviceScript, JSON.stringify(request)],
-      { timeoutMs: request.type === "sweep" ? 60_000 : 15_000 },
+      {
+        timeoutMs:
+          request.type === "separate" ? 300_000 : request.type === "sweep" ? 60_000 : 15_000,
+      },
     );
     if (result.code === 0) return result.stdout;
     return yield* new DeviceOperationError({
@@ -1055,6 +1060,46 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     SynchronizedRef.get(stateRef).pipe(
       Effect.map(({ state }) => state.sessions.filter((session) => session.hostId === hostId)),
     );
+
+  // Turned off as soon as they close, so the next thread that needs one can take it.
+  const separateDevices = new Set<string>();
+  const separateKey = (device: { readonly hostId: DeviceHostId; readonly deviceId: string }) =>
+    JSON.stringify([device.hostId, device.deviceId]);
+
+  const takeSeparateDevice = Effect.fn("DeviceService.takeSeparateDevice")(function* (
+    ready: DeviceReadiness,
+    input: DeviceOpenInput,
+  ) {
+    if (input.platform !== "ios" || !keepsDevicesOn(ready))
+      return yield* new DeviceActionUnavailableError({
+        operation: "separate open",
+        platform: input.platform,
+        reason: "unsupported",
+      });
+    // Saved first, so a restart in between still leads to the idle check.
+    recordedBoots += 1;
+    bootedHosts.add(ready.hostId);
+    yield* saveBootedHosts;
+    const { id } = yield* runIdleDeviceScript(ready, {
+      type: "separate",
+      like: input.deviceId,
+      threadId: input.threadId,
+      open: (yield* openSessionsOn(ready.hostId)).map((session) => session.deviceId),
+    }).pipe(
+      Effect.flatMap(decodeSeparateDevice),
+      Effect.catchTag("SchemaError", (cause) =>
+        Effect.fail(
+          new DeviceOperationError({
+            operation: "separate open",
+            reason: "invalid_payload",
+            cause,
+          }),
+        ),
+      ),
+    );
+    separateDevices.add(separateKey({ hostId: ready.hostId, deviceId: id }));
+    return id;
+  });
 
   const shutdownIdleDevicesOn = Effect.fn("DeviceService.shutdownIdleDevicesOn")(function* (
     hostId: DeviceHostId,
@@ -1118,7 +1163,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     );
   }).pipe(Effect.withSpan("DeviceService.shutdownIdleDevices"));
 
-  const open: DeviceService["Service"]["open"] = Effect.fn("DeviceService.open")(
+  const openDevice: DeviceService["Service"]["open"] = Effect.fn("DeviceService.openDevice")(
     function* (input, context) {
       const host = yield* resolveHost(input.hostId);
       yield* ensurePlatform(host, input.platform);
@@ -1256,6 +1301,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     platform: DevicePlatform,
   ) {
     yield* ready.devices.shutdown({ id: deviceId, platform });
+    separateDevices.delete(separateKey({ hostId: ready.hostId, deviceId }));
     yield* publish((state) => ({
       ...state,
       devices: state.devices.map((device) =>
@@ -1265,6 +1311,19 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
       ),
     }));
   });
+
+  const open: DeviceService["Service"]["open"] = Effect.fn("DeviceService.open")(
+    function* (input, context) {
+      if (!context?.separate) return yield* openDevice(input, context);
+      const host = yield* resolveHost(input.hostId);
+      yield* ensurePlatform(host, input.platform);
+      const ready = yield* readiness(host.id);
+      const deviceId = yield* takeSeparateDevice(ready, input);
+      return yield* openDevice({ ...input, hostId: host.id, deviceId }, context).pipe(
+        Effect.onError(() => shutdownDevice(ready, deviceId, input.platform).pipe(Effect.ignore)),
+      );
+    },
+  );
 
   const close: DeviceService["Service"]["close"] = Effect.fn("DeviceService.close")(
     function* (input) {
@@ -1322,6 +1381,27 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
             ...current,
             sessions: current.sessions.filter((session) => !ending.includes(session)),
           }));
+          for (const session of closing) {
+            const ready = yield* currentReadiness(session.hostId);
+            if (
+              !ready ||
+              !separateDevices.has(separateKey(session)) ||
+              (yield* openSessionsOn(session.hostId)).some(
+                (other) => other.deviceId === session.deviceId,
+              )
+            )
+              continue;
+            // The idle check turns it off later if this fails.
+            yield* shutdownDevice(ready, session.deviceId, session.platform).pipe(
+              Effect.catch((cause) =>
+                Effect.logWarning("Could not shut down a separate simulator", {
+                  hostId: session.hostId,
+                  deviceId: session.deviceId,
+                  cause,
+                }),
+              ),
+            );
+          }
           return closing;
         }),
       );
