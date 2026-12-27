@@ -354,7 +354,7 @@ export const WatchPullRequestResult = Schema.Struct({
 export type WatchPullRequestResult = typeof WatchPullRequestResult.Type;
 
 export const alreadyEndedWatchNext = (state: "merged" | "closed") =>
-  `This PR is already ${state}, so there is nothing to watch. Report that and end your turn.`;
+  `This PR is already ${state}, so there is nothing to watch. Report that result.`;
 
 export const snoozedUnwatchNext = (snoozedUntil: string) =>
   `This thread stays snoozed until ${snoozedUntil}, so it is not back in the user's inbox. If you hand the work back, say the thread is snoozed rather than in their inbox.`;
@@ -491,7 +491,7 @@ const WatchPullRequestInput = Schema.Struct({
 
 const WatchPullRequestTool = Tool.make("watch_pull_request", {
   description:
-    "Watch an open PR for this thread, linking it if needed. Seszat wakes you on failed checks, passed required checks, new comments or reviews, conflicts, and once on merge or close unless you did it via CLI. Handle existing comments first. If this call reports passing or failing checks, act on the result now. Otherwise end your turn. The watch stays on, so do not call it again on a wake. Check readiness before merging.",
+    "Watch an open PR for this thread, linking it if needed. Seszat wakes you on failed checks, passed required checks, new comments or reviews, conflicts, and once on merge or close unless you did it via CLI. Handle existing comments first. If this call reports passing or failing checks, act on the result now. Continue any independent work already requested in this thread. If none remains, end your turn. The watch stays on, so do not call it again on a wake. Check readiness before merging.",
   parameters: WatchPullRequestInput,
   success: WatchPullRequestResult,
   failure: PullRequestToolError,
