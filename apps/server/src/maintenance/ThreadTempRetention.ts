@@ -8,7 +8,11 @@ import * as Path from "effect/Path";
 import * as SqlClient from "effect/sql/SqlClient";
 import { threadClosedAt } from "./threadClosedAt.ts";
 import { ServerConfig } from "../config.ts";
-import { processUsesWorkspace, type ProcessCwdSnapshot } from "./WorkspaceMaintenanceService.ts";
+import {
+  externalWorktree,
+  processUsesWorkspace,
+  type ProcessCwdSnapshot,
+} from "./WorkspaceMaintenanceService.ts";
 
 type Owner = {
   thread_id: string;
@@ -26,7 +30,7 @@ export const make = Effect.fn("ThreadTempRetention.make")(function* (input: {
   const path = yield* Path.Path;
   const config = yield* ServerConfig;
   const root = threadTempRoot(config.baseDir, path);
-  const ownerOf = (id: string, inheritClosure: boolean) => sql<Owner>`
+  const ownerOf = (id: string, folder: string, inheritClosure: boolean) => sql<Owner>`
     SELECT t.thread_id,
       CASE WHEN ${inheritClosure ? 1 : 0} AND json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'subagent'
         THEN ${threadClosedAt(sql, "t.thread_id")}
@@ -38,6 +42,13 @@ export const make = Effect.fn("ThreadTempRetention.make")(function* (input: {
       ), t.updated_at)) AS activity,
       json_extract(t.payload_json, '$.lineage.parentThreadId') IS NOT NULL AS child,
       (json_extract(t.payload_json, '$.pinnedAt') IS NOT NULL
+       OR EXISTS (
+         SELECT 1 FROM conversation_location_attachments AS attachment
+         JOIN source_locations AS location ON location.location_id = attachment.location_id
+         WHERE attachment.detached_at IS NULL AND attachment.thread_id <> t.thread_id
+           AND (location.cwd = ${folder} OR instr(location.cwd, ${folder + path.sep}) = 1)
+           AND ${threadClosedAt(sql, "attachment.thread_id")} IS NULL
+       )
        OR EXISTS (SELECT 1 FROM json_each(t.payload_json, '$.personalStates') AS person
           WHERE json_extract(person.value, '$.pinnedAt') IS NOT NULL)
        OR EXISTS (SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id = t.thread_id
@@ -86,7 +97,7 @@ export const make = Effect.fn("ThreadTempRetention.make")(function* (input: {
     for (const [key, id] of owners) {
       if (!id || (options.threadId && options.threadId !== id)) continue;
       const folder = path.join(root, key);
-      const [owner] = yield* ownerOf(id, inheritClosure);
+      const [owner] = yield* ownerOf(id, folder, inheritClosure);
       const grace = owner?.child
         ? (options.retention?.childTempMinutes ?? 30) * 60_000
         : (options.retention?.tempHours ?? 2) * 3_600_000;
@@ -105,6 +116,12 @@ export const make = Effect.fn("ThreadTempRetention.make")(function* (input: {
         retained.push(id);
         continue;
       }
+      const repositoryCutoff =
+        options.now - Math.max(48, options.retention?.finishedHours ?? 48) * 3_600_000;
+      const canDiscardRepository =
+        options.retention?.discardLocalChanges &&
+        Math.max(Date.parse(owner.finished), Date.parse(owner.activity)) <= repositoryCutoff;
+      const repositories: string[] = [];
       const safe = yield* Effect.tryPromise(async () => {
         const parent = await fs.lstat(root);
         const first = await fs.lstat(folder);
@@ -124,12 +141,21 @@ export const make = Effect.fn("ThreadTempRetention.make")(function* (input: {
             info.dev !== first.dev ||
             info.uid !== first.uid ||
             info.mtimeMs > cutoff ||
-            (!info.isFile() && !info.isDirectory())
+            (!info.isFile() && !info.isDirectory() && !info.isSymbolicLink() && !info.isSocket())
           )
             return null;
           if (!info.isDirectory()) continue;
-          for (const name of await fs.readdir(target)) {
-            if (name === ".git") return null;
+          const names = await fs.readdir(target);
+          // A bare repository has no enclosing .git entry.
+          if (
+            path.basename(target) === ".git" ||
+            (names.includes("HEAD") && names.includes("objects") && names.includes("refs"))
+          ) {
+            if (!canDiscardRepository) return null;
+            repositories.push(target);
+          }
+          for (const name of names) {
+            if (name === ".git" && !canDiscardRepository) return null;
             pending.push(path.join(target, name));
           }
         }
@@ -143,7 +169,7 @@ export const make = Effect.fn("ThreadTempRetention.make")(function* (input: {
         folder,
         Effect.gen(function* () {
           const fresh = yield* input.processes;
-          const [current] = yield* ownerOf(id, inheritClosure);
+          const [current] = yield* ownerOf(id, folder, inheritClosure);
           if (
             !fresh.available ||
             processUsesWorkspace(path, fresh.cwds, folder) ||
@@ -156,6 +182,9 @@ export const make = Effect.fn("ThreadTempRetention.make")(function* (input: {
             return false;
           }
           return yield* Effect.tryPromise(async () => {
+            for (const repository of repositories) {
+              if ((await externalWorktree(path, repository, folder)) !== null) return false;
+            }
             const latest = await fs.lstat(folder);
             if (
               !(await fs.lstat(root)).isDirectory() ||
