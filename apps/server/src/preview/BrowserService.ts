@@ -588,12 +588,7 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
         return reply;
       };
       try {
-        if (devRequest !== undefined) {
-          if (!socket.devServers) throw publicOnly();
-          if (devTunnels.size + inFlightDevTunnels.size >= MAX_DEV_TUNNELS)
-            throw new Error("Too many open development server tabs.");
-          await run(tunnel.assertAllowed({ port: devRequest.port, servedPort }));
-        }
+        if (freshDevOpen && !socket.devServers) throw publicOnly();
         const { meta } = await send({ op: "catalog" });
         const online = catalog.reconcile(thread, meta);
         syncDevTunnels();
@@ -618,57 +613,46 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
           if (!open || req.pageGuard) throw missing();
           if (prior || (submitted && submitted !== socket)) throw changed();
           if (url !== undefined && isDevOrigin(url)) throw devNavigateUnsupported();
-          if (devRequest !== undefined) {
-            const devTunnel = await run(
+          let devTunnel: BrowserDevTunnel | undefined;
+          if (devRequest) {
+            if (devTunnels.size + inFlightDevTunnels.size >= MAX_DEV_TUNNELS)
+              throw new Error("Too many open development server tabs.");
+            devTunnel = await run(
               openBrowserDevTunnel({
                 tunnel,
                 port: devRequest.port,
                 servedPort,
                 threadId: thread,
                 parentScope: serviceScope,
-                onClosed: () => {
-                  inFlightDevTunnels.delete(devTunnel);
-                  for (const [id, entry] of devTunnels) {
-                    if (entry === devTunnel) devTunnels.delete(id);
-                  }
-                },
               }),
             );
             inFlightDevTunnels.add(devTunnel);
-            let reply: Awaited<ReturnType<typeof send>>;
-            try {
-              reply = await send({
-                op: "open",
-                dev: {
-                  socket: devTunnel.socketPath,
-                  port: devRequest.port,
-                  path: devRequest.path,
-                },
-              });
-              tab = catalog.accept(thread, reply.meta.record);
-            } catch (error) {
-              inFlightDevTunnels.delete(devTunnel);
-              await devTunnel.close();
-              throw error;
-            }
-            inFlightDevTunnels.delete(devTunnel);
-            if (!devTunnel.isClosed()) {
-              devTunnels.set(tab.descriptor.tab, devTunnel);
-              checkDevTab(tab, reply.meta.url);
-            }
-            await catalog.flush();
-            if (controls(tab)) {
-              tab.automation = geckoAutomation(tab.descriptor.tab, crypto.randomUUID() + "-");
-              tab.automation.update({ op: "go" }, reply.meta);
-            }
-          } else {
-            const reply = await send({ op: "open", ...(url ? { url } : {}) });
+          }
+          let reply: Awaited<ReturnType<typeof send>>;
+          try {
+            reply = await send({
+              op: "open",
+              ...(devTunnel && devRequest
+                ? { dev: { ...devRequest, socket: devTunnel.socketPath } }
+                : url
+                  ? { url }
+                  : {}),
+            });
             tab = catalog.accept(thread, reply.meta.record);
-            await catalog.flush();
-            if (controls(tab)) {
-              tab.automation = geckoAutomation(tab.descriptor.tab, crypto.randomUUID() + "-");
-              tab.automation.update({ op: "go" }, reply.meta);
-            }
+          } catch (error) {
+            await devTunnel?.close();
+            throw error;
+          } finally {
+            if (devTunnel) inFlightDevTunnels.delete(devTunnel);
+          }
+          if (devTunnel && !devTunnel.isClosed()) {
+            devTunnels.set(tab.descriptor.tab, devTunnel);
+            checkDevTab(tab, reply.meta.url);
+          }
+          await catalog.flush();
+          if (controls(tab)) {
+            tab.automation = geckoAutomation(tab.descriptor.tab, crypto.randomUUID() + "-");
+            tab.automation.update({ op: "go" }, reply.meta);
           }
         } else {
           const t = tab;

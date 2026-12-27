@@ -92,7 +92,7 @@ export interface PreviewAutomationConnectOptions {
   /** Keep Browser authority on the authenticated caller, never the display group. */
   readonly personalBrowser?: boolean;
   readonly preferred?: boolean;
-  /** It opens public pages only, and the owner chose it for them. */
+  /** The owner chose this Firefox for public pages. Development ports require a separate capability. */
   readonly remoteFirefox?: boolean;
   /** Whether this remote Firefox host currently advertises dev-server tunnel support. */
   readonly devServers?: () => boolean;

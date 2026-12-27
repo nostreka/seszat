@@ -54,12 +54,8 @@ export const openBrowserDevTunnel = Effect.fn("BrowserDevTunnel.open")(function*
   readonly servedPort: number | undefined;
   readonly threadId: string;
   readonly parentScope: Scope.Scope;
-  readonly onClosed?: () => void;
-}): Effect.fn.Return<
-  BrowserDevTunnel,
-  PreviewTunnelDisabledError | PreviewTunnelPortRefusedError
-> {
-  const { tunnel, port, servedPort, threadId, parentScope, onClosed } = input;
+}): Effect.fn.Return<BrowserDevTunnel, PreviewTunnelDisabledError | PreviewTunnelPortRefusedError> {
+  const { tunnel, port, servedPort, threadId, parentScope } = input;
   const scope = yield* Scope.fork(parentScope);
   const context = yield* Effect.context<never>();
   const run = Effect.runPromiseWith(context);
@@ -84,7 +80,6 @@ export const openBrowserDevTunnel = Effect.fn("BrowserDevTunnel.open")(function*
       server?.close();
       for (const client of clients) client.destroy();
       clients.clear();
-      onClosed?.();
     };
     const closeNow = (): Promise<void> => {
       stopAll();
@@ -106,12 +101,6 @@ export const openBrowserDevTunnel = Effect.fn("BrowserDevTunnel.open")(function*
       ),
     );
 
-    yield* turnedOff.pipe(
-      Effect.andThen(Effect.sync(() => void closeNow())),
-      Effect.ignoreCause,
-      Effect.forkIn(scope),
-    );
-
     dir = yield* Effect.promise(() => mkdtemp("/tmp/szd-"));
     yield* Effect.promise(() => chmod(dir!, 0o700));
     const socketPath = join(dir, "s");
@@ -130,14 +119,16 @@ export const openBrowserDevTunnel = Effect.fn("BrowserDevTunnel.open")(function*
         );
         if (closed || client.destroyed) return;
         const upstream = yield* Effect.raceFirst(
-          tunnel.connect({ port, servedPort }).pipe(
-            Effect.tapError((error) =>
-              error._tag === "PreviewTunnelDisabledError" ||
-              error._tag === "PreviewTunnelPortRefusedError"
-                ? Effect.sync(() => void closeNow())
-                : Effect.void,
+          tunnel
+            .connect({ port, servedPort })
+            .pipe(
+              Effect.tapError((error) =>
+                error._tag === "PreviewTunnelDisabledError" ||
+                error._tag === "PreviewTunnelPortRefusedError"
+                  ? Effect.sync(() => void closeNow())
+                  : Effect.void,
+              ),
             ),
-          ),
           Effect.raceFirst(Deferred.await(closedDeferred), Deferred.await(clientGone)).pipe(
             Effect.as(undefined),
           ),
@@ -202,6 +193,14 @@ export const openBrowserDevTunnel = Effect.fn("BrowserDevTunnel.open")(function*
       void closeNow();
     });
 
+    // The subscription above has buffered any change during setup. Start the
+    // closer only after the listener and its directory both have a finalizer.
+    yield* turnedOff.pipe(
+      Effect.andThen(Effect.sync(() => void closeNow())),
+      Effect.ignoreCause,
+      Effect.forkIn(scope),
+    );
+
     if (closed) {
       return yield* new PreviewTunnelDisabledError();
     }
@@ -216,7 +215,5 @@ export const openBrowserDevTunnel = Effect.fn("BrowserDevTunnel.open")(function*
     } satisfies BrowserDevTunnel;
   });
 
-  return yield* setup.pipe(
-    Effect.onError((cause) => Scope.close(scope, Exit.failCause(cause))),
-  );
+  return yield* setup.pipe(Effect.onError((cause) => Scope.close(scope, Exit.failCause(cause))));
 });
