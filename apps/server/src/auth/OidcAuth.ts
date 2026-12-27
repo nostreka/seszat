@@ -109,10 +109,10 @@ const checkPeople = Schema.makeFilter(
   }) => {
     const admitted = new Set(settings.ownerSubjects);
     if (settings.environmentOwnerSubject === undefined) {
-      return admitted.size === 1 || "environmentOwnerSubject is required with several owners.";
-    }
-    if (!admitted.has(settings.environmentOwnerSubject))
+      if (admitted.size !== 1) return "environmentOwnerSubject is required with several owners.";
+    } else if (!admitted.has(settings.environmentOwnerSubject)) {
       return "environmentOwnerSubject must be one of ownerSubjects.";
+    }
     if (!Object.keys(settings.ownerNames ?? {}).every((subject) => admitted.has(subject)))
       return "ownerNames may only name ownerSubjects.";
     if (!Object.keys(settings.ownerProfiles ?? {}).every((subject) => admitted.has(subject)))

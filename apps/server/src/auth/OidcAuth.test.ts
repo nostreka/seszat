@@ -379,6 +379,7 @@ it.effect("enables OIDC login only from one complete configuration source", () =
       { SESZAT_OIDC_SESSION_SUBJECT_PREFIX: "custom:" },
       { ...completeEnv, SESZAT_OIDC_AUDIENCE: "" },
       { ...completeEnv, SESZAT_OIDC_CLIENT_IDS: WEB_CLIENT },
+      { ...completeEnv, SESZAT_OIDC_OWNER_USERS: encodeJson({ [MEMBER]: "former" }) },
       { ...completeEnv, SESZAT_OIDC_SESSION_SUBJECT_PREFIX: "peer:" },
       Object.fromEntries(Object.keys(completeEnv).map((name) => [name, ""])),
     ]) {
@@ -428,6 +429,8 @@ it.effect("a local owner keeps prior session identity but disables issuer login"
     for (const change of [
       { environmentId: "another" },
       { ownerSubjects: [OWNER, MEMBER] },
+      { ownerNames: { ...owner.ownerNames, [MEMBER]: "Former member" } },
+      { ownerProfiles: { ...owner.ownerProfiles, [MEMBER]: "former" } },
       { sessionSubjectPrefix: "peer:" },
       { issuer },
     ]) {
