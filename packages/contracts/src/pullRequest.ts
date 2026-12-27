@@ -902,7 +902,22 @@ export const PullRequestStackHead = Schema.Struct({
 });
 export type PullRequestStackHead = typeof PullRequestStackHead.Type;
 
+/** Only hosts advertising pullRequestGitHubDelivery support these guards. */
+export const PullRequestRerunChecksInput = Schema.Struct({
+  projectId: ProjectId,
+  host: TrimmedNonEmptyString,
+  repository: TrimmedNonEmptyString,
+  number: PositiveInt,
+  expectedAccountId: TrimmedNonEmptyString,
+  expectedHeadSha: TrimmedNonEmptyString.check(Schema.isPattern(/^[0-9a-f]{40}$/)),
+  expectedBaseBranch: TrimmedNonEmptyString,
+  checkUrl: TrimmedNonEmptyString,
+});
+export type PullRequestRerunChecksInput = typeof PullRequestRerunChecksInput.Type;
+
 export const PullRequestActionInput = Schema.Struct({
+  /** Guard an immediate GitHub merge or update against retargeting. Requires account and full head. */
+  expectedBaseBranch: Schema.optional(TrimmedNonEmptyString),
   /** Native stack scope; only send to environments advertising pullRequestStackActions. */
   stackNumber: Schema.optional(PositiveInt),
   expectedStackHeads: Schema.optional(Schema.Array(PullRequestStackHead)),

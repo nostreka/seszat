@@ -595,6 +595,7 @@ export const make = Effect.gen(function* () {
             })),
             ...pullRequest.reviewRequestTeams,
           ],
+          canRerunChecks: pullRequest.viewerAccess.canWrite,
           mergeCapabilities: pullRequest.viewerAccess.mergeCapabilities,
           viewerPermissions: {
             ...gitHubViewerPermissions({
@@ -819,6 +820,9 @@ export const make = Effect.gen(function* () {
           ...(input.expectedStackHeads === undefined
             ? {}
             : { expectedStackHeads: input.expectedStackHeads }),
+          ...(input.expectedBaseBranch === undefined
+            ? {}
+            : { expectedBaseBranch: input.expectedBaseBranch }),
           ...(input.expectedHeadSha === undefined
             ? {}
             : { expectedHeadSha: input.expectedHeadSha }),
