@@ -1530,7 +1530,7 @@ export const ManagedRetention = Schema.Struct({
   finishedHours: Schema.optionalKey(RetentionHours),
   /** Worktrees another tool registered, which only `seszat maintenance` removes. */
   inactiveHours: Schema.optionalKey(RetentionHours),
-  /** Uncommitted, untracked and ignored files no longer keep a managed worktree past its limit. */
+  /** Allow discarding local changes in expired worktrees, scratch folders and thread temp repositories. */
   discardLocalChanges: Schema.optionalKey(Schema.Boolean),
   /** Deletes a whole scratch folder this long after its threads are closed and idle. Null or absent: never. */
   scratchHours: Schema.optionalKey(Schema.NullOr(RetentionHours)),

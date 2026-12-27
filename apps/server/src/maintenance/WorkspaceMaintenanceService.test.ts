@@ -504,6 +504,8 @@ it.effect("only expires a known private temp directory after a fresh owner and p
         "busy",
         "git",
         "link",
+        "socket",
+        "open",
         "resuming",
         "unknown",
       ];
@@ -515,7 +517,7 @@ it.effect("only expires a known private temp directory after a fresh owner and p
         yield* fs.utimes(folder(id), old, old);
         if (id === "unknown") continue;
         const payload = {
-          settledAt: at,
+          settledAt: id === "open" ? null : at,
           ...(id === "pinned" && { pinnedAt: at }),
           personalStates: { guest: { pinnedAt: id === "personal-pin" ? at : null } },
           ...(id !== "parent" && { lineage: { parentThreadId: "parent" } }),
@@ -525,6 +527,13 @@ it.effect("only expires a known private temp directory after a fresh owner and p
           VALUES (${id}, NULL, ${id}, 'codex', 'full-access', 'default', ${at}, ${at}, ${JSON.stringify(payload)})`;
       }
       yield* fs.makeDirectory(path.join(folder("git"), ".git"));
+      // Exit without closing the listener to leave a real stale Unix socket.
+      execFileSync(
+        process.execPath,
+        ["-e", 'require("node:net").createServer().listen("test.sock", () => process.exit())'],
+        { cwd: folder("socket") },
+      );
+      expect((yield* fs.stat(path.join(folder("socket"), "test.sock"))).type).toBe("Socket");
       yield* fs.symlink(folder("parent"), path.join(folder("link"), "symlink"));
       const old = new Date(at);
       for (const id of ["git", "link"]) yield* fs.utimes(folder(id), old, old);
@@ -555,9 +564,17 @@ it.effect("only expires a known private temp directory after a fresh owner and p
       expect((yield* sweep({ ...apply, threadId: "child" })).removed).toEqual([]);
       // Rebuild the service to simulate restarting after a failed scan.
       const restarted = yield* make;
-      expect((yield* restarted({ ...apply, now: now + 31 * 60_000 })).removed).toEqual(["child"]);
+      const expired = { ...apply, now: now + 31 * 60_000 };
+      expect((yield* restarted(expired)).removed.sort()).toEqual(["child", "link", "socket"]);
       for (const id of ids)
-        expect(yield* fs.exists(path.join(folder(id), "data"))).toBe(id !== "child");
+        expect(yield* fs.exists(path.join(folder(id), "data"))).toBe(
+          !["child", "link", "socket"].includes(id),
+        );
+      expect(yield* fs.readFileString(path.join(folder("parent"), "data"))).toBe("temp");
+      expect(
+        (yield* restarted({ ...expired, retention: { discardLocalChanges: true } })).removed,
+      ).toEqual(["git"]);
+      expect(yield* fs.exists(folder("git"))).toBe(false);
       expect(
         (yield* restarted({ ...apply, now: now + 2 * 3_600_000, threadId: "parent" })).removed,
       ).toEqual(["parent"]);

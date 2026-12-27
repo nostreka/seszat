@@ -124,12 +124,12 @@ export const make = Effect.fn("ThreadTempRetention.make")(function* (input: {
             info.dev !== first.dev ||
             info.uid !== first.uid ||
             info.mtimeMs > cutoff ||
-            (!info.isFile() && !info.isDirectory())
+            (!info.isFile() && !info.isDirectory() && !info.isSymbolicLink() && !info.isSocket())
           )
             return null;
           if (!info.isDirectory()) continue;
           for (const name of await fs.readdir(target)) {
-            if (name === ".git") return null;
+            if (name === ".git" && !options.retention?.discardLocalChanges) return null;
             pending.push(path.join(target, name));
           }
         }
