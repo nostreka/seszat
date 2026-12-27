@@ -2881,65 +2881,6 @@ it.live("provider accounts and hubs stay with the owner across config snapshots 
   ),
 );
 
-it.effect("subscribeServerConfig emits otlpTracesEnabled and otlpMetricsEnabled booleans", () =>
-  Effect.gen(function* () {
-    const responses = yield* Queue.unbounded<ServerConfigStreamEvent>();
-    const server = yield* RpcServer.makeNoSerialization(RpcGroup.make(WsSubscribeServerConfigRpc), {
-      ...WS_RPC_SERVER_OPTIONS,
-      onFromServer: (response) =>
-        response._tag === "Chunk"
-          ? Effect.forEach(response.values, (event) => Queue.offer(responses, event), {
-              discard: true,
-            })
-          : Effect.void,
-    }).pipe(
-      Effect.provide(
-        layerWsRpc(
-          {
-            sessionId: AuthSessionId.make("config-observability-test"),
-            subject: "config-observability-test",
-            method: "browser-session-cookie",
-            scopes: [],
-          },
-          yield* ServerBrowser.ServerBrowser,
-          () => Effect.void,
-          { secretReferences: true },
-        ).pipe(Layer.provide(layerConfigRpcServices)),
-      ),
-    );
-    const requestId = RpcMessage.RequestId("config-observability");
-    yield* server.write(0, {
-      _tag: "Request",
-      id: requestId,
-      tag: WS_METHODS.subscribeServerConfig,
-      payload: {},
-      headers: Headers.empty,
-    });
-
-    const snapshot = yield* Queue.take(responses);
-    if (snapshot.type !== "snapshot") return yield* Effect.die("Missing initial snapshot");
-    assert.strictEqual(snapshot.config.observability.otlpTracesEnabled, false);
-    assert.strictEqual(snapshot.config.observability.otlpMetricsEnabled, false);
-
-    const encoded = Schema.encodeSync(Schema.toCodecJson(ServerConfigStreamEvent))(snapshot) as {
-      type: string;
-      config: { observability: Record<string, unknown> };
-    };
-    assert.strictEqual(encoded.config.observability.otlpTracesEnabled, false);
-    assert.strictEqual(encoded.config.observability.otlpMetricsEnabled, false);
-
-    yield* server.write(0, { _tag: "Interrupt", requestId, interruptors: [] });
-  }).pipe(
-    Effect.provide(
-      Layer.mergeAll(
-        Layer.fresh(layerConfigSources),
-        Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({}),
-        Layer.mock(ServerBrowser.ServerBrowser)({}),
-      ),
-    ),
-  ),
-);
-
 it.effect("access changes made while the snapshot loads reach the client after it", () =>
   Effect.gen(function* () {
     const pairingChanges = yield* PubSub.unbounded<PairingGrantStore.BootstrapCredentialChange>();
@@ -6301,6 +6242,10 @@ it.effect(
       }
 
       const legacyBootstrapWire = JSON.stringify(encodeServerConfigEventJson(legacyBootstrap));
+      assert.include(JSON.parse(legacyBootstrapWire).config.observability, {
+        otlpTracesEnabled: false,
+        otlpMetricsEnabled: false,
+      });
       const compactBootstrapWire = JSON.stringify(encodeServerConfigEventJson(compactBootstrap));
       const decodedCompactBootstrap = decodeServerConfigEventJson(JSON.parse(compactBootstrapWire));
       assert.equal(decodedCompactBootstrap.type, "compactSnapshot");

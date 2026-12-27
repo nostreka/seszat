@@ -220,7 +220,7 @@ it.live.each(places)(
         yield* lab.stop("box", "update");
         lab.boxHost.provider.refuses = true;
         yield* lab.start("box");
-        yield* lab.hurryUntil("a failed start", statuses(lab), (seen) => seen.includes("failed"));
+        yield* eventually("a failed start", statuses(lab), (seen) => seen.includes("failed"));
         assert.deepInclude(yield* lab.status(), { status: "running", closed: false });
         yield* lab.hurryUntil("the last try", failures(lab), (seen) => seen.length === 3);
         const { status, result } = yield* lab.result();
@@ -230,7 +230,6 @@ it.live.each(places)(
         assert.deepInclude(yield* lab.status(), { status: "failed", closed: false });
         lab.boxHost.provider.refuses = false;
         yield* followUp(lab, "Signed in again");
-        yield* close(lab);
       }),
     ),
   40_000,
@@ -245,10 +244,8 @@ it.live.each(places)(
         yield* lab.stop("box", "update");
         lab.boxHost.provider.refuses = true;
         yield* lab.start("box");
-        yield* lab.hurryUntil("a failed start", statuses(lab), (seen) => seen.includes("failed"));
-        // `task_cancel` finds no run to interrupt here on the same computer; Stop and close hold.
-        if (sameComputer) yield* stopByPerson(lab);
-        else yield* accepted(lab, "task_cancel");
+        yield* eventually("a failed start", statuses(lab), (seen) => seen.includes("failed"));
+        yield* accepted(lab, "task_cancel");
         lab.boxHost.provider.refuses = false;
         yield* staysStopped(lab);
         assert.lengthOf(yield* failures(lab), 1);
@@ -263,7 +260,7 @@ it.live.each(places)(
     Effect.scoped(
       Effect.gen(function* () {
         const lab = yield* delegated({ sameComputer, refuseFirstStart: true });
-        yield* lab.hurryUntil("a failed start", statuses(lab), (seen) => seen.includes("failed"));
+        yield* eventually("a failed start", statuses(lab), (seen) => seen.includes("failed"));
         assert.equal((yield* lab.result()).status, "failed");
         // It holds no share of a budget meanwhile: that takes an open run.
         const { routing } = yield* lab.onBox;

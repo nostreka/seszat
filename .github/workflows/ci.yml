@@ -69,7 +69,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, integration]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -80,7 +80,17 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: pnpm exec vp test run --maxWorkers=2 --shard=${{ matrix.shard }}/3
+      - name: Run test shard
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          # These two suites land on the same hash shard. Give each a worker.
+          slow=(apps/server/src/peer/RemoteDelegationRestart.test.ts apps/server/src/storageCleanup.test.ts)
+          if [[ "$SHARD" == integration ]]; then
+            pnpm exec vp test run --maxWorkers=2 "${slow[@]}"
+          else
+            pnpm exec vp test run --maxWorkers=2 --shard="$SHARD/3" "${slow[@]/#/--exclude=}"
+          fi
 
   check:
     needs: [lookup]
