@@ -476,8 +476,15 @@ it.effect("purges repository-free children of attached and prepared worktrees", 
     const sql = yield* SqlClient.SqlClient;
     const cleaned = yield* Ref.make<ReadonlyArray<readonly [string, string]>>([]);
     const parentId = ThreadId.make("thread:repository-free-parent");
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+    yield* fs.makeDirectory(path.join(root, "disk"));
+    yield* fs.symlink(path.join(root, "disk"), path.join(root, "worktrees"));
     const sharedPath = "/worktrees/shared";
     const preparedPath = "/worktrees/prepared";
+    // Already gone, and registered under the real path of a symlinked worktrees folder.
+    const linkedPath = path.join(root, "worktrees", "linked");
     const parent = {
       ...makeThread({ threadId: parentId }),
       projectId: null,
@@ -487,6 +494,7 @@ it.effect("purges repository-free children of attached and prepared worktrees", 
     for (const [name, cwd] of [
       ["shared", sharedPath],
       ["prepared", preparedPath],
+      ["linked", linkedPath],
     ] as const) {
       const child = {
         ...makeThread({
@@ -515,6 +523,12 @@ it.effect("purges repository-free children of attached and prepared worktrees", 
       ["location:repository", "/repository", "forge-mirror", "/repository/.git"],
       ["location:shared", sharedPath, "git-worktree", "/repository/.git/worktrees/shared"],
       ["location:prepared", preparedPath, "git-worktree", "/repository/.git/worktrees/prepared"],
+      [
+        "location:linked",
+        path.join(root, "disk", "linked"),
+        "git-worktree",
+        "/repository/.git/worktrees/linked",
+      ],
     ] as const) {
       const payload = JSON.stringify({
         id,
@@ -536,6 +550,7 @@ it.effect("purges repository-free children of attached and prepared worktrees", 
       [parentId, "location:shared"],
       ["thread:child-shared", "location:shared"],
       ["thread:child-prepared", "location:prepared"],
+      ["thread:child-linked", "location:linked"],
     ] as const) {
       yield* sql`
         INSERT INTO conversation_location_attachments (attachment_id, thread_id, location_id, payload_json)
@@ -581,8 +596,14 @@ it.effect("purges repository-free children of attached and prepared worktrees", 
       (retention) => retention.runOnce,
     ).pipe(Effect.provide(runtime));
     assert.equal(result.failedDeletionCount, 0);
-    assert.equal(result.purgedThreadCount, 2);
-    assert.deepEqual(yield* Ref.get(cleaned), [[preparedPath, "/repository"]]);
+    assert.equal(result.purgedThreadCount, 3);
+    assert.sameDeepMembers(
+      [...(yield* Ref.get(cleaned))],
+      [
+        [preparedPath, "/repository"],
+        [linkedPath, "/repository"],
+      ],
+    );
     const remaining = yield* sql<{
       readonly thread_id: string;
     }>`SELECT thread_id FROM orchestration_v2_projection_threads ORDER BY thread_id`;
@@ -590,7 +611,7 @@ it.effect("purges repository-free children of attached and prepared worktrees", 
       remaining.map((row) => row.thread_id),
       [parentId],
     );
-  }).pipe(Effect.provide(TestLayer)),
+  }).pipe(Effect.scoped, Effect.provide(Layer.merge(TestLayer, NodeServices.layer))),
 );
 
 // Catches: a repository-free or already-removed scratch thread stays soft-deleted forever,
