@@ -27,6 +27,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -34,6 +35,7 @@ import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as Schema from "effect/Schema";
 import { HttpClient } from "effect/http";
@@ -1168,6 +1170,109 @@ it.effect("task_close stops and settles an active remote child", () =>
       expect(child.thread.settledAt).not.toBeNull();
     }),
   ),
+);
+
+it.effect.each(["during the close", "after a refused close"] as const)(
+  "task_close settles a remote child whose background command ends %s",
+  (when) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { here, there } = yield* linkedHosts;
+        const started = yield* here.call("delegate_task", {
+          environmentId: box.environmentId,
+          task: "Review this",
+          complexity: "complex",
+          clientRequestId: "background",
+        });
+        const task = yield* decodeDelegation(started.structuredContent);
+        const childId = task.remoteChild!.threadId;
+        const child = yield* there.orchestrator.getThreadProjection(childId);
+        const run = child.runs[0]!;
+        const now = yield* DateTime.now;
+        const command = (id: string, running: boolean) =>
+          ({
+            id: EventId.make(id),
+            type: "provider-thread.updated",
+            threadId: childId,
+            driver,
+            providerInstanceId: instanceId,
+            occurredAt: now,
+            payload: {
+              id: ProviderThreadId.make("provider-thread:background"),
+              driver,
+              providerInstanceId: instanceId,
+              providerSessionId: null,
+              appThreadId: childId,
+              ownerNodeId: run.rootNodeId,
+              nativeThreadRef: { driver, nativeId: "native:background", strength: "strong" },
+              nativeConversationHeadRef: null,
+              status: "idle",
+              firstRunOrdinal: 1,
+              lastRunOrdinal: 1,
+              handoffIds: [],
+              forkedFrom: null,
+              createdAt: now,
+              updatedAt: now,
+              pendingBackgroundTasks: running
+                ? [{ taskId: "sleep", kind: "command", awaited: true } as const]
+                : [],
+            },
+          }) as const;
+        yield* there.sink.write({
+          commandId: CommandId.make("background-started"),
+          events: [
+            command("background-started", true),
+            {
+              id: EventId.make("turn-ended"),
+              type: "run.updated",
+              threadId: childId,
+              runId: run.id,
+              providerInstanceId: instanceId,
+              occurredAt: now,
+              payload: { ...run, status: "completed", completedAt: now },
+            },
+          ],
+        });
+        const endCommand = there.sink.write({
+          commandId: CommandId.make("background-ended"),
+          events: [command("background-ended", false)],
+        });
+        const closing = yield* here
+          .call("task_close", { taskId: task.taskId, clientRequestId: "first" })
+          .pipe(Effect.forkScoped);
+        yield* there.orchestrator
+          .streamStoredEventsFrom({ threadId: childId, afterSequence: 0 })
+          .pipe(
+            Stream.filter(
+              ({ event }) =>
+                event.type === "turn-item.updated" &&
+                event.payload.type === "run_interrupt_request",
+            ),
+            Stream.runHead,
+          );
+        if (when === "during the close") {
+          yield* endCommand;
+          const closed = yield* Fiber.join(closing);
+          expect(closed.isError, JSON.stringify(closed.content)).toBe(false);
+        } else {
+          const refused = yield* Effect.raceFirst(
+            Fiber.join(closing),
+            TestClock.adjust("1 second").pipe(Effect.andThen(Effect.yieldNow), Effect.forever),
+          );
+          expect(refused.isError).toBe(true);
+          expect(JSON.stringify(refused.content)).toContain("still running background");
+          yield* endCommand;
+          const closed = yield* here.call("task_close", {
+            taskId: task.taskId,
+            clientRequestId: "second",
+          });
+          expect(closed.isError, JSON.stringify(closed.content)).toBe(false);
+        }
+        expect(
+          (yield* there.orchestrator.getThreadProjection(childId)).thread.settledAt,
+        ).not.toBeNull();
+      }),
+    ),
 );
 
 it.effect.each(["before", "after", "reopened", "recovery"] as const)(

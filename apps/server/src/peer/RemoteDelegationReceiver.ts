@@ -9,9 +9,13 @@ import {
   type OrchestratorMcpThreadSendResult,
 } from "@seszat/contracts";
 import * as KeyedLock from "@seszat/shared/KeyedLock";
+import { backgroundWorkHoldsCompletion } from "@seszat/shared/orchestrationV2PendingBackgroundWork";
 import * as Digest from "effect/crypto/Digest";
+import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";
+import * as Stream from "effect/Stream";
 import type { McpInvocationScope } from "../mcp/McpInvocationContext.ts";
 import type { StartedModes } from "../mcp/McpToolAccess.ts";
 import {
@@ -27,6 +31,9 @@ import {
 } from "../orchestration-v2/ModelRoutingService.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
 import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
+
+/** Longer than a provider gets to answer an interrupt. */
+const STOP_WAIT = Duration.seconds(20);
 
 const denied = () =>
   new OrchestratorMcpFailure({
@@ -72,6 +79,7 @@ export const make = Effect.gen(function* () {
   const threads = yield* ThreadManagementService;
   const providers = yield* ProviderRegistry;
   const crypto = yield* Digest.Digest;
+  const random = yield* SecureRandom.SecureRandom;
   const children = yield* KeyedLock.make<ThreadId>();
 
   const receive = Effect.fn("RemoteDelegation.receive")(function* (
@@ -198,24 +206,54 @@ export const make = Effect.gen(function* () {
     );
   });
 
+  /** Stop is accepted before the provider has ended the work, and a thread with work cannot settle. */
+  const stoppedWorkEnded = (threadId: ThreadId) =>
+    Effect.gen(function* () {
+      const afterSequence = yield* threads.getThreadEventSequence(threadId);
+      const ended = threads
+        .getThreadShell(threadId)
+        .pipe(
+          Effect.map(
+            (shell) =>
+              shell === null ||
+              (shell.activityRunStatus == null &&
+                !backgroundWorkHoldsCompletion(shell.pendingBackgroundTasks ?? [])),
+          ),
+        );
+      if (yield* ended) return;
+      yield* threads.streamStoredEventsFrom({ threadId, afterSequence }).pipe(
+        Stream.mapEffect(() => ended),
+        Stream.filter((done) => done),
+        Stream.runHead,
+      );
+    }).pipe(
+      Effect.interruptible,
+      // When this runs out, settling answers with what still runs there.
+      Effect.timeoutOption(STOP_WAIT),
+      Effect.mapError(unavailable),
+    );
+
   const closeReceived = Effect.fn("RemoteDelegation.closeReceived")(
     function* (scope: McpInvocationScope, threadId: ThreadId) {
       const shell = yield* threads.getThreadShell(threadId).pipe(Effect.mapError(unavailable));
       const target = yield* checkParent(scope, shell);
       if (target.deletedAt === null) {
-        yield* threads
-          .dispatch({
-            type: "thread.stop",
-            threadId,
-            commandId: CommandId.make(REMOTE_CLOSE_COMMAND_PREFIX + threadId),
-          })
-          .pipe(Effect.mapError(dispatchFailure));
+        const stop = (commandId: string) =>
+          threads
+            .dispatch({ type: "thread.stop", threadId, commandId: CommandId.make(commandId) })
+            .pipe(Effect.mapError(dispatchFailure));
+        const stopped = yield* stop(REMOTE_CLOSE_COMMAND_PREFIX + threadId);
         if (target.settledAt === null && target.archivedAt === null) {
+          // A refused command keeps its answer, so every attempt to close needs its own id.
+          const attempt = yield* random.uuidV4();
+          // An earlier attempt stopped the thread but could not settle it. Work may have started since.
+          if (stopped.replayed) yield* stop(`command:remote-close-retry:${threadId}:${attempt}`);
+          yield* stoppedWorkEnded(threadId);
           yield* threads
             .dispatch({
               type: "thread.settle",
               threadId,
-              commandId: CommandId.make(`command:remote-settle:${threadId}`),
+              commandId: CommandId.make(`command:remote-settle:${threadId}:${attempt}`),
             })
             .pipe(Effect.mapError(dispatchFailure));
         }
