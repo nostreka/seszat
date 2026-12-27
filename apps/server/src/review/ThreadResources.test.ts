@@ -4,7 +4,7 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { expect, it } from "@effect/vitest";
+import { afterAll, expect, it } from "@effect/vitest";
 import {
   AuthOrchestrationOperateScope,
   EnvironmentAuthorizationError,
@@ -13,6 +13,7 @@ import {
 import { Effect, Layer } from "effect";
 import { AssetSigner } from "../assets/AssetSigner.ts";
 import { ServerConfig } from "../config.ts";
+import { ConversationLocationService } from "../conversationLocations/ConversationLocationService.ts";
 import { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
 import { RuntimePolicyV2 } from "../orchestration-v2/RuntimePolicy.ts";
 import { ProviderInstanceRegistry } from "../provider/ProviderInstanceRegistry.ts";
@@ -31,6 +32,9 @@ const base = NodeFS.realpathSync(
 );
 const cwd = NodePath.join(base, "work");
 const shared = NodePath.join(base, "shared");
+// Neither folder exists any more. The thread worked only in the first one.
+const expired = NodePath.join(base, "expired");
+const unrelated = NodePath.join(base, "unrelated");
 const write = (file: string) => {
   NodeFS.mkdirSync(NodePath.dirname(file), { recursive: true });
   NodeFS.writeFileSync(file, "x");
@@ -62,7 +66,38 @@ const lookups = Layer.mergeAll(
   Layer.mock(RuntimePolicyV2)({
     resolve: () => Effect.succeed({ cwd, workspace: { extraRoots: [shared] } } as never),
   }),
-  Layer.mock(ConversationChangesService)({}),
+  Layer.mock(ConversationChangesService)({
+    read: (_, allowLocal) =>
+      Effect.filter([expired, unrelated], (folder) => allowLocal!(folder)).pipe(
+        Effect.map(
+          (folders) =>
+            ({
+              repositories: folders.map((folder) => ({
+                name: "work",
+                locations: [
+                  {
+                    threadId,
+                    locationId: folder,
+                    origin: "conversation",
+                    kind: "git-worktree",
+                    availability: "retained",
+                    cwd: folder,
+                    ranges: [{ id: "range", title: "Commits since main" }],
+                  },
+                ],
+              })),
+            }) as never,
+        ),
+      ),
+  }),
+  Layer.mock(ConversationLocationService)({
+    read: () =>
+      Effect.succeed({
+        attachments: [
+          { attachment: { role: "working", detachedAt: "2026-12-26" }, location: { cwd: expired } },
+        ],
+      } as never),
+  }),
   Layer.mock(ReviewService)({}),
   Layer.mock(AssetSigner)({} as never),
 );
@@ -120,10 +155,27 @@ it.effect("search names only files of this folder that the thread can read", () 
     expect(yield* list("secret")).toEqual({ kind: "unavailable", reason: "missing" });
     expect(yield* list("../shared")).toEqual({ kind: "unavailable", reason: "missing" });
     expect(
-      yield* Effect.isFailure(read({ threadId, kind: "list", directoryPath: "" }, Effect.fail(denied))),
+      yield* Effect.isFailure(
+        read({ threadId, kind: "list", directoryPath: "" }, Effect.fail(denied)),
+      ),
     ).toBe(true);
-  }).pipe(
-    Effect.provide(layer),
-    Effect.ensuring(Effect.sync(() => NodeFS.rmSync(base, { recursive: true, force: true }))),
-  ),
+  }).pipe(Effect.provide(layer)),
 );
+
+it.effect("keeps the commits of an expired work folder readable until another takes its path", () =>
+  Effect.gen(function* () {
+    const read = yield* makeThreadReader;
+    const ranges = read({ threadId, kind: "changes" }, Effect.void).pipe(
+      Effect.map((result) =>
+        result.kind === "changes"
+          ? result.sources.filter((source) => source.rangeId).map((source) => source.cwd)
+          : result,
+      ),
+    );
+    expect(yield* ranges).toEqual([expired]);
+    NodeFS.mkdirSync(expired);
+    expect(yield* ranges).toEqual([]);
+  }).pipe(Effect.provide(layer)),
+);
+
+afterAll(() => NodeFS.rmSync(base, { recursive: true, force: true }));

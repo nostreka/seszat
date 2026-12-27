@@ -27,6 +27,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -34,6 +35,7 @@ import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as Schema from "effect/Schema";
 import { HttpClient } from "effect/http";
@@ -955,63 +957,68 @@ const captureThreadReads = (
 
 const decodeDelegation = Schema.decodeUnknownEffect(OrchestratorMcpDelegateTaskResult);
 
+const linkedHosts = Effect.gen(function* () {
+  const offers = yield* SubscriptionRef.make<
+    ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+  >([]);
+  const there = yield* makeLaptop(
+    yield* Layer.build(SqlitePersistence.layerMemory),
+    offers,
+    yield* Layer.build(layerLinkingEnvironment(box)),
+  );
+  const linking = yield* Layer.build(layerLinkingEnvironment(laptop));
+  const linkScope: McpInvocationContext.McpInvocationScope = {
+    environmentId: box.environmentId,
+    client: { sessionId: "link", label: "Laptop", linked: true, access: "auto" },
+    thread: undefined,
+    issuedAt: 1,
+    capabilities: new Set(["orchestration"]),
+    requestNamespace: "link",
+  };
+  // In-process MCP merges caller services into the handler. A peer only receives the wire data.
+  const isolated = yield* Effect.context<never>();
+  const peer = PeerMcpClient.of({
+    call: (input) =>
+      Effect.gen(function* () {
+        expect(input.environmentId).toBe(box.environmentId);
+        const response = yield* there
+          .call(input.tool, input.arguments, {
+            ...linkScope,
+            client: {
+              ...linkScope.client!,
+              senderThread: input.sender,
+              narrowedTo: input.limits,
+            },
+          })
+          .pipe(
+            Effect.updateContext((_: Context.Context<never>) => isolated),
+            Effect.orDie,
+          );
+        if (response.isError)
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: JSON.stringify(response.content),
+          });
+        // oxlint-disable-next-line t3code/no-inline-schema-compile -- The requested tool supplies its decoder.
+        return yield* Schema.decodeUnknownEffect(input.success)(response.structuredContent).pipe(
+          Effect.orDie,
+        );
+      }),
+  });
+  const here = yield* makeLaptop(
+    yield* Layer.build(SqlitePersistence.layerMemory),
+    offers,
+    Context.add(linking, PeerMcpClient, peer),
+  );
+  yield* seedParent(here);
+  return { here, there, linkScope };
+});
+
 // Catches a remote child running on the parent's account, losing its allocation on retry or escaping the link's limits.
 it.effect("routes a repository-free child and its follow-ups on the linked host", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const offers = yield* SubscriptionRef.make<
-        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
-      >([]);
-      const there = yield* makeLaptop(
-        yield* Layer.build(SqlitePersistence.layerMemory),
-        offers,
-        yield* Layer.build(layerLinkingEnvironment(box)),
-      );
-      const linking = yield* Layer.build(layerLinkingEnvironment(laptop));
-      const linkScope: McpInvocationContext.McpInvocationScope = {
-        environmentId: box.environmentId,
-        client: { sessionId: "link", label: "Laptop", linked: true, access: "auto" },
-        thread: undefined,
-        issuedAt: 1,
-        capabilities: new Set(["orchestration"]),
-        requestNamespace: "link",
-      };
-      // In-process MCP merges caller services into the handler. A peer only receives the wire data.
-      const isolated = yield* Effect.context<never>();
-      const peer = PeerMcpClient.of({
-        call: (input) =>
-          Effect.gen(function* () {
-            expect(input.environmentId).toBe(box.environmentId);
-            const response = yield* there
-              .call(input.tool, input.arguments, {
-                ...linkScope,
-                client: {
-                  ...linkScope.client!,
-                  senderThread: input.sender,
-                  narrowedTo: input.limits,
-                },
-              })
-              .pipe(
-                Effect.updateContext((_: Context.Context<never>) => isolated),
-                Effect.orDie,
-              );
-            if (response.isError)
-              return yield* new OrchestratorMcpFailure({
-                code: "invalid_request",
-                message: JSON.stringify(response.content),
-              });
-            // oxlint-disable-next-line t3code/no-inline-schema-compile -- The requested tool supplies its decoder.
-            return yield* Schema.decodeUnknownEffect(input.success)(
-              response.structuredContent,
-            ).pipe(Effect.orDie);
-          }),
-      });
-      const here = yield* makeLaptop(
-        yield* Layer.build(SqlitePersistence.layerMemory),
-        offers,
-        Context.add(linking, PeerMcpClient, peer),
-      );
-      yield* seedParent(here);
+      const { here, there, linkScope } = yield* linkedHosts;
       const input = {
         environmentId: box.environmentId,
         task: "Review this",
@@ -1129,6 +1136,9 @@ it.effect("routes a repository-free child and its follow-ups on the linked host"
         (yield* here.call("task_status", { taskId: task.taskId })).structuredContent,
       ).toMatchObject({ closed: true, status: "interrupted" });
       expect((yield* here.call("task_close", { taskId: task.taskId })).isError).toBe(false);
+      expect(
+        (yield* there.orchestrator.getThreadProjection(childId)).thread.settledAt,
+      ).not.toBeNull();
       expect((yield* here.call("delegate_task", next)).isError).toBe(true);
       expect(
         (yield* here.call("t3_thread_send", {
@@ -1140,6 +1150,222 @@ it.effect("routes a repository-free child and its follow-ups on the linked host"
       expect((yield* there.routing.getState).allocations).toHaveLength(0);
     }),
   ),
+);
+
+it.effect("task_close stops and settles an active remote child", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { here, there } = yield* linkedHosts;
+      const started = yield* here.call("delegate_task", {
+        environmentId: box.environmentId,
+        task: "Review this",
+        complexity: "complex",
+        clientRequestId: "close",
+      });
+      const task = yield* decodeDelegation(started.structuredContent);
+      const closed = yield* here.call("task_close", { taskId: task.taskId });
+      expect(closed.isError, JSON.stringify(closed.content)).toBe(false);
+      const child = yield* there.orchestrator.getThreadProjection(task.remoteChild!.threadId);
+      expect(child.runs[0]?.status).toBe("interrupted");
+      expect(child.thread.settledAt).not.toBeNull();
+    }),
+  ),
+);
+
+it.effect.each(["during the close", "after a refused close"] as const)(
+  "task_close settles a remote child whose background command ends %s",
+  (when) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { here, there } = yield* linkedHosts;
+        const started = yield* here.call("delegate_task", {
+          environmentId: box.environmentId,
+          task: "Review this",
+          complexity: "complex",
+          clientRequestId: "background",
+        });
+        const task = yield* decodeDelegation(started.structuredContent);
+        const childId = task.remoteChild!.threadId;
+        const child = yield* there.orchestrator.getThreadProjection(childId);
+        const run = child.runs[0]!;
+        const now = yield* DateTime.now;
+        const command = (id: string, running: boolean) =>
+          ({
+            id: EventId.make(id),
+            type: "provider-thread.updated",
+            threadId: childId,
+            driver,
+            providerInstanceId: instanceId,
+            occurredAt: now,
+            payload: {
+              id: ProviderThreadId.make("provider-thread:background"),
+              driver,
+              providerInstanceId: instanceId,
+              providerSessionId: null,
+              appThreadId: childId,
+              ownerNodeId: run.rootNodeId,
+              nativeThreadRef: { driver, nativeId: "native:background", strength: "strong" },
+              nativeConversationHeadRef: null,
+              status: "idle",
+              firstRunOrdinal: 1,
+              lastRunOrdinal: 1,
+              handoffIds: [],
+              forkedFrom: null,
+              createdAt: now,
+              updatedAt: now,
+              pendingBackgroundTasks: running
+                ? [{ taskId: "sleep", kind: "command", awaited: true } as const]
+                : [],
+            },
+          }) as const;
+        yield* there.sink.write({
+          commandId: CommandId.make("background-started"),
+          events: [
+            command("background-started", true),
+            {
+              id: EventId.make("turn-ended"),
+              type: "run.updated",
+              threadId: childId,
+              runId: run.id,
+              providerInstanceId: instanceId,
+              occurredAt: now,
+              payload: { ...run, status: "completed", completedAt: now },
+            },
+          ],
+        });
+        const endCommand = there.sink.write({
+          commandId: CommandId.make("background-ended"),
+          events: [command("background-ended", false)],
+        });
+        const closing = yield* here
+          .call("task_close", { taskId: task.taskId, clientRequestId: "first" })
+          .pipe(Effect.forkScoped);
+        yield* there.orchestrator
+          .streamStoredEventsFrom({ threadId: childId, afterSequence: 0 })
+          .pipe(
+            Stream.filter(
+              ({ event }) =>
+                event.type === "turn-item.updated" &&
+                event.payload.type === "run_interrupt_request",
+            ),
+            Stream.runHead,
+          );
+        if (when === "during the close") {
+          yield* endCommand;
+          const closed = yield* Fiber.join(closing);
+          expect(closed.isError, JSON.stringify(closed.content)).toBe(false);
+        } else {
+          const refused = yield* Effect.raceFirst(
+            Fiber.join(closing),
+            TestClock.adjust("1 second").pipe(Effect.andThen(Effect.yieldNow), Effect.forever),
+          );
+          expect(refused.isError).toBe(true);
+          expect(JSON.stringify(refused.content)).toContain("still running background");
+          yield* endCommand;
+          const closed = yield* here.call("task_close", {
+            taskId: task.taskId,
+            clientRequestId: "second",
+          });
+          expect(closed.isError, JSON.stringify(closed.content)).toBe(false);
+        }
+        expect(
+          (yield* there.orchestrator.getThreadProjection(childId)).thread.settledAt,
+        ).not.toBeNull();
+      }),
+    ),
+);
+
+it.effect.each(["before", "after", "reopened", "recovery"] as const)(
+  "settles a remote child only for a still-closed parent (%s)",
+  (when) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { here, there } = yield* linkedHosts;
+        if (when !== "recovery") yield* here.remote.start();
+        const started = yield* here.call("delegate_task", {
+          environmentId: box.environmentId,
+          task: "Review this",
+          complexity: "complex",
+          clientRequestId: "settle",
+        });
+        const task = yield* decodeDelegation(started.structuredContent);
+        const childId = task.remoteChild!.threadId;
+        const now = yield* DateTime.now;
+        const parent = yield* here.orchestrator.getThreadProjection(parentThreadId);
+        yield* here.sink.write({
+          commandId: CommandId.make("finish-parent"),
+          events: [
+            {
+              id: EventId.make("finished-parent"),
+              type: "run.updated",
+              threadId: parentThreadId,
+              runId: parentRunId,
+              providerInstanceId: instanceId,
+              occurredAt: now,
+              payload: { ...parent.runs[0]!, status: "completed", completedAt: now },
+            },
+          ],
+        });
+        const settle = (id: string) =>
+          here.orchestrator.dispatch({
+            type: "thread.settle",
+            commandId: CommandId.make(id),
+            threadId: parentThreadId,
+          });
+        if (when !== "after") {
+          yield* settle("settle-parent");
+          if (when === "reopened")
+            yield* here.orchestrator.dispatch({
+              type: "thread.unsettle",
+              reason: "user",
+              commandId: CommandId.make("reopen-parent"),
+              threadId: parentThreadId,
+            });
+          expect((yield* there.orchestrator.getThreadProjection(childId)).runs[0]?.status).toBe(
+            "starting",
+          );
+        }
+        const run = (yield* there.orchestrator.getThreadProjection(childId)).runs[0]!;
+        yield* there.sink.write({
+          commandId: CommandId.make("finish-child"),
+          events: [
+            {
+              id: EventId.make("finished-child"),
+              type: "run.updated",
+              threadId: childId,
+              runId: run.id,
+              providerInstanceId: run.providerInstanceId,
+              occurredAt: now,
+              payload: { ...run, status: "completed", completedAt: now },
+            },
+          ],
+        });
+        expect((yield* taskResult(here, task.taskId))?.status).toBe("completed");
+        if (when === "recovery") yield* here.remote.start();
+        if (when === "after" || when === "reopened") {
+          expect(
+            (yield* there.orchestrator.getThreadProjection(childId)).thread.settledAt,
+          ).toBeNull();
+          yield* settle("settle-again");
+        }
+        yield* here.orchestrator
+          .streamStoredEventsFrom({
+            threadId: parentThreadId,
+            afterSequence: 0,
+            eventType: "subagent.updated",
+          })
+          .pipe(
+            Stream.filter(
+              ({ event }) =>
+                event.type === "subagent.updated" && event.payload.closedAt !== undefined,
+            ),
+            Stream.runHead,
+          );
+        expect(
+          (yield* there.orchestrator.getThreadProjection(childId)).thread.settledAt,
+        ).not.toBeNull();
+      }),
+    ),
 );
 
 it.effect("a task delegated to the box wakes the laptop's parent when it ends there", () =>

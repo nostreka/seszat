@@ -831,6 +831,11 @@ export const OrchestrationV2AppThread = Schema.Struct({
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
   settledByUser: Schema.optional(Schema.Boolean),
+  /**
+   * The `settledAt` whose `thread.settle` had `discardFiles`. It counts only while the two are
+   * equal and the thread stays unchanged.
+   */
+  discardFilesAt: Schema.optional(Schema.DateTimeUtc),
   unsettledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   snoozedUntil: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   snoozedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
@@ -3494,6 +3499,7 @@ export const OrchestrationV2AppThreadJson = OrchestrationV2AppThread.mapFields((
   unsettledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtcFromString)),
   snoozedUntil: Schema.optional(Schema.NullOr(Schema.DateTimeUtcFromString)),
   snoozedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtcFromString)),
+  discardFilesAt: Schema.optional(Schema.DateTimeUtcFromString),
   lastSnoozeWakeAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtcFromString)),
   pinnedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtcFromString)),
   autoSettleDisabledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtcFromString)),
@@ -4084,6 +4090,13 @@ export const OrchestrationV2Command = Schema.Union([
     type: Schema.Literal("thread.settle"),
     /** Closing a tab must not detach a command that appeared since the shell snapshot. */
     onlyIfIdle: Schema.optional(Schema.Boolean),
+    /**
+     * Nobody needs the thread's worktree and scratch folder, so storage cleanup skips the waiting
+     * time. It still deletes only what its settings allow. A settled thread keeps its `settledAt`.
+     * Rejects a pinned thread, one opened again since it first settled, and any change since the
+     * snapshot the caller decided on.
+     */
+    discardFiles: Schema.optional(Schema.Struct({ snapshotSequence: NonNegativeInt })),
     commandId: CommandId,
     threadId: ThreadId,
   }),
@@ -5054,6 +5067,7 @@ export const ORCHESTRATION_V2_WS_METHODS = {
   getThreadFamily: "orchestration.getThreadFamily",
   getThreadTitles: "orchestration.getThreadTitles",
   getThreadLinkMetadata: "orchestration.getThreadLinkMetadata",
+  getThreadTurnUsage: "orchestration.getThreadTurnUsage",
   getWorktreeThreadIds: "orchestration.getWorktreeThreadIds",
   getOlderSettledThreads: "orchestration.getOlderSettledThreads",
   getThreadProjection: "orchestration.getThreadProjection",
@@ -5294,6 +5308,33 @@ export const OrchestrationV2ThreadLinkMetadata = Schema.Struct({
   projectId: Schema.NullOr(ProjectId),
 });
 export type OrchestrationV2ThreadLinkMetadata = typeof OrchestrationV2ThreadLinkMetadata.Type;
+
+export const OrchestrationV2GetThreadTurnUsageInput = Schema.Struct({
+  threadIds: Schema.Array(ThreadId),
+  since: IsoDateTime,
+  until: IsoDateTime,
+});
+
+export type OrchestrationV2GetThreadTurnUsageInput =
+  typeof OrchestrationV2GetThreadTurnUsageInput.Type;
+
+/** What a thread's turns between two moments took. Turns are listed whole, also when they cross a boundary. */
+export const OrchestrationV2ThreadTurnUsage = Schema.Struct({
+  /** The role its parent delegated it with. */
+  role: DelegationRoutingRequirements.fields.role,
+  /** Threads it delegated as a reviewer to another environment, which does not know their role. */
+  remoteReviewThreadIds: Schema.optional(Schema.Array(ThreadId)),
+  turns: Schema.Array(
+    Schema.Struct({
+      status: OrchestrationV2ProviderTurn.fields.status,
+      startedAt: IsoDateTime,
+      completedAt: Schema.NullOr(IsoDateTime),
+      model: OrchestrationV2ProviderTurn.fields.model,
+      usage: Schema.optional(TurnTokenUsage),
+    }),
+  ),
+});
+export type OrchestrationV2ThreadTurnUsage = typeof OrchestrationV2ThreadTurnUsage.Type;
 
 export const OrchestrationV2GetWorktreeThreadIdsInput = Schema.Struct({
   worktreePath: TrimmedNonEmptyString,
@@ -5989,6 +6030,10 @@ export const OrchestrationV2RpcSchemas = {
   getThreadLinkMetadata: {
     input: OrchestrationV2GetThreadTitlesInput,
     output: Schema.Record(ThreadId, OrchestrationV2ThreadLinkMetadata),
+  },
+  getThreadTurnUsage: {
+    input: OrchestrationV2GetThreadTurnUsageInput,
+    output: Schema.Record(ThreadId, OrchestrationV2ThreadTurnUsage),
   },
   getWorktreeThreadIds: {
     input: OrchestrationV2GetWorktreeThreadIdsInput,

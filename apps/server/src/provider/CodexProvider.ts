@@ -90,6 +90,27 @@ const CodexRoutingConfig = Schema.Struct({
 });
 const decodeCodexRoutingConfig = Schema.decodeUnknownOption(CodexRoutingConfig);
 
+const decodeCatalogConfig = Schema.decodeUnknownOption(
+  Schema.Struct({
+    model_provider: Schema.String,
+    model_providers: Schema.Record(
+      Schema.String,
+      Schema.Struct({
+        model_catalog_url: Schema.optionalKey(Schema.NullOr(Schema.String)),
+      }),
+    ),
+    features: Schema.Struct({ api_key_model_discovery: Schema.Boolean }),
+  }),
+);
+
+export function hasCodexModelDiscovery(config: unknown): boolean {
+  const decoded = Option.getOrUndefined(decodeCatalogConfig(config));
+  return (
+    decoded?.features.api_key_model_discovery === true &&
+    Boolean(decoded.model_providers[decoded.model_provider]?.model_catalog_url?.trim())
+  );
+}
+
 const CodexCyberAccessConfig = Schema.Struct({
   daybreak: Schema.optionalKey(Schema.NullOr(Schema.Boolean)),
   features: Schema.optionalKey(
@@ -163,6 +184,7 @@ export interface CodexAppServerProviderSnapshot {
   readonly account: CodexSchema.V2GetAccountResponse;
   readonly endpoint?: string | undefined;
   readonly nativeUsage?: boolean;
+  readonly modelDiscovery?: boolean | undefined;
   readonly rateLimits?: CodexRateLimitsProbe;
   readonly version: string | undefined;
   readonly models: ReadonlyArray<ServerProviderModel> | undefined;
@@ -860,6 +882,7 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
   return {
     account: accountResponse,
     endpoint: config ? codexCustomEndpoint(config) : undefined,
+    modelDiscovery: config === undefined ? undefined : hasCodexModelDiscovery(config),
     nativeUsage,
     ...(rateLimits ? { rateLimits } : {}),
     version,
@@ -1238,6 +1261,7 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
   > = probeCodexAppServerProvider,
   environment?: NodeJS.ProcessEnv,
   managedAuth?: ServerProvider["auth"],
+  onModelDiscovery?: (enabled: boolean) => void,
 ): Effect.fn.Return<
   ServerProviderDraft,
   ServerSettingsError,
@@ -1338,6 +1362,7 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
   }
 
   const snapshot = probeResult.success.value;
+  if (snapshot.modelDiscovery !== undefined) onModelDiscovery?.(snapshot.modelDiscovery);
   const accountStatus = managedAuth
     ? { status: "ready" as const, auth: managedAuth, message: undefined }
     : accountProbeStatus(
@@ -1395,10 +1420,17 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
   });
 });
 
-// Each check starts a codex app-server whose startup work outlives the probe. Healthy and
-// signed-out instances update from turns, auth watches and explicit refreshes instead.
-export const shouldRefreshCodexProviderOnInterval = (snapshot: ServerProvider): boolean =>
+// Starting an app-server for every health check is expensive. Only recheck healthy
+// instances with an explicit remote catalog, at most once per half hour.
+export const shouldRefreshCodexProviderOnInterval = (
+  snapshot: Pick<ServerProvider, "auth" | "status" | "usageLimits" | "checkedAt">,
+  modelDiscovery: boolean,
+  nowMs = DateTime.toEpochMillis(DateTime.nowUnsafe()),
+): boolean =>
   snapshot.auth.status !== "unauthenticated" &&
-  (snapshot.status !== "ready" || snapshot.usageLimits?.unavailable?.reason === "probeFailed");
+  (snapshot.status !== "ready" ||
+    snapshot.usageLimits?.unavailable?.reason === "probeFailed" ||
+    (modelDiscovery &&
+      nowMs - Date.parse(snapshot.checkedAt) >= Duration.toMillis(Duration.minutes(30))));
 
 export { makePendingCodexProvider };

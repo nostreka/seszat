@@ -548,6 +548,7 @@ export interface ThreadManagementServiceShape {
   readonly listAppOwnedChildThreadIds: Orchestrator.OrchestratorV2["Service"]["listAppOwnedChildThreadIds"];
   readonly findAppOwnedTaskThreadId: Orchestrator.OrchestratorV2["Service"]["findAppOwnedTaskThreadId"];
   readonly getThreadLinkMetadata: Orchestrator.OrchestratorV2["Service"]["getThreadLinkMetadata"];
+  readonly getThreadTurnUsage: Orchestrator.OrchestratorV2["Service"]["getThreadTurnUsage"];
   readonly getThreadTitles: Orchestrator.OrchestratorV2["Service"]["getThreadTitles"];
   /** Threads the scope reaches. Side chats are never listed. */
   readonly listScopedThreads: (input: {
@@ -2348,6 +2349,7 @@ const make = Effect.gen(function* () {
     listAppOwnedChildThreadIds: orchestrator.listAppOwnedChildThreadIds,
     getThreadTitles: orchestrator.getThreadTitles,
     getThreadLinkMetadata: orchestrator.getThreadLinkMetadata,
+    getThreadTurnUsage: orchestrator.getThreadTurnUsage,
     listScopedThreads,
     sendToThread,
     steerQueuedRun,

@@ -1,7 +1,7 @@
 import type { ProjectId } from "./baseSchemas.ts";
 import type { ModelSelection } from "./modelSelection.ts";
 import type { ServerProviderUsageWindow } from "./providerUsageLimits.ts";
-import { isProviderAvailable, type ServerProvider } from "./server.ts";
+import { isProviderAvailable, offersProviderModels, type ServerProvider } from "./server.ts";
 import {
   providerMatchesRole,
   resolveProjectProviderInstanceEnabled,
@@ -189,7 +189,7 @@ function defaultThreadModel(
     if (
       !provider.enabled ||
       !provider.installed ||
-      provider.status !== "ready" ||
+      !offersProviderModels(provider) ||
       provider.auth.status === "unauthenticated" ||
       !isProviderAvailable(provider) ||
       // An application agent works in an empty directory of its own.
