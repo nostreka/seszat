@@ -11,6 +11,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Semaphore from "effect/Semaphore";
+import * as NodeCrypto from "node:crypto";
 import * as NodeOS from "node:os";
 
 import { ServerConfig } from "../config.ts";
@@ -151,16 +152,28 @@ export const layer = Layer.effect(
       !directory.split(path.sep).some((segment) => segment.startsWith(".")) &&
       !directory.startsWith(NodeOS.tmpdir() + path.sep);
 
-    const cloneDestination = Effect.fn("RepositoryCheckouts.cloneDestination")(function* (
+    const cloneDestinations = Effect.fn("RepositoryCheckouts.cloneDestinations")(function* (
       key: string,
     ) {
       const settings = yield* serverSettings.getSettings;
-      const base = settings.addProjectBaseDirectory;
-      if (base === "") return path.join(config.baseDir, "repositories", ...key.split("/"));
-      return path.join(
-        path.resolve(expandHomePath(base, yield* HostProcess.HomeDirectory)),
-        ...(settings.ghqCloneLayout ? key.split("/") : [path.basename(key)]),
-      );
+      const configured = settings.addProjectBaseDirectory;
+      const base =
+        configured === ""
+          ? path.join(config.baseDir, "repositories")
+          : path.resolve(expandHomePath(configured, yield* HostProcess.HomeDirectory));
+      const segments =
+        configured === "" || settings.ghqCloneLayout ? key.split("/") : [path.basename(key)];
+      // A forge can use one repository's name as another's namespace. Keep the alternative
+      // directly under the base so no repository in that hierarchy can enclose it.
+      const suffix = NodeCrypto.createHash("sha256").update(key).digest("hex").slice(0, 12);
+      const alternate = path.join(base, `${path.basename(key)}-${suffix}`);
+      let preferred = base;
+      for (const segment of segments) {
+        if (preferred !== base && (yield* fs.exists(path.join(preferred, ".git"))))
+          return { preferred: null, alternate };
+        preferred = path.join(preferred, segment);
+      }
+      return { preferred, alternate };
     });
 
     // One at a time, so a second request finds the clone the first one made.
@@ -179,8 +192,9 @@ export const layer = Layer.effect(
             Effect.map((identity) => identity?.canonicalKey === key),
             Effect.orElseSucceed(() => false),
           );
-        const destination = yield* cloneDestination(key);
-        if (yield* isRepository(destination)) return destination;
+        const { preferred, alternate } = yield* cloneDestinations(key);
+        if (preferred && (yield* isRepository(preferred))) return preferred;
+        if (yield* isRepository(alternate)) return alternate;
 
         const known = new Map<string, string>();
         for (const { location, releasePending } of yield* locations.list()) {
@@ -197,6 +211,11 @@ export const layer = Layer.effect(
         const [latest] = matches.toSorted(([, left], [, right]) => right.localeCompare(left));
         if (latest) return latest[0];
 
+        const destination =
+          preferred &&
+          (!(yield* fs.exists(preferred)) || (yield* fs.readDirectory(preferred)).length === 0)
+            ? preferred
+            : alternate;
         const cloned = yield* sourceControl.cloneRepository(
           { remoteUrl: cloneUrl, destinationPath: destination },
           { timeoutMs: null },

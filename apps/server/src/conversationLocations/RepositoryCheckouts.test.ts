@@ -112,6 +112,7 @@ it.effect(
       };
       const scratch = path.join(root, "scratch");
       clone(scratch, "https://github.com/Team/App.git");
+      git(scratch, "commit", "-q", "--allow-empty", "-m", "one");
       const clones: Array<string> = [];
       yield* Effect.gen(function* () {
         const checkouts = yield* RepositoryCheckouts;
@@ -125,6 +126,21 @@ it.effect(
         );
         // Private forges reject an HTTPS clone without credentials, and only SSH falls back.
         assert.equal(clones[1], "ssh://git@git.example.com/team/app");
+        // A repository can also be the namespace of another repository on the same forge.
+        for (const childFirst of [true, false]) {
+          const parent = `git.example.com/team/${childFirst ? "service" : "library"}`;
+          const child = `${parent}/deploy`;
+          const first = childFirst ? child : parent;
+          const second = childFirst ? parent : child;
+          const firstPath = yield* checkouts.locate(first);
+          const secondPath = yield* checkouts.locate(second);
+          assert.equal(firstPath, path.join(root, "repos", first));
+          assert.equal(yield* checkouts.locate(first), firstPath);
+          assert.equal(yield* checkouts.locate(second), secondPath);
+          assert.equal(path.dirname(secondPath), path.join(root, "repos"));
+          assert.isFalse(firstPath.startsWith(secondPath + path.sep));
+          assert.isFalse(secondPath.startsWith(firstPath + path.sep));
+        }
         for (const name of ["app", "../a/b", "https://github.com/../b/c"])
           assert.include((yield* Effect.flip(checkouts.locate(name))).message, "not a repository");
       }).pipe(
@@ -156,7 +172,8 @@ it.effect(
                   cloneRepository: ({ remoteUrl, destinationPath }) =>
                     Effect.sync(() => {
                       clones.push(remoteUrl!);
-                      clone(destinationPath, remoteUrl!);
+                      git(root, "clone", "-q", scratch, destinationPath);
+                      git(destinationPath, "remote", "set-url", "origin", remoteUrl!);
                       return { cwd: destinationPath, remoteUrl: remoteUrl!, repository: null };
                     }),
                 }),
