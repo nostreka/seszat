@@ -13,7 +13,11 @@ import {
   RepositoryHooks,
 } from "../vcs/GitVcsDriver.ts";
 import { removeEmptyDirectory } from "../vcs/removeEmptyDirectory.ts";
-import { httpsLoginFingerprint, sshLoginFingerprint } from "./gitLoginFingerprint.ts";
+import {
+  httpsLoginFingerprint,
+  isOpenSshWrapper,
+  sshLoginFingerprint,
+} from "./gitLoginFingerprint.ts";
 
 const REMOTE = "origin";
 const COMMIT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
@@ -309,8 +313,9 @@ export function makeManagedRepositoryGit({
   );
 
   /**
-   * The user's own OpenSSH with bounded waits, or null for any other SSH program. A shared
-   * connection could still be signed in with a key that is no longer configured.
+   * The user's own OpenSSH, also behind a wrapper script, with bounded waits. Null for any other
+   * SSH program. A shared connection could still be signed in with a key that is no longer
+   * configured.
    */
   const openSshCommand = Effect.fnUntraced(function* (cwd: string) {
     const env = yield* HostProcess.Environment;
@@ -318,7 +323,8 @@ export function makeManagedRepositoryGit({
     const configured =
       env.GIT_SSH_COMMAND || (yield* run(cwd, ["config", "--get", "core.sshCommand"])).stdout;
     const command = configured.trim() || "ssh";
-    if (!/^(?:\S*\/)?ssh(?:\s|$)/.test(command)) return null;
+    if (!/^(?:\S*\/)?ssh(?:\s|$)/.test(command) && !(yield* isOpenSshWrapper(command, cwd)))
+      return null;
     return `${command} -o ControlPath=none -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=4`;
   });
 

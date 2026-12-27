@@ -83,6 +83,21 @@ export const httpsLoginFingerprint = Effect.fn("httpsLoginFingerprint")(function
 });
 
 /**
+ * Whether a program named otherwise passes its arguments on to OpenSSH, found the way Git does it:
+ * only OpenSSH prints its resolved configuration for `-G`, without connecting. A command with its
+ * own arguments is not asked, since those can carry a password (`sshpass -p … ssh`).
+ */
+export const isOpenSshWrapper = Effect.fn("isOpenSshWrapper")(function* (
+  command: string,
+  cwd: string,
+) {
+  if (!/^(?:"[^"]+"|'[^']+'|[^\s"']+)$/.test(command)) return false;
+  const env = yield* HostProcess.Environment;
+  const resolved = yield* read("sh", ["-c", `${command} "$@"`, "ssh", "-G", "localhost"], cwd, env);
+  return resolved?.exitCode === 0 && /^hostname /m.test(resolved.stdout);
+});
+
+/**
  * Which keys OpenSSH offers, in its own resolved configuration. The server alone knows the account
  * behind them, so any change to the keys counts as another login. Null when they cannot be listed.
  */

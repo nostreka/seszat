@@ -254,3 +254,39 @@ test("does not serve a saved SSH read offline after the key changed", (f) =>
     yield* fs.writeFileString(key, "another");
     assert.include((yield* Effect.flip(open)).message, "no verified copy");
   }));
+
+// Catches: a wrapper script around OpenSSH never sharing a view or a saved read between requests.
+test("reuses and serves offline an SSH read made through a wrapper script", (f) =>
+  Effect.gen(function* () {
+    const { fs, path } = f;
+    const references = makeManagedReferences({ config: f.config, fs, path, git: f.driver });
+    const source = namedReferenceSource(f.config.baseDir, REMOTE_URL)!;
+    const wrapper = path.join(f.root, "agent-git-ssh");
+    const open = (body: string) =>
+      fs.writeFileString(wrapper, `#!/bin/sh\n${body}\n`).pipe(
+        Effect.andThen(fs.chmod(wrapper, 0o755)),
+        Effect.andThen(references.open(source, null, () => Effect.void)),
+        Effect.provideService(HostProcess.Environment, {
+          ...f.env,
+          WRAPPER_DIR: f.root,
+          GIT_SSH_COMMAND: '"$WRAPPER_DIR/agent-git-ssh"',
+        }),
+      );
+    const passOn = `exec '${path.join(f.root, "ssh")}' "$@"`;
+    yield* f.commit({ "a.txt": "1" });
+    yield* fs.writeFileString(path.join(f.root, "key"), "one");
+    const first = yield* open(passOn);
+    assert.equal((yield* open(passOn)).cwd, first.cwd);
+
+    // A program that does not answer like OpenSSH still reads, but shares nothing.
+    const other = yield* open(`case " $* " in *" -G "*) exit 1;; esac\n${passOn}`);
+    assert.notEqual(other.cwd, first.cwd);
+
+    yield* fs.writeFileString(
+      path.join(f.root, "failure"),
+      "ssh: Could not resolve hostname forge.test: Name or service not known\n",
+    );
+    assert.isTrue((yield* open(passOn)).reference.offline);
+    yield* fs.writeFileString(path.join(f.root, "key"), "another");
+    assert.include((yield* Effect.flip(open(passOn))).message, "no verified copy");
+  }));
