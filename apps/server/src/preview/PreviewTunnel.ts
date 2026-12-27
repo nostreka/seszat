@@ -6,10 +6,11 @@ import { allowsPreviewTunnel, AuthTerminalOperateScope } from "@seszat/contracts
 import type * as NodeNet from "node:net";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import type * as Scope from "effect/Scope";
+import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import type * as Socket from "effect/socket/Socket";
@@ -60,12 +61,21 @@ export class PreviewTunnelConnectError extends Schema.TaggedError<PreviewTunnelC
 export class PreviewTunnel extends Context.Service<
   PreviewTunnel,
   {
+    /** Checks whether tunnelling to `port` is currently permitted (enabled and not `servedPort`). */
+    readonly assertAllowed: (input: {
+      readonly port: number;
+      readonly servedPort: number | undefined;
+    }) => Effect.Effect<void, PreviewTunnelDisabledError | PreviewTunnelPortRefusedError>;
     /** Connects to a loopback port. `servedPort` is the port the request arrived on. */
     readonly connect: (input: {
       readonly port: number;
       readonly servedPort: number | undefined;
     }) => Effect.Effect<
-      { readonly reader: Socket.Reader; readonly writer: Socket.Writer },
+      {
+        readonly reader: Socket.Reader;
+        readonly writer: Socket.Writer;
+        readonly endWrite: Effect.Effect<void>;
+      },
       PreviewTunnelDisabledError | PreviewTunnelPortRefusedError | PreviewTunnelConnectError,
       Scope.Scope
     >;
@@ -100,17 +110,27 @@ const make = Effect.gen(function* () {
 
   const dial = Effect.fnUntraced(function* (host: string, port: number) {
     const socket = yield* NodeSocket.makeNet({ host, port, openTimeout: CONNECT_TIMEOUT });
-    return { reader: yield* socket.reader, writer: yield* socket.writer };
+    const reader = yield* socket.reader;
+    // Releasing just the writer sends FIN while the reader can still receive a reply.
+    const writerScope = yield* Scope.fork(yield* Effect.scope);
+    const writer = yield* socket.writer.pipe(Scope.provide(writerScope));
+    return { reader, writer, endWrite: Scope.close(writerScope, Exit.void) };
+  });
+
+  const assertAllowed: PreviewTunnel["Service"]["assertAllowed"] = Effect.fn(
+    "PreviewTunnel.assertAllowed",
+  )(function* ({ port, servedPort }) {
+    if (!(yield* enabled)) return yield* new PreviewTunnelDisabledError();
+    // Tunnelling to this server would hand the page an unauthenticated loopback client.
+    if (port === servedPort) {
+      return yield* new PreviewTunnelPortRefusedError({ port });
+    }
   });
 
   const connect: PreviewTunnel["Service"]["connect"] = Effect.fn("PreviewTunnel.connect")(
     function* ({ port, servedPort }) {
       yield* Effect.annotateCurrentSpan({ port });
-      if (!(yield* enabled)) return yield* new PreviewTunnelDisabledError();
-      // Tunnelling to this server would hand the page an unauthenticated loopback client.
-      if (port === servedPort) {
-        return yield* new PreviewTunnelPortRefusedError({ port });
-      }
+      yield* assertAllowed({ port, servedPort });
       return yield* dial("127.0.0.1", port).pipe(
         Effect.catch(() => dial("::1", port)),
         Effect.mapError((cause) => new PreviewTunnelConnectError({ port, cause })),
@@ -118,7 +138,7 @@ const make = Effect.gen(function* () {
     },
   );
 
-  return PreviewTunnel.of({ connect, watchTurnedOff });
+  return PreviewTunnel.of({ assertAllowed, connect, watchTurnedOff });
 });
 
 export const layer = Layer.effect(PreviewTunnel, make);

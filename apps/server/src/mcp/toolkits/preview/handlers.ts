@@ -88,7 +88,7 @@ const invoke = Effect.fn("PreviewToolkit.invoke")(function* <A>(
   tabId?: PreviewTabId,
   routing?: Pick<
     PreviewAutomationBroker.PreviewAutomationInvokeInput,
-    "loopbackInput" | "desktop" | "onDesktop"
+    "loopbackInput" | "onLoopback" | "remoteDevServer" | "desktop" | "onDesktop"
   >,
 ): Effect.fn.Return<
   { result: A; toolIcon?: ToolActivityIcon },
@@ -324,7 +324,7 @@ const handlers = {
           : new OrchestratorMcpFailure({
               code: "invalid_request",
               message:
-                "Use a public HTTPS tab you control in this thread's Browser (remote Firefox). Check preview_status and preview_snapshot, or ask the person directly for other tabs.",
+                "Use a tab you control in this thread's Browser (remote Firefox). Check preview_status and preview_snapshot, or ask the person directly for other tabs.",
             }),
       ),
       Effect.as({
@@ -342,7 +342,16 @@ const handlers = {
     Effect.gen(function* () {
       const page = loopbackPage(url);
       const port = target ?? devServerTarget(page);
-      let onDesktop = false;
+      const usesBrowserService = yield* (
+        yield* PreviewAutomationBroker.PreviewAutomationBroker
+      ).usesBrowserService;
+      const httpDevServer =
+        input.profileId === undefined &&
+        input.tabId === undefined &&
+        port !== undefined &&
+        (port.protocol === undefined || port.protocol === "http") &&
+        (target !== undefined || (page !== undefined && page.username === "" && page.password === ""));
+      let openedWithTarget = false;
       const { tabId, ...desktopInput } = input;
       const routing = {
         // One call opens the page there. A name under .localhost only means something on the host.
@@ -358,7 +367,21 @@ const handlers = {
                 },
               },
               onDesktop: () => {
-                onDesktop = true;
+                openedWithTarget = true;
+              },
+            }
+          : {}),
+        ...(httpDevServer && usesBrowserService
+          ? {
+              remoteDevServer: {
+                input: {
+                  ...normalizePreviewOpenInput(desktopInput),
+                  reuseExistingTab: false,
+                  target: port,
+                },
+                onSelected: () => {
+                  openedWithTarget = true;
+                },
               },
             }
           : {}),
@@ -366,15 +389,15 @@ const handlers = {
       const loopbackInput =
         input.profileId === undefined &&
         (target !== undefined || page !== undefined) &&
-        (yield* (yield* PreviewAutomationBroker.PreviewAutomationBroker).usesBrowserService)
+        usesBrowserService
           ? normalizePreviewOpenInput(target === undefined ? { ...input, url } : input)
           : undefined;
       // On a desktop, a development server uses a separate isolated tab and its existing port tunnel.
-      if (loopbackInput && target)
+      if (loopbackInput && port && input.tabId === undefined)
         input = {
           ...input,
           profileId: "agent",
-          ...(input.tabId === undefined ? { reuseExistingTab: false } : {}),
+          reuseExistingTab: false,
         };
       // Gecko must reject a dev-server target before creating a blank catalog entry.
       if (
@@ -390,17 +413,40 @@ const handlers = {
           routing,
         );
       }
+      const baseOpenInput = normalizePreviewOpenInput(
+        target === undefined &&
+          url !== undefined &&
+          !(loopbackInput && port && input.tabId === undefined)
+          ? { ...input, url }
+          : input,
+      );
       const opened = yield* invokeTargeted<PreviewAutomationStatus>(
         "open",
-        normalizePreviewOpenInput(
-          target === undefined && url !== undefined ? { ...input, url } : input,
-        ),
+        target !== undefined && input.tabId !== undefined
+          ? { ...baseOpenInput, target }
+          : baseOpenInput,
         input.profileId === "shared" ? 60_000 : undefined,
-        { ...routing, ...(loopbackInput === undefined ? {} : { loopbackInput }) },
+        {
+          ...routing,
+          ...(loopbackInput === undefined
+            ? {}
+            : {
+                loopbackInput,
+                ...(target === undefined
+                  ? {
+                      onLoopback: () => {
+                        openedWithTarget = true;
+                      },
+                    }
+                  : {}),
+              }),
+        },
       );
-      if (onDesktop || target === undefined || opened.tabId === null) return opened;
+      if (openedWithTarget || opened.tabId === null) return opened;
+      const navigateTarget = target ?? (loopbackInput ? port : undefined);
+      if (navigateTarget === undefined) return opened;
       return yield* invokeTargeted<PreviewAutomationStatus>("navigate", {
-        target,
+        target: navigateTarget,
         tabId: opened.tabId,
       });
     }),

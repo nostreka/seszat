@@ -63,9 +63,29 @@ export const controls = (t: Tab) =>
   t.record?.controller === "executor" &&
   t.record.owner === null &&
   !t.record.private;
+const DEV_ORIGIN_PATTERN =
+  /^http:\/\/(nostreka-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.localhost):(\d+)(?:[/?#]|$)/;
+
+export const isDevOrigin = (value: string | null | undefined): boolean => {
+  if (typeof value !== "string") return false;
+  const match = DEV_ORIGIN_PATTERN.exec(value);
+  if (!match) return false;
+  const port = Number(match[2]);
+  if (!Number.isInteger(port) || port < 1 || port > 65_535) return false;
+  const url = URL.parse(value);
+  return (
+    url !== null &&
+    url.protocol === "http:" &&
+    url.hostname === match[1] &&
+    url.origin.length <= 2048
+  );
+};
+
 export const browserOrigin = (value: string | null | undefined) => {
   const url = typeof value === "string" ? URL.parse(value) : null;
-  return url?.protocol === "https:" && url.origin.length <= 2048 ? url.origin : null;
+  if (!url || url.origin.length > 2048) return null;
+  if (url.protocol === "https:") return url.origin;
+  return isDevOrigin(value) ? url.origin : null;
 };
 export const origin = (t: Tab) => (t.record?.private ? null : browserOrigin(t.record?.origin));
 export const navStatus = (t: Tab): PreviewSessionSnapshot["navStatus"] => {

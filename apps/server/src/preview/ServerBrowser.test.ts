@@ -22,7 +22,9 @@ import * as DesktopBrowserChannel from "./DesktopBrowserChannel.ts";
 import * as Manager from "./Manager.ts";
 import * as PreviewAgentActivity from "./PreviewAgentActivity.ts";
 import { PreviewBrowser } from "./PreviewBrowser.ts";
+import * as PreviewTunnel from "./PreviewTunnel.ts";
 import { layer, ServerBrowser, ServerBrowserContextsProvider } from "./ServerBrowser.ts";
+import * as ServerSettings from "../serverSettings.ts";
 
 const environmentId = EnvironmentId.make("environment");
 const threadId = ThreadId.make("thread-1");
@@ -204,6 +206,7 @@ const setupHarness = Effect.gen(function* () {
     Broker.layer,
     DesktopBrowserChannel.layer,
     PreviewAgentActivity.layer,
+    PreviewTunnel.layer.pipe(Layer.provide(ServerSettings.layerTest())),
   ).pipe(Layer.provideMerge(configLayer));
   const full = layer.pipe(Layer.provideMerge(deps));
   const services = yield* Layer.build(full);

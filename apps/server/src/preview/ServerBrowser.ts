@@ -77,6 +77,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Exit from "effect/Exit";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
+import { HttpServer } from "effect/http";
 import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import type {
   BrowserContext,
@@ -5054,11 +5055,21 @@ export const layer = Layer.effect(
     const environmentId = yield* environment.getEnvironmentId;
     const browser = yield* PreviewBrowserHost.browserService(config.stateDir);
     const path = PreviewBrowserHost.geckoSocket(yield* HostProcess.Environment);
+    const httpServer = yield* Effect.serviceOption(HttpServer.HttpServer);
+    const servedPort = Option.match(httpServer, {
+      onNone: () => (config.port > 0 ? config.port : undefined),
+      onSome: (server) =>
+        typeof server.address !== "string" && "port" in server.address && server.address.port > 0
+          ? server.address.port
+          : config.port > 0
+            ? config.port
+            : undefined,
+    });
     return yield* switchBrowser(
       browser.configured,
       Effect.fnUntraced(function* (configured) {
         if (configured) {
-          yield* makeBrowserService(environmentId, browser.socket, browser.dir);
+          yield* makeBrowserService(environmentId, browser.socket, browser.dir, servedPort);
           // Browser's viewers connect to it directly, so clients only ask the host for Chromium tabs.
           return yield* make({ ...config, environmentId, besideBrowser: true });
         }

@@ -1,6 +1,6 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Exercise the real private socket and descriptors.
 import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
-import { createServer } from "node:net";
+import { createConnection, createServer } from "node:net";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { expect, it } from "@effect/vitest";
@@ -30,10 +30,13 @@ import { OrchestratorProjectionError } from "../orchestration-v2/Orchestrator.ts
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
 import * as Manager from "./Manager.ts";
 import { makeBrowserService } from "./BrowserService.ts";
+import { browserOrigin } from "./BrowserCatalog.ts";
 import * as DesktopBrowserChannel from "./DesktopBrowserChannel.ts";
 import * as PreviewAgentActivity from "./PreviewAgentActivity.ts";
 import { PreviewBrowser } from "./PreviewBrowser.ts";
+import * as PreviewTunnel from "./PreviewTunnel.ts";
 import { layer, ServerBrowser, ServerBrowserContextsProvider } from "./ServerBrowser.ts";
+import * as ServerSettings from "../serverSettings.ts";
 
 const environmentId = EnvironmentId.make("environment");
 const parent = ThreadId.make("parent");
@@ -48,6 +51,8 @@ type Wire = {
   thread: string;
   run: string | null;
   tab?: string;
+  url?: string;
+  dev?: { socket: string; port: number; path: string };
   command?: { op: string; includeDownloads?: boolean; offset?: number };
 };
 const fixture = Effect.gen(function* () {
@@ -95,6 +100,8 @@ const fixture = Effect.gen(function* () {
     rev: 4,
     y: 0,
     protocol: 1,
+    devServers: undefined as boolean | undefined,
+    devOrigin: `http://nostreka-${crypto.randomUUID()}.localhost:43210` as string,
     keptFields: undefined as boolean | undefined,
     kept: "kept-id" as string | null,
     keepRefusal: undefined as string | undefined,
@@ -133,7 +140,12 @@ const fixture = Effect.gen(function* () {
           socket.write(header.subarray(0, 2));
           socket.write(Buffer.concat([header.subarray(2), meta, image]));
         };
-        if (q.op === "hello") reply({ protocol: state.protocol, keptFields: state.keptFields });
+        if (q.op === "hello")
+          reply({
+            protocol: state.protocol,
+            ...(state.devServers !== undefined ? { devServers: state.devServers } : {}),
+            keptFields: state.keptFields,
+          });
         else if (q.op === "run") {
           reply({});
           if (q.run === null) cancelled.resolve();
@@ -182,7 +194,11 @@ const fixture = Effect.gen(function* () {
               hit: q.command?.op === "hover" ? state.hit : undefined,
               refused: q.command?.op === "mouseDrag" ? state.dragRefusal : undefined,
               downloads: q.command?.includeDownloads ? state.downloads : undefined,
-              url: record.origin ? url : undefined,
+              url: record.origin
+                ? record.origin.startsWith("http://nostreka-")
+                  ? `${record.origin}${q.dev?.path ?? "/"}`
+                  : url
+                : undefined,
               rev: state.rev,
               title: record.title,
               text: "Contents",
@@ -203,6 +219,15 @@ const fixture = Effect.gen(function* () {
       }
     });
   });
+  const sockets = new Set<ReturnType<typeof createConnection>>();
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+  });
+  const dropAgentSocket = () => {
+    for (const s of sockets) s.destroy();
+    sockets.clear();
+  };
   yield* Effect.acquireRelease(
     Effect.promise(
       () =>
@@ -210,6 +235,7 @@ const fixture = Effect.gen(function* () {
     ),
     () =>
       Effect.sync(() => {
+        dropAgentSocket();
         server.close();
       }),
   );
@@ -240,10 +266,16 @@ const fixture = Effect.gen(function* () {
   ) {
     const broker = yield* Broker.make;
     const manager = yield* Manager.make;
+    const tunnelServices = yield* Layer.build(
+      PreviewTunnel.layer.pipe(Layer.provideMerge(ServerSettings.layerTest())),
+    );
+    const settings = Context.get(tunnelServices, ServerSettings.ServerSettingsService);
+    const tunnel = Context.get(tunnelServices, PreviewTunnel.PreviewTunnel);
     const dispatched: OrchestrationV2ServerCommand[] = [];
     const browser = yield* build.pipe(
       Effect.provideService(Broker.PreviewAutomationBroker, broker),
       Effect.provideService(Manager.PreviewManager, manager),
+      Effect.provideService(PreviewTunnel.PreviewTunnel, tunnel),
       Effect.provideService(ThreadManagementService, {
         ...threads,
         dispatch: (command) =>
@@ -326,10 +358,23 @@ const fixture = Effect.gen(function* () {
         loopbackInput,
         ...(tab ? { tabId: tab } : {}),
       });
-    return { call, browser, manager, broker, dispatched };
+    return { call, browser, manager, broker, dispatched, settings, tunnel };
   });
   const start = startWith(makeBrowserService(environmentId, path, dir));
-  return { start, startWith, state, record, commands, events, held, release, cancelled, dir };
+  return {
+    start,
+    startWith,
+    state,
+    record,
+    commands,
+    events,
+    held,
+    release,
+    cancelled,
+    dir,
+    path,
+    dropAgentSocket,
+  };
 });
 
 // Catches an unpaired host losing Chromium, pairing that discards open pages, a dead browser serving
@@ -1406,4 +1451,313 @@ it.effect(
       );
       expect((yield* manager.list({ threadId: parent })).sessions).toEqual([]);
     }).pipe(Effect.provide(liveThreadsLayer), Effect.provide(NodeCrypto.layer)),
+);
+
+it.effect(
+  "opens HTTP dev servers over a private PreviewTunnel Unix socket and enforces full lifecycle",
+  () =>
+    Effect.gen(function* () {
+      const { startWith, state, record, commands, events, dir, path, dropAgentSocket } =
+        yield* fixture;
+      // Local echo/HTTP-like loopback TCP server on an ephemeral port.
+      const serverSockets = new Set<ReturnType<typeof createConnection>>();
+      const echoServer = createServer((sock) => {
+        serverSockets.add(sock);
+        sock.once("close", () => serverSockets.delete(sock));
+        sock.on("data", (chunk) => {
+          if (chunk.toString("utf8") === "WAIT") {
+            sock.once("end", () => sock.end("after EOF"));
+            return;
+          }
+          sock.write(Buffer.concat([Buffer.from("echo:"), chunk]));
+          if (chunk.toString("utf8").includes("CLOSE")) sock.end();
+        });
+      });
+      const devPort = yield* Effect.acquireRelease(
+        Effect.promise(
+          () =>
+            new Promise<number>((resolve, reject) => {
+              echoServer.once("error", reject).listen(0, "127.0.0.1", () => {
+                const addr = echoServer.address();
+                resolve(typeof addr === "object" && addr ? addr.port : 0);
+              });
+            }),
+        ),
+        () =>
+          Effect.sync(() => {
+            for (const s of serverSockets) s.destroy();
+            echoServer.close();
+          }),
+      );
+      const devOrigin = state.devOrigin;
+      const servedPort = 49_999;
+      const { call, manager, settings, dispatched } = yield* startWith(
+        makeBrowserService(environmentId, path, dir, servedPort),
+      );
+
+      const roundTrip = (socketPath: string, payload: string) =>
+        Effect.promise(
+          () =>
+            new Promise<string>((resolve, reject) => {
+              const client = createConnection({ path: socketPath });
+              client.setTimeout(3000, () => client.destroy(new Error("Missing tunnel response")));
+              const chunks: Buffer[] = [];
+              client.on("error", reject);
+              client.on("data", (c) => chunks.push(c));
+              client.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+              client.end(payload);
+            }),
+        );
+
+      const openPersistent = (socketPath: string) =>
+        Effect.promise(
+          () =>
+            new Promise<{
+              socket: ReturnType<typeof createConnection>;
+              closed: Promise<void>;
+              firstReply: Promise<string>;
+            }>((resolve, reject) => {
+              const socket = createConnection({ path: socketPath });
+              const closed = new Promise<void>((res) => socket.once("close", res));
+              const firstReply = new Promise<string>((res, rej) => {
+                socket.once("data", (d) => res(d.toString("utf8")));
+                socket.once("error", rej);
+              });
+              socket.once("error", reject);
+              socket.once("connect", () => resolve({ socket, closed, firstReply }));
+            }),
+        );
+
+      const expectSocketGone = (socketPath: string) =>
+        Effect.gen(function* () {
+          for (let i = 0; i < 40; i++) {
+            const exists = yield* Effect.promise(() =>
+              stat(socketPath).then(
+                () => true,
+                () => false,
+              ),
+            );
+            if (!exists) return;
+            yield* Effect.promise(() => new Promise((r) => setTimeout(r, 15)));
+          }
+          expect(
+            yield* Effect.promise(() =>
+              stat(socketPath).then(
+                () => true,
+                () => false,
+              ),
+            ),
+          ).toBe(false);
+        });
+
+      // browserOrigin accepts exact http://nostreka-<lowercase UUID>.localhost:<port> and rejects invalid forms.
+      expect(browserOrigin(devOrigin)).toBe(devOrigin);
+      expect(browserOrigin(`${devOrigin}/settings?a=1#top`)).toBe(devOrigin);
+      expect(browserOrigin(devOrigin.toUpperCase())).toBeNull();
+      expect(browserOrigin(`http://nostreka-${crypto.randomUUID()}.localhost`)).toBeNull();
+      expect(browserOrigin(`http://localhost:${devPort}`)).toBeNull();
+
+      // Without devServers:true advertised in hello, dev open is refused and no socket is created.
+      state.devServers = undefined;
+      expect(
+        (yield* Effect.flip(
+          call("open", { target: { kind: "environment-port", port: devPort, path: "/app" } }),
+        )).message,
+      ).toContain("Remote Firefox");
+      expect(commands.some((q) => q.op === "open")).toBe(false);
+
+      // Drop socket so next connect negotiates hello with devServers:true.
+      dropAgentSocket();
+      yield* Effect.promise(() => new Promise((r) => setTimeout(r, 20)));
+      state.devServers = true;
+
+      // Reject servedPort and HTTPS loopback before opening a remote tab.
+      expect(
+        (yield* Effect.flip(
+          call("open", { target: { kind: "environment-port", port: servedPort } }),
+        )).message,
+      ).toContain("own port");
+      expect(
+        (yield* Effect.flip(
+          call("open", { target: { kind: "environment-port", port: devPort, protocol: "https" } }),
+        )).message,
+      ).toContain("HTTP");
+      expect(commands.some((q) => q.op === "open")).toBe(false);
+
+      const openDevTab = (
+        input: Record<string, unknown> = { target: { kind: "environment-port", port: devPort } },
+        tabOrigin = devOrigin,
+      ) =>
+        Effect.gen(function* () {
+          const id = crypto.randomUUID();
+          record.tab = id;
+          record.controller = "executor";
+          record.private = false;
+          record.origin = tabOrigin;
+          record.title = "Dev App";
+          record.generation++;
+          const opened = yield* call("open", input);
+          const cmd = commands.findLast((q) => q.op === "open")!;
+          const sock = cmd.dev!.socket;
+          const stream = yield* openPersistent(sock);
+          stream.socket.write("ping");
+          expect(yield* Effect.promise(() => stream.firstReply)).toBe("echo:ping");
+          return { id, opened, cmd, socketPath: sock, stream };
+        });
+
+      // Open an HTTPS tab first, then open an HTTP dev server: must open a fresh tab with dev (no url).
+      record.origin = "https://example.test";
+      yield* call("open", { url });
+      const first = yield* openDevTab({
+        target: { kind: "environment-port", port: devPort, path: "settings?tab=1#top" },
+      });
+      const devTabId = first.id;
+      expect(first.opened.tabId).toBe(devTabId);
+      expect(first.cmd.url).toBeUndefined();
+      expect(first.cmd.dev).toMatchObject({ port: devPort, path: "/settings?tab=1#top" });
+      expect(first.socketPath.startsWith("/tmp/szd-")).toBe(true);
+      expect(first.socketPath.length).toBeLessThan(64);
+      expect((yield* Effect.promise(() => stat(first.socketPath))).mode & 0o777).toBe(0o600);
+      expect(
+        (yield* Effect.promise(() => stat(first.socketPath.replace(/\/[^/]+$/, "")))).mode & 0o777,
+      ).toBe(0o700);
+      expect((yield* manager.list({ threadId: parent })).sessions).toMatchObject(
+        expect.arrayContaining([
+          expect.objectContaining({
+            tabId: devTabId,
+            remoteBrowserState: "live",
+            navStatus: { _tag: "Success", url: devOrigin, title: "Dev App" },
+          }),
+        ]),
+      );
+
+      // Raw bytes pump through PreviewTunnel across multiple streams including half-close.
+      expect(yield* roundTrip(first.socketPath, "hello CLOSE")).toBe("echo:hello CLOSE");
+      expect(yield* roundTrip(first.socketPath, "WAIT")).toBe("after EOF");
+
+      // Same-origin navigate on the dev tab works; environment-port & loopback navigate are rejected.
+      yield* call("navigate", { url: `${devOrigin}/other?a=2` }, devTabId);
+      expect(commands.at(-1)?.command).toMatchObject({ op: "go", url: `${devOrigin}/other?a=2` });
+      for (const badNav of [
+        { target: { kind: "environment-port", port: devPort } },
+        { url: `http://localhost:${devPort}/x` },
+        { url: `http://nostreka-${crypto.randomUUID()}.localhost:43210/` },
+      ]) {
+        expect((yield* Effect.flip(call("navigate", badNav, devTabId))).message).toContain(
+          "preview_open",
+        );
+      }
+      expect(
+        (yield* Effect.flip(
+          call("open", { target: { kind: "environment-port", port: devPort } }, devTabId),
+        )).message,
+      ).toContain("new tab");
+
+      // Ordinary owner takeover and end-of-turn keep the dev listener & active stream alive.
+      yield* call("requestTakeover", { instruction: "Check dev page" }, devTabId);
+      expect(dispatched.at(-1)).toMatchObject({
+        type: "page_request.record",
+        page: { tabId: devTabId, origin: devOrigin },
+      });
+      record.controller = "owner";
+      record.private = false;
+      record.generation++;
+      yield* call("status", {}, devTabId);
+      state.run = nextRun;
+      yield* Queue.offer(events, {
+        threadId: child,
+        type: "run.updated",
+        payload: { id: firstRun, status: "completed" },
+      } as OrchestrationV2DomainEvent);
+      yield* Effect.promise(() => new Promise((r) => setTimeout(r, 30)));
+      expect(yield* roundTrip(first.socketPath, "still-open CLOSE")).toBe("echo:still-open CLOSE");
+
+      // Entering private mode revokes the dev listener & active stream immediately.
+      record.private = true;
+      record.generation++;
+      yield* call("status", {}, devTabId);
+      yield* Effect.promise(() => first.stream.closed);
+      yield* expectSocketGone(first.socketPath);
+
+      // Revoking PreviewTunnel via settings closes listener & active stream immediately, and blocks new opens.
+      const revoked = yield* openDevTab();
+      yield* settings.updateSettings({ enablePreviewTunnel: false });
+      yield* Effect.promise(() => revoked.stream.closed);
+      yield* expectSocketGone(revoked.socketPath);
+      const opensBeforeDisabled = commands.filter((q) => q.op === "open").length;
+      expect(
+        (yield* Effect.flip(call("open", { target: { kind: "environment-port", port: devPort } })))
+          .message,
+      ).toContain("turned off");
+      expect(commands.filter((q) => q.op === "open")).toHaveLength(opensBeforeDisabled);
+      yield* settings.updateSettings({ enablePreviewTunnel: true });
+
+      // Implicit loopback URL opens a fresh dev tab; navigating off dev closes its listener.
+      const implicit = yield* openDevTab({ url: `http://localhost:${devPort}/implicit?k=v` });
+      expect(implicit.cmd.url).toBeUndefined();
+      expect(implicit.cmd.dev).toMatchObject({ port: devPort, path: "/implicit?k=v" });
+      record.origin = "https://example.test";
+      yield* call("navigate", { url: "https://example.test/" }, implicit.id);
+      yield* Effect.promise(() => implicit.stream.closed);
+      yield* expectSocketGone(implicit.socketPath);
+
+      // Tab closure, tab expiry, and agent.sock disconnect each close listener & stream.
+      const closedTab = yield* openDevTab();
+      state.live = false;
+      state.closed = [closedTab.id];
+      yield* manager.beforeList(parent);
+      yield* Effect.promise(() => closedTab.stream.closed);
+      yield* expectSocketGone(closedTab.socketPath);
+      state.closed = [];
+
+      const expiredTab = yield* openDevTab();
+      state.live = false;
+      yield* manager.beforeList(parent);
+      yield* Effect.promise(() => expiredTab.stream.closed);
+      yield* expectSocketGone(expiredTab.socketPath);
+
+      const disconnectedTab = yield* openDevTab();
+      dropAgentSocket();
+      yield* Effect.promise(() => disconnectedTab.stream.closed);
+      yield* expectSocketGone(disconnectedTab.socketPath);
+
+      // Browser revoke closes only the refused tab's listener & stream, keeping unrelated dev tunnels open.
+      const refusedTab = yield* openDevTab();
+      state.otherTabs = [{ ...record, tab: refusedTab.id }];
+      const siblingTab = yield* openDevTab(
+        undefined,
+        `http://nostreka-${crypto.randomUUID()}.localhost:43211`,
+      );
+      state.refuse = true;
+      yield* Effect.flip(call("snapshot", {}, refusedTab.id));
+      yield* Effect.promise(() => refusedTab.stream.closed);
+      yield* expectSocketGone(refusedTab.socketPath);
+      expect(yield* roundTrip(siblingTab.socketPath, "still-alive CLOSE")).toBe(
+        "echo:still-alive CLOSE",
+      );
+      state.refuse = false;
+      state.otherTabs = [];
+      state.live = false;
+      state.closed = [siblingTab.id];
+      yield* manager.beforeList(parent);
+      yield* Effect.promise(() => siblingTab.stream.closed);
+      yield* expectSocketGone(siblingTab.socketPath);
+      state.closed = [];
+
+      // Failed open (refused AND LostReply) cleans up socket and never retries open.
+      for (const failMode of ["refuse", "lose"] as const) {
+        record.tab = crypto.randomUUID();
+        record.origin = devOrigin;
+        state[failMode] = true;
+        const opensBefore = commands.filter((q) => q.op === "open").length;
+        yield* Effect.flip(call("open", { target: { kind: "environment-port", port: devPort } }));
+        expect(commands.filter((q) => q.op === "open")).toHaveLength(opensBefore + 1);
+        yield* expectSocketGone(commands.findLast((q) => q.op === "open")!.dev!.socket);
+        state[failMode] = false;
+      }
+    }).pipe(
+      Effect.provide(liveThreadsLayer),
+      Effect.provide(NodeServices.layer),
+      Effect.provide(NodeCrypto.layer),
+    ),
 );

@@ -13,12 +13,14 @@ type Request = {
   generation?: number;
   command?: Command;
   url?: string;
+  dev?: { socket: string; port: number; path: string };
   ref?: string;
 };
 type Reply = {
   meta: Partial<Scene> & {
     id: string;
     protocol?: number;
+    devServers?: boolean;
     kept?: unknown;
     origin?: string;
     tabs?: unknown;
@@ -161,9 +163,11 @@ export function connectBrowser(
     }
     return reply;
   }
+  let devServers = false;
   const ready = send({ ...first, op: "hello" }, 5000)
     .then(({ meta }) => {
       if (meta.protocol !== 1) throw new Error("Incompatible Browser host.");
+      devServers = meta.devServers === true;
     })
     .catch((error) => {
       close();
@@ -171,5 +175,12 @@ export function connectBrowser(
         throw new Error("Browser host is offline. Check Browser setup and connection.");
       throw error;
     });
-  return { ready, send, close };
+  return {
+    ready,
+    send,
+    close,
+    get devServers() {
+      return !closed && devServers;
+    },
+  };
 }

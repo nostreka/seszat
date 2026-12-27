@@ -78,7 +78,7 @@ const EnvironmentPortTarget = BrowserNavigationTarget.members[1];
 const PreviewOpenTool = browserTool(
   Tool.make("preview_open", {
     description:
-      "Open a tab under this conversation. Omit `profileId` for automatic placement. Public HTTPS sites open in remote Firefox when connected. Development servers open in the conversation's authorized desktop Nostreka, or in Chromium on this host when no desktop is available. `browser` in the reply names the place. The page stays there, and an action that browser cannot do fails instead of running elsewhere. For an HTTP dev server on the agent host, pass `target:{kind:'environment-port',port}` and keep the server on loopback. Use `url` for a website. Use `profileId:'shared'` to ask for a personal tab. After a timeout the page may have opened, so check preview_status before calling again. Omit `open` for a normal non-intrusive reveal, `open=false` to work in the background without requesting attention, or `open=true` to request attention. Reuses your current tab unless `tabId` or `reuseExistingTab=false` says otherwise. Parallel calls in one session must each use `reuseExistingTab=false`, then their own returned `tabId`.",
+      "Open a tab under this conversation. Omit `profileId` for automatic placement. Public HTTPS sites open in remote Firefox when connected. Development servers open in the conversation's authorized desktop Nostreka; when no desktop is available, HTTP dev servers open in remote Firefox when paired Browser supports dev servers (always in a new tab), or in Chromium on this host. `browser` in the reply names the place. The page stays there, and an action that browser cannot do fails instead of running elsewhere. For an HTTP dev server on the agent host, pass `target:{kind:'environment-port',port}` and keep the server on loopback. Use `url` for a website. Use `profileId:'shared'` to ask for a personal tab. After a timeout the page may have opened, so check preview_status before calling again. Omit `open` for a normal non-intrusive reveal, `open=false` to work in the background without requesting attention, or `open=true` to request attention. Reuses your current tab unless `tabId` or `reuseExistingTab=false` says otherwise. Parallel calls in one session must each use `reuseExistingTab=false`, then their own returned `tabId`.",
     parameters: PreviewAutomationOpenInput.mapFields(
       (fields) => ({ ...fields, target: Schema.optional(EnvironmentPortTarget) }),
       { unsafePreserveChecks: true },
@@ -116,7 +116,7 @@ const PreviewDialogTool = browserTool(
 const PreviewNavigateTool = safeBrowserTool(
   Tool.make("preview_navigate", {
     description:
-      "Navigate the chosen tab. Pass `url` for a website, or `target:{kind:'environment-port',port}` for a dev server. Exactly one of `url` and `target`.",
+      "Navigate the chosen tab. Pass `url` for a website, or `target:{kind:'environment-port',port}` for a dev server (desktop Nostreka and Host Chromium only; in remote Firefox, open dev servers with `preview_open` without `tabId`, or navigate within an open dev tab using its `http://nostreka-....localhost:<port>` URL). Exactly one of `url` and `target`.",
     parameters: PreviewAutomationNavigateInput,
     success: PreviewAutomationStatus,
     failure: PreviewToolFailure,

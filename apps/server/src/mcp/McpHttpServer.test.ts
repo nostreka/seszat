@@ -485,6 +485,99 @@ it.effect("opens pages without a profile on the desktop that takes agent tabs", 
   }).pipe(Effect.provide(layerTest)),
 );
 
+// Catches HTTP dev servers ignoring Remote Firefox devServers:true when no desktop is authorized,
+// overriding an authorized desktop, or dropping Host Chromium fallback when devServers is absent/false.
+it.effect(
+  "routes HTTP dev servers to Remote Firefox only when devServers:true and no desktop is authorized",
+  () =>
+    Effect.gen(function* () {
+      const base = { available: true, visible: false, loading: false, title: null, url: null };
+      let remoteDevServers = false;
+      let probeCalls = 0;
+      const remote = yield* serveSnapshots(
+        SERVER_BROWSER_AUTOMATION_CLIENT_ID,
+        { ...base, tabId: "remote" },
+        true,
+        {
+          devServers: () => remoteDevServers,
+          probeDevServers: () =>
+            Effect.sync(() => {
+              probeCalls++;
+              return remoteDevServers;
+            }),
+        },
+      );
+      const host = yield* serveSnapshots(PreviewAutomationBroker.HOST_CHROMIUM_CLIENT_ID, {
+        ...base,
+        tabId: "host",
+        browser: "Host Chromium",
+      });
+      const open = (args: Record<string, unknown>) => callTool("preview_open", args);
+      const target = { kind: "environment-port", port: 8080, path: "/app" };
+
+      // Before devServers:true, Host Chromium keeps dev servers unchanged.
+      expect((yield* callTool("preview_status", {})).structuredContent).toMatchObject({
+        opensIn: { website: "Remote Firefox", devServer: "Host Chromium" },
+      });
+      expect((yield* open({ target })).structuredContent).toMatchObject({
+        tabId: "host",
+        browser: "Host Chromium",
+      });
+      expect(probeCalls).toBe(1);
+      expect(host).toEqual([{ reuseExistingTab: true }, { target }]);
+      expect(remote).toEqual([{}]);
+
+      // Once paired Browser advertises devServers:true, HTTP dev servers open in Remote Firefox in one step.
+      remoteDevServers = true;
+      expect((yield* callTool("preview_status", {})).structuredContent).toMatchObject({
+        opensIn: { website: "Remote Firefox", devServer: "Remote Firefox" },
+      });
+      remote.length = 0;
+      host.length = 0;
+      expect((yield* open({ target })).structuredContent).toMatchObject({ tabId: "remote" });
+      expect((yield* open({ url: "http://localhost:8080/live?a=1#h" })).structuredContent).toMatchObject(
+        { tabId: "remote" },
+      );
+      expect(remote).toEqual([
+        { reuseExistingTab: false, target },
+        {
+          reuseExistingTab: false,
+          target: { kind: "environment-port", port: 8080, protocol: "http", path: "/live?a=1#h" },
+        },
+      ]);
+      expect(host).toEqual([]);
+
+      // HTTPS loopback and *.localhost still use Host Chromium; explicit desktop profile still refuses.
+      expect(
+        (yield* open({ target: { kind: "environment-port", port: 8443, protocol: "https" } }))
+          .structuredContent,
+      ).toMatchObject({ tabId: "host" });
+      expect((yield* open({ url: "http://app.localhost:8080/" })).structuredContent).toMatchObject({
+        tabId: "host",
+      });
+      expect((yield* open({ target, profileId: "agent" })).isError).toBe(true);
+
+      // Desktop priority wins over Remote Firefox devServers:true for both target and implicit loopback URL.
+      remote.length = 0;
+      const native = yield* serveSnapshots("native", { ...base, tabId: "local" });
+      expect((yield* callTool("preview_status", {})).structuredContent).toMatchObject({
+        opensIn: { website: "Remote Firefox", devServer: "Nostreka on the user's computer" },
+      });
+      expect((yield* open({ target })).structuredContent).toMatchObject({ tabId: "local" });
+      expect((yield* open({ url: "http://localhost:8080/from-url" })).structuredContent).toMatchObject(
+        { tabId: "local" },
+      );
+      expect(native).toEqual([
+        {},
+        { profileId: "agent", reuseExistingTab: false },
+        { target },
+        { profileId: "agent", reuseExistingTab: false },
+        { target: { kind: "environment-port", port: 8080, protocol: "http", path: "/from-url" } },
+      ]);
+      expect(remote).toEqual([{}]);
+    }).pipe(Effect.provide(layerTest)),
+);
+
 // Catches MCP dropping per-tab access, hiding a mid-turn attachment or reusing an old executor.
 // Tet's own model holds this credential, so it must never reach threads, browsers or files.
 it.effect("an application's credential opens only the tools of its running turn", () =>

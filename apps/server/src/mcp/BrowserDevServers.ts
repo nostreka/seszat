@@ -31,7 +31,7 @@ const denied = () =>
 // Each authenticated RPC socket owns its routes. Only a broker request on an
 // approved browser stream can name the port. The client can only refer back to it.
 export function browserDevServers(
-  tunnel: PreviewTunnel["Service"] | undefined,
+  tunnel: Pick<PreviewTunnel["Service"], "connect" | "watchTurnedOff"> | undefined,
   servedPort: number | undefined,
 ) {
   const routes = new Map<string, Route>();
