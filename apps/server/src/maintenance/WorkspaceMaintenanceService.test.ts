@@ -573,6 +573,12 @@ it.effect("only expires a known private temp directory after a fresh owner and p
       expect(yield* fs.readFileString(path.join(folder("parent"), "data"))).toBe("temp");
       expect(
         (yield* restarted({ ...expired, retention: { discardLocalChanges: true } })).removed,
+      ).toEqual([]);
+      const deadline = Date.parse(at) + 48 * 3_600_000;
+      const gitSweep = { apply: true, threadId: "git", now: deadline };
+      expect((yield* restarted(gitSweep)).removed).toEqual([]);
+      expect(
+        (yield* restarted({ ...gitSweep, retention: { discardLocalChanges: true } })).removed,
       ).toEqual(["git"]);
       expect(yield* fs.exists(folder("git"))).toBe(false);
       expect(
@@ -584,6 +590,80 @@ it.effect("only expires a known private temp directory after a fresh owner and p
       Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, SqlitePersistence.layerMemory),
     ),
   ),
+);
+
+it.effect(
+  "keeps a main thread temp repository for 48 hours and while another checkout uses it",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const sql = yield* SqlClient.SqlClient;
+        const root = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "ws-temp-repo-" }),
+        );
+        const folder = path.join(threadTempRoot(root, path), threadTempKey("closed"));
+        const repo = path.join(folder, "repo");
+        const outside = path.join(root, "other");
+        yield* fs.makeDirectory(folder, { recursive: true, mode: 0o700 });
+        yield* fs.makeDirectory(repo);
+        const git = (...args: string[]) =>
+          execFileSync(
+            "git",
+            ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...args],
+            { cwd: repo },
+          );
+        git("init", "-q");
+        git("commit", "-qm", "initial", "--allow-empty");
+        const now = Date.now();
+        const at = new Date(now).toISOString();
+        const settledAt = new Date(now - 3_600_000).toISOString();
+        for (const id of ["closed", "open"]) {
+          yield* sql`INSERT INTO orchestration_v2_projection_threads
+          (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+          VALUES (${id}, NULL, ${id}, 'codex', 'full-access', 'default', ${settledAt}, ${at},
+            ${id === "closed" ? JSON.stringify({ settledAt }) : "{}"})`;
+        }
+        yield* sql`INSERT INTO source_locations (location_id, environment_id, cwd, payload_json, health_json)
+        VALUES ('checkout', 'local', ${repo}, '{}', '{}')`;
+        let attachOnScan = 0;
+        const sweep = yield* ThreadTempRetention.make({
+          processes: Effect.gen(function* () {
+            if (--attachOnScan === 0) {
+              yield* sql`INSERT INTO conversation_location_attachments (attachment_id, thread_id, location_id, payload_json)
+              VALUES ('using', 'open', 'checkout', '{}')`.pipe(Effect.orDie);
+            }
+            return { available: true, cwds: [], reason: null };
+          }),
+          terminalThreads: Effect.succeed(new Set<string>()),
+        }).pipe(Effect.provide(ServerConfig.ServerConfig.layerTest(root, root)));
+        const expired = {
+          now: now + 48 * 3_600_000,
+          apply: true,
+          retention: { discardLocalChanges: true },
+        };
+        expect((yield* sweep({ ...expired, now: expired.now - 1 })).removed).toEqual([]);
+        git("worktree", "add", "-q", "--detach", outside);
+        expect((yield* sweep(expired)).removed).toEqual([]);
+        git("worktree", "remove", outside);
+        const broken = path.join(repo, ".git", "worktrees", "broken");
+        yield* fs.makeDirectory(broken, { recursive: true });
+        expect((yield* sweep(expired)).removed).toEqual([]);
+        yield* fs.remove(broken, { recursive: true });
+        // A new attachment appears between the initial scan and the check under the lease.
+        attachOnScan = 2;
+        expect((yield* sweep(expired)).removed).toEqual([]);
+        expect((yield* sweep(expired)).removed).toEqual([]);
+        yield* sql`UPDATE conversation_location_attachments SET detached_at = ${at} WHERE attachment_id = 'using'`;
+        expect((yield* sweep(expired)).removed).toEqual(["closed"]);
+        expect(yield* fs.exists(folder)).toBe(false);
+      }),
+    ).pipe(
+      Effect.provide(
+        Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, SqlitePersistence.layerMemory),
+      ),
+    ),
 );
 
 it.effect("expires subagent temp only after the configured delay and a fresh parent check", () =>

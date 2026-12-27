@@ -359,6 +359,49 @@ async function statFiles(files: ReadonlyArray<string>) {
 /** An empty, `.` or `..` segment, or a trailing slash: the path has to be resolved first. */
 const UNRESOLVED_PATH = /\/\.{0,2}(?:\/|$)/u;
 
+const optional = async <A>(read: Promise<A>, missing: A) => {
+  try {
+    return await read;
+  } catch (cause) {
+    // ENOTDIR: `.git` is a file in a worktree or submodule, whose repository is elsewhere.
+    if (
+      cause instanceof Error &&
+      "code" in cause &&
+      (cause.code === "ENOENT" || cause.code === "ENOTDIR")
+    )
+      return missing;
+    throw cause;
+  }
+};
+
+// Check a single Git directory so temp retention can reuse its own exhaustive, no-follow walk.
+export async function externalWorktree(
+  path: Path.Path,
+  repository: string,
+  folder: string,
+  gone: ReadonlyArray<string> = [],
+) {
+  const worktrees = path.join(repository, "worktrees");
+  const info = await optional(NodeFSP.lstat(worktrees), null);
+  if (!info) return null;
+  if (!info.isDirectory()) throw new Error("Cannot inspect Git worktree registrations.");
+  for (const name of await NodeFSP.readdir(worktrees)) {
+    const admin = path.join(worktrees, name);
+    const registration = path.join(admin, "gitdir");
+    if (
+      !(await NodeFSP.lstat(admin)).isDirectory() ||
+      !(await NodeFSP.lstat(registration)).isFile()
+    )
+      throw new Error("Cannot inspect Git worktree registration.");
+    const gitdir = (await NodeFSP.readFile(registration, "utf8")).trim();
+    if (!gitdir) throw new Error("Empty Git worktree registration.");
+    const link = path.resolve(admin, gitdir);
+    if ([folder, ...gone].some((root) => isWithinPath(path, link, root))) continue;
+    if ((await optional(NodeFSP.lstat(link), null)) !== null) return path.dirname(link);
+  }
+  return null;
+}
+
 function isWithinPath(pathService: Path.Path, candidate: string, root: string): boolean {
   // A sweep compares every folder with every open file, where `relative` would dominate it.
   if (
@@ -1895,20 +1938,6 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
   // `gone` names what this sweep has removed or, in a dry run, would have.
   const linkedWorktreeOutside = (folder: string, gone: ReadonlyArray<string>) =>
     Effect.tryPromise(async () => {
-      const optional = async <A>(read: Promise<A>, missing: A) => {
-        try {
-          return await read;
-        } catch (cause) {
-          // ENOTDIR: `.git` is a file in a worktree or submodule, whose repository is elsewhere.
-          if (
-            cause instanceof Error &&
-            "code" in cause &&
-            (cause.code === "ENOENT" || cause.code === "ENOTDIR")
-          )
-            return missing;
-          throw cause;
-        }
-      };
       const pending = [folder];
       while (pending.length > 0) {
         const directory = pending.pop()!;
@@ -1925,16 +1954,8 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
               pending.push(path.join(directory, entry.name));
           continue;
         }
-        const worktrees = path.join(repository, "worktrees");
-        if (!(await optional(NodeFSP.stat(worktrees), null))?.isDirectory()) continue;
-        for (const name of await NodeFSP.readdir(worktrees)) {
-          const admin = path.join(worktrees, name);
-          const gitdir = await optional(NodeFSP.readFile(path.join(admin, "gitdir"), "utf8"), "");
-          if (gitdir === "") continue;
-          const link = path.resolve(admin, gitdir.trim());
-          if ([folder, ...gone].some((root) => isWithinPath(path, link, root))) continue;
-          if ((await optional(NodeFSP.lstat(link), null)) !== null) return path.dirname(link);
-        }
+        const linked = await externalWorktree(path, repository, folder, gone);
+        if (linked !== null) return linked;
       }
       return null;
     });
