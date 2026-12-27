@@ -4,6 +4,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import { CommandId, EnvironmentId, RunId, ThreadId } from "@seszat/contracts";
+import { formatConversationContext } from "@seszat/shared/conversationContext";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -134,6 +135,69 @@ it.live("resumes in a fresh folder after maintenance deleted the thread's scratc
     yield* recording.reconcile();
     yield* recording.releaseThread(threadId);
     expect(yield* sources.forThread(threadId)).toEqual([]);
+  }).pipe(Effect.scoped, Effect.provide(layer)),
+);
+
+it.live("starts a new run without a missing reference and preserves earlier runs", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const registry = yield* SourceLocationRegistry.SourceLocationRegistry;
+    const store = yield* ConversationLocationStore.ConversationLocationStore;
+    const context = yield* ConversationContextService.ConversationContextService;
+    const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+    const clone = path.join(root, "reference");
+    const working = path.join(root, "work");
+    yield* fs.makeDirectory(working);
+    yield* fs.makeDirectory(clone);
+    initRepository(clone);
+    yield* fs.writeFileString(path.join(clone, "AGENTS.md"), "Old reference rules");
+    const createdAt = "2026-12-25T00:00:00.000Z";
+    const locations = yield* Effect.forEach(["working", "reference"] as const, (role) =>
+      registry.adopt({ cwd: role === "working" ? working : clone, mode: role }).pipe(
+        Effect.map((location) => ({
+          location,
+          role,
+          attachmentId: CommandId.make(`attach-${role}`),
+          baselineId: null,
+          instructions: [],
+        })),
+      ),
+    );
+    yield* store.publish({
+      attachments: locations.map(({ location, attachmentId, role }) => ({
+        id: attachmentId,
+        threadId,
+        locationId: location.id,
+        role,
+        projectId: null,
+        baselineId: null,
+        worktreePath: null,
+        attachedAt: createdAt,
+        detachedAt: null,
+      })),
+      snapshot: { threadId, revision: 1, createdAt, executionCwd: root, locations },
+    });
+    const capture = (run: string) => context.captureForRun({ threadId, runId: RunId.make(run) });
+    const before = (yield* capture("before"))!;
+    expect(formatConversationContext(before)).toContain("Old reference rules");
+    yield* fs.rename(clone, path.join(root, "moved"));
+    yield* fs.makeDirectory(clone);
+    initRepository(clone);
+    // An unrelated checkout at the old path still requires an explicit decision.
+    yield* Effect.flip(capture("replaced"));
+    expect(yield* store.attachments(threadId)).toHaveLength(2);
+    yield* fs.remove(clone, { recursive: true });
+    yield* Effect.flip(capture("before"));
+    const after = (yield* capture("after"))!;
+    expect(after.locations.map((entry) => entry.location.cwd)).toEqual([working]);
+    expect(after.revision).toBe(before.revision + 1);
+    expect(formatConversationContext(after)).toContain(JSON.stringify(clone));
+    expect(formatConversationContext(after)).not.toContain("Old reference rules");
+    expect(yield* store.forRun(threadId, RunId.make("before"))).toEqual(before);
+    expect((yield* store.attachments(threadId)).map((item) => item.role)).toEqual(["working"]);
+    expect((yield* store.attachments(threadId, true))[1]?.detachedAt).toBeTruthy();
+    expect(yield* capture("next")).toEqual(after);
   }).pipe(Effect.scoped, Effect.provide(layer)),
 );
 

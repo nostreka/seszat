@@ -96,6 +96,11 @@ export function formatConversationContext(
       "Before working within an additional instruction scope listed below, call t3_location_instructions with its locationId and path. It returns additional recorded subtree rules for this run, including file-pattern scopes and resolved imports; ancestor rules are already included below. Read each relevant scope once and apply matching rules before editing; do not reload different instruction text from the live filesystem.",
     ),
   ];
+  for (const cwd of snapshot.detachedMissingReferences ?? []) {
+    blocks.push(
+      `Reference ${JSON.stringify(cwd)} was detached because its folder was missing when this revision was captured.`,
+    );
+  }
   // Several worktrees of one repository carry byte-identical guidance. Emit that
   // text once and list every source and scope it governs; a scope never widens.
   const inline = new Map<string, InlineGroup>();

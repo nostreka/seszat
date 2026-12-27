@@ -65,6 +65,8 @@ export const ConversationContextSnapshot = Schema.Struct({
   createdAt: IsoDateTime,
   executionCwd: TrimmedNonEmptyString,
   locations: Schema.Array(ConversationContextLocation),
+  /** Reference folders missing when this revision was captured, outside the active scope. */
+  detachedMissingReferences: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
 });
 export type ConversationContextSnapshot = typeof ConversationContextSnapshot.Type;
 
