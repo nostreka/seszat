@@ -1032,6 +1032,21 @@ const decodeRetryJob = Schema.decodeEffect(
     }),
   ),
 );
+const decodeAttemptJobs = Schema.decodeEffect(
+  Schema.fromJsonString(
+    Schema.Struct({
+      total_count: Schema.Int,
+      jobs: Schema.Array(
+        Schema.Struct({
+          id: Schema.Int,
+          name: Schema.String,
+          run_attempt: Schema.Int,
+          head_sha: Schema.String,
+        }),
+      ),
+    }),
+  ),
+);
 const decodeRetryRun = Schema.decodeEffect(
   Schema.fromJsonString(
     Schema.Struct({
@@ -1090,15 +1105,30 @@ export function makeGitHubJobRetry(rest: GitHubRest.GitHubRest["Service"]["rest"
     submitted.add(key);
     const result = yield* postRerun(rest, host, `${root}/jobs/${jobId}/rerun`).pipe(Effect.result);
     if (Result.isSuccess(result)) return;
-    if (
-      isGitHubApiResponseError(result.failure) &&
-      result.failure.status >= 400 &&
-      result.failure.status < 500
-    )
+    if (result.failure._tag !== "GitHubApiRequestError" && !isGitHubServerError(result.failure))
       return yield* result.failure;
+
     const after = yield* run.pipe(Effect.option);
-    if (Option.isSome(after) && after.value.head_sha === head && after.value.run_attempt > 1)
-      return;
+    if (Option.isSome(after) && after.value.head_sha === head && after.value.run_attempt === 2) {
+      // Job IDs change between attempts. Only a unique name in both complete lists identifies the job.
+      const jobsOf = (attempt: number) =>
+        read(`${path}/attempts/${attempt}/jobs?per_page=100`).pipe(
+          Effect.flatMap(decodeAttemptJobs),
+          Effect.map(({ total_count, jobs }) =>
+            total_count === jobs.length &&
+            jobs.every((j) => j.run_attempt === attempt && j.head_sha === head)
+              ? jobs
+              : [],
+          ),
+          Effect.catch(() => Effect.succeed([])),
+        );
+      const original = yield* jobsOf(1);
+      const selected = original.find((j) => String(j.id) === jobId);
+      if (selected && original.filter((j) => j.name === selected.name).length === 1) {
+        const matches = (yield* jobsOf(2)).filter((j) => j.name === selected.name);
+        if (matches.length === 1 && matches[0]?.id !== selected.id) return;
+      }
+    }
     return yield* new GitHubDeliveryRefusedError({
       detail:
         "GitHub did not confirm the retry. Check the workflow run before taking further action.",

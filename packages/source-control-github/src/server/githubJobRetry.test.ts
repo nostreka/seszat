@@ -1,14 +1,28 @@
 import { expect, it } from "vite-plus/test";
 import * as Effect from "effect/Effect";
 import { makeGitHubJobRetry } from "./GitHubPullRequestApi.ts";
-import { GitHubApiResponseError } from "./GitHubRequestPolicy.ts";
+import { GitHubApiNotFoundError, GitHubApiResponseError } from "./GitHubRequestPolicy.ts";
 
 const host = "github.com";
 const head = "a".repeat(40);
 const root = "repos/example/project/actions";
 const url = "https://github.com/example/project/actions/runs/42/job/19";
 
-function fixture(options: { job?: object; run?: object; response?: number; after?: object } = {}) {
+const a = { id: 19, name: "A", run_attempt: 1, head_sha: head };
+const b = { ...a, id: 20, name: "B" };
+const retriedA = { ...a, id: 21, run_attempt: 2 };
+const retriedB = { ...b, id: 22, run_attempt: 2 };
+
+function fixture(
+  options: {
+    first?: (typeof a)[];
+    second?: (typeof a)[];
+    job?: object;
+    run?: object;
+    response?: number;
+    after?: object;
+  } = {},
+) {
   const posts: string[] = [];
   let reads = 0;
   const retry = makeGitHubJobRetry(({ path, method, operation }) =>
@@ -17,11 +31,20 @@ function fixture(options: { job?: object; run?: object; response?: number; after
         posts.push(path);
         if (options.response)
           return Effect.fail(
-            new GitHubApiResponseError({ host, operation, status: options.response }),
+            options.response === 404
+              ? new GitHubApiNotFoundError({ host, operation })
+              : new GitHubApiResponseError({ host, operation, status: options.response }),
           );
       }
-      const body =
-        path === root + "/jobs/19"
+      const jobs =
+        path === root + "/runs/42/attempts/1/jobs?per_page=100"
+          ? (options.first ?? [a, b])
+          : path === root + "/runs/42/attempts/2/jobs?per_page=100"
+            ? (options.second ?? [retriedA])
+            : undefined;
+      const body = jobs
+        ? { total_count: jobs.length, jobs }
+        : path === root + "/jobs/19"
           ? {
               html_url: url,
               run_id: 42,
@@ -83,6 +106,32 @@ it("keeps a GitHub refusal even when someone else retried", async () => {
   const f = fixture({ response: 403, after: { run_attempt: 2 } });
   await expect(f.execute()).rejects.toThrow("403");
   expect(f.reads()).toBe(1);
+});
+
+it("preserves a 404 without consulting a concurrent retry", async () => {
+  const f = fixture({ response: 404, after: { run_attempt: 2 } });
+  await expect(f.execute()).rejects.toThrow("could not find");
+  expect(f.reads()).toBe(1);
+});
+
+it("does not confirm A when only independent job B ran again", async () => {
+  const f = fixture({ response: 502, after: { run_attempt: 2 }, second: [retriedB] });
+  await expect(f.execute()).rejects.toThrow("did not confirm");
+  expect(f.posts).toHaveLength(1);
+});
+
+it("requires a unique match in both attempts on the same head", async () => {
+  for (const options of [
+    { first: [a, { ...b, name: "A" }] },
+    { second: [retriedA, { ...retriedB, name: "A" }] },
+    { second: [] },
+    { second: [a] },
+    { second: [{ ...retriedA, head_sha: "old" }] },
+  ]) {
+    const f = fixture({ response: 502, after: { run_attempt: 2 }, ...options });
+    await expect(f.execute()).rejects.toThrow("did not confirm");
+    expect(f.posts).toHaveLength(1);
+  }
 });
 
 it("reads back an ambiguous response and never retries the POST", async () => {
