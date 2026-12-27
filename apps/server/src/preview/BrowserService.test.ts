@@ -105,6 +105,7 @@ const fixture = Effect.gen(function* () {
     keptFields: undefined as boolean | undefined,
     kept: "kept-id" as string | null,
     keepRefusal: undefined as string | undefined,
+    unusedRefusal: undefined as string | undefined,
     shellReads: 0,
     failPage: undefined as "move" | "lookup" | "dismiss" | "return" | undefined,
     run: firstRun,
@@ -155,7 +156,9 @@ const fixture = Effect.gen(function* () {
             closed: state.closed,
             tabs: state.online ? [...(state.live ? [record] : []), ...state.otherTabs] : [],
           });
-        else if (q.op === "close") {
+        else if (q.op === "closeUnused" && state.unusedRefusal)
+          reply({ refused: state.unusedRefusal });
+        else if (q.op === "close" || q.op === "closeUnused") {
           state.live = false;
           reply({ closed: true, tab: tabId });
         } else if (q.op === "outcome") reply({ disposition: "completed" });
@@ -1233,6 +1236,11 @@ it.effect("finds an invited page in an empty thread, moves it and forgets it on 
       yield* TestClock.adjust("30 seconds");
       expect(state.shellReads).toBe(reads);
 
+      state.threads[parent] = {
+        activeRunId: null,
+        status: "idle",
+        settledAt: liveThreadShell(parent).createdAt,
+      };
       invite(parent);
       yield* manager.beforeList(parent);
       expect(yield* rows).toEqual([[parent, page.tab, "live"]]);
@@ -1303,10 +1311,18 @@ it.effect("shows the first run an invited page without opening over it or closin
       "thread.user-input.dismiss",
     ]);
 
-    // Archiving closes the agent's own tab only.
+    // Settling and archiving close the agent's own tab only.
     state.refuse = false;
     invite(parent);
     page.controller = "executor";
+    state.unusedRefusal = "request";
+    state.threads[parent] = {
+      activeRunId: null,
+      status: "idle",
+      settledAt: liveThreadShell(parent).createdAt,
+    };
+    yield* manager.beforeList(parent);
+    expect(commands.filter((q) => q.op === "closeUnused").map((q) => q.tab)).toEqual([record.tab]);
     state.threads[parent] = {
       activeRunId: null,
       archivedAt: liveThreadShell(parent).createdAt,
@@ -1368,6 +1384,149 @@ it.effect("closes a thread's tabs once it is archived or deleted, unless the own
     state.threads = { [child]: null };
     yield* refresh;
     expect([closed(), yield* rows]).toEqual([2, 0]);
+  }).pipe(Effect.provide(liveThreadsLayer), Effect.provide(NodeCrypto.layer)),
+);
+
+// Catches a settled conversation holding its tabs forever, and closing one that is still needed.
+it.effect("closes unused tabs once their thread or its parent is settled and idle", () =>
+  Effect.gen(function* () {
+    const { start, state, record, commands } = yield* fixture;
+    const { call, manager } = yield* start;
+    const states = Effect.map(manager.list({}), ({ sessions }) =>
+      sessions.map((s) => s.remoteBrowserState),
+    );
+    const asked = () => commands.filter((q) => q.op === "closeUnused").length;
+    const past = liveThreadShell(child).createdAt;
+    const idle = { activeRunId: null, status: "idle" };
+    const settled = { ...idle, settledAt: past, settledOverride: "settled" };
+    const settle = (childShell: object, parentShell: object) => {
+      state.threads = { [child]: childShell, [parent]: parentShell };
+      return manager.beforeList(parent);
+    };
+
+    yield* call("open", { url });
+    const question = { id: "request", kind: "user_input", userOnly: true };
+    for (const [childShell, parentShell] of [
+      [idle, idle],
+      [{ status: "running" }, settled],
+      [{ ...idle, status: "queued" }, settled],
+      [{ ...settled, pendingRuntimeRequest: question }, settled],
+      [{ ...settled, pendingBackgroundTasks: [{}] }, settled],
+      [idle, { ...settled, status: "running" }],
+    ] as const)
+      yield* settle(childShell, parentShell);
+    expect([asked(), yield* states]).toEqual([0, ["live"]]);
+
+    record.controller = "owner";
+    record.owner = "phone";
+    record.generation++;
+    yield* settle(idle, settled);
+    record.controller = "executor";
+    record.owner = null;
+    record.private = true;
+    record.generation++;
+    yield* settle(idle, settled);
+    expect([asked(), yield* states]).toEqual([0, ["live"]]);
+    record.private = false;
+    record.generation++;
+
+    yield* settle(idle, settled);
+    expect([asked(), yield* states]).toEqual([1, []]);
+    const [bound, close, ended] = commands.slice(-3);
+    expect(close).toMatchObject({
+      op: "closeUnused",
+      thread: child,
+      browser: "browser",
+      worker: "worker",
+      tab: tabId,
+      generation: record.generation,
+    });
+    expect(bound).toMatchObject({ op: "run", run: close!.run });
+    expect(ended).toMatchObject({ op: "run", run: null, previousRun: close!.run });
+
+    // A subagent settled on its own does not wait for its parent.
+    state.threads = {};
+    yield* Effect.flip(call("open", { url }));
+    yield* call("status");
+    yield* call("open", { url });
+    yield* settle(settled, {});
+    expect([asked(), yield* states]).toEqual([2, []]);
+    expect(commands.some((q) => q.op === "close")).toBe(false);
+  }).pipe(Effect.provide(liveThreadsLayer), Effect.provide(NodeCrypto.layer)),
+);
+
+// Catches a fallback to close, asking an older Browser on every refresh, a kept tab shown as offline,
+// and a refusal that rules out later cleanup.
+it.effect("keeps a settled tab that Browser refuses to close and asks again later", () =>
+  Effect.gen(function* () {
+    const { start, state, record, commands } = yield* fixture;
+    const { call, manager } = yield* start;
+    const states = Effect.map(manager.list({}), ({ sessions }) =>
+      sessions.map((s) => s.remoteBrowserState),
+    );
+    const count = (op: string) => commands.filter((q) => q.op === op).length;
+    const past = liveThreadShell(child).createdAt;
+    const idle = { activeRunId: null, status: "idle" };
+
+    yield* call("open", { url });
+    state.unusedRefusal = "request"; // What a Browser without closeUnused answers.
+    state.threads = { [child]: idle, [parent]: { ...idle, settledAt: past } };
+    yield* manager.beforeList(parent);
+    const runs = count("run");
+    for (let i = 0; i < 5; i++) yield* manager.beforeList(parent);
+    expect([count("closeUnused"), count("run"), count("close")]).toEqual([1, runs, 0]);
+    expect(yield* states).toEqual(["live"]);
+
+    // A new generation is a new page as far as an earlier refusal goes.
+    record.generation++;
+    yield* manager.beforeList(parent);
+    yield* manager.beforeList(parent);
+    expect([count("closeUnused"), yield* states]).toEqual([2, ["live"]]);
+
+    state.unusedRefusal = undefined;
+    for (let i = 0; i < 130 && (yield* states).length; i++) {
+      yield* TestClock.adjust("5 seconds");
+      yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 5)));
+      if (i < 100) expect(count("closeUnused")).toBe(2);
+    }
+    expect([count("closeUnused"), count("close"), yield* states]).toEqual([3, 0, []]);
+
+    // Archiving does not wait for an earlier refusal.
+    state.threads = {};
+    yield* Effect.flip(call("open", { url }));
+    yield* call("status");
+    yield* call("open", { url });
+    state.unusedRefusal = "request";
+    state.threads = { [child]: idle, [parent]: { ...idle, settledAt: past } };
+    yield* manager.beforeList(parent);
+    state.threads = { [child]: idle, [parent]: { ...idle, archivedAt: past } };
+    yield* manager.beforeList(parent);
+    expect([count("closeUnused"), count("close"), yield* states]).toEqual([4, 1, []]);
+  }).pipe(Effect.provide(liveThreadsLayer), Effect.provide(NodeCrypto.layer)),
+);
+
+// Catches a run that starts while the tabs of its settled thread are being closed.
+it.effect("stops closing unused tabs when the thread is picked up again", () =>
+  Effect.gen(function* () {
+    const { start, state, commands } = yield* fixture;
+    const { call, manager } = yield* start;
+    yield* call("open", { url });
+    let reads = 0;
+    const past = liveThreadShell(child).createdAt;
+    state.threads = {
+      [child]: {
+        status: "idle",
+        activeRunId: null,
+        get settledAt() {
+          return commands.at(-1)?.op === "run" && ++reads ? null : past;
+        },
+      },
+    };
+    yield* manager.beforeList(parent);
+    expect(reads).toBeGreaterThan(0);
+    expect(commands.some((q) => q.op === "closeUnused")).toBe(false);
+    expect(commands.at(-1)).toMatchObject({ op: "run", run: null });
+    expect((yield* manager.list({})).sessions).toMatchObject([{ remoteBrowserState: "live" }]);
   }).pipe(Effect.provide(liveThreadsLayer), Effect.provide(NodeCrypto.layer)),
 );
 

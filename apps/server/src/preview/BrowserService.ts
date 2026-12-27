@@ -1,6 +1,8 @@
 import {
   CommandId,
   EnvironmentPortTarget,
+  isLiveSubagentShell,
+  type OrchestrationV2ThreadShell,
   type PreviewRequestTakeoverInput,
   type RemoteBrowserDescriptor,
   RunId,
@@ -46,11 +48,7 @@ import { PreviewManager } from "./Manager.ts";
 import { PreviewTunnel } from "./PreviewTunnel.ts";
 import { type ServerBrowser, ServerBrowserTabNotFoundError } from "./ServerBrowser.ts";
 import { BrowserControlInterrupted } from "./SessionControl.ts";
-import {
-  isWalkableSubagent,
-  resolveSharedPreviewThreadId,
-  type PreviewThreadShell,
-} from "./SharedThreadScope.ts";
+import { isWalkableSubagent, resolveSharedPreviewThreadId } from "./SharedThreadScope.ts";
 
 type Channel = ReturnType<typeof connectBrowser>;
 type Binding = { run: RunId; channel: Channel };
@@ -863,30 +861,59 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
     },
   );
 
-  // A deleted thread has no shell. A subagent's tabs belong to its parent's conversation.
-  async function abandoned(shell: PreviewThreadShell | null) {
+  // How to close the tabs of an idle thread, if at all. A deleted thread has no shell.
+  // A subagent's tabs belong to its parent's conversation. Settling keeps the tabs of a
+  // thread that still works or waits for an answer, or whose parent below the settled one does.
+  async function cleanup(shell: OrchestrationV2ThreadShell | null) {
+    if (shell?.activeRunId) return undefined;
+    let busy = false;
+    let op: "closeUnused" | undefined;
     for (let depth = 0; depth < 16; depth++) {
-      if (!shell || shell.deletedAt !== null || shell.archivedAt !== null) return true;
-      if (!isWalkableSubagent(shell)) return false;
+      if (!shell || shell.deletedAt !== null || shell.archivedAt !== null) return "close";
+      busy ||= isLiveSubagentShell(shell);
+      if (shell.settledAt !== null && !busy) op = "closeUnused";
+      if (!isWalkableSubagent(shell)) return op;
       shell = await run(threads.getThreadShell(shell.lineage.parentThreadId!));
     }
-    return false;
+    return undefined;
   }
+  // Browser may refuse closeUnused because the page is in use or because it is too old to
+  // know it. Ask again after ten minutes, or once the tab changed hands or Browser restarted.
+  let tick = 0; // Every five seconds.
+  const UNUSED_RETRY_TICKS = 120;
+  const refusedUnused = new WeakMap<Tab, { generation: number; retryAt: number }>();
   // Browser closes a tab only for a current run, and never one the owner took over
-  // or one of their own pages.
-  async function closeTabs(thread: ThreadId, socket: Channel) {
-    const tabs = catalog.owned(thread).filter((t) => controls(t) && !t.personal);
+  // or one of their own pages. With closeUnused it also keeps a page with unsaved work.
+  async function closeTabs(thread: ThreadId, socket: Channel, op: "close" | "closeUnused") {
+    const tabs = catalog.owned(thread).filter((t) => {
+      if (!controls(t) || t.personal) return false;
+      const refused = op === "closeUnused" ? refusedUnused.get(t) : undefined;
+      return !refused || refused.generation !== t.record!.generation || tick >= refused.retryAt;
+    });
     if (!tabs.length) return;
     const runId = RunId.make(`close:${crypto.randomUUID()}`);
     await socket.send({ op: "run", thread, run: runId });
     active.set(thread, { run: runId, channel: socket });
     try {
       for (const t of tabs) {
+        // The person can come back to a settled thread at any moment.
+        if (
+          op === "closeUnused" &&
+          (await cleanup(await run(threads.getThreadShell(thread)))) !== op
+        )
+          return;
         const { browser, worker, tab: tabId } = t.descriptor;
         const { generation } = t.record!;
         const identity = { browser, worker, tab: tabId, generation };
-        const { meta } = await socket.send({ op: "close", thread, run: runId, ...identity });
-        if (meta.closed !== true || meta.tab !== tabId) continue;
+        const reply = await socket.send({ op, thread, run: runId, ...identity }).catch((error) => {
+          if (op === "closeUnused" && error instanceof BrowserRefused) return undefined;
+          throw error;
+        });
+        if (reply?.meta.closed !== true || reply.meta.tab !== tabId) {
+          if (op === "closeUnused")
+            refusedUnused.set(t, { generation, retryAt: tick + UNUSED_RETRY_TICKS });
+          continue;
+        }
         closeDevTunnel(tabId);
         catalog.discard(t);
         await dropRow(t.descriptor);
@@ -909,9 +936,10 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
       closeThreadDevTunnels(thread);
       if (shell) return;
     }
-    const closing = !shell?.activeRunId && (await abandoned(shell));
+    const closing = await cleanup(shell);
     const known = catalog.owned(thread).length > 0;
-    if (closing && !known) return;
+    // The person can still invite a settled thread to a page.
+    if (closing === "close" && !known) return;
     let binding = active.get(thread);
     if (
       binding &&
@@ -928,7 +956,7 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
       if (socket !== channel || binding !== active.get(thread)) return;
       catalog.reconcile(thread, meta);
       syncDevTunnels();
-      if (closing) await closeTabs(thread, socket);
+      if (closing) await closeTabs(thread, socket, closing);
       await catalog.flush();
     } catch {
       catalog.offline(thread);
@@ -938,7 +966,6 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
     else for (const descriptor of catalog.takeClosed(thread)) await dropRow(descriptor);
   }
   // Only a question on a tab in the person's hands needs the shorter interval.
-  let tick = 0;
   yield* Effect.promise(async () => {
     const regular = tick++ % 3 === 0;
     for (const thread of regular ? knownThreads() : [...ownerHoldingPage])
