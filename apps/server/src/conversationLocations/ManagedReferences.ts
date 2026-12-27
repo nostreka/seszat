@@ -129,12 +129,15 @@ export const makeManagedReferences = (deps: Dependencies) => {
       Effect.map((real) => real === cwd || cwd.startsWith(real + path.sep)),
       Effect.orElseSucceed(() => false),
     );
-  const fromPath = Effect.fn("ManagedReferences.fromPath")(function* (location: SourceLocation) {
+  const fromPath = Effect.fn("ManagedReferences.fromPath")(function* (
+    location: SourceLocation,
+    active?: ManagedReference,
+  ) {
     if (location.kind !== "forge-mirror") return undefined;
     if (yield* inside(stores, location.cwd))
       return yield* fail("The private Git store cannot be attached.");
     if (!(yield* inside(views, location.cwd))) return undefined;
-    const ref = yield* inspect(location.cwd);
+    const ref = yield* inspect(location.cwd, active);
     if (!ref || ref.extraFiles)
       return yield* fail("This managed checkout is no longer clean. Attach by repository name.");
     return ref;
@@ -233,30 +236,36 @@ export const makeManagedReferences = (deps: Dependencies) => {
       const pin = prior?.managedReference;
       if (pin && (!validSha.test(pin.commitSha) || path.dirname(prior!.cwd) !== viewRoot))
         return yield* fail("Invalid saved checkout selection.");
-      // The command keeps a stable source across account changes. Only the physical store
-      // is partitioned by login. A retry already owns a particular view and its store.
+      // Recompute the store even on retry. The saved view proves ownership of the
+      // directory, not that Git still uses the login that verified this revision.
       const key = path.basename(path.dirname(named.cwd));
-      const saved = pin ? yield* readManagedViewRecord(prior!.cwd) : null;
-      const login = saved ? null : yield* driver.loginFingerprint(root, named.managedRepository);
-      const directory = saved
-        ? path.dirname(saved.store)
-        : path.join(root, login ? key + "-" + login : key);
-      if (
-        path.dirname(directory) !== root ||
-        !new RegExp(`^${key}(?:-[a-f0-9]{64})?$`).test(path.basename(directory))
-      )
-        return yield* fail("The saved store does not match the repository.");
-      yield* fs.makeDirectory(directory, { recursive: true, mode: 0o700 });
+      const login = yield* driver.loginFingerprint(root, named.managedRepository);
+      const directory = path.join(root, login ? key + "-" + login : key);
+      const store = path.join(directory, "repository");
+      if (pin) {
+        const saved = yield* readManagedViewRecord(prior!.cwd);
+        if (!saved || saved.commitSha !== pin.commitSha)
+          return yield* fail("The selected reference is no longer available.");
+        if (!login || saved.store !== store)
+          return yield* fail("Cannot resume this checkout with the current Git login.");
+      } else {
+        yield* fs.makeDirectory(directory, { recursive: true, mode: 0o700 });
+      }
       if ((yield* fs.realPath(directory)) !== directory)
         return yield* fail("Repository store path changed.");
-      const store = path.join(directory, "repository");
       const gate = gates.get(store) ?? Semaphore.makeUnsafe(1);
       gates.set(store, gate);
       const reference = pin ?? (yield* fetchOnce(store, named.managedRepository, gate, login));
       const sha = reference.commitSha;
       return yield* gate.withPermits(1)(
         Effect.gen(function* () {
-          if (pin) yield* driver.ensureStore(store, named.managedRepository);
+          if (pin) {
+            if (!(yield* fs.exists(store)))
+              return yield* fail("The original reference store is unavailable.");
+            yield* driver.ensureStore(store, named.managedRepository);
+            if ((yield* driver.loginFingerprint(store)) !== login)
+              return yield* fail("Cannot resume this checkout with the current Git login.");
+          }
           const pointer = path.join(directory, sha + ".json");
           const candidate = pin
             ? prior!.cwd
@@ -340,10 +349,7 @@ export const makeManagedReferences = (deps: Dependencies) => {
                 "The pinned checkout was changed or incompletely registered. Attach again with a new request ID.",
               );
           }
-          // Never reuse a retired path. A conversation reopening a missing directory
-          // must not adopt a later instance, even at the same SHA.
-          if (pin && candidate && (yield* readManagedViewRecord(candidate)))
-            return yield* fail("The selected reference is no longer available.");
+          if (pin) return yield* fail("The selected reference is no longer available.");
           const cwd = path.join(viewRoot, randomUUID());
           yield* diskCheck(viewRoot);
           return yield* withWorkspaceLease(

@@ -192,7 +192,7 @@ export const layer = Layer.effect(
         const fileCache = new Map<string, LoadedFile | null>();
         const readFileEntry = Effect.fnUntraced(function* (
           sourcePath: string,
-        ): Effect.fn.Return<LoadedFile | null, PlatformError> {
+        ): Effect.fn.Return<LoadedFile | null, PlatformError | ConversationLocationError> {
           if (fileCache.has(sourcePath)) return fileCache.get(sourcePath) ?? null;
           const stat = yield* fs.stat(sourcePath).pipe(
             Effect.catchIf(
@@ -216,22 +216,21 @@ export const layer = Layer.effect(
                 path.isAbsolute(relative)
               )
                 continue;
+              const unreadable = () => fail(`Cannot verify whether Git tracks ${relative}.`);
               const tracked = yield* git
                 .execute({
                   cwd: location.cwd,
                   operation: "conversation.instructions.tracked",
-                  args: [
-                    "--literal-pathspecs",
-                    "ls-files",
-                    "--cached",
-                    "--error-unmatch",
-                    "--",
-                    relative,
-                  ],
-                  allowNonZeroExit: true,
+                  args: ["--literal-pathspecs", "ls-files", "--cached", "-z", "--", relative],
                 })
-                .pipe(Effect.orElseSucceed(() => null));
-              if (tracked?.exitCode !== 0) {
+                .pipe(Effect.mapError(unreadable));
+              if (
+                tracked.exitCode !== 0 ||
+                tracked.stdoutTruncated ||
+                (tracked.stdout && !tracked.stdout.endsWith("\0"))
+              )
+                return yield* unreadable();
+              if (!tracked.stdout) {
                 fileCache.set(sourcePath, null);
                 return null;
               }

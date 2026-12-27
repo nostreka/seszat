@@ -623,7 +623,14 @@ export const layer = Layer.effect(
                     change.source.type === "location"
                       ? yield* locationById(change.source.locationId)
                       : yield* registry.adopt({ cwd: change.source.cwd, mode: change.role });
-                  selectedReference = yield* managed.fromPath(sourceLocation);
+                  // A shared directory's original check can predate this thread's last named read.
+                  const active = attachments.find(
+                    (entry) => entry.detachedAt === null && entry.locationId === sourceLocation.id,
+                  );
+                  selectedReference = yield* managed.fromPath(
+                    sourceLocation,
+                    active?.managedReference,
+                  );
                   if (role === "reference" && !selectedReference)
                     yield* checkouts.refresh(sourceLocation);
                 }

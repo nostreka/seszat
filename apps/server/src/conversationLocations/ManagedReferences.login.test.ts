@@ -1,6 +1,7 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
+import type { ConversationLocationPreparation } from "@seszat/contracts";
 import * as HostProcess from "@seszat/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -10,7 +11,7 @@ import * as Layer from "effect/Layer";
 import { layerTest as configLayer } from "../config.ts";
 import { type GitVcsDriver, layer as gitLayer } from "../vcs/GitVcsDriver.ts";
 import { makeManagedReferences } from "./ManagedReferences.ts";
-import { readManagedView } from "./ManagedReferencePaths.ts";
+import { readManagedView, readManagedViewRecord } from "./ManagedReferencePaths.ts";
 import { makeFixture, REMOTE_URL } from "./managedRepositoryFixture.ts";
 import { namedReferenceSource } from "./RepositoryCheckouts.ts";
 
@@ -102,8 +103,47 @@ const makeGitHub = Effect.fnUntraced(function* (f: Fixture) {
         .pipe(Effect.orDie),
     signOut: fs.remove(loginFile),
     open: references.open(source, null, () => Effect.void),
+    prepare: (
+      prior: ConversationLocationPreparation | null,
+      save: (value: ConversationLocationPreparation) => Effect.Effect<void, unknown>,
+    ) => references.open(source, prior, save),
   };
 });
+
+// A restart can leave either an empty reservation or a ready tree awaiting publication.
+for (const stage of ["pending", "ready"]) {
+  test(`rechecks the Git login before resuming a ${stage} read`, (f) =>
+    Effect.gen(function* () {
+      const github = yield* makeGitHub(f);
+      const sha = yield* f.commit({ file: "original" });
+      yield* github.signIn("alice", "secret-one");
+      const saved: ConversationLocationPreparation[] = [];
+      const prepare = github.prepare(null, (value) => {
+        saved.push(value);
+        return stage === "pending" ? Effect.fail("interrupted") : Effect.void;
+      });
+      if (stage === "pending") yield* Effect.flip(prepare);
+      else yield* prepare;
+      const prior = saved[0]!;
+      const record = yield* readManagedViewRecord(prior.cwd);
+      assert.equal(record?.pending === true, stage === "pending");
+      yield* f.commit({ file: "advanced" });
+      github.state.online = false;
+      const retry = github.prepare(prior, () => Effect.void);
+      yield* github.signIn("bob", "secret-two");
+      assert.include((yield* Effect.flip(retry)).message, "Git login");
+      yield* github.signIn("alice", "secret-one");
+      const config = yield* f.fs.readFileString(f.globalConfig);
+      yield* f.fs.writeFileString(f.globalConfig, config + "[http]\n\tcookieFile = /absent\n");
+      assert.include((yield* Effect.flip(retry)).message, "Git login");
+      assert.deepEqual(yield* readManagedViewRecord(prior.cwd), record);
+      yield* f.fs.writeFileString(f.globalConfig, config);
+      const view = yield* retry;
+      assert.equal(view.reference.commitSha, sha);
+      assert.equal(view.cwd, prior.cwd);
+      assert.equal(github.state.remoteReads, 1);
+    }));
+}
 
 // Catches: files verified for one GitHub account served offline after the host switched to another.
 test("serves a saved GitHub read offline only to the login that verified it", (f) =>

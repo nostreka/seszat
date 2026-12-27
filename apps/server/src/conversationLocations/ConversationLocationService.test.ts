@@ -1,6 +1,6 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, it } from "@effect/vitest";
+import { assert, it, vi } from "@effect/vitest";
 import {
   CommandId,
   type ConversationContextSnapshot,
@@ -2058,6 +2058,156 @@ it.effect(
   },
 );
 
+const startManagedRead = Effect.fnUntraced(function* (root?: string) {
+  const fixture = yield* makeFixture;
+  const threads = yield* ThreadManagementService;
+  const service = yield* ConversationLocationService;
+  const store = yield* ConversationLocationStore;
+  const context = yield* ConversationContextService;
+  const source = yield* (yield* RepositoryCheckouts).referenceSource(REMOTE_URL);
+  const attach = { type: "attach" as const, source, role: "reference" as const };
+  const submit = (
+    id: string,
+    change: typeof attach | typeof ConversationLocationChange.Type = attach,
+  ) =>
+    Effect.gen(function* () {
+      const commandId = CommandId.make(id);
+      yield* service.request({ commandId, threadId, change });
+      yield* service.execute(commandId);
+      return (yield* service.operation(threadId, commandId))!;
+    }).pipe(Effect.provideService(HostProcess.Environment, fixture.env));
+  yield* threads.dispatch({
+    type: "thread.create",
+    commandId: CommandId.make("managed-create"),
+    threadId,
+    projectId: null,
+    workspaceRoot: root ?? fixture.root,
+    title: "Read",
+    modelSelection,
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    branch: null,
+    worktreePath: null,
+    createdBy: "user",
+    creationSource: "web",
+  });
+
+  return { fixture, service, store, context, attach, submit };
+});
+
+const managedReadLayer = () =>
+  makeHarness({ managedCheckout: "/unused", recordSources: true }).layer;
+
+// A shared checkout can have different check times, branch names and offline state in each thread.
+it.live(
+  "keeps the active check when reattaching a pinned location by ID or path",
+  () =>
+    Effect.gen(function* () {
+      const { fixture, store, submit } = yield* startManagedRead();
+      const sha = yield* fixture.commit({ file: "shared" });
+      yield* submit("initial");
+      const parent = (yield* store.current(threadId))!;
+      const original = parent.locations[0]!;
+      const child = ThreadId.make("reader-before-rename");
+      yield* inheritConversationLocations(
+        store,
+        yield* SourceLocationStore,
+        { threadId, revision: parent.revision },
+        child,
+        parent.createdAt,
+        fixture.root,
+      );
+      fixtureGit(fixture.upstream, "branch", "-m", "main", "trunk");
+      const renamed = (yield* submit("renamed")).preparation!;
+      assert.equal(renamed.cwd, original.location.cwd);
+      assert.equal(renamed.managedReference?.branch, "trunk");
+      assert.notEqual(renamed.managedReference?.checkedAt, original.managedReference?.checkedAt);
+      yield* fixture.fs.writeFileString(
+        fixture.path.join(fixture.root, "failure"),
+        "ssh: Could not resolve hostname forge.test: failure\n",
+      );
+      const offline = (yield* submit("offline")).preparation!.managedReference!;
+      assert.deepEqual(offline, { ...renamed.managedReference, offline: true, commitSha: sha });
+      const connections = yield* fixture.connections;
+      for (const source of [
+        { type: "location", locationId: original.location.id },
+        { type: "path", cwd: original.location.cwd },
+      ] as const) {
+        const result = yield* submit("reattach-" + source.type, {
+          type: "attach",
+          role: "reference",
+          source,
+        });
+        assert.deepEqual(result.preparation?.managedReference, offline);
+        const snapshot = (yield* store.current(threadId))!;
+        assert.deepEqual(snapshot.locations[0]?.managedReference, offline);
+        assert.deepEqual((yield* store.attachments(threadId))[0]?.managedReference, offline);
+        assert.include(formatConversationContext(snapshot), "OFFLINE");
+      }
+      assert.equal(yield* fixture.connections, connections);
+      assert.deepEqual(
+        (yield* store.current(child))!.locations[0]?.managedReference,
+        original.managedReference,
+      );
+    }).pipe(Effect.scoped, Effect.provide(managedReadLayer())),
+  90_000,
+);
+
+// Discovery succeeded. A later index read must not silently drop a versioned rule.
+it.live(
+  "keeps the previous pin when the second index read fails or is incomplete",
+  () =>
+    Effect.gen(function* () {
+      const { fixture, store, submit } = yield* startManagedRead();
+      yield* fixture.commit({ "AGENTS.md": "first" });
+      yield* submit("initial");
+      const before = yield* store.current(threadId);
+      yield* fixture.commit({ "AGENTS.md": "replacement" });
+      const execute = fixture.driver.execute;
+      for (const fault of ["error", "exit", "truncated", "partial"] as const) {
+        let discovered = false;
+        const spy = vi.spyOn(fixture.driver, "execute").mockImplementation((input) => {
+          if (input.operation === "conversation.instructions")
+            return execute(input).pipe(
+              Effect.tap((result) =>
+                Effect.sync(() => {
+                  discovered = result.stdout.includes("AGENTS.md");
+                }),
+              ),
+            );
+          if (input.operation !== "conversation.instructions.tracked") return execute(input);
+          if (fault === "error" || fault === "exit")
+            return execute({
+              ...input,
+              args: ["--git-dir", fixture.path.join(fixture.root, "missing"), "ls-files"],
+              allowNonZeroExit: fault === "exit",
+            });
+          return execute(input).pipe(
+            Effect.map((result) => ({
+              ...result,
+              stdout: fault === "partial" ? "AGENTS.md" : "",
+              stdoutTruncated: fault === "truncated",
+            })),
+          );
+        });
+        const failure = yield* submit("replace-" + fault).pipe(
+          Effect.flip,
+          Effect.ensuring(Effect.sync(() => spy.mockRestore())),
+        );
+        assert.isTrue(discovered);
+        assert.include(failure.message, "Cannot capture instructions");
+        assert.deepEqual(yield* store.current(threadId), before);
+      }
+      yield* submit("success");
+      assert.isTrue(
+        (yield* store.current(threadId))!.locations[0]!.instructions.some(
+          (rule) => rule.content === "replacement",
+        ),
+      );
+    }).pipe(Effect.scoped, Effect.provide(managedReadLayer())),
+  90_000,
+);
+
 // Exercise the real Git store, source registry, instruction reader and durable
 // snapshots together. Capture the target of writes at the preparation boundary.
 it.live(
@@ -2077,38 +2227,7 @@ it.live(
         preparedPaths: new Map([["topic", ordinary]]),
       });
       yield* Effect.gen(function* () {
-        const fixture = yield* makeFixture;
-        const threads = yield* ThreadManagementService;
-        const service = yield* ConversationLocationService;
-        const store = yield* ConversationLocationStore;
-        const context = yield* ConversationContextService;
-        const source = yield* (yield* RepositoryCheckouts).referenceSource(REMOTE_URL);
-        const attach = { type: "attach" as const, source, role: "reference" as const };
-        const submit = (
-          id: string,
-          change: typeof attach | typeof ConversationLocationChange.Type = attach,
-        ) =>
-          Effect.gen(function* () {
-            const commandId = CommandId.make(id);
-            yield* service.request({ commandId, threadId, change });
-            yield* service.execute(commandId);
-            return (yield* service.operation(threadId, commandId))!;
-          });
-        yield* threads.dispatch({
-          type: "thread.create",
-          commandId: CommandId.make("managed-create"),
-          threadId,
-          projectId: null,
-          workspaceRoot: root,
-          title: "Read",
-          modelSelection,
-          runtimeMode: "full-access",
-          interactionMode: "default",
-          branch: null,
-          worktreePath: null,
-          createdBy: "user",
-          creationSource: "web",
-        });
+        const { fixture, service, store, context, attach, submit } = yield* startManagedRead(root);
         yield* Effect.gen(function* () {
           const first = yield* fixture.commit({
             "AGENTS.md": "rule a",
