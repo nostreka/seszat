@@ -18,6 +18,8 @@ export interface FakeAgy {
   readonly prompts: Array<string>;
   /** Sends what agy would send once its turn has settled, such as a late reply that wakes it. */
   reply?: (sessionId: string, text: string) => Effect.Effect<void, unknown>;
+  /** Sends the start of a reply that agy has not finished. */
+  startReply?: (sessionId: string, text: string) => Effect.Effect<void, unknown>;
 }
 
 /**
@@ -45,7 +47,12 @@ export function makeFakeAgy(options: { readonly appendsSystemPrompt: boolean }) 
     modelConfigId: undefined,
   });
   const agys: Array<FakeAgy> = [];
-  const control = { failNextStart: false, failNextPrompt: false };
+  const control: {
+    failNextStart: boolean;
+    failNextPrompt: boolean;
+    /** Prompts sent while this is set stay open until it completes. */
+    holdPrompts?: Deferred.Deferred<void>;
+  } = { failNextStart: false, failNextPrompt: false };
   let sessions = 0;
   const makeRuntime = (input: AntigravityAdapterRuntimeInput) =>
     Effect.sync(() => {
@@ -89,15 +96,19 @@ export function makeFakeAgy(options: { readonly appendsSystemPrompt: boolean }) 
           ) => Effect.Effect<void, unknown>,
         ) =>
           Effect.sync(() => {
+            const send = (sessionId: string, update: object) =>
+              handler({ sessionId, update } as EffectAcpSchema.SessionNotification);
+            agy.startReply = (sessionId, text) =>
+              send(sessionId, {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text },
+              });
             // agy closes every reply with a usage_update.
             agy.reply = (sessionId, text) =>
-              Effect.forEach(
-                [
-                  { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
-                  { sessionUpdate: "usage_update", used: 1_000, size: 1_000_000 },
-                ],
-                (update) => handler({ sessionId, update } as EffectAcpSchema.SessionNotification),
-                { discard: true },
+              agy.startReply!(sessionId, text).pipe(
+                Effect.andThen(
+                  send(sessionId, { sessionUpdate: "usage_update", used: 1_000, size: 1_000_000 }),
+                ),
               );
           }),
         handleElicitationComplete: ignore,
@@ -143,6 +154,7 @@ export function makeFakeAgy(options: { readonly appendsSystemPrompt: boolean }) 
             if (promptOptions?.dispatched) {
               yield* Deferred.succeed(promptOptions.dispatched, undefined);
             }
+            if (control.holdPrompts !== undefined) yield* Deferred.await(control.holdPrompts);
             return { stopReason: "end_turn" as const };
           }),
         cancel: Effect.void,

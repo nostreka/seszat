@@ -9,6 +9,7 @@ import {
   NodeId,
   ProviderInstanceId,
   ProviderSessionId,
+  type ProviderTurnId,
   RunAttemptId,
   RunId,
   ThreadId,
@@ -22,6 +23,7 @@ import * as ProviderHost from "@seszat/provider-core/server/ProviderHost";
 import type * as ProviderAdapter from "@seszat/provider-core/server/ProviderAdapter";
 import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@seszat/provider-core/server/runtimeInstructions";
 import * as Cause from "effect/Cause";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
@@ -205,7 +207,16 @@ const harness = Effect.fn(function* (appendsSystemPrompt: boolean) {
     return providerThread.nativeThreadRef?.nativeId;
   });
 
-  return { adapter, agys, control, runTurn, openFreshSession, rollBack, readSkill };
+  const steer = (providerTurnId: ProviderTurnId, text: string) =>
+    session.steerTurn({
+      threadId,
+      runId: current!.runId,
+      providerThread,
+      providerTurnId,
+      message: { ...current!.message, messageId: MessageId.make(`message:${text}`), text },
+    });
+
+  return { adapter, session, agys, control, runTurn, steer, openFreshSession, rollBack, readSkill };
 });
 
 const testLayer = Layer.mergeAll(
@@ -223,6 +234,48 @@ const testLayer = Layer.mergeAll(
     resolveAttachmentPath: () => null,
   } as unknown as ProviderHost.ProviderHost["Service"]),
 ).pipe(Layer.provideMerge(NodeServices.layer));
+
+// The server holds each steer unread until the adapter reports it, and sends one never reported
+// again as the next turn.
+it.effect("reports every steer agy takes as read, whether or not it had to wait", () =>
+  Effect.gen(function* () {
+    const { session, agys, control, runTurn, steer } = yield* harness(true);
+    assert.isTrue(session.providerSession.capabilities.turns.reportsSteerReads);
+    const events: Array<ProviderAdapter.ProviderAdapterEvent> = [];
+    yield* session.events.pipe(
+      Stream.runForEach((event) => Effect.sync(() => events.push(event))),
+      Effect.forkScoped({ startImmediately: true }),
+    );
+    const statusOf = (text: string) =>
+      events.flatMap((event) =>
+        event.type === "steer.updated" && event.messageId === `message:${text}`
+          ? [event.status]
+          : [],
+      );
+    const prompts = yield* Deferred.make<void>();
+    control.holdPrompts = prompts;
+    yield* runTurn(policy(rulesA));
+    const turnId = events.flatMap((event) =>
+      event.type === "provider_turn.updated" ? [event.providerTurn.id] : [],
+    )[0]!;
+    const agy = agys[0]!;
+
+    // agy finished a reply, so it answers this one right away.
+    yield* agy.reply!("agy-session-1", "Working on it.");
+    yield* steer(turnId, "at once");
+    assert.deepEqual(statusOf("at once"), ["completed"]);
+
+    // agy is in the middle of a reply and turns to this one after it.
+    yield* agy.startReply!("agy-session-1", "Still working");
+    yield* steer(turnId, "waits");
+    yield* TestClock.adjust("1 second");
+    assert.deepEqual(statusOf("waits"), ["pending"]);
+    yield* Deferred.succeed(prompts, undefined);
+    yield* TestClock.adjust("10 seconds");
+    assert.equal(statusOf("waits").at(-1), "completed");
+    assert.isTrue(events.some((event) => event.type === "turn.terminal"));
+  }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
 
 // agy 1.5.28 stacks a different append onto a resumed session's system prompt. Owner rules
 // must reach it once, a session must only ever resume with the rules it opened with, and
