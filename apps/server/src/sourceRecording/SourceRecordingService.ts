@@ -1104,9 +1104,15 @@ export const layer = Layer.effect(
                     "--untracked-files=all",
                   ])).stdout
                 : "";
-            const snapshotCommit = isGit
-              ? yield* snapshot(location, `baseline-${id}`, clean ? headCommit : null)
-              : null;
+            const [snapshotCommit, repository] = isGit
+              ? yield* Effect.all(
+                  [
+                    snapshot(location, `baseline-${id}`, clean ? headCommit : null),
+                    identities.resolve(location.cwd),
+                  ],
+                  { concurrency: 2 },
+                )
+              : [null, null];
             baseline = {
               id,
               locationId: location.id,
@@ -1114,8 +1120,7 @@ export const layer = Layer.effect(
               runId: input.runId,
               cwd: input.cwd,
               capturedAt: yield* now,
-              repository:
-                location.kind === "git-worktree" ? yield* identities.resolve(location.cwd) : null,
+              repository,
               branch,
               targetRef,
               targetCommit,

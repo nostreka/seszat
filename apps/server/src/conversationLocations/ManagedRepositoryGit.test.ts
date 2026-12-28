@@ -424,3 +424,24 @@ test("shares a simultaneous fetch and resumes the saved revision without another
     assert.notEqual(replacement.cwd, next.cwd);
     assert.equal(yield* f.fs.readFileString(f.path.join(next.cwd, "source")), "edited");
   }));
+
+// Catches: GIT_OPTIONAL_LOCKS=0 leaving racy/stat-dirty index entries unrefreshed on every turn.
+test("inspectView refreshes stat-dirty index entries in a managed view", (f) =>
+  Effect.gen(function* () {
+    const { fs, managed, path, store } = f;
+    const sha = yield* f.commit({ "a.txt": "hello\n" });
+    yield* managed.ensureStore(store, REMOTE_URL);
+    yield* managed.fetchDefault(store, "origin");
+    const view = f.view("stat-refresh");
+    yield* managed.createView(store, view, sha);
+    const filePath = path.join(view, "a.txt");
+    // Bump file mtime without changing content so the index entry becomes stat-dirty.
+    const future = new Date(Date.now() + 60_000);
+    yield* fs.utimes(filePath, future, future);
+    assert.notEqual(git(view, "diff-files", "--raw"), "");
+    assert.deepEqual(yield* managed.inspectView(store, view, sha), {
+      state: "clean",
+      incomplete: false,
+    });
+    assert.equal(git(view, "diff-files", "--raw"), "");
+  }));
