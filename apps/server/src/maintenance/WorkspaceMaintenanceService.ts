@@ -12,6 +12,7 @@ import { SourceLocationStoreError } from "../sourceRecording/SourceLocationStore
 
 import { type CheckpointRef, type ManagedRetention, ThreadId } from "@seszat/contracts";
 import * as HostProcess from "@seszat/shared/HostProcess";
+import * as NodeSqliteClient from "@seszat/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -942,6 +943,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
       OR EXISTS (SELECT 1 FROM json_each(thread.payload_json, '$.personalStates') AS person
         WHERE json_extract(person.value, '$.pinnedAt') IS NOT NULL))`;
     const closedAt = threadClosedAt(sql, "thread.thread_id");
+    // This scans every thread. On the writer it would hold up all running turns.
     const [threadRows, externalRows, discardingRows] = yield* Effect.all([
       sql<ThreadOwnerRow>`
         SELECT
@@ -1011,7 +1013,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
         FROM external_workspace_owners
       `,
       threadsDiscardingFiles(sql),
-    ]);
+    ]).pipe(NodeSqliteClient.readOnly);
 
     const discarding = new Map(discardingRows.map((row) => [row.thread_id, row.settled_at]));
     const owners = new Map<string, Array<WorkspaceOwnerRecord>>();
