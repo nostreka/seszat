@@ -43,7 +43,7 @@ it.effect("moves a No project folder intact and refuses archives that reach outs
       const packed = yield* HandoffScratch.pack(root, source, root);
       const target = path.join(root, "target");
       yield* fs.makeDirectory(target);
-      yield* HandoffScratch.unpack(packed.bundlePath, target);
+      yield* HandoffScratch.unpack(yield* fs.readFile(packed.bundlePath), target);
       const names = (dir: string) =>
         fs.readDirectory(dir, { recursive: true }).pipe(Effect.map((all) => all.toSorted()));
       expect(yield* names(target)).toEqual(yield* names(source));
@@ -60,14 +60,14 @@ it.effect("moves a No project folder intact and refuses archives that reach outs
         duplicate: [entry("./same", "0"), entry("./same", "0")],
       };
       for (const [name, entries] of Object.entries(hostile)) {
-        const file = path.join(root, `${name}.tar`);
         const cwd = path.join(root, name);
         yield* fs.makeDirectory(cwd);
-        yield* fs.writeFile(
-          file,
-          Buffer.concat([entry("./", "5", { mode: "0000755" }), ...entries, Buffer.alloc(1024)]),
-        );
-        const error = yield* Effect.flip(HandoffScratch.unpack(file, cwd));
+        const archive = Buffer.concat([
+          entry("./", "5", { mode: "0000755" }),
+          ...entries,
+          Buffer.alloc(1024),
+        ]);
+        const error = yield* Effect.flip(HandoffScratch.unpack(archive, cwd));
         expect(error.message, name).toContain("could not be unpacked safely");
         if (name !== "duplicate") expect(yield* names(cwd), name).toEqual([]);
       }

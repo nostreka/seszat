@@ -51,6 +51,7 @@ import * as PeerForwarding from "../PeerForwarding.ts";
 import * as PeerLinks from "../PeerLinks.ts";
 import * as HandoffGit from "./HandoffGit.ts";
 import * as HandoffScratch from "./HandoffScratch.ts";
+import * as OwnerScratch from "./OwnerScratch.ts";
 
 /** What the thread there starts with, unless the move names its own. */
 const DEFAULT_CONTINUATION =
@@ -205,6 +206,7 @@ const reportMessages = (summary: string, sections: ReadonlyArray<string>) => {
 
 const make = Effect.gen(function* () {
   const handoffs = yield* Scope.Scope;
+  const ownerScratch = yield* OwnerScratch.make;
   const threads = yield* ThreadManagement.ThreadManagementService;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const projects = yield* ProjectService.ProjectService;
@@ -669,7 +671,10 @@ const make = Effect.gen(function* () {
   const upload = Effect.fn("ThreadHandoff.upload")(function* (
     scope: McpInvocationContext.McpThreadInvocationScope,
     environmentId: EnvironmentId,
-    packed: Pick<HandoffGit.HandoffPackage, "bundlePath" | "bundleBytes"> & {
+    packed: (
+      | Pick<HandoffGit.HandoffPackage, "bundlePath" | "bundleBytes">
+      | { readonly bytes: Uint8Array; readonly bundleBytes: number }
+    ) & {
       readonly snapshot?: string;
     },
   ) {
@@ -695,16 +700,19 @@ const make = Effect.gen(function* () {
           (error) => new ThreadHandoffError({ reason: "failed", message: error.message }),
         ),
       );
-    const bytes = yield* fileSystem.readFile(packed.bundlePath).pipe(
-      Effect.mapError(
-        (cause) =>
-          new ThreadHandoffError({
-            reason: "failed",
-            message: "The bundle could not be read.",
-            cause,
-          }),
-      ),
-    );
+    const bytes =
+      "bytes" in packed
+        ? packed.bytes
+        : yield* fileSystem.readFile(packed.bundlePath).pipe(
+            Effect.mapError(
+              (cause) =>
+                new ThreadHandoffError({
+                  reason: "failed",
+                  message: "The bundle could not be read.",
+                  cause,
+                }),
+            ),
+          );
     const response = yield* PeerLinks.postSignedUpload(
       resolved,
       httpClient,
@@ -837,10 +845,17 @@ const make = Effect.gen(function* () {
             message: "The No project folder is unavailable.",
           });
         }
-        const archive = yield* HandoffScratch.pack(source.root, source.folder, tempDir).pipe(
-          Effect.provideService(FileSystem.FileSystem, fileSystem),
-          Effect.provideService(Path.Path, path),
+        const worker = yield* ownerScratch(source.folder, thread.ownerSubject).pipe(
+          Effect.mapError(
+            (cause) => new ThreadHandoffError({ reason: "refused", message: cause.message, cause }),
+          ),
         );
+        const archive = worker
+          ? yield* worker.pack
+          : yield* HandoffScratch.pack(source.root, source.folder, tempDir).pipe(
+              Effect.provideService(FileSystem.FileSystem, fileSystem),
+              Effect.provideService(Path.Path, path),
+            );
         scratch = yield* upload(scope, handoff.environmentId, archive);
       }
       const packed =

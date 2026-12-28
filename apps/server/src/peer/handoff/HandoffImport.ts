@@ -26,6 +26,7 @@ import * as ServerSettings from "../../serverSettings.ts";
 import { resolveWorktreesDirectory } from "../../worktreesDirectory.ts";
 import * as HandoffGit from "./HandoffGit.ts";
 import * as HandoffScratch from "./HandoffScratch.ts";
+import * as OwnerScratch from "./OwnerScratch.ts";
 
 /** A move spends its pending upload once, only when creating the destination thread. */
 export class HandoffImport extends Context.Service<
@@ -63,6 +64,7 @@ const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const git = yield* HandoffGit.HandoffGit;
   const uploadOwners = yield* PendingUploadOwners.PendingUploadOwners;
+  const ownerScratch = yield* OwnerScratch.make;
 
   const pendingUpload = Effect.fn("HandoffImport.pendingUpload")(function* (
     attachmentId: string,
@@ -130,6 +132,9 @@ const make = Effect.gen(function* () {
     const workspace = Effect.fn("HandoffImport.applyScratch")(function* (threadId: ThreadId) {
       const { bundlePath, cleanupPendingUpload } = yield* pendingUpload(scratch, uploadOwner);
       return yield* Effect.gen(function* () {
+        const archive = yield* fileSystem
+          .readFile(bundlePath)
+          .pipe(Effect.mapError(() => HandoffScratch.invalid));
         const folder = yield* folders
           .folderForThread({ projectId, threadId, text: input.title })
           .pipe(Effect.mapError(unavailable));
@@ -138,12 +143,22 @@ const make = Effect.gen(function* () {
             code: "invalid_request",
             message: "Could not create a No project folder.",
           });
-        const undo = fileSystem.remove(folder.value, { recursive: true }).pipe(Effect.ignore);
-        yield* HandoffScratch.unpack(bundlePath, folder.value).pipe(
-          Effect.provideService(FileSystem.FileSystem, fileSystem),
-          Effect.onError(() => undo),
+        const cwd = folder.value;
+        const worker = yield* ownerScratch(cwd).pipe(
+          Effect.mapError(
+            (cause) =>
+              new OrchestratorMcpFailure({ code: "invalid_request", message: cause.message }),
+          ),
         );
-        return { worktreePath: folder.value, branch: null, undo };
+        const undo =
+          worker?.undo ?? fileSystem.remove(cwd, { recursive: true }).pipe(Effect.ignore);
+        const unpack = worker
+          ? worker.unpack(archive)
+          : HandoffScratch.unpack(archive, cwd).pipe(
+              Effect.provideService(FileSystem.FileSystem, fileSystem),
+            );
+        yield* unpack.pipe(Effect.onError(() => undo));
+        return { worktreePath: cwd, branch: null, undo };
       }).pipe(Effect.ensuring(cleanupPendingUpload));
     });
     return { projectId, workspace };

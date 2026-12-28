@@ -1,5 +1,5 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, it } from "@effect/vitest";
+import { assert, it, vi } from "@effect/vitest";
 import {
   CommandId,
   EnvironmentId,
@@ -31,6 +31,7 @@ import { importedMessageEvents } from "../../orchestration-v2/importedHistory.ts
 import { OwnerUsers, ownerScratchRoot } from "../../orchestration-v2/OwnerUsers.ts";
 import { ThreadImportService } from "../../orchestration-v2/ThreadImportService.ts";
 import { ThreadManagementService } from "../../orchestration-v2/ThreadManagementService.ts";
+import * as ProcessRunner from "../../processRunner.ts";
 import { ManagedProjectFolders } from "../../project/ManagedProjectFolders.ts";
 import * as Sources from "../../sourceRecording/SourceLocationStore.ts";
 import { PeerForwarding } from "../PeerForwarding.ts";
@@ -44,10 +45,15 @@ const mappedOwner = Layer.effect(
     const fs = yield* FileSystem.FileSystem;
     const home = yield* fs.makeTempDirectoryScoped({ prefix: "handoff-owner-" });
     const owner = { user: "owner", home };
+    const runner = yield* ProcessRunner.make();
     return OwnerUsers.of({
       configured: true,
       forOwner: (subject) =>
         Effect.succeed(subject == null ? owner : { user: "other", home: home + "/other" }),
+      run: vi.fn<OwnerUsers["Service"]["run"]>((user, input) => {
+        assert.strictEqual(user, owner);
+        return runner.run({ ...input, cwd: "/" });
+      }),
       claimFolder: (_, root, folder) => {
         assert.strictEqual(root, ownerScratchRoot(owner));
         return fs.makeDirectory(folder, { recursive: true }).pipe(Effect.orDie, Effect.as(true));
@@ -70,7 +76,9 @@ it.effect.each(["server", "mapped owner"] as const)(
       const folder = Option.getOrThrow(
         yield* folders.folderForThread({ projectId: null, threadId, text: "notes" }),
       );
-      yield* fs.writeFileString(path.join(folder, "notes.txt"), "keep");
+      yield* fs.makeDirectory(path.join(folder, "docs"));
+      yield* fs.writeFileString(path.join(folder, "docs/notes.txt"), "keep");
+      yield* fs.writeFile(path.join(folder, "docs/data.bin"), Uint8Array.of(0, 0xff, 0x80));
       const now = yield* DateTime.now;
       const message = {
         role: "user",
@@ -197,10 +205,21 @@ it.effect.each(["server", "mapped owner"] as const)(
       assert.notEqual(copy?.workspaceRoot, folder);
       assert.strictEqual(path.dirname(copy!.workspaceRoot!), path.dirname(folder));
       assert.strictEqual(
-        yield* fs.readFileString(path.join(copy!.workspaceRoot!, "notes.txt")),
+        yield* fs.readFileString(path.join(copy!.workspaceRoot!, "docs/notes.txt")),
         "keep",
       );
+      assert.deepStrictEqual(
+        [...(yield* fs.readFile(path.join(copy!.workspaceRoot!, "docs/data.bin")))],
+        [0, 0xff, 0x80],
+      );
       assert.deepStrictEqual(yield* receive, { ...result, created: false });
+      if (account === "mapped owner") {
+        const users = Option.getOrThrow(yield* Effect.serviceOption(OwnerUsers));
+        assert.deepStrictEqual(
+          vi.mocked(users.run).mock.calls.map(([, input]) => input.args.at(-2)),
+          ["__pack-scratch", "__unpack-scratch"],
+        );
+      }
       assert.isTrue((yield* moves.options(result.threadId)).scratch);
       const legacy = ThreadId.make("old-scratch");
       yield* seed(legacy, folder, destination.projectId);
