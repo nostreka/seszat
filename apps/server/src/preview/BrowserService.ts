@@ -15,7 +15,6 @@ import {
 import { isLoopbackUrl, normalizePreviewUrl } from "@seszat/shared/preview";
 import { Effect, Schema, Stream } from "effect";
 import { authorizeOwnerBrowser } from "../mcp/BrowserTabs.ts";
-import type { McpThreadInvocationScope } from "../mcp/McpInvocationContext.ts";
 import { PreviewAutomationBroker } from "../mcp/PreviewAutomationBroker.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
 import {
@@ -70,6 +69,10 @@ const devExistingTabUnsupported = () =>
   );
 const devHttpsUnsupported = () =>
   unsupported("Remote Firefox tunnels only HTTP development servers, not HTTPS loopback.");
+const noDevServers = () =>
+  unsupported(
+    "This Browser cannot open development servers yet. Ask the user to update it in Fleet, or to allow agent tabs in Nostreka on their computer.",
+  );
 const held = () => new BrowserControlInterrupted({ reason: "humanControl" });
 
 function passkeyStatus(tab?: Tab) {
@@ -381,29 +384,6 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
       });
     return channel;
   }
-  const probeDevServers = (scope: McpThreadInvocationScope) =>
-    Effect.promise(async () => {
-      if (stopped) return false;
-      const existing = channel;
-      if (existing) {
-        try {
-          await existing.ready;
-          return existing === channel && existing.devServers;
-        } catch {
-          return false;
-        }
-      }
-      const thread = scope.thread.threadId;
-      const runId = scope.thread.previewExecutor?.runId ?? null;
-      try {
-        const socket = connect(thread, runId);
-        await socket.ready;
-        return socket === channel && socket.devServers;
-      } catch {
-        return false;
-      }
-    });
-
   // Retire authority immediately, independently of any in-flight Gecko command.
   // A successor waits for the host's ordered cancellation or a dead channel.
   function end(thread: ThreadId, previousRun?: RunId) {
@@ -586,7 +566,7 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
         return reply;
       };
       try {
-        if (freshDevOpen && !socket.devServers) throw publicOnly();
+        if (freshDevOpen && !socket.devServers) throw noDevServers();
         const { meta } = await send({ op: "catalog" });
         const online = catalog.reconcile(thread, meta);
         syncDevTunnels();
@@ -853,7 +833,6 @@ export const makeBrowserService = Effect.fn("BrowserService.make")(function* (
       personalBrowser: true,
       authorize: authorizeOwnerBrowser(threads.getThreadShell, "browser"),
       devServers: () => channel?.devServers === true,
-      probeDevServers,
     },
     execute,
     (id) => {

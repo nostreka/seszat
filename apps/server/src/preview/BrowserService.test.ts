@@ -338,7 +338,6 @@ const fixture = Effect.gen(function* () {
       tab?: string,
       threadId = child,
       runId = state.run,
-      loopbackInput?: unknown,
     ) =>
       broker.invoke<A>({
         scope: {
@@ -358,7 +357,6 @@ const fixture = Effect.gen(function* () {
         sharedThreadId: parent,
         operation,
         input,
-        loopbackInput,
         ...(tab ? { tabId: tab } : {}),
       });
     return { call, browser, manager, broker, dispatched, settings, tunnel };
@@ -380,9 +378,8 @@ const fixture = Effect.gen(function* () {
   };
 });
 
-// Catches an unpaired host losing Chromium, pairing that discards open pages, a dead browser serving
-// after a failed switch, an outage falling back to Chromium, Chromium adopting Browser's tabs, and a
-// paired host with no Chromium for development servers.
+// Catches pairing that discards pages open in Chromium, a dead browser serving after a failed switch,
+// and an outage or a development server falling back to Chromium.
 it.effect("switches between Chromium and Browser without losing or mixing tabs", () =>
   Effect.gen(function* () {
     const { startWith, state, dir } = yield* fixture;
@@ -482,10 +479,10 @@ it.effect("switches between Chromium and Browser without losing or mixing tabs",
     yield* severalChecks;
     expect(opened).toEqual([]);
     const dev = { url: "http://localhost:5173" };
-    const failed = yield* Effect.flip(call("open", dev, undefined, child, state.run, dev));
-    expect(failed.message).toContain("No Chromium in this test.");
-    expect(opened).toEqual(["default"]);
-    opened.length = 0;
+    expect((yield* Effect.flip(call("open", dev))).message).toContain(
+      "cannot open development servers",
+    );
+    expect(opened).toEqual([]);
     yield* manager.close({ threadId: parent });
 
     // Turned off.
@@ -1722,7 +1719,7 @@ it.effect(
         (yield* Effect.flip(
           call("open", { target: { kind: "environment-port", port: devPort, path: "/app" } }),
         )).message,
-      ).toContain("Remote Firefox");
+      ).toContain("update it in Fleet");
       expect(commands.some((q) => q.op === "open")).toBe(false);
 
       // Drop socket so next connect negotiates hello with devServers:true.

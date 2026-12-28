@@ -373,44 +373,55 @@ it.effect("keeps development tunnels and explicit desktop opens off the Browser 
   }).pipe(Effect.provide(layerTest)),
 );
 
-// Catches a paired host failing a loopback page while no desktop is connected, or sending any other
-// page or an explicit desktop request to host Chromium.
-it.effect("opens only loopback pages in host Chromium while no desktop is connected", () =>
+// Catches an agent opening a new page in Chromium on the host, losing one that is already there,
+// or getting no hint about what the person can do.
+it.effect("uses only existing Chromium tabs and opens new pages on a desktop", () =>
   Effect.gen(function* () {
     const base = { available: true, visible: false, loading: false, title: null, url: null };
-    const remote = yield* serveSnapshots(
-      SERVER_BROWSER_AUTOMATION_CLIENT_ID,
-      { ...base, tabId: "remote" },
-      true,
-    );
-    const host = yield* serveSnapshots(PreviewAutomationBroker.HOST_CHROMIUM_CLIENT_ID, {
+    const chromium = yield* serveSnapshots(SERVER_BROWSER_AUTOMATION_CLIENT_ID, {
       ...base,
       tabId: "host",
       browser: "Host Chromium",
     });
     const open = (args: Record<string, unknown>) => callTool("preview_open", args);
     const target = { kind: "environment-port", port: 8080 };
-    const url = "http://localhost:8080/";
+    const url = "https://example.test/";
     const inHost = { tabId: "host", browser: "Host Chromium" };
-    expect((yield* open({ target })).structuredContent).toMatchObject(inHost);
-    expect((yield* open({ url })).structuredContent).toMatchObject(inHost);
-    expect(host).toEqual([{ reuseExistingTab: true }, { target }, { url, reuseExistingTab: true }]);
-    expect(remote).toEqual([]);
 
-    expect((yield* open({ url: "http://192.0.2.1/" })).structuredContent).toMatchObject({
-      tabId: "remote",
+    for (const args of [
+      { target },
+      { url },
+      { url: "http://localhost:8080/" },
+      { url: "http://app.localhost:8080/" },
+      { url, profileId: "saved" },
+    ]) {
+      const refused = yield* open(args);
+      expect(refused.isError).toBe(true);
+      expect(JSON.stringify(refused.content)).toContain("Open agent tabs in this Nostreka");
+    }
+    expect(chromium).toEqual([]);
+
+    const none = expect.stringMatching(/^None\./);
+    expect((yield* callTool("preview_status", {})).structuredContent).toMatchObject({
+      ...inHost,
+      opensIn: { website: none, devServer: none },
     });
-    const refused = yield* open({ target, profileId: "agent" });
-    expect(refused.isError).toBe(true);
-    expect(JSON.stringify(refused.content)).toContain("desktop browser");
-    expect(host).toHaveLength(3);
+    expect((yield* open({ url, tabId: "host" })).structuredContent).toMatchObject(inHost);
+    expect((yield* callTool("preview_navigate", { url })).structuredContent).toMatchObject(inHost);
+    chromium.length = 0;
 
     const native = yield* serveSnapshots("native", { ...base, tabId: "local" });
+    expect((yield* open({ url })).structuredContent).toMatchObject({ tabId: "local" });
     expect((yield* open({ target })).structuredContent).toMatchObject({ tabId: "local" });
-    expect(native).toEqual([{ profileId: "agent", reuseExistingTab: false }, { target }]);
+    expect(native).toEqual([
+      { url, profileId: "agent", reuseExistingTab: true },
+      { profileId: "agent", reuseExistingTab: false },
+      { target },
+    ]);
     // An explicit tab keeps its place even after a desktop connects.
-    expect((yield* open({ target, tabId: "host" })).structuredContent).toMatchObject(inHost);
-    expect(host).toHaveLength(5);
+    const page = "http://localhost:8080/";
+    expect((yield* open({ url: page, tabId: "host" })).structuredContent).toMatchObject(inHost);
+    expect(chromium).toEqual([{ url: page, reuseExistingTab: true }]);
   }).pipe(Effect.provide(layerTest)),
 );
 
@@ -464,9 +475,9 @@ it.effect("opens pages without a profile on the desktop that takes agent tabs", 
       { ...local, unsupported: expect.arrayContaining(["resize"]) },
     );
 
-    // Only the host knows what a name under .localhost means, and it alone has saved profiles.
-    for (const args of [{ url: "http://app.localhost:5173/" }, { url, profileId: "saved" }])
-      expect((yield* open(args)).structuredContent).toMatchObject({ tabId: "server" });
+    // Only the host knows what a name under .localhost means, so the desktop never gets it.
+    expect((yield* open({ url: "http://app.localhost:5173/" })).isError).toBe(true);
+    expect(server).toEqual([]);
 
     // The owner's remote Firefox keeps websites. Development servers still open on the desktop.
     const remote = yield* serveSnapshots(
@@ -485,97 +496,61 @@ it.effect("opens pages without a profile on the desktop that takes agent tabs", 
   }).pipe(Effect.provide(layerTest)),
 );
 
-// Catches HTTP dev servers ignoring Remote Firefox devServers:true when no desktop is authorized,
-// overriding an authorized desktop, or dropping Host Chromium fallback when devServers is absent/false.
-it.effect(
-  "routes HTTP dev servers to Remote Firefox only when devServers:true and no desktop is authorized",
-  () =>
-    Effect.gen(function* () {
-      const base = { available: true, visible: false, loading: false, title: null, url: null };
-      let remoteDevServers = false;
-      let probeCalls = 0;
-      const remote = yield* serveSnapshots(
-        SERVER_BROWSER_AUTOMATION_CLIENT_ID,
-        { ...base, tabId: "remote" },
-        true,
-        {
-          devServers: () => remoteDevServers,
-          probeDevServers: () =>
-            Effect.sync(() => {
-              probeCalls++;
-              return remoteDevServers;
-            }),
-        },
-      );
-      const host = yield* serveSnapshots(PreviewAutomationBroker.HOST_CHROMIUM_CLIENT_ID, {
-        ...base,
-        tabId: "host",
-        browser: "Host Chromium",
-      });
-      const open = (args: Record<string, unknown>) => callTool("preview_open", args);
-      const target = { kind: "environment-port", port: 8080, path: "/app" };
+// Catches a dev server missing remote Firefox while no desktop is authorized, or overriding one that is.
+it.effect("opens dev servers in remote Firefox only while no desktop is authorized", () =>
+  Effect.gen(function* () {
+    const base = { available: true, visible: false, loading: false, title: null, url: null };
+    let devServers = false;
+    const remote = yield* serveSnapshots(
+      SERVER_BROWSER_AUTOMATION_CLIENT_ID,
+      { ...base, tabId: "remote" },
+      true,
+      { devServers: () => devServers },
+    );
+    const open = (args: Record<string, unknown>) => callTool("preview_open", args);
+    const opensIn = Effect.map(
+      callTool("preview_status", {}),
+      (status) => (status.structuredContent as { opensIn: unknown }).opensIn,
+    );
+    const target = { kind: "environment-port", port: 8080, path: "/app" };
+    const live = { kind: "environment-port", port: 8080, protocol: "http", path: "/live?a=1#h" };
+    const secure = { kind: "environment-port", port: 8443, protocol: "https" };
 
-      // Before devServers:true, Host Chromium keeps dev servers unchanged.
-      expect((yield* callTool("preview_status", {})).structuredContent).toMatchObject({
-        opensIn: { website: "Remote Firefox", devServer: "Host Chromium" },
-      });
-      expect((yield* open({ target })).structuredContent).toMatchObject({
-        tabId: "host",
-        browser: "Host Chromium",
-      });
-      expect(probeCalls).toBe(1);
-      expect(host).toEqual([{ reuseExistingTab: true }, { target }]);
-      expect(remote).toEqual([{}]);
+    expect(yield* opensIn).toEqual({
+      website: "Remote Firefox",
+      devServer: expect.stringMatching(/^None\. Remote Firefox/),
+    });
+    devServers = true;
+    expect(yield* opensIn).toEqual({ website: "Remote Firefox", devServer: "Remote Firefox" });
 
-      // Once paired Browser advertises devServers:true, HTTP dev servers open in Remote Firefox in one step.
-      remoteDevServers = true;
-      expect((yield* callTool("preview_status", {})).structuredContent).toMatchObject({
-        opensIn: { website: "Remote Firefox", devServer: "Remote Firefox" },
-      });
-      remote.length = 0;
-      host.length = 0;
-      expect((yield* open({ target })).structuredContent).toMatchObject({ tabId: "remote" });
-      expect((yield* open({ url: "http://localhost:8080/live?a=1#h" })).structuredContent).toMatchObject(
-        { tabId: "remote" },
-      );
-      expect(remote).toEqual([
-        { reuseExistingTab: false, target },
-        {
-          reuseExistingTab: false,
-          target: { kind: "environment-port", port: 8080, protocol: "http", path: "/live?a=1#h" },
-        },
-      ]);
-      expect(host).toEqual([]);
+    // One call each. Remote Firefox itself refuses what it cannot open, with the reason.
+    remote.length = 0;
+    yield* open({ target });
+    yield* open({ url: "http://localhost:8080/live?a=1#h" });
+    yield* open({ target: secure });
+    yield* open({ url: "http://app.localhost:8080/" });
+    expect(remote).toEqual([
+      { reuseExistingTab: false, target },
+      { reuseExistingTab: false, target: live },
+      { reuseExistingTab: false, target: secure },
+      { reuseExistingTab: true, url: "http://app.localhost:8080/" },
+    ]);
+    expect((yield* open({ target, profileId: "agent" })).isError).toBe(true);
 
-      // HTTPS loopback and *.localhost still use Host Chromium; explicit desktop profile still refuses.
-      expect(
-        (yield* open({ target: { kind: "environment-port", port: 8443, protocol: "https" } }))
-          .structuredContent,
-      ).toMatchObject({ tabId: "host" });
-      expect((yield* open({ url: "http://app.localhost:8080/" })).structuredContent).toMatchObject({
-        tabId: "host",
-      });
-      expect((yield* open({ target, profileId: "agent" })).isError).toBe(true);
-
-      // Desktop priority wins over Remote Firefox devServers:true for both target and implicit loopback URL.
-      remote.length = 0;
-      const native = yield* serveSnapshots("native", { ...base, tabId: "local" });
-      expect((yield* callTool("preview_status", {})).structuredContent).toMatchObject({
-        opensIn: { website: "Remote Firefox", devServer: "Nostreka on the user's computer" },
-      });
-      expect((yield* open({ target })).structuredContent).toMatchObject({ tabId: "local" });
-      expect((yield* open({ url: "http://localhost:8080/from-url" })).structuredContent).toMatchObject(
-        { tabId: "local" },
-      );
-      expect(native).toEqual([
-        {},
-        { profileId: "agent", reuseExistingTab: false },
-        { target },
-        { profileId: "agent", reuseExistingTab: false },
-        { target: { kind: "environment-port", port: 8080, protocol: "http", path: "/from-url" } },
-      ]);
-      expect(remote).toEqual([{}]);
-    }).pipe(Effect.provide(layerTest)),
+    remote.length = 0;
+    const native = yield* serveSnapshots("native", { ...base, tabId: "local" });
+    expect(yield* opensIn).toEqual({
+      website: "Remote Firefox",
+      devServer: "Nostreka on the user's computer",
+    });
+    native.length = 0;
+    remote.length = 0;
+    expect((yield* open({ target })).structuredContent).toMatchObject({ tabId: "local" });
+    yield* open({ url: "http://localhost:8080/live?a=1#h" });
+    const isolated = { profileId: "agent", reuseExistingTab: false };
+    expect(native).toEqual([isolated, { target }, isolated, { target: live }]);
+    expect(remote).toEqual([]);
+  }).pipe(Effect.provide(layerTest)),
 );
 
 // Catches MCP dropping per-tab access, hiding a mid-turn attachment or reusing an old executor.
