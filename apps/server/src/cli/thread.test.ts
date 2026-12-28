@@ -438,6 +438,59 @@ it.effect("send answers the question a thread waits on instead of queuing behind
   ),
 );
 
+it.effect("send --steer joins the turn and leaves a waiting question to the person", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-thread-steer-" });
+    yield* persistServerRuntimeState({
+      path: path.join(baseDir, "userdata", "server-runtime.json"),
+      state: yield* makePersistedServerRuntimeState({
+        config: { host: "127.0.0.1", devUrl: undefined },
+        port: 3_773,
+      }),
+    });
+    const calls: Array<{ readonly tool: string; readonly args: unknown }> = [];
+    yield* Command.runWith(threadCommand, { version: "0.0.0" })([
+      "send",
+      threadId,
+      "It is live.",
+      "--steer",
+      "--json",
+      "--base-dir",
+      baseDir,
+    ]).pipe(
+      provideToolSession((tool, args) => {
+        calls.push({ tool, args });
+        return Effect.succeed({
+          structuredContent: {
+            threadId,
+            link: "[Thread](t3-thread://v1/thread)",
+            messageId: "message-1",
+            runId: "run-1",
+            status: "running",
+            delivery: "steered",
+          },
+        });
+      }),
+    );
+    assert.deepStrictEqual(calls, [
+      { tool: "seszat_thread_send", args: { threadId, message: "It is live.", mode: "auto" } },
+    ]);
+    assert.include(String((yield* TestConsole.logLines).at(-1)), '"delivery":"steered"');
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(
+      Layer.mergeAll(
+        NodeServices.layer,
+        NodeCrypto.layer,
+        NetService.layer,
+        ConfigProvider.layer(ConfigProvider.fromEnv({ env: { SESZAT_PORT: "3773" } })),
+      ),
+    ),
+  ),
+);
+
 it.effect("list resolves external tracked folders without overriding registered projects", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
