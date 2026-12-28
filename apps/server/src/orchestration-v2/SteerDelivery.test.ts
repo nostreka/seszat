@@ -257,9 +257,13 @@ it.live("does not send an old lost steer into a conversation that moved on", () 
     const second = yield* makeProvider;
     yield* send("after").pipe(
       Effect.andThen(
-        until((p) =>
-          p.runs.some((run) => run.userMessageId === "message:after" && run.status === "running"),
-        ),
+        // Until the provider has the turn, a restart puts it back in the queue.
+        until((p) => {
+          const run = p.runs.find((candidate) => candidate.userMessageId === "message:after");
+          return p.providerTurns.some(
+            (turn) => turn.status === "running" && turn.runAttemptId === run?.activeAttemptId,
+          );
+        }),
       ),
       Effect.provide(
         server(second.adapter, { databaseLayer, managedFolders, recoverOnStartup: true }),
