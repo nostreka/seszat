@@ -751,8 +751,12 @@ export const make = Effect.gen(function* () {
         Effect.map((pullRequest) =>
           gitHubViewerPermissions({
             ...pullRequest.viewerAccess,
+            // `viewerCanUpdateBranch` says whether GitHub offers the button. It is false for the owner
+            // of a repository that does not always suggest updates, although the update itself works.
             canUpdateBranch:
-              pullRequest.state === "open" && pullRequest.comparison?.viewerCanUpdate === true,
+              pullRequest.state === "open" &&
+              (pullRequest.comparison?.viewerCanUpdate === true ||
+                pullRequest.viewerAccess.canDeleteBranch === true),
           }),
         ),
         Effect.catchIf(
