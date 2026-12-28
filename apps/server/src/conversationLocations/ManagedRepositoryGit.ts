@@ -590,7 +590,8 @@ export function makeManagedRepositoryGit({
         "--no-renames",
         "--ignore-submodules=none",
       ],
-      { timeoutMs: 120_000, maxOutputBytes: MAX_LISTING_BYTES },
+      // Private read-only views can refresh racy stat entries once instead of rehashing every turn.
+      { env: { GIT_OPTIONAL_LOCKS: "1" }, timeoutMs: 120_000, maxOutputBytes: MAX_LISTING_BYTES },
     );
     const records = status.stdout.split("\0").filter((record) => record !== "");
     const extra = records.some((record) => /^[?!] /.test(record));
