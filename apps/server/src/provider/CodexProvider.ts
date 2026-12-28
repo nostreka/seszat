@@ -1363,6 +1363,11 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
 
   const snapshot = probeResult.success.value;
   if (snapshot.modelDiscovery !== undefined) onModelDiscovery?.(snapshot.modelDiscovery);
+  // Codex answers with an empty list when it cannot reach its remote catalog, as before the
+  // network is up after a reboot.
+  const modelsMissing =
+    snapshot.models === undefined ||
+    (snapshot.modelDiscovery === true && snapshot.models.length === 0);
   const accountStatus = managedAuth
     ? { status: "ready" as const, auth: managedAuth, message: undefined }
     : accountProbeStatus(
@@ -1406,14 +1411,14 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
     probe: {
       installed: true,
       version: snapshot.version ?? null,
-      status: snapshot.models === undefined ? "warning" : accountStatus.status,
+      status: modelsMissing ? "warning" : accountStatus.status,
       auth: snapshot.endpoint
         ? { ...accountStatus.auth, endpoint: snapshot.endpoint }
         : accountStatus.auth,
       ...(accountStatus.message
         ? { message: accountStatus.message }
-        : snapshot.models === undefined
-          ? { message: "Codex did not return its model catalog in time." }
+        : modelsMissing
+          ? { message: "Codex could not load its model catalog." }
           : {}),
       ...(managedAuth ? {} : { usageLimits }),
     },
