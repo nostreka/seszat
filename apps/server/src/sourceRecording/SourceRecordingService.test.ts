@@ -362,6 +362,37 @@ it.live("does not recreate source history after a release overtakes a queued cap
   }).pipe(Effect.scoped, Effect.provide(harness.layer));
 });
 
+// Catches startup recovery rechecking every released folder a host has ever used.
+it.live("leaves released folders without Git alone during recovery", () => {
+  const harness = makeHarness();
+  return Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const registry = yield* SourceLocationRegistry.SourceLocationRegistry;
+    const recording = yield* SourceRecordingService.SourceRecordingService;
+    const store = yield* SourceLocationStore.SourceLocationStore;
+    const root = yield* fs.makeTempDirectoryScoped({ prefix: "source-released-" });
+    const adopt = Effect.fnUntraced(function* (name: string) {
+      const cwd = path.join(root, name);
+      yield* fs.makeDirectory(cwd);
+      return yield* registry.adopt({ cwd, mode: "working" });
+    });
+    const released = yield* adopt("released");
+    const removed = yield* adopt("removed");
+    yield* recording.beforeRemove({ path: released.cwd, snapshot: false });
+    yield* fs.remove(released.cwd, { recursive: true });
+    yield* fs.remove(removed.cwd, { recursive: true });
+    const before = yield* store.get(released.id);
+    assert.strictEqual(before?.health.state, "retained");
+    yield* Effect.sleep("5 millis");
+
+    yield* recording.reconcile();
+
+    assert.deepStrictEqual(yield* store.get(released.id), before);
+    assert.strictEqual((yield* store.get(removed.id))?.health.state, "retained");
+  }).pipe(Effect.scoped, Effect.provide(harness.layer));
+});
+
 // Catches reference-transaction preparing phase spawning Node or dropping the original hook's exit code,
 // and catches baseline journal files leaking in the spool after SQLite commit.
 it.live(

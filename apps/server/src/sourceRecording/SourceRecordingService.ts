@@ -1446,12 +1446,15 @@ export const layer = Layer.effect(
         failed(
           Effect.gen(function* () {
             // Sequential: recovery takes one unit of server capacity and leaves the rest to turns.
-            for (const { location } of yield* store.list())
+            for (const { location, health: recorded } of yield* store.list()) {
+              // A released folder without Git has no evidence left to import.
+              if (location.kind === "directory" && recorded.state === "retained") continue;
               yield* inRepository(recordingRoot(location), reconcileLocation(location)).pipe(
                 Effect.catch((error) =>
                   Effect.logWarning(error.message, { locationId: location.id }),
                 ),
               );
+            }
           }),
         ),
       ),
