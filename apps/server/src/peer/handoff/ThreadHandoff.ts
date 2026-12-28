@@ -32,7 +32,6 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as HttpClient from "effect/http/HttpClient";
 
-import { ServerConfig } from "../../config.ts";
 import * as ConversationLocationStore from "../../conversationLocations/ConversationLocationStore.ts";
 import { runtimeModeRank } from "../../mcp/delegatedTaskModes.ts";
 import type * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
@@ -210,7 +209,6 @@ const make = Effect.gen(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const projects = yield* ProjectService.ProjectService;
   const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
-  const { baseDir } = yield* ServerConfig;
   const locations = yield* ConversationLocationStore.ConversationLocationStore;
   const repositoryIdentities = yield* RepositoryIdentityResolver.RepositoryIdentityResolver;
   const forwarding = yield* PeerForwarding.PeerForwarding;
@@ -405,11 +403,17 @@ const make = Effect.gen(function* () {
     const folder = thread.worktreePath ?? thread.workspaceRoot;
     if (
       folder === null ||
-      !(yield* ManagedProjectFolders.isScratchFolder(fileSystem, path, baseDir, folder)) ||
       (thread.projectId !== null && !(yield* managedFolders.isScratchProject(thread.projectId)))
     )
       return undefined;
-    return { root: path.dirname(folder), folder };
+    const managed = yield* managedFolders
+      .isThreadScratchFolder(folder, thread.ownerSubject)
+      .pipe(
+        Effect.mapError(
+          (cause) => new ThreadHandoffError({ reason: "refused", message: cause.message, cause }),
+        ),
+      );
+    return managed ? { root: path.dirname(folder), folder } : undefined;
   });
 
   // The archive only carries the thread's own files. Never silently leave an

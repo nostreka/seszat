@@ -1,3 +1,4 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
   CommandId,
@@ -27,6 +28,7 @@ import * as Locations from "../../conversationLocations/ConversationLocationStor
 import { idleThreadProjection, liveThreadShell } from "../../mcp/McpToolAccess.testkit.ts";
 import { EventSinkV2 } from "../../orchestration-v2/EventSink.ts";
 import { importedMessageEvents } from "../../orchestration-v2/importedHistory.ts";
+import { OwnerUsers, ownerScratchRoot } from "../../orchestration-v2/OwnerUsers.ts";
 import { ThreadImportService } from "../../orchestration-v2/ThreadImportService.ts";
 import { ThreadManagementService } from "../../orchestration-v2/ThreadManagementService.ts";
 import { ManagedProjectFolders } from "../../project/ManagedProjectFolders.ts";
@@ -36,9 +38,28 @@ import { PeerLinks } from "../PeerLinks.ts";
 import { HandoffImport } from "./HandoffImport.ts";
 import * as ThreadHandoff from "./ThreadHandoff.ts";
 
-it.effect(
-  "offers and moves a projectless conversation with its own files and no Git checkout",
-  () =>
+const mappedOwner = Layer.effect(
+  OwnerUsers,
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const home = yield* fs.makeTempDirectoryScoped({ prefix: "handoff-owner-" });
+    const owner = { user: "owner", home };
+    return OwnerUsers.of({
+      configured: true,
+      forOwner: (subject) =>
+        Effect.succeed(subject == null ? owner : { user: "other", home: home + "/other" }),
+      claimFolder: (_, root, folder) => {
+        assert.strictEqual(root, ownerScratchRoot(owner));
+        return fs.makeDirectory(folder, { recursive: true }).pipe(Effect.orDie, Effect.as(true));
+      },
+      ensurePrivateFolder: () => Effect.die("unused"),
+    });
+  }),
+).pipe(Layer.provide(NodeServices.layer));
+
+it.effect.each(["server", "mapped owner"] as const)(
+  "offers and moves a projectless conversation in the %s scratch folder",
+  (account) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -56,7 +77,12 @@ it.effect(
         text: "Compare offers",
         createdAt: DateTime.formatIso(now),
       } as const;
-      const seed = (id: ThreadId, workspaceRoot: string, projectId: ProjectId | null = null) =>
+      const seed = (
+        id: ThreadId,
+        workspaceRoot: string,
+        projectId: ProjectId | null = null,
+        ownerSubject: string | null = null,
+      ) =>
         sink.write({
           events: [
             {
@@ -66,6 +92,7 @@ it.effect(
               occurredAt: now,
               payload: idleThreadProjection({
                 ...liveThreadShell(id),
+                ownerSubject,
                 projectId,
                 worktreePath: projectId === null ? null : workspaceRoot,
                 workspaceRoot,
@@ -134,6 +161,16 @@ it.effect(
         Effect.provideService(HttpClient.HttpClient, http),
       );
       assert.strictEqual((yield* moves.options(outside)).options[0]?.reasonCode, "no_commit");
+      if (account === "mapped owner") {
+        assert.notStrictEqual(path.dirname(folder), Option.getOrThrow(yield* folders.scratchRoot));
+        const foreign = ThreadId.make("foreign");
+        yield* seed(foreign, folder, null, "other");
+        assert.isFalse((yield* moves.options(foreign)).scratch);
+        const nested = ThreadId.make("nested");
+        yield* fs.makeDirectory(path.join(folder, "nested"));
+        yield* seed(nested, path.join(folder, "nested"));
+        assert.isFalse((yield* moves.options(nested)).scratch);
+      }
       assert.deepStrictEqual(yield* moves.options(threadId), {
         scratch: true,
         options: [{ environmentId, label: "Other", projectId: null, reason: null }],
@@ -158,6 +195,7 @@ it.effect(
       assert.strictEqual(copy?.projectId, null);
       assert.strictEqual(copy?.worktreePath, null);
       assert.notEqual(copy?.workspaceRoot, folder);
+      assert.strictEqual(path.dirname(copy!.workspaceRoot!), path.dirname(folder));
       assert.strictEqual(
         yield* fs.readFileString(path.join(copy!.workspaceRoot!, "notes.txt")),
         "keep",
@@ -215,5 +253,9 @@ it.effect(
         "Attached working folders",
       );
       assert.lengthOf(requests, 1);
-    }).pipe(Effect.scoped, Effect.provide(makeMcpTestBaseLayer({ name: "move-no-folder" }))),
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(makeMcpTestBaseLayer({ name: "move-no-folder" })),
+      Effect.provide(account === "mapped owner" ? mappedOwner : Layer.empty),
+    ),
 );
