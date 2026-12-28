@@ -1,7 +1,9 @@
 import {
   AuthOrchestrationReadScope,
   EnvironmentHttpApi,
+  OrchestrationV2ShellHttpSnapshot,
   OrchestrationV2ThreadBoundedSnapshot,
+  OrchestrationV2ThreadHistoryPage,
   type OrchestrationProjectShell,
   type ThreadId,
   threadVisibleTo,
@@ -45,6 +47,7 @@ import {
   loadSubscriberShellSnapshot,
   projectIdentitiesDigest,
 } from "./ShellStream.ts";
+import { makeSharedReads } from "./sharedReads.ts";
 import { encodeThreadSnapshotBody } from "./threadSnapshotBody.ts";
 import { boundedSnapshotResponseFields } from "./ThreadStream.ts";
 import { compactHistoryPageForWire, projectThreadProjectionForWire } from "./WireProjection.ts";
@@ -58,6 +61,20 @@ const isThreadTranscriptTooLargeError = Schema.is(
 const encodeBoundedThreadSnapshotJson = Schema.encodeEffect(
   Schema.fromJsonString(Schema.toCodecJson(OrchestrationV2ThreadBoundedSnapshot)),
 );
+const encodeShellSnapshotJson = Schema.encodeEffect(
+  Schema.fromJsonString(Schema.toCodecJson(OrchestrationV2ShellHttpSnapshot)),
+);
+const encodeThreadHistoryPageJson = Schema.encodeEffect(
+  Schema.fromJsonString(Schema.toCodecJson(OrchestrationV2ThreadHistoryPage)),
+);
+
+/** The same defect, and the same empty 500, as a failed response encoding. */
+const dieOnBodyEncoding = Effect.catch((cause: Schema.SchemaError) =>
+  Effect.die(new HttpApiSchemaError({ kind: "Body", cause })),
+);
+
+const jsonResponse = (json: string, headers?: Record<string, string>) =>
+  HttpServerResponse.text(json, { contentType: "application/json", headers });
 
 function isThreadNotFound(error: unknown): boolean {
   return (
@@ -94,6 +111,8 @@ export const layer = HttpApiBuilder.group(
       if (!visible) return yield* failEnvironmentNotFound("thread_not_found");
     });
     const digest = yield* Digest.Digest;
+    // Callers check access before they join; the responses do not depend on who asks.
+    const shareResponse = makeSharedReads<HttpServerResponse.HttpServerResponse>();
 
     const enrichProjectShells = Effect.fn("http.orchestration.enrichProjectShells")(
       (projects: ReadonlyArray<OrchestrationProjectShell>) =>
@@ -149,16 +168,23 @@ export const layer = HttpApiBuilder.group(
       readonly compactShell?: string;
       readonly compactIds?: string;
     }) => {
+      const options = {
+        omitIdleSubagents: query.omitIdleSubagents === "1",
+        omitOlderSettled: query.omitOlderSettled === "1",
+        compactShell: query.compactShell === "1",
+        compactIds: query.compactIds === "1",
+      };
       const resumeFrom = query.resumeFrom === undefined ? Number.NaN : Number(query.resumeFrom);
       return loadShellUnlessResumable({
         events: applicationEvents,
         resumeFrom: Number.isSafeInteger(resumeFrom) && resumeFrom >= 0 ? resumeFrom : undefined,
-        loadSnapshot: loadShellSnapshot({
-          omitIdleSubagents: query.omitIdleSubagents === "1",
-          omitOlderSettled: query.omitOlderSettled === "1",
-          compactShell: query.compactShell === "1",
-          compactIds: query.compactIds === "1",
-        }),
+        loadSnapshot: shareResponse(
+          `shell:${JSON.stringify(options)}`,
+          loadShellSnapshot(options).pipe(
+            Effect.flatMap((snapshot) => encodeShellSnapshotJson(snapshot).pipe(dieOnBodyEncoding)),
+            Effect.map((json) => jsonResponse(json)),
+          ),
+        ),
       });
     });
 
@@ -234,30 +260,32 @@ export const layer = HttpApiBuilder.group(
         Effect.fn("environment.orchestration.shellSnapshot")(function* (args) {
           yield* annotateEnvironmentRequest(args.endpoint.identifier);
           const person = yield* requireReader();
+          if (person === null) {
+            return yield* answerShellSnapshot(args.query).pipe(
+              Effect.catch((cause) =>
+                failEnvironmentInternal("orchestration_snapshot_failed", cause),
+              ),
+            );
+          }
           // Anyone but the environment owner gets every thread they see in one untrimmed
           // snapshot: resuming or paging older threads would count the hidden ones.
-          const answer =
-            person === null
-              ? answerShellSnapshot(args.query)
-              : loadShellSnapshot({
-                  omitIdleSubagents: false,
-                  omitOlderSettled: false,
-                  compactShell: false,
-                  compactIds: false,
-                }).pipe(
-                  Effect.map((snapshot) => ({
-                    ...snapshot,
-                    threads: snapshot.threads.filter((thread) => threadVisibleTo(thread, person)),
-                    archivedThreads: snapshot.archivedThreads.filter((thread) =>
-                      threadVisibleTo(thread, person),
-                    ),
-                  })),
-                );
-          return yield* answer.pipe(
+          const snapshot = yield* loadShellSnapshot({
+            omitIdleSubagents: false,
+            omitOlderSettled: false,
+            compactShell: false,
+            compactIds: false,
+          }).pipe(
             Effect.catch((cause) =>
               failEnvironmentInternal("orchestration_snapshot_failed", cause),
             ),
           );
+          return {
+            ...snapshot,
+            threads: snapshot.threads.filter((thread) => threadVisibleTo(thread, person)),
+            archivedThreads: snapshot.archivedThreads.filter((thread) =>
+              threadVisibleTo(thread, person),
+            ),
+          };
         }),
       )
       .handle(
@@ -319,35 +347,41 @@ export const layer = HttpApiBuilder.group(
           const compactIds = args.query.compactIds === "1";
           const compactItemBodies = args.query.compactItemBodies === "1";
           const pruneOffWindowMessages = args.query.pruneOffWindowMessages === "1";
-          const snapshot = yield* loadThreadSnapshotWindow(
-            args.params.threadId,
-            undefined,
-            undefined,
-            deferWork ? (args.query.deferTurns === "1" ? "turn" : true) : false,
-            pruneOffWindowMessages,
-            args.query.historyGap === "1",
-          );
-          const bounded = buildBoundedThreadProjection({
-            projection: snapshot.projection,
-            snapshotSequence: snapshot.snapshotSequence,
-            pruneOffWindowMessages,
-            detachedPrompt: snapshot.detachedPrompt,
+          const read = Effect.gen(function* () {
+            const snapshot = yield* loadThreadSnapshotWindow(
+              args.params.threadId,
+              undefined,
+              undefined,
+              deferWork ? (args.query.deferTurns === "1" ? "turn" : true) : false,
+              pruneOffWindowMessages,
+              args.query.historyGap === "1",
+            );
+            const bounded = buildBoundedThreadProjection({
+              projection: snapshot.projection,
+              snapshotSequence: snapshot.snapshotSequence,
+              pruneOffWindowMessages,
+              detachedPrompt: snapshot.detachedPrompt,
+            });
+            const payload = {
+              snapshotSequence: snapshot.snapshotSequence,
+              ...boundedSnapshotResponseFields({
+                bounded,
+                compactTurnItems,
+                dedupeBodies,
+                compactIds,
+                compactItemBodies,
+              }),
+            };
+            const json = yield* encodeBoundedThreadSnapshotJson(payload).pipe(dieOnBodyEncoding);
+            const hash = yield* digest.digestHex(Digest.sha256, new TextEncoder().encode(json));
+            const etag = `W/"tbs-${hash.slice(0, 32)}"`;
+            return jsonResponse(json, { etag, "cache-control": "private, no-cache" });
           });
-          const payload = {
-            snapshotSequence: snapshot.snapshotSequence,
-            ...boundedSnapshotResponseFields({
-              bounded,
-              compactTurnItems,
-              dedupeBodies,
-              compactIds,
-              compactItemBodies,
-            }),
-          };
-          const json = yield* encodeBoundedThreadSnapshotJson(payload).pipe(
-            Effect.catch((cause) => Effect.die(new HttpApiSchemaError({ kind: "Body", cause }))),
+          const response = yield* shareResponse(
+            `bounded:${JSON.stringify([args.params.threadId, args.query])}`,
+            read,
           );
-          const hash = yield* digest.digestHex(Digest.sha256, new TextEncoder().encode(json));
-          const etag = `W/"tbs-${hash.slice(0, 32)}"`;
+          const etag = response.headers.etag!;
           if (matchesIfNoneMatch(args.request.headers["if-none-match"], etag)) {
             return HttpServerResponse.empty({
               status: 304,
@@ -358,13 +392,7 @@ export const layer = HttpApiBuilder.group(
               },
             });
           }
-          return HttpServerResponse.text(json, {
-            contentType: "application/json",
-            headers: {
-              etag,
-              "cache-control": "private, no-cache",
-            },
-          });
+          return response;
         }),
       )
       .handle(
@@ -382,7 +410,7 @@ export const layer = HttpApiBuilder.group(
           const conversationOnly = args.query.view === "conversation";
           const deferTurns =
             !conversationOnly && args.query.deferWork === "1" && args.query.deferTurns === "1";
-          return yield* threadManagement
+          const read = threadManagement
             .getThreadHistoryPage(
               args.params.threadId,
               args.query.cursor,
@@ -421,7 +449,13 @@ export const layer = HttpApiBuilder.group(
                   );
                 }),
               ),
+              Effect.flatMap((page) => encodeThreadHistoryPageJson(page).pipe(dieOnBodyEncoding)),
+              Effect.map((json) => jsonResponse(json)),
             );
+          return yield* shareResponse(
+            `history:${JSON.stringify([args.params.threadId, args.query])}`,
+            read,
+          );
         }),
       );
   }),
