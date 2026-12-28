@@ -1350,6 +1350,12 @@ const threadSendCommand = Command.make("send", {
   ...projectLocationFlags,
   thread: threadArgument,
   message: messageArgument,
+  steer: Flag.Boolean("steer").pipe(
+    Flag.withDescription(
+      "Give the message to a busy thread during its turn when its provider can take it. It never answers a question the thread is waiting on.",
+    ),
+    Flag.withDefault(false),
+  ),
   outputSchema: outputSchemaFlag,
   wait: waitFlag,
   json: jsonFlag,
@@ -1367,7 +1373,10 @@ const threadSendCommand = Command.make("send", {
         Effect.fn("cli.thread.send")(function* (tools) {
           // Work already running when this is sent is not this message's to wait for.
           const followWakes = flags.wait ? yield* threadIsIdle(tools, threadId) : false;
-          const requestId = yield* answerPendingQuestion(tools, threadId, message);
+          // A program that steers has news for the agent, not the person's answer.
+          const requestId = flags.steer
+            ? null
+            : yield* answerPendingQuestion(tools, threadId, message);
           if (requestId !== null) {
             if (flags.wait) {
               const { thread } = yield* tools.call(
@@ -1386,7 +1395,7 @@ const threadSendCommand = Command.make("send", {
           }
           const sent = yield* tools.call(
             "t3_thread_send",
-            { threadId, message, mode: "queue", ...output },
+            { threadId, message, mode: flags.steer ? "auto" : "queue", ...output },
             OrchestratorMcpThreadSendResult,
           );
           if (flags.wait) {
