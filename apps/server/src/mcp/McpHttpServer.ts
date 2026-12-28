@@ -41,6 +41,7 @@ import * as SessionStore from "../auth/SessionStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as DeviceService from "../device/DeviceService.ts";
+import { HostDevLinks } from "../HostExtension.ts";
 import * as HtmlRender from "../htmlRender/HtmlRender.ts";
 import * as MilestoneEvents from "../milestones/MilestoneEvents.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
@@ -97,6 +98,7 @@ import * as OrchestratorHandlers from "./toolkits/orchestrator/handlers.ts";
 import { OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
 import * as PreviewHandlers from "./toolkits/preview/handlers.ts";
 import {
+  DevLinksToolkit,
   PreviewSnapshotTool,
   PreviewSnapshotToolkit,
   PreviewStandardToolkit,
@@ -1479,6 +1481,14 @@ export const layerPreviewToolkit = Layer.mergeAll(
   layerPreviewSnapshotRegistration,
 );
 
+export const layerDevLinksToolkit = Layer.unwrap(
+  Effect.map(HostDevLinks, (publisher) =>
+    publisher === undefined
+      ? Layer.empty
+      : servedToolkitRegistration(DevLinksToolkit, PreviewHandlers.layerDevLinks),
+  ),
+);
+
 export const layerOrchestratorToolkit = servedToolkitRegistration(
   OrchestratorToolkit,
   OrchestratorHandlers.layer,
@@ -1583,6 +1593,7 @@ export const layerTools = Layer.mergeAll(
   seszatToolkitRegistration(ConversationLocationsToolkit, ConversationLocationsHandlersLive),
   seszatToolkitRegistration(SourceRecordingToolkit, SourceRecordingHandlersLive),
   layerPreviewToolkit,
+  layerDevLinksToolkit,
   layerOrchestratorToolkit,
   layerThreadToolkit,
   layerWorkflowToolkit,

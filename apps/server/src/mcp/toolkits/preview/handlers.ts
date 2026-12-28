@@ -12,6 +12,7 @@ import {
   PreviewAutomationRecordingDesktopUpdateRequiredError,
   PreviewAutomationRecordingArtifact,
   PreviewAutomationActInputs,
+  type DevLinkError,
   OrchestratorMcpFailure,
   type ToolActivityIcon,
   type ThreadId,
@@ -39,13 +40,20 @@ import { resolveAttachmentRelativePath } from "../../../attachmentPaths.ts";
 import * as ServerConfig from "../../../config.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import type { Command, Scene } from "@seszat/sdk/gecko";
+import * as DevLinks from "../../../preview/DevLinks.ts";
 import { answerPicker } from "../../../preview/GeckoUpload.ts";
 import { geckoSocket } from "../../../preview/PreviewBrowserHost.ts";
 import { resolveSharedPreviewThreadId } from "../../../preview/SharedThreadScope.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
+import { authorizeOwnerBrowser } from "../../BrowserTabs.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as PreviewAutomationBroker from "../../PreviewAutomationBroker.ts";
-import { PreviewSnapshotToolkit, PreviewStandardToolkit, PreviewToolkit } from "./tools.ts";
+import {
+  DevLinksToolkit,
+  PreviewSnapshotToolkit,
+  PreviewStandardToolkit,
+  PreviewToolkit,
+} from "./tools.ts";
 
 /** Whether a preview the agent
  * said nothing about surfaces is the user's `browserAutoShowFloatingPreview`
@@ -539,4 +547,65 @@ export const layerStandard = McpToolAccess.toLayer(PreviewStandardToolkit, stand
 
 export const layerSnapshot = McpToolAccess.toLayer(PreviewSnapshotToolkit, {
   preview_snapshot,
+});
+
+// A link opens the owner's machine to the internet, so only their own conversation gets one. A
+// subagent's links would end with its thread, so its parent shares instead.
+const devLinksThread = Effect.gen(function* () {
+  const scope = yield* McpInvocationContext.McpInvocationContext.pipe(
+    Effect.flatMap((invocation) =>
+      McpInvocationContext.requireThreadScope(invocation, "Sharing a dev server"),
+    ),
+  );
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  if (
+    scope.thread.subagent === true ||
+    !(yield* authorizeOwnerBrowser(threads.getThreadShell)(scope))
+  ) {
+    return yield* new OrchestratorMcpFailure({
+      code: "capability_denied",
+      message:
+        "Only the main agent of the machine owner's own conversation can share a dev server. A subagent asks its parent.",
+    });
+  }
+  return { threadId: scope.thread.threadId, devLinks: yield* DevLinks.DevLinks };
+});
+
+const devLinkFailureCodes = {
+  unavailable: "orchestration_error",
+  forbidden: "capability_denied",
+  disabled: "capability_denied",
+  own_port: "invalid_request",
+  not_listening: "invalid_request",
+  limit: "invalid_request",
+} as const satisfies Record<DevLinkError["reason"], OrchestratorMcpFailure["code"]>;
+
+export const layerDevLinks = McpToolAccess.toLayer(DevLinksToolkit, {
+  share_dev_server: McpToolAccess.actsAsCaller(({ port, path }) =>
+    Effect.gen(function* () {
+      const { threadId, devLinks } = yield* devLinksThread;
+      const { id, url, expiresAt } = yield* devLinks
+        .create({ threadId, port, ...(path === undefined ? {} : { path }) })
+        .pipe(
+          Effect.mapError(
+            ({ reason, message }) =>
+              new OrchestratorMcpFailure({ code: devLinkFailureCodes[reason], message }),
+          ),
+        );
+      return { id, url, expiresAt };
+    }),
+  ),
+  stop_sharing_dev_server: McpToolAccess.actsAsCaller(({ id, port }) =>
+    Effect.gen(function* () {
+      const { threadId, devLinks } = yield* devLinksThread;
+      const links = (yield* devLinks.list).filter(
+        (link) =>
+          link.threadId === threadId &&
+          (id === undefined || link.id === id) &&
+          (port === undefined || link.port === port),
+      );
+      yield* Effect.forEach(links, (link) => devLinks.revoke(link.id), { discard: true });
+      return { stoppedPorts: links.map((link) => link.port) };
+    }),
+  ),
 });

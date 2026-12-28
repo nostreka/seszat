@@ -266,6 +266,16 @@ const UNPREFIXED_TOOLS = {
     "browser",
   ),
   preview_close: tool(["Close", "Closing", "Closed", "a preview tab"], "browser", "browser"),
+  share_dev_server: tool(
+    ["Share", "Sharing", "Shared", "a development server"],
+    "browser",
+    "browser",
+  ),
+  stop_sharing_dev_server: tool(
+    ["Stop sharing", "Unsharing", "Stopped sharing", "a development server"],
+    "browser",
+    "browser",
+  ),
   preview_navigate: tool(
     ["Navigate", "Navigating", "Navigated", "the preview browser"],
     "browser",

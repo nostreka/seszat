@@ -14,6 +14,7 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import packageJson from "../package.json" with { type: "json" };
 import {
   HostExtension,
+  HostDevLinks,
   HostPeerLinks,
   HostSettingsServiceReader,
   type HostLayers,
@@ -279,6 +280,7 @@ export function runCli(host?: HostLayers) {
     Effect.scoped,
     Effect.provideService(HostExtension, host),
     Effect.provideService(HostPeerLinks, host?.peerLinks ?? (() => [])),
+    Effect.provideService(HostDevLinks, host?.devLinks),
     Effect.provideService(HostSettingsServiceReader, host?.settingsService ?? (() => undefined)),
     Effect.provide(layerCliRuntime),
     // runMain reports a fatal error with console.log, which corrupts `--json` output on stdout.

@@ -164,6 +164,7 @@ import * as EnvironmentTheme from "./environmentTheme.ts";
 import * as GitWorkflowService from "./git/GitWorkflowService.ts";
 import * as CheckpointStore from "./checkpointing/CheckpointStore.ts";
 import * as HomeWidgets from "./homeWidgets.ts";
+import * as DevLinks from "./preview/DevLinks.ts";
 import * as HostResources from "./resourceTelemetry/HostResources.ts";
 import * as ManagedProjectFolders from "./project/ManagedProjectFolders.ts";
 import * as ThreadWorkspaceService from "./project/ThreadWorkspaceService.ts";
@@ -1906,6 +1907,7 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
   Layer.mock(WorktreeSetupTracker.WorktreeSetupTracker)({}),
   Layer.mock(CheckpointStore.CheckpointStore)({}),
   Layer.mock(HomeWidgets.HomeWidgetService)({}),
+  Layer.mock(DevLinks.DevLinks)({}),
   Layer.mock(McpProviderSessions.McpProviderSessions)({}),
   FeatureFlags.layerTest(),
 );

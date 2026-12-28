@@ -108,6 +108,20 @@ describe("RPC authorization scopes", () => {
     expect(mcpClientScopes("full-access")).not.toContain(AuthTerminalOperateScope);
   });
 
+  it("lets only sessions that could open the port itself share, list or revoke a dev link", () => {
+    for (const method of [
+      WS_METHODS.devLinksCreate,
+      WS_METHODS.devLinksRevoke,
+      WS_METHODS.devLinksSubscribe,
+    ]) {
+      expect(requiredScopeForRpcMethod(method)).toBe(AuthTerminalOperateScope);
+      expect(clientRpcRequiredScopes(method, undefined)).toEqual([AuthTerminalOperateScope]);
+    }
+    // Linked environments and other people never hold it.
+    expect(mcpClientScopes("full-access")).not.toContain(AuthTerminalOperateScope);
+    expect(AuthPersonClientScopes).not.toContain(AuthTerminalOperateScope);
+  });
+
   it("lets readers inspect workflow runs while keeping steering behind operate scope", () => {
     expect(requiredScopeForRpcMethod(WS_METHODS.workflowsGet)).toBe(AuthOrchestrationReadScope);
     for (const method of [

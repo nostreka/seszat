@@ -133,6 +133,7 @@ import * as DeviceService from "./device/DeviceService.ts";
 import * as DeviceHubProxy from "./device/DeviceHubProxy.ts";
 import * as PreviewManager from "./preview/Manager.ts";
 import * as PortScanner from "./preview/PortScanner.ts";
+import * as DevLinks from "./preview/DevLinks.ts";
 import * as PreviewTunnel from "./preview/PreviewTunnel.ts";
 import * as ServerBrowser from "./preview/ServerBrowser.ts";
 import * as PreviewAgentActivity from "./preview/PreviewAgentActivity.ts";
@@ -978,6 +979,8 @@ const layerMakeRoutes = (host: HostLayers | undefined) =>
       ),
     ),
     Layer.provide(PreviewBrowser.layer),
+    // One list for clients (WebSocket) and agents (/mcp).
+    Layer.provide(DevLinks.layer.pipe(Layer.provide(ProjectionStoreV2.layer))),
     // Links to other environments, shared by clients (WebSocket) and agents (/mcp).
     Layer.provide(
       Layer.mergeAll(PeerForwarding.layer, PeerThreadRelay.layer, PeerClientPairing.layer).pipe(

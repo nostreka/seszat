@@ -40,7 +40,7 @@ export interface BrowserDevTunnel {
   readonly close: () => Promise<void>;
 }
 
-const isCleanSocketClose = (error: Socket.SocketError) =>
+export const isCleanSocketClose = (error: Socket.SocketError) =>
   error.reason._tag === "SocketCloseError" && error.reason.code === 1000;
 
 /**

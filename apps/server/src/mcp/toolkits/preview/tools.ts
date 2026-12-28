@@ -1,5 +1,7 @@
 import {
   BrowserNavigationTarget,
+  DevLink,
+  DevLinkCreateInput,
   OrchestratorMcpFailure,
   ToolActivityIcon,
   PreviewAutomationActInput,
@@ -29,6 +31,7 @@ import { McpSchema, Tool, Toolkit } from "effect/ai";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as PreviewAutomationBroker from "../../PreviewAutomationBroker.ts";
 import * as ServerConfig from "../../../config.ts";
+import * as DevLinks from "../../../preview/DevLinks.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 
 const dependencies = [
@@ -290,3 +293,52 @@ export const PreviewStandardToolkit = Toolkit.make(
 );
 
 export const PreviewSnapshotToolkit = Toolkit.make(PreviewSnapshotTool);
+
+const devLinkDependencies = [
+  McpInvocationContext.McpInvocationContext,
+  ThreadManagementService.ThreadManagementService,
+  DevLinks.DevLinks,
+];
+
+const ShareDevServerTool = Tool.make("share_dev_server", {
+  description:
+    "Get a public link to an HTTP dev server on the agent host's loopback. It opens the page to ANYONE with the link on the public internet, without signing in, for 24 hours or until you stop it. Use it only when the person asked for a link that works outside Nostreka. To show or test a page, use preview_open. Tell the person the link and when it ends. The page must call its API and hot reload through relative addresses: an absolute localhost URL does not work for visitors. A stopped server keeps its link and works again on the same port. Calling this again for the port returns the same link and does not extend it.",
+  parameters: Schema.Struct({
+    port: DevLinkCreateInput.fields.port.annotate({ description: "Dev-server TCP port." }),
+    path: Schema.optional(DevLinkCreateInput.fields.path.schema).annotate({
+      description: "Path, query and fragment to open, for example /settings?tab=account.",
+    }),
+  }),
+  success: Schema.Struct({
+    id: DevLink.fields.id,
+    url: DevLink.fields.url,
+    expiresAt: DevLink.fields.expiresAt,
+  }),
+  failure: OrchestratorMcpFailure,
+  dependencies: devLinkDependencies,
+})
+  .annotate(Tool.Title, "Share a dev server publicly")
+  .annotate(Tool.OpenWorld, true)
+  .annotate(Tool.Destructive, true)
+  .annotate(Tool.Idempotent, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenWithoutOwnerBrowser);
+
+const StopSharingDevServerTool = Tool.make("stop_sharing_dev_server", {
+  description:
+    "End this conversation's public links to dev servers and close their open pages at once. Pass the `id` from share_dev_server or a `port`. Omit both to end all of them.",
+  parameters: Schema.Struct({
+    id: Schema.optional(DevLink.fields.id),
+    port: Schema.optional(DevLink.fields.port),
+  }),
+  success: Schema.Struct({ stoppedPorts: Schema.Array(DevLink.fields.port) }),
+  failure: OrchestratorMcpFailure,
+  dependencies: devLinkDependencies,
+})
+  .annotate(Tool.Title, "Stop sharing a dev server")
+  .annotate(Tool.OpenWorld, false)
+  .annotate(Tool.Destructive, true)
+  .annotate(Tool.Idempotent, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenWithoutOwnerBrowser);
+
+/** Registered only where the embedding application publishes links. */
+export const DevLinksToolkit = Toolkit.make(ShareDevServerTool, StopSharingDevServerTool);
