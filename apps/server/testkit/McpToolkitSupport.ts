@@ -149,7 +149,8 @@ const layerProjectAndGit = Layer.mergeAll(
   ProjectEnrichmentService.layer,
   SourceControlProviderRegistry.layer,
   ProviderInstallationGate.layer,
-  Layer.fresh(HandoffImport.layer),
+  // Share pending upload ownership with the attachment toolkit, as the server does.
+  HandoffImport.layer,
 ).pipe(Layer.provideMerge(layerVcsDerived));
 
 const layerWorkspaceServices = Layer.mergeAll(

@@ -32,6 +32,8 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as HttpClient from "effect/http/HttpClient";
 
+import { ServerConfig } from "../../config.ts";
+import * as ConversationLocationStore from "../../conversationLocations/ConversationLocationStore.ts";
 import { runtimeModeRank } from "../../mcp/delegatedTaskModes.ts";
 import type * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
 import { AttachmentToolkit } from "../../mcp/toolkits/attachment/tools.ts";
@@ -43,6 +45,7 @@ import * as ManagedProjectFolders from "../../project/ManagedProjectFolders.ts";
 import * as ProjectService from "../../project/ProjectService.ts";
 import * as RepositoryIdentityResolver from "../../project/RepositoryIdentityResolver.ts";
 import { forkParked } from "../../serverActivation.ts";
+import { isWithinRoot } from "../../workspace/KnownWorkspaces.ts";
 import * as TaskFolders from "../../workspace/TaskFolders.ts";
 import { projectFolders } from "../../workspace/WorkspaceFolders.ts";
 import * as PeerForwarding from "../PeerForwarding.ts";
@@ -207,6 +210,8 @@ const make = Effect.gen(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const projects = yield* ProjectService.ProjectService;
   const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
+  const { baseDir } = yield* ServerConfig;
+  const locations = yield* ConversationLocationStore.ConversationLocationStore;
   const repositoryIdentities = yield* RepositoryIdentityResolver.RepositoryIdentityResolver;
   const forwarding = yield* PeerForwarding.PeerForwarding;
   const links = yield* PeerLinks.PeerLinks;
@@ -394,6 +399,41 @@ const make = Effect.gen(function* () {
     } as const;
   });
 
+  // Current conversations have only workspaceRoot. Older ones used the scratch
+  // project and a worktreePath. Neither shape alone authorizes archiving a folder.
+  const scratchSource = Effect.fnUntraced(function* (thread: OrchestrationV2AppThread) {
+    const folder = thread.worktreePath ?? thread.workspaceRoot;
+    if (
+      folder === null ||
+      !(yield* ManagedProjectFolders.isScratchFolder(fileSystem, path, baseDir, folder)) ||
+      (thread.projectId !== null && !(yield* managedFolders.isScratchProject(thread.projectId)))
+    )
+      return undefined;
+    return { root: path.dirname(folder), folder };
+  });
+
+  // The archive only carries the thread's own files. Never silently leave an
+  // attached working copy behind when the source becomes read-only.
+  const checkScratchLocations = Effect.fnUntraced(function* (threadId: ThreadId, folder: string) {
+    const roots = yield* locations.roots(threadId).pipe(
+      Effect.mapError(
+        (cause) =>
+          new ThreadHandoffError({
+            reason: "failed",
+            message: "Could not check the thread's attached folders.",
+            cause,
+          }),
+      ),
+    );
+    if (roots.some(({ role, cwd }) => role === "working" && !isWithinRoot(path, cwd, folder))) {
+      return yield* new ThreadHandoffError({
+        reason: "refused",
+        message:
+          "Attached working folders would stay on this computer. Detach them to move just the conversation and its own files.",
+      });
+    }
+  });
+
   /** A scratch folder that has become a Git checkout still moves with its history. */
   const remoteProject = Effect.fn("ThreadHandoff.remoteProject")(function* (
     scope: McpInvocationContext.McpThreadInvocationScope,
@@ -402,13 +442,11 @@ const make = Effect.gen(function* () {
     requested: ProjectId | undefined,
     addProject?: ThreadHandoffNewProject,
   ) {
-    if (
-      thread.worktreePath !== null &&
-      thread.projectId !== null &&
-      (yield* managedFolders.isScratchProject(thread.projectId)) &&
-      !(yield* git.canPack(thread.worktreePath))
-    )
+    const scratch = yield* scratchSource(thread);
+    if (scratch && !(yield* git.canPack(scratch.folder))) {
+      yield* checkScratchLocations(thread.id, scratch.folder);
       return undefined;
+    }
     if (requested !== undefined) return requested;
     const match = yield* inspectRemoteProject(scope, environmentId, thread);
     if (match.projectId !== null) return match.projectId;
@@ -788,17 +826,14 @@ const make = Effect.gen(function* () {
         handoff.sentBundle === undefined ? Effect.fail(error) : Effect.undefined;
       let scratch = handoff.sentScratch;
       if (projectId === undefined && scratch === undefined) {
-        if (!project) {
+        const source = yield* scratchSource(thread);
+        if (!source) {
           return yield* new ThreadHandoffError({
             reason: "refused",
             message: "The No project folder is unavailable.",
           });
         }
-        const archive = yield* HandoffScratch.pack(
-          project.workspaceRoot,
-          thread.worktreePath,
-          tempDir,
-        ).pipe(
+        const archive = yield* HandoffScratch.pack(source.root, source.folder, tempDir).pipe(
           Effect.provideService(FileSystem.FileSystem, fileSystem),
           Effect.provideService(Path.Path, path),
         );
@@ -996,11 +1031,9 @@ const make = Effect.gen(function* () {
             ));
       // The move would refuse it once accepted, so no destination is offered.
       const notGit = cwd !== undefined && !(yield* git.canPack(cwd));
-      const scratch =
-        notGit &&
-        records.thread.worktreePath !== null &&
-        records.thread.projectId !== null &&
-        (yield* managedFolders.isScratchProject(records.thread.projectId));
+      const source = notGit ? yield* scratchSource(records.thread) : undefined;
+      const scratch = source !== undefined;
+      if (source) yield* checkScratchLocations(threadId, source.folder);
       const options = yield* Effect.forEach(
         listed,
         (link) =>
@@ -1491,4 +1524,6 @@ const make = Effect.gen(function* () {
   return ThreadHandoff.of({ options, propose, start, cancel, adopt, start_, settle });
 });
 
-export const layer = Layer.effect(ThreadHandoff, make);
+export const layer = Layer.effect(ThreadHandoff, make).pipe(
+  Layer.provide(ConversationLocationStore.layer),
+);
