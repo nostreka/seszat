@@ -217,7 +217,17 @@ export const makeCapturingCodexAdapter = (
               }
               yield* finishTurn(turnInput);
             }),
-          steerTurn: () => Effect.void,
+          // Reads every steer at once, as its capabilities promise a report of each read.
+          steerTurn: ({ threadId, runId, message }) =>
+            PubSub.publish(events, {
+              type: "steer.updated",
+              driver,
+              threadId,
+              runId,
+              messageId: message.messageId,
+              status: "completed",
+              atPromptStart: true,
+            }),
           // A held turn ends as interrupted, as a live provider reports after Stop.
           interruptTurn: ({ providerTurnId }) =>
             Effect.gen(function* () {

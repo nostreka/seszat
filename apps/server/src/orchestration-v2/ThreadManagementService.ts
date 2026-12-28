@@ -1168,7 +1168,7 @@ const make = Effect.gen(function* () {
           : mode === "restart"
             ? "restarted"
             : "steered";
-    // Dispatch writes a steer as completed at once; only a provider's later completion is a read.
+    // A provider that reports no reads has its steers completed at once; only a later completion is a read.
     const read =
       delivery !== "steered" || turnItem === null
         ? undefined

@@ -1180,6 +1180,7 @@ function negotiatedCapabilities(
   modelOptionArrivesLate: boolean,
   forksFromTurn: boolean,
   steersWithPrompt: boolean,
+  reportsSteerReads: boolean,
 ): OrchestrationV2ProviderCapabilities {
   const agent = started.initializeResult.agentCapabilities ?? {};
   const session = agent.sessionCapabilities;
@@ -1203,6 +1204,7 @@ function negotiatedCapabilities(
     turns: {
       ...base.turns,
       supportsActiveSteering: base.turns.supportsActiveSteering || steersWithPrompt,
+      ...(reportsSteerReads ? { reportsSteerReads } : {}),
     },
     tools: {
       ...base.tools,
@@ -4833,9 +4835,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             const inFlight =
               steer.attemptDispatched !== null && (yield* Deferred.isDone(steer.attemptDispatched));
             if (settledStatus === "completed" && inFlight) {
-              if (steer.pendingEmitted) {
-                yield* emitSteerStatus(context, steer.messageId, "completed");
-              }
+              yield* emitSteerStatus(context, steer.messageId, "completed");
               continue;
             }
             // Interrupted, failed, cancelled, or unaccepted: leave pending so orchestration
@@ -11016,6 +11016,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           flavor.modelOptionArrivesLate === true,
           flavor.forkFromTurn?.supported(started.initializeResult) === true,
           steersWithPrompt,
+          steersWithPrompt && flavor.promptSteerBoundary !== undefined,
         );
         const canLoadSession = started.initializeResult.agentCapabilities?.loadSession === true;
         const canResumeSession =
@@ -13738,6 +13739,10 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                         released: false,
                       };
                       context.pendingPromptSteers.push(pendingSteer);
+                    }
+                    // Nothing holds this one back: the agent answers it right away.
+                    if (pendingSteer === undefined) {
+                      yield* emitSteerStatus(context, turnInput.message.messageId, "completed");
                     }
                   }
                   if (previousPromptSettled) {
