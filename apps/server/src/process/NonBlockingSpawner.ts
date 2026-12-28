@@ -46,21 +46,41 @@ const shebangInterpreter = async (path: string) => {
   }
 };
 
+// Every server command waits for these checks, and each file operation costs it a turn of a busy
+// event loop. A binary that passed is recognized by one stat for as long as the file is the same.
+// Scripts are checked in full: their interpreter can go missing on its own.
+const REMEMBERED_LIMIT = 256;
+const passed = new Map<string, string>();
+const fileState = ({ dev, ino, size, mode, mtimeNs, ctimeNs }: NodeFS.BigIntStats) =>
+  [dev, ino, size, mode, mtimeNs, ctimeNs].join(":");
+
 const access = async (path: string, mode: number, cwd: string | undefined) => {
   if (running < CHECK_LIMIT) running++;
   else await new Promise<void>((resume) => waiting.push(resume));
   try {
+    if (mode !== NodeFS.constants.X_OK) {
+      await NodeFSP.access(path, mode);
+      return undefined;
+    }
+    const known = passed.get(path);
+    if (known !== undefined) {
+      if (fileState(await NodeFSP.stat(path, { bigint: true })) === known) return undefined;
+      passed.delete(path);
+    }
     await NodeFSP.access(path, mode);
-    if (mode !== NodeFS.constants.X_OK) return undefined;
     // X_OK passes on a searchable directory, which Linux execve refuses with EACCES.
-    const stats = await NodeFSP.stat(path);
+    const stats = await NodeFSP.stat(path, { bigint: true });
     if (stats.isDirectory()) {
       return Object.assign(new Error(`access '${path}'`), { code: "EACCES" });
     }
     // Opening a FIFO would wait for a writer.
     if (!stats.isFile()) return undefined;
     const interpreter = await shebangInterpreter(path);
-    if (interpreter === undefined) return undefined;
+    if (interpreter === undefined) {
+      if (passed.size >= REMEMBERED_LIMIT) passed.clear();
+      passed.set(path, fileState(stats));
+      return undefined;
+    }
     const resolved =
       cwd === undefined || interpreter[0] === 0x2f
         ? interpreter
@@ -80,11 +100,19 @@ const access = async (path: string, mode: number, cwd: string | undefined) => {
   }
 };
 
+// Checks still waiting for their directory; an identical later one shares their answer.
+const queued = new Map<string, Promise<NodeJS.ErrnoException | undefined>>();
+
 /** The errno error of `access(path, mode)`, or undefined when it passes. */
 const check = (directory: string, path: string, mode: number, cwd?: string) => {
-  const result = (directoryTails.get(directory) ?? Promise.resolve()).then(() =>
-    access(path, mode, cwd),
-  );
+  const key = `${mode}\0${cwd ?? ""}\0${path}`;
+  const same = queued.get(key);
+  if (same !== undefined) return Effect.promise(() => same);
+  const result = (directoryTails.get(directory) ?? Promise.resolve()).then(() => {
+    queued.delete(key);
+    return access(path, mode, cwd);
+  });
+  queued.set(key, result);
   directoryTails.set(directory, result);
   void result.then(() => {
     if (directoryTails.get(directory) === result) directoryTails.delete(directory);
@@ -152,6 +180,9 @@ const cwdFailure = (cwd: string, cause: NodeJS.ErrnoException) =>
     cause,
   });
 
+/** Where a PATH search last ended, tried first by the next one. */
+const found = new Map<string, string>();
+
 /**
  * Fails as a native spawn does when the command is missing or not executable: callers read
  * that error to tell a CLI that is not installed from one that failed. When PATH is exhausted,
@@ -164,11 +195,14 @@ const findExecutable = Effect.fnUntraced(function* (
   // Joined as text: the kernel resolves `..` after a symlink differently from a normalized path.
   const fromCwd = (path: string) =>
     cwd === undefined || path.startsWith("/") ? path : `${cwd}/${path}`;
+  const searchPath = childPath(command.options) ?? DEFAULT_PATH;
   const candidates = command.command.includes("/")
     ? [fromCwd(command.command)]
-    : (childPath(command.options) ?? DEFAULT_PATH)
-        .split(":")
-        .map((entry) => `${fromCwd(entry || ".")}/${command.command}`);
+    : searchPath.split(":").map((entry) => `${fromCwd(entry || ".")}/${command.command}`);
+  // `env` searches again itself, so any usable candidate is enough to let it start.
+  const search = `${command.command}\0${searchPath}`;
+  const previous = found.get(search);
+  if (previous !== undefined && candidates.includes(previous)) candidates.unshift(previous);
   let failure: "ENOENT" | "EACCES" | "ENOTDIR" = "ENOENT";
   for (const candidate of candidates) {
     const error = yield* check(
@@ -179,7 +213,13 @@ const findExecutable = Effect.fnUntraced(function* (
     );
     const code = error?.code;
     // Any other errno is left for `env` to report through its exit code.
-    if (code !== "ENOENT" && code !== "EACCES" && code !== "ENOTDIR") return;
+    if (code !== "ENOENT" && code !== "EACCES" && code !== "ENOTDIR") {
+      if (error === undefined && candidate !== previous) {
+        if (found.size >= REMEMBERED_LIMIT) found.clear();
+        found.set(search, candidate);
+      }
+      return;
+    }
     if (failure !== "EACCES") failure = code;
   }
   if (failure === "ENOTDIR") return yield* notDirectoryFailure(command);
@@ -213,10 +253,13 @@ const make = Effect.gen(function* () {
     const trampoline = envTrampoline(command.command, command.args, cwd);
     if (trampoline === undefined) return input;
     if (givenCwd !== undefined && cwd !== undefined) {
-      const error = yield* check(cwd, givenCwd, NodeFS.constants.F_OK);
-      if (error !== undefined) return yield* cwdFailure(givenCwd, error);
       // Resolving `.` fails as the child's chdir would: ENOTDIR on a file, EACCES unsearchable.
       const chdirError = yield* check(cwd, `${cwd}/.`, NodeFS.constants.F_OK);
+      // A folder that can be entered as given needs no check of its own.
+      if (chdirError !== undefined || givenCwd !== cwd) {
+        const error = yield* check(cwd, givenCwd, NodeFS.constants.F_OK);
+        if (error !== undefined) return yield* cwdFailure(givenCwd, error);
+      }
       if (chdirError?.code === "ENOTDIR") return yield* notDirectoryFailure(command);
       if (chdirError?.code === "EACCES") return yield* spawnFailure(command, "EACCES");
     }
