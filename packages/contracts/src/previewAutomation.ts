@@ -24,7 +24,7 @@ const BoundedUrl = Schema.String.check(Schema.isTrimmed())
   .check(Schema.isMaxLength(2048));
 const URL_GUIDANCE = "Absolute http(s) URL, or a bare host (https; http for loopback).";
 const PROFILE_GUIDANCE =
-  "Omit to let Seszat choose the browser. Use agent only for an isolated tab in a desktop Nostreka that the user allowed for this turn. A desktop that shares only personal tabs refuses it, so omit profileId then. Use shared with a URL to request a personal tab there. Choose a saved server profile from preview_status only when requested. Never retry a declined request.";
+  "Omit to let Seszat choose the browser. Use agent only for an isolated tab in a desktop Nostreka that the user allowed for this turn. A desktop that shares only personal tabs refuses it, so omit profileId then. Use shared with a URL to request a personal tab there. Never retry a declined request.";
 const OptionalTimeoutMs = Schema.optional(
   Schema.Int.check(Schema.isGreaterThan(0)).check(Schema.isLessThanOrEqualTo(60_000)),
 ).annotate({ description: "Default 15000." });
@@ -804,7 +804,7 @@ export class PreviewAutomationNoAvailableHostError extends Schema.TaggedError<Pr
   {
     ...PreviewAutomationScopeErrorFields,
     browserReason: Schema.optional(
-      Schema.Literals(["disconnected", "unsupported", "unauthorized", "undecided"]),
+      Schema.Literals(["disconnected", "unsupported", "unauthorized", "undecided", "noBrowser"]),
     ),
     clientId: Schema.optional(TrimmedNonEmptyString),
     connectionId: Schema.optional(PreviewAutomationConnectionId),
@@ -821,6 +821,8 @@ export class PreviewAutomationNoAvailableHostError extends Schema.TaggedError<Pr
       return `The selected browser does not allow ${this.operation}. If preview_status shows browserAccess "watch", ask the user to choose Give control. Otherwise this browser cannot do it.`;
     if (this.browserReason === "undecided")
       return "Nothing was opened. Seszat cannot tell which of the user's Nostreka browsers should open this page. Ask the user to choose Open new tabs here in one of them, then try again.";
+    if (this.browserReason === "noBrowser")
+      return "Nothing was opened. No browser for agent tabs is available. Ask the user to turn on Open agent tabs in this Nostreka on their computer, or to connect Browser (remote tabs) in Fleet. If Browser is already connected, it takes over once the tabs in this host's own browser are closed. For work the user need not see, use a headless browser of your own, such as agent-browser.";
     if (this.browserReason === "unauthorized")
       return "The selected browser is no longer authorized for this run.";
     return `No preview automation host is available for ${this.operation} in environment ${this.environmentId}. The server-owned browser may be starting or reconnecting. Retry preview_status, then call preview_open if no tab is available. If it remains unavailable, report the browser connection failure.`;

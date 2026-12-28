@@ -717,8 +717,6 @@ const READ_OPERATIONS: ReadonlySet<PreviewAutomationRequest["operation"]> = new 
 
 const AGENT_TAB_LIMIT = 8;
 const SERVER_TAB_LIMIT = 32;
-const AGENT_TAB_IDLE_MS = 30 * 60 * 1000;
-const IDLE_SWEEP_INTERVAL = "1 minute";
 
 const DOWNLOAD_LIMIT = 20;
 const ABORTED_NAVIGATION_DOWNLOAD_WAIT_MS = 5_000;
@@ -896,18 +894,11 @@ type BrowserRuntimeOptions = Pick<
 > & {
   readonly environmentId: EnvironmentId;
   readonly proxyServer?: string;
-  /** Browser is paired and serves public pages; this Chromium only opens an agent's loopback pages. */
-  readonly besideBrowser?: boolean;
 };
 
 const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOptions) {
   const host = { platform: yield* HostProcess.Platform, arch: yield* HostProcess.Architecture };
-  const clientId = config.besideBrowser
-    ? PreviewAutomationBroker.HOST_CHROMIUM_CLIENT_ID
-    : SERVER_BROWSER_AUTOMATION_CLIENT_ID;
-  // Beside Browser, a tab no agent opened here may hold a public page, so it is not Chromium's.
-  const servesTab = (session: PreviewSessionSnapshot) =>
-    isLocalServerTab(session) && (!config.besideBrowser || session.automationOwner !== undefined);
+  const clientId = SERVER_BROWSER_AUTOMATION_CLIENT_ID;
   const manager = yield* PreviewManager.PreviewManager;
   const broker = yield* PreviewAutomationBroker.PreviewAutomationBroker;
   const threads = yield* ThreadManagementService;
@@ -1012,7 +1003,7 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
       if (tab.isolatedContext) await tab.page.context().close().catch(constVoid);
       const { sessions } = await runPromise(manager.list({ threadId: tab.threadId }));
       const snapshot = sessions.find(
-        (session) => session.tabId === tab.tabId && servesTab(session),
+        (session) => session.tabId === tab.tabId && isLocalServerTab(session),
       );
       if (!snapshot) {
         throw new ServerBrowserTabNotFoundError({ threadId: tab.threadId, tabId: tab.tabId });
@@ -2338,7 +2329,9 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
     const existing = tabs.get(tabKey(threadId, tabId));
     if (existing) return existing;
     const { sessions } = yield* manager.list({ threadId: ThreadId.make(threadId) });
-    const snapshot = sessions.find((session) => session.tabId === tabId && servesTab(session));
+    const snapshot = sessions.find(
+      (session) => session.tabId === tabId && isLocalServerTab(session),
+    );
     if (!snapshot) return yield* new ServerBrowserTabNotFoundError({ threadId, tabId });
     return yield* Effect.tryPromise({
       try: () => ensureTab(snapshot),
@@ -2401,69 +2394,16 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
   const isVisible = (tab: ServerTab) =>
     tab.viewers.size > 0 || (tab.desktop !== null && desktopChannel.isShown(tab));
 
-  const reclaimingTabs = new Set<ServerTab>();
-  // Only unrevealed background-only agent tabs (`open: false`) are eligible for idle cleanup;
-  // shared/visible tabs, popups, and human-held/private/active tabs stay alive.
-  const idleAgentTabs = () => {
-    const cutoff = Date.now() - AGENT_TAB_IDLE_MS;
-    return [...tabs.values()].filter(
-      (tab) =>
-        tab.control.agentId !== null &&
-        tab.hidden &&
-        tab.openerTabId === undefined &&
-        !tab.closing &&
-        tab.control.controller === null &&
-        !tab.control.isPrivate &&
-        !tab.control.isHumanHeld &&
-        !tab.agentOperating &&
-        !tab.loading &&
-        !tab.dialog &&
-        !tab.fileChooser &&
-        !tab.recording &&
-        !tab.recordingStart &&
-        !reclaimingTabs.has(tab) &&
-        !isVisible(tab) &&
-        tab.usedAt < cutoff,
-    );
-  };
-
-  const freeIdleAgentSlot = async (threadId: string) => {
-    if (!serverAtTabLimit() || threadAtTabLimit(threadId)) return;
-    const longestIdle = idleAgentTabs().sort((left, right) => left.usedAt - right.usedAt)[0];
-    if (longestIdle) {
-      reclaimingTabs.add(longestIdle);
-      try {
-        await runPromise(
-          manager.close({ threadId: longestIdle.threadId, tabId: longestIdle.tabId }),
-        );
-        dropTab(longestIdle, false);
-      } finally {
-        reclaimingTabs.delete(longestIdle);
-      }
-    }
-  };
-
   // A Playwright launch must settle before its capacity can be released.
   const openTab = Effect.fn("ServerBrowser.openTab")(function* (
     input: Parameters<typeof manager.open>[0],
-    options: { readonly reclaimIdleSlot?: boolean } = {},
   ) {
     let key: string = NodeCrypto.randomUUID();
     const reservation = { threadId: input.threadId, agentId: input.automationOwner ?? null };
     return yield* Effect.acquireUseRelease(
       Effect.tryPromise({
         try: async () => {
-          if (input.automationOwner !== undefined) {
-            while (
-              options.reclaimIdleSlot &&
-              serverAtTabLimit() &&
-              !threadAtTabLimit(input.threadId) &&
-              idleAgentTabs().length > 0
-            ) {
-              await freeIdleAgentSlot(input.threadId);
-            }
-            assertTabCapacity(input.threadId);
-          }
+          if (input.automationOwner !== undefined) assertTabCapacity(input.threadId);
           pendingTabs.set(key, reservation);
         },
         catch: ServerBrowserPage.toOperationError,
@@ -2499,10 +2439,6 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
         }),
     );
   }, Effect.uninterruptible);
-
-  const closeIdleAgentTabs = () => {
-    for (const tab of idleAgentTabs()) if (tab.desktop === null) dropTab(tab, true);
-  };
 
   const agentCanAccessTab = (tab: ServerTab, agentSessionId?: string) =>
     agentSessionId === undefined || tab.control.agentMayRead(agentSessionId);
@@ -2656,20 +2592,6 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
     ),
   );
 
-  const profileStatus = () => {
-    // An open that names a profile never reaches this browser.
-    if (config.besideBrowser) return {};
-    const profiles = reportedProfiles?.profiles ?? BUILT_IN_BROWSER_PROFILES;
-    return {
-      profiles: profiles.map((profile) => ({
-        id: profile.id,
-        name: profile.name,
-        ...(profile.kind === "incognito" ? { incognito: true } : {}),
-      })),
-      ...(reportedProfiles ? { defaultProfileId: reportedProfiles.defaultProfileId } : {}),
-    };
-  };
-
   const resolveOpenProfile = (requested: string | undefined): string | undefined => {
     // An agent must explicitly choose a persistent profile, even if a viewer reported a default.
     if (requested === undefined) return undefined;
@@ -2742,7 +2664,6 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
         url: null,
         title: null,
         loading: false,
-        ...profileStatus(),
       };
     }
     const loadError = loadErrorOf(tab);
@@ -2797,7 +2718,6 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
           visible: isVisible(candidate),
           ...(candidate.profileId === undefined ? {} : { profileId: candidate.profileId }),
         })),
-      ...profileStatus(),
       downloads: tab.downloads
         .filter((download) => !download.private)
         .map(({ fileName, path, sizeBytes, url, completedAt }) => ({
@@ -3482,30 +3402,18 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
         const open = input as PreviewAutomationOpenInput;
         const reveal = open.open ?? open.show;
         const url = open.url === undefined ? undefined : normalizePreviewUrl(open.url);
-        const reuse = open.reuseExistingTab ?? true;
-        const directOwned = [...tabs.values()].filter(
-          (tab) =>
-            tab.threadId === request.threadId && tab.control.agentId === request.agentSessionId,
-        );
-        if (reuse && !request.tabIdExplicit && directOwned.length > 1)
-          throw new BrowserControlInterrupted({
-            message: "Multiple tabs are open. Pass tabId or reuseExistingTab=false.",
-            reason: "tabRequired",
-          });
-
-        const found =
-          reuse && request.tabId !== undefined
-            ? await runPromise(
+        // The broker sends only opens that name a tab. New pages go to the desktop or remote Firefox.
+        const tab =
+          request.tabId === undefined
+            ? undefined
+            : await runPromise(
                 findTab(request.threadId, request.tabId).pipe(
                   Effect.catchTags({
                     ServerBrowserTabNotFoundError: () => Effect.void,
                   }),
                 ),
-              )
-            : reuse && request.tabId === undefined && directOwned.length === 1
-              ? directOwned[0]
-              : undefined;
-        if (reuse && request.tabIdExplicit && !found) {
+              );
+        if (!tab) {
           const { sessions } = await runPromise(
             manager.list({ threadId: ThreadId.make(request.threadId) }),
           );
@@ -3515,99 +3423,45 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
           throw new ServerBrowserPage.ServerBrowserOperationError({
             tag: desktop ? "PreviewAutomationExecutionError" : "PreviewAutomationTabNotFoundError",
             message: desktop
-              ? "This tab belongs to the desktop runtime. This environment's server browser cannot control desktop tabs. Omit tabId to open a server tab instead."
+              ? "This tab belongs to the desktop runtime. This environment's server browser cannot control desktop tabs."
               : "The requested server preview tab does not exist.",
           });
         }
-        if (found && request.tabIdExplicit && !found.control.agentMayAct(request.agentSessionId))
+        if (!tab.control.agentMayAct(request.agentSessionId))
           throw new BrowserControlInterrupted({
             message: "This tab belongs to another agent.",
             reason: "agentMismatch",
           });
-        // A published page stays in the user's catalog. Background work must never
-        // navigate it or make it eligible for idle cleanup.
-        const needsBackgroundTab =
-          reveal === false && found && (!found.hidden || found.openerTabId !== undefined);
-        if (needsBackgroundTab && request.tabIdExplicit)
+        // A published page stays in the user's catalog. Background work must never navigate it.
+        if (reveal === false && (!tab.hidden || tab.openerTabId !== undefined))
           throw new BrowserControlInterrupted({
-            message: "This tab is already shared. Use reuseExistingTab=false for a background tab.",
+            message: "This tab is already shared. Omit open=false to use it.",
             reason: "tabRequired",
           });
         const requestedProfileId = resolveOpenProfile(open.profileId);
-        const profileMismatch =
-          found !== undefined &&
-          requestedProfileId !== undefined &&
-          found.effectiveProfileId !== requestedProfileId;
-        if (profileMismatch && request.tabIdExplicit) {
+        if (requestedProfileId !== undefined && tab.effectiveProfileId !== requestedProfileId) {
           const currentProfile =
-            found.effectiveProfileId === undefined
+            tab.effectiveProfileId === undefined
               ? "an isolated profile"
-              : `profile "${found.effectiveProfileId}"`;
+              : `profile "${tab.effectiveProfileId}"`;
           throw new ServerBrowserPage.ServerBrowserOperationError({
             tag: "PreviewAutomationProfileConflictError",
-            message: `Tab ${found.tabId} uses ${currentProfile}, not profile "${requestedProfileId}". Omit tabId and pass reuseExistingTab=false to open a tab in profile "${requestedProfileId}".`,
+            message: `Tab ${tab.tabId} uses ${currentProfile}, not profile "${requestedProfileId}". Omit profileId to keep using this tab.`,
           });
         }
-        const existing =
-          found &&
-          !needsBackgroundTab &&
-          !profileMismatch &&
-          (request.tabIdExplicit || found.control.agentId === request.agentSessionId)
-            ? found
-            : undefined;
         const navigationTimeout = Math.min(request.timeoutMs, NAVIGATION_TIMEOUT_MS);
-        if (!existing) requirePage(undefined, request.pageGuard);
-        const profileId = existing ? undefined : requestedProfileId;
-        const tab =
-          existing ??
-          (await runPromise(
-            openTab(
-              {
-                threadId: request.threadId,
-                ...(url ? { url } : {}),
-                ...(profileId === undefined ? {} : { profileId }),
-                runtime: "server",
-                reveal: false,
-                automationOwner: request.agentSessionId,
-              },
-              { reclaimIdleSlot: true },
-            ),
-          ));
         return tab.control.agent(
           request.agentSessionId,
           async () => {
             requirePage(tab, request.pageGuard);
-            // A new tab's first page may already be asking for sign-in; report it.
-            if (tab.dialog && (existing || tab.dialog.type !== "auth"))
+            if (tab.dialog)
               throw new BrowserControlInterrupted({
                 message:
                   "A browser dialog is pending. Read preview_status and use preview_dialog first.",
                 reason: "dialogPending",
               });
-            if (existing) {
-              if (url) await navigate(tab, url, "load", navigationTimeout);
-            } else {
-              // A failed open returns no tabId; a leftover hidden tab would block later reuse.
-              await Promise.resolve(tab.initialNavigation)
-                .then(async () => {
-                  if (url && tab.dialog?.type !== "auth") {
-                    await settleOnAuth(tab, () =>
-                      tab.page.waitForLoadState("load", { timeout: navigationTimeout }),
-                    ).catch(constVoid);
-                  }
-                  assertNavigationSucceeded(tab);
-                })
-                .catch(async (cause: unknown) => {
-                  // Playwright rejects downloads too; their tab must survive to save the file.
-                  if (cause instanceof Error && cause.message.includes("Download is starting")) {
-                    throw cause;
-                  }
-                  await runPromise(manager.close({ threadId: tab.threadId, tabId: tab.tabId }));
-                  dropTab(tab, false);
-                  throw cause;
-                });
-            }
-            const shouldReveal = reveal ?? (!existing || !tab.hidden);
+            if (url) await navigate(tab, url, "load", navigationTimeout);
+            const shouldReveal = reveal ?? !tab.hidden;
             let shown: Promise<void> | undefined;
             if (shouldReveal) {
               tab.hidden = false;
@@ -3967,7 +3821,7 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
 
   const mirrorManagerEvent = (event: PreviewEvent) =>
     Effect.promise(async () => {
-      if (event.type === "opened" && servesTab(event.snapshot)) {
+      if (event.type === "opened" && isLocalServerTab(event.snapshot)) {
         const key = tabKey(event.snapshot.threadId, event.snapshot.tabId);
         if (event.snapshot.automationOwner === undefined || pendingTabs.has(key) || tabs.has(key))
           await ensureTab(event.snapshot).catch(constVoid);
@@ -4310,15 +4164,22 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
           tab.control.generation !== generation ||
           tab.navigationGeneration !== navigationGeneration ||
           url !== tab.page.url()
-        ) return;
+        )
+          return;
         const path: unknown = result.result.value;
         const selector =
-          Array.isArray(path) && path.length <= 48 && path.every((i) => Number.isSafeInteger(i) && i > 0)
+          Array.isArray(path) &&
+          path.length <= 48 &&
+          path.every((i) => Number.isSafeInteger(i) && i > 0)
             ? [":root", ...path.map((i) => `:nth-child(${i})`)].join(" > ")
             : null;
         viewer.push({
           _tag: "element",
-          x, y, selector, ...size, generation,
+          x,
+          y,
+          selector,
+          ...size,
+          generation,
           origin: pageOrigin(tab.page) ?? null,
           errors: tab.consoleEntries.filter((entry) => entry.level === "error").length,
         });
@@ -4905,15 +4766,11 @@ const make = Effect.fn("ServerBrowser.make")(function* (config: BrowserRuntimeOp
         if (tabs.has(tabKey(key.threadId, key.tabId))) return;
         const { sessions } = yield* manager.list({ threadId: ThreadId.make(key.threadId) });
         const snapshot = sessions.find(
-          (session) => session.tabId === key.tabId && servesTab(session),
+          (session) => session.tabId === key.tabId && isLocalServerTab(session),
         );
         if (snapshot) yield* Effect.promise(() => ensureTab(snapshot).catch(constVoid));
       }).pipe(Effect.ignore),
     ),
-    Effect.forkScoped,
-  );
-  yield* Effect.sync(closeIdleAgentTabs).pipe(
-    Effect.repeat(Schedule.spaced(IDLE_SWEEP_INTERVAL)),
     Effect.forkScoped,
   );
   const environmentId = config.environmentId;
@@ -4981,9 +4838,9 @@ const stoppedBrowser: ServerBrowser["Service"] = {
 };
 
 /**
- * Runs Chromium alone, or Browser with a second Chromium for loopback pages. Pairing Browser waits
- * for open Chromium tabs, whose pages can hold unsaved work. Once Browser runs, only the end of its
- * access makes Chromium the default again.
+ * Runs Browser once it is paired. Without it, Chromium serves the tabs that clients open, while
+ * agents only use the ones already there. Pairing Browser waits for open Chromium tabs, whose pages
+ * can hold unsaved work. Once Browser runs, only the end of its access brings Chromium back.
  */
 const switchBrowser = Effect.fn("ServerBrowser.switchBrowser")(function* <R>(
   configured: Effect.Effect<boolean>,
@@ -5025,9 +4882,7 @@ const switchBrowser = Effect.fn("ServerBrowser.switchBrowser")(function* <R>(
       const { sessions } = yield* manager.list({});
       for (const { threadId, tabId, remoteBrowser } of sessions)
         if (remoteBrowser)
-          yield* manager
-            .close({ threadId: ThreadId.make(threadId), tabId })
-            .pipe(Effect.ignore);
+          yield* manager.close({ threadId: ThreadId.make(threadId), tabId }).pipe(Effect.ignore);
     }
     current = yield* start(paired);
   }).pipe(
@@ -5069,9 +4924,7 @@ export const layer = Layer.effect(
       browser.configured,
       Effect.fnUntraced(function* (configured) {
         if (configured) {
-          yield* makeBrowserService(environmentId, browser.socket, browser.dir, servedPort);
-          // Browser's viewers connect to it directly, so clients only ask the host for Chromium tabs.
-          return yield* make({ ...config, environmentId, besideBrowser: true });
+          return yield* makeBrowserService(environmentId, browser.socket, browser.dir, servedPort);
         }
         if (path !== undefined) {
           if (!NodePath.isAbsolute(path))

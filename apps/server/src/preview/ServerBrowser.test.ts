@@ -19,6 +19,7 @@ import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 import { liveThreadShell, liveThreadsLayer } from "../mcp/McpToolAccess.testkit.ts";
 import * as Broker from "../mcp/PreviewAutomationBroker.ts";
 import * as DesktopBrowserChannel from "./DesktopBrowserChannel.ts";
+import { sharedServerBrowserAgentId } from "./SharedThreadScope.ts";
 import * as Manager from "./Manager.ts";
 import * as PreviewAgentActivity from "./PreviewAgentActivity.ts";
 import { PreviewBrowser } from "./PreviewBrowser.ts";
@@ -251,287 +252,92 @@ const setupHarness = Effect.gen(function* () {
       ...(tabId === undefined ? {} : { tabId }),
     });
 
-  return { invoke, fake };
+  // A client opens the tab. An owner makes it one that an agent already holds.
+  const manager = Context.get(services, Manager.PreviewManager);
+  const openTab = Effect.fnUntraced(function* (url: string, profileId?: string, owner?: ThreadId) {
+    const { tabId } = yield* manager.open({
+      threadId,
+      url,
+      runtime: "server",
+      ...(profileId === undefined ? {} : { profileId }),
+      ...(owner === undefined
+        ? {}
+        : { automationOwner: sharedServerBrowserAgentId(environmentId, owner) }),
+    });
+    // The page of a client's tab loads at once, an agent's when the agent first uses it.
+    for (let i = 0; i < 100 && owner === undefined; i++) {
+      if (fake.allPages.some((page) => page.navigations.includes(url))) break;
+      yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 10)));
+    }
+    return tabId;
+  });
+
+  return { invoke, fake, openTab };
 });
 
-it.effect(
-  "opens a new tab in the requested profile instead of implicitly reusing a tab from another profile",
-  () =>
-    Effect.gen(function* () {
-      const { invoke, fake } = yield* setupHarness;
+it.effect("lets an agent work in a client's tab and its profile, never in a new one", () =>
+  Effect.gen(function* () {
+    const { invoke, fake, openTab } = yield* setupHarness;
+    const login = "https://app.test/login?user=alice";
+    const tab = yield* openTab(login, "profile-a");
+    const pages = fake.allPages.length;
 
-      // Seed distinct login state in two persistent profiles.
-      const tabA = yield* invoke("open", {
-        url: "https://app.test/login?user=alice",
-        profileId: "profile-a",
+    for (const input of [{ url: "https://app.test/new" }, { url: login, profileId: "profile-a" }])
+      expect(yield* Effect.flip(invoke("open", input))).toMatchObject({
+        browserReason: "noBrowser",
       });
-      expect(tabA.tabId).toBeTruthy();
-      expect(tabA.title).toBe("user=alice @ /login");
-      expect(tabA.tabs?.find((tab) => tab.tabId === tabA.tabId)?.profileId).toBe("profile-a");
 
-      // Implicitly opening with a different profile must NOT reuse tabA; it opens a new tab in profile-b.
-      const tabB = yield* invoke("open", {
-        url: "https://app.test/login?user=bob",
-        profileId: "profile-b",
+    // Another profile is refused before the page moves. The id and the name of its own both work.
+    const conflict = yield* Effect.flip(
+      invoke("open", { url: "https://app.test/secret", profileId: "profile-b" }, tab),
+    );
+    expect(conflict.message).toContain('uses profile "profile-a", not profile "profile-b"');
+    expect((yield* invoke("status", {}, tab)).url).toBe(login);
+    for (const [path, profileId] of [
+      ["/work-1", "profile-a"],
+      ["/work-2", "Work"],
+      ["/work-3", undefined],
+    ] as const) {
+      const input = { url: `https://app.test${path}`, ...(profileId && { profileId }) };
+      expect(yield* invoke("open", input, tab)).toMatchObject({
+        tabId: tab,
+        title: `user=alice @ ${path}`,
       });
-      expect(tabB.tabId).toBeTruthy();
-      expect(tabB.tabId).not.toBe(tabA.tabId);
-      expect(tabB.title).toBe("user=bob @ /login");
-      expect(tabB.tabs?.find((tab) => tab.tabId === tabB.tabId)?.profileId).toBe("profile-b");
-
-      // tabA must remain untouched on its original URL and login state.
-      const statusA = yield* invoke("status", {}, tabA.tabId!);
-      expect(statusA.url).toBe("https://app.test/login?user=alice");
-      expect(statusA.title).toBe("user=alice @ /login");
-
-      const pageA = fake.allPages.find((page) => page.profileId === "profile-a");
-      expect(pageA?.navigations).toEqual(["https://app.test/login?user=alice"]);
-
-      // Navigating each tab confirms each profile kept its own login state.
-      const checkA = yield* invoke(
-        "open",
-        { url: "https://app.test/whoami", profileId: "profile-a" },
-        tabA.tabId!,
-      );
-      expect(checkA.tabId).toBe(tabA.tabId);
-      expect(checkA.title).toBe("user=alice @ /whoami");
-
-      const checkB = yield* invoke(
-        "open",
-        { url: "https://app.test/whoami", profileId: "profile-b" },
-        tabB.tabId!,
-      );
-      expect(checkB.tabId).toBe(tabB.tabId);
-      expect(checkB.title).toBe("user=bob @ /whoami");
-    }),
+    }
+    const unknown = yield* Effect.flip(invoke("open", { profileId: "does-not-exist" }, tab));
+    expect(unknown.message).toContain("does-not-exist");
+    expect(fake.allPages).toHaveLength(pages);
+  }),
 );
 
-it.effect(
-  "returns a conflict error without navigating when explicit tabId has a mismatched profile",
-  () =>
-    Effect.gen(function* () {
-      const { invoke, fake } = yield* setupHarness;
+it.effect("keeps an adopted popup isolated and another agent's tab private", () =>
+  Effect.gen(function* () {
+    const { invoke, fake, openTab } = yield* setupHarness;
 
-      const tabA = yield* invoke("open", {
-        url: "https://app.test/login?user=alice",
-        profileId: "profile-a",
-      });
-      const pageCountBefore = fake.allPages.length;
+    const isolated = yield* openTab("https://app.test/opener", undefined, threadId);
+    yield* invoke("open", {}, isolated);
+    fake.allPages[0]!.emitPopup("https://app.test/popup");
+    let popup: PreviewTabId | undefined;
+    for (let i = 0; i < 40 && popup === undefined; i++) {
+      yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 10)));
+      const status = yield* invoke("status", {}, isolated);
+      popup = status.tabs?.find((tab) => tab.openerTabId === isolated)?.tabId;
+    }
+    const conflict = yield* Effect.flip(
+      invoke("open", { url: "https://app.test/default", profileId: "default" }, popup!),
+    );
+    expect(conflict.message).toContain("isolated profile");
+    expect((yield* invoke("status", {}, popup!)).url).toBe("https://app.test/popup");
 
-      const error = yield* Effect.flip(
-        invoke(
-          "open",
-          {
-            url: "https://app.test/secret",
-            profileId: "profile-b",
-          },
-          tabA.tabId!,
-        ),
-      );
-      expect(error._tag).toBe("PreviewAutomationExecutionError");
-      expect(error.message).toContain("profile-a");
-      expect(error.message).toContain("profile-b");
-      expect(error.message).toContain("Omit tabId and pass reuseExistingTab=false");
-      expect(fake.allPages.length).toBe(pageCountBefore);
-
-      // tabA must not have navigated.
-      const statusA = yield* invoke("status", {}, tabA.tabId!);
-      expect(statusA.url).toBe("https://app.test/login?user=alice");
-      expect(fake.allPages[0]?.navigations).toEqual(["https://app.test/login?user=alice"]);
-    }),
-);
-
-it.effect(
-  "preserves same-profile reuse, profile-omitted reuse, reuseExistingTab=false, and isolated-tab conflict checks",
-  () =>
-    Effect.gen(function* () {
-      const { invoke, fake } = yield* setupHarness;
-
-      // Open an isolated tab (no profileId).
-      const isolated = yield* invoke("open", {
-        url: "https://app.test/isolated-start",
-      });
-      expect(isolated.tabId).toBeTruthy();
-
-      // Call without profileId reuses the isolated tab.
-      const reusedIsolated = yield* invoke("open", {
-        url: "https://app.test/isolated-next",
-      });
-      expect(reusedIsolated.tabId).toBe(isolated.tabId);
-      expect(reusedIsolated.url).toBe("https://app.test/isolated-next");
-
-      // Explicit tabId on isolated tab with persistent profile returns conflict without navigating.
-      const isolatedConflict = yield* Effect.flip(
-        invoke("open", { url: "https://app.test/default-only", profileId: "default" }, isolated.tabId!),
-      );
-      expect(isolatedConflict._tag).toBe("PreviewAutomationExecutionError");
-      expect(isolatedConflict.message).toContain("isolated profile");
-      expect(isolatedConflict.message).toContain("default");
-      expect((yield* invoke("status", {}, isolated.tabId!)).url).toBe(
-        "https://app.test/isolated-next",
-      );
-
-      // Implicit open with a persistent profile does not reuse the isolated tab.
-      const workTab = yield* invoke("open", {
-        url: "https://app.test/login?user=alice",
-        profileId: "profile-a",
-      });
-      expect(workTab.tabId).not.toBe(isolated.tabId);
-      expect(workTab.title).toBe("user=alice @ /login");
-      expect((yield* invoke("status", {}, isolated.tabId!)).url).toBe(
-        "https://app.test/isolated-next",
-      );
-
-      // Close isolated tab so workTab is the single agent tab for implicit reuse checks.
-      yield* invoke("close", {}, isolated.tabId!);
-
-      // Same-profile implicit reuse works with both profile id and display name.
-      const reusedById = yield* invoke("open", {
-        url: "https://app.test/work-1",
-        profileId: "profile-a",
-      });
-      expect(reusedById.tabId).toBe(workTab.tabId);
-      expect(reusedById.title).toBe("user=alice @ /work-1");
-
-      const reusedByName = yield* invoke("open", {
-        url: "https://app.test/work-2",
-        profileId: "Work",
-      });
-      expect(reusedByName.tabId).toBe(workTab.tabId);
-      expect(reusedByName.title).toBe("user=alice @ /work-2");
-
-      // Call without profileId still reuses the current tab in its profile.
-      const reusedWithoutProfile = yield* invoke("open", {
-        url: "https://app.test/work-3",
-      });
-      expect(reusedWithoutProfile.tabId).toBe(workTab.tabId);
-      expect(reusedWithoutProfile.title).toBe("user=alice @ /work-3");
-
-      // Unknown profileId fails even when an existing tab could otherwise be reused.
-      const unknownProfile = yield* Effect.flip(
-        invoke("open", {
-          url: "https://app.test/unknown",
-          profileId: "does-not-exist",
-        }),
-      );
-      expect(unknownProfile._tag).toBe("PreviewAutomationExecutionError");
-      expect(unknownProfile.message).toContain("does-not-exist");
-      expect((yield* invoke("status", {}, workTab.tabId!)).url).toBe("https://app.test/work-3");
-
-      // reuseExistingTab=false opens a new tab even for the same profile without touching workTab.
-      const secondWorkTab = yield* invoke("open", {
-        url: "https://app.test/work-second",
-        profileId: "profile-a",
-        reuseExistingTab: false,
-      });
-      expect(secondWorkTab.tabId).not.toBe(workTab.tabId);
-      expect(secondWorkTab.title).toBe("user=alice @ /work-second");
-      expect((yield* invoke("status", {}, workTab.tabId!)).url).toBe("https://app.test/work-3");
-      expect(fake.allPages.filter((page) => !page.closed).length).toBe(2);
-    }),
-);
-
-it.effect(
-  "preserves isolated profile identity on adopted popups, enforces agentMismatch before profile conflict, and isolates incognito tabs",
-  () =>
-    Effect.gen(function* () {
-      const { invoke, fake } = yield* setupHarness;
-
-      // 1. Adopted popup from an isolated tab must still be treated as isolated, not "default".
-      const isolated = yield* invoke("open", {
-        url: "https://app.test/isolated-opener",
-      });
-      const openerPage = fake.allPages[0]!;
-      openerPage.emitPopup("https://app.test/isolated-popup");
-
-      let popupTabId: PreviewTabId | undefined;
-      for (let i = 0; i < 40 && popupTabId === undefined; i++) {
-        yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 10)));
-        const status = yield* invoke("status", {}, isolated.tabId!);
-        popupTabId = status.tabs?.find((tab) => tab.openerTabId === isolated.tabId)?.tabId;
-      }
-      expect(popupTabId).toBeTruthy();
-
-      const popupConflict = yield* Effect.flip(
-        invoke("open", { url: "https://app.test/default-only", profileId: "default" }, popupTabId!),
-      );
-      expect(popupConflict._tag).toBe("PreviewAutomationExecutionError");
-      expect(popupConflict.message).toContain("isolated profile");
-      expect(popupConflict.message).toContain("default");
-      expect((yield* invoke("status", {}, popupTabId!)).url).toBe(
-        "https://app.test/isolated-popup",
-      );
-
-      yield* invoke("close", {}, popupTabId!);
-      yield* invoke("close", {}, isolated.tabId!);
-
-      // 2. Foreign tab: another agent session requesting an explicit tabId with a mismatched profile
-      // must get agentMismatch without leaking the foreign tab's profileId.
-      const sub1 = ThreadId.make("sub-1");
-      const sub2 = ThreadId.make("sub-2");
-      const subagentTab = yield* invoke(
-        "open",
-        { url: "https://app.test/subagent", profileId: "profile-a" },
-        undefined,
-        { callerThreadId: sub1, subagent: true },
-      );
-      const foreignError = yield* Effect.flip(
-        invoke(
-          "open",
-          { url: "https://app.test/hijack", profileId: "profile-b" },
-          subagentTab.tabId!,
-          { callerThreadId: sub2, subagent: true },
-        ),
-      );
-      expect(foreignError._tag).toBe("PreviewAutomationControlInterruptedError");
-      expect(foreignError.message).not.toContain("profile-a");
-      expect(
-        (
-          yield* invoke("status", {}, subagentTab.tabId!, {
-            callerThreadId: sub1,
-            subagent: true,
-          })
-        ).url,
-      ).toBe("https://app.test/subagent");
-      yield* invoke("close", {}, subagentTab.tabId!, {
-        callerThreadId: sub1,
+    // The profile of another agent's tab stays out of the refusal.
+    const foreign = yield* openTab("https://app.test/sub", "profile-a", ThreadId.make("sub-1"));
+    const refused = yield* Effect.flip(
+      invoke("open", { url: "https://app.test/hijack", profileId: "profile-b" }, foreign, {
+        callerThreadId: ThreadId.make("sub-2"),
         subagent: true,
-      });
-
-      // 3. Incognito profile: same-profile reuse works, different profile opens a new tab,
-      // and explicit mismatch returns a conflict without navigating.
-      const incognitoTab = yield* invoke("open", {
-        url: "https://app.test/incognito-1",
-        profileId: "incognito",
-      });
-      const reusedIncognito = yield* invoke("open", {
-        url: "https://app.test/incognito-2",
-        profileId: "incognito",
-      });
-      expect(reusedIncognito.tabId).toBe(incognitoTab.tabId);
-      expect(reusedIncognito.url).toBe("https://app.test/incognito-2");
-
-      const incognitoConflict = yield* Effect.flip(
-        invoke(
-          "open",
-          { url: "https://app.test/default-fail", profileId: "default" },
-          incognitoTab.tabId!,
-        ),
-      );
-      expect(incognitoConflict._tag).toBe("PreviewAutomationExecutionError");
-      expect(incognitoConflict.message).toContain("incognito");
-      expect(incognitoConflict.message).toContain("default");
-      expect((yield* invoke("status", {}, incognitoTab.tabId!)).url).toBe(
-        "https://app.test/incognito-2",
-      );
-
-      const defaultTab = yield* invoke("open", {
-        url: "https://app.test/default-ok",
-        profileId: "default",
-      });
-      expect(defaultTab.tabId).not.toBe(incognitoTab.tabId);
-      expect((yield* invoke("status", {}, incognitoTab.tabId!)).url).toBe(
-        "https://app.test/incognito-2",
-      );
-    }),
+      }),
+    );
+    expect(refused._tag).toBe("PreviewAutomationControlInterruptedError");
+    expect(refused.message).not.toContain("profile-a");
+  }),
 );

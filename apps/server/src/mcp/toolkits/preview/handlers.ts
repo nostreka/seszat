@@ -88,7 +88,7 @@ const invoke = Effect.fn("PreviewToolkit.invoke")(function* <A>(
   tabId?: PreviewTabId,
   routing?: Pick<
     PreviewAutomationBroker.PreviewAutomationInvokeInput,
-    "loopbackInput" | "onLoopback" | "remoteDevServer" | "desktop" | "onDesktop"
+    "onHost" | "remoteDevServer" | "desktop" | "onDesktop"
   >,
 ): Effect.fn.Return<
   { result: A; toolIcon?: ToolActivityIcon },
@@ -342,15 +342,8 @@ const handlers = {
     Effect.gen(function* () {
       const page = loopbackPage(url);
       const port = target ?? devServerTarget(page);
-      const usesBrowserService = yield* (
-        yield* PreviewAutomationBroker.PreviewAutomationBroker
-      ).usesBrowserService;
-      const httpDevServer =
-        input.profileId === undefined &&
-        input.tabId === undefined &&
-        port !== undefined &&
-        (port.protocol === undefined || port.protocol === "http") &&
-        (target !== undefined || (page !== undefined && page.username === "" && page.password === ""));
+      const automatic = input.profileId === undefined;
+      const newDevServer = automatic && input.tabId === undefined && port !== undefined;
       let openedWithTarget = false;
       const { tabId, ...desktopInput } = input;
       const routing = {
@@ -371,7 +364,7 @@ const handlers = {
               },
             }
           : {}),
-        ...(httpDevServer && usesBrowserService
+        ...(newDevServer
           ? {
               remoteDevServer: {
                 input: {
@@ -385,20 +378,16 @@ const handlers = {
               },
             }
           : {}),
+        ...(target === undefined
+          ? {
+              onHost: () => {
+                openedWithTarget = true;
+              },
+            }
+          : {}),
       };
-      const loopbackInput =
-        input.profileId === undefined &&
-        (target !== undefined || page !== undefined) &&
-        usesBrowserService
-          ? normalizePreviewOpenInput(target === undefined ? { ...input, url } : input)
-          : undefined;
       // On a desktop, a development server uses a separate isolated tab and its existing port tunnel.
-      if (loopbackInput && port && input.tabId === undefined)
-        input = {
-          ...input,
-          profileId: "agent",
-          reuseExistingTab: false,
-        };
+      if (newDevServer) input = { ...input, profileId: "agent", reuseExistingTab: false };
       // Gecko must reject a dev-server target before creating a blank catalog entry.
       if (
         target &&
@@ -414,11 +403,7 @@ const handlers = {
         );
       }
       const baseOpenInput = normalizePreviewOpenInput(
-        target === undefined &&
-          url !== undefined &&
-          !(loopbackInput && port && input.tabId === undefined)
-          ? { ...input, url }
-          : input,
+        target === undefined && url !== undefined && !newDevServer ? { ...input, url } : input,
       );
       const opened = yield* invokeTargeted<PreviewAutomationStatus>(
         "open",
@@ -426,24 +411,10 @@ const handlers = {
           ? { ...baseOpenInput, target }
           : baseOpenInput,
         input.profileId === "shared" ? 60_000 : undefined,
-        {
-          ...routing,
-          ...(loopbackInput === undefined
-            ? {}
-            : {
-                loopbackInput,
-                ...(target === undefined
-                  ? {
-                      onLoopback: () => {
-                        openedWithTarget = true;
-                      },
-                    }
-                  : {}),
-              }),
-        },
+        routing,
       );
       if (openedWithTarget || opened.tabId === null) return opened;
-      const navigateTarget = target ?? (loopbackInput ? port : undefined);
+      const navigateTarget = target ?? (automatic ? port : undefined);
       if (navigateTarget === undefined) return opened;
       return yield* invokeTargeted<PreviewAutomationStatus>("navigate", {
         target: navigateTarget,

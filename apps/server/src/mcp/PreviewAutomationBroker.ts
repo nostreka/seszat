@@ -52,8 +52,6 @@ import { sharedServerBrowserAgentId } from "../preview/SharedThreadScope.ts";
 const HOST_RESPONSE_GRACE_MS = 1_000;
 const STATUS_MERGE_TIMEOUT_MS = 1_500;
 const MAX_STALE_ROUTES = 512;
-/** Host Chromium beside a paired Browser. It takes only loopback servers, never a default route. */
-export const HOST_CHROMIUM_CLIENT_ID = "host-chromium";
 
 export interface PreviewAutomationInvokeInput {
   readonly scope: McpInvocationContext.McpThreadInvocationScope;
@@ -61,16 +59,11 @@ export interface PreviewAutomationInvokeInput {
   readonly sharedThreadId?: PreviewAutomationRequest["threadId"];
   readonly operation: PreviewAutomationOperation;
   readonly input: unknown;
+  /** The input went to a browser on the host, where `localhost` is the host itself. */
+  readonly onHost?: () => void;
   /**
-   * Set when opening a loopback server on a host paired with Browser: the input for a tab on the
-   * host, where `input` may ask for a desktop tab. Host Chromium opens it if no desktop is connected.
-   */
-  readonly loopbackInput?: unknown;
-  /** The input went to Host Chromium as `loopbackInput`. */
-  readonly onLoopback?: () => void;
-  /**
-   * Set when opening an HTTP dev server on a host paired with Browser: sent to Remote Firefox
-   * when no authorized desktop is available and the paired Browser advertises `devServers: true`.
+   * Set when opening a dev server while the agent leaves the browser to Seszat. `input` asks for a
+   * desktop tab. Without an authorized desktop, remote Firefox gets this input or says why it can't.
    */
   readonly remoteDevServer?: { readonly input: unknown; readonly onSelected?: () => void };
   /**
@@ -96,10 +89,6 @@ export interface PreviewAutomationConnectOptions {
   readonly remoteFirefox?: boolean;
   /** Whether this remote Firefox host currently advertises dev-server tunnel support. */
   readonly devServers?: () => boolean;
-  /** Probes this remote Firefox host when disconnected to learn whether it advertises `devServers: true`. */
-  readonly probeDevServers?: (
-    scope: McpInvocationContext.McpThreadInvocationScope,
-  ) => Effect.Effect<boolean>;
   /** The person lets agents open tabs in this desktop. The latest claim gets a thread's new tabs. */
   readonly standing?: { readonly claimedAt: number };
   /** The host refuses input it cannot honor, and its messages tell the agent why. */
@@ -145,7 +134,6 @@ interface ClientConnection {
   readonly personalBrowser: boolean;
   readonly remoteFirefox: boolean;
   readonly devServers: PreviewAutomationConnectOptions["devServers"];
-  readonly probeDevServers: PreviewAutomationConnectOptions["probeDevServers"];
   readonly standing: boolean;
   readonly explainsRefusals: boolean;
   readonly tabChanges: ReadonlyMap<ThreadId, RunId>;
@@ -221,7 +209,7 @@ interface BrokerState {
 }
 
 const isServerClient = (clientId: string): boolean =>
-  clientId === SERVER_BROWSER_AUTOMATION_CLIENT_ID || clientId === HOST_CHROMIUM_CLIENT_ID;
+  clientId === SERVER_BROWSER_AUTOMATION_CLIENT_ID;
 
 const removeConnectionFromState = (
   current: BrokerState,
@@ -405,8 +393,11 @@ const mergeStatusResults = (primary: StatusRecord, secondary: StatusRecord): Sta
 
 const DESKTOP_NAME = "Nostreka on the user's computer";
 const UNDECIDED_NAME = "The user must first choose Open new tabs here in one Nostreka";
-const CHROMIUM_NAME = "Host Chromium";
 const FIREFOX_NAME = "Remote Firefox";
+const NO_DEV_SERVER_NAME =
+  "None. Remote Firefox is offline or too old for development servers. The user can update Browser in Fleet or allow agent tabs in Nostreka on their computer";
+const NO_BROWSER_NAME =
+  "None. The user can allow agent tabs in Nostreka on their computer or connect Browser (remote tabs) in Fleet";
 
 /** Say where a page runs and what that browser lacks, whichever host answered. */
 const describeStatus = (host: ClientConnection, status: StatusRecord): StatusRecord => {
@@ -684,7 +675,6 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
       personalBrowser: options?.personalBrowser === true,
       remoteFirefox: options?.remoteFirefox === true,
       devServers: options?.devServers,
-      probeDevServers: options?.probeDevServers,
       standing: options?.standing !== undefined,
       explainsRefusals: isServerClient(clientId) || options?.explainsRefusals === true,
       // A standing desktop joins every run, mostly without a tab. It reports its tabs itself.
@@ -848,7 +838,10 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
       const next = new Map(current.pending);
       next.delete(response.requestId);
       const explained = current.clients.get(response.clientId)?.explainsRefusals === true;
-      return [{ ...entry, explained }, { ...current, pending: next }] as const;
+      return [
+        { ...entry, explained },
+        { ...current, pending: next },
+      ] as const;
     });
     if (!pending) return false;
     const { explained } = pending;
@@ -1175,60 +1168,32 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
       ),
       (host) => host.authorize?.(input.scope) ?? Effect.succeed(true),
     );
-    const currentServerCandidate = currentSnapshot.clients.get(SERVER_BROWSER_AUTOMATION_CLIENT_ID);
-    const currentServer =
-      currentServerCandidate?.environmentId === input.scope.environmentId
-        ? currentServerCandidate
-        : undefined;
-    const checksPairedDevPlacement =
-      currentServer?.remoteFirefox === true &&
-      currentServer.personalBrowser &&
-      (inventory ||
-        (input.operation === "open" &&
-          input.tabId === undefined &&
-          (input.remoteDevServer !== undefined || input.loopbackInput !== undefined)));
-    const authorizedNonStandingDesktopQueues = checksPairedDevPlacement
+    const wantsDesktop = input.operation === "open" && isDesktopOpen(input.input);
+    // The handler asks for a desktop itself when it sends a development server.
+    const asksForDesktop = wantsDesktop && input.remoteDevServer === undefined;
+    const checksPlacement =
+      inventory || (input.operation === "open" && input.tabId === undefined && !asksForDesktop);
+    const authorizedNonStandingDesktopQueues = checksPlacement
       ? new Set(
-          (
-            yield* Effect.filter(
-              [...currentSnapshot.clients.values()].filter(
-                (host) =>
-                  !host.standing &&
-                  host.environmentId === input.scope.environmentId &&
-                  !isServerClient(host.clientId) &&
-                  (host.threadId === undefined || host.threadId === callerThreadId) &&
-                  supportsOperation(host, "open"),
-              ),
-              (host) => host.authorize?.(input.scope) ?? Effect.succeed(true),
-            )
-          ).map((host) => host.queue),
+          (yield* Effect.filter(
+            [...currentSnapshot.clients.values()].filter(
+              (host) =>
+                !host.standing &&
+                host.environmentId === input.scope.environmentId &&
+                !isServerClient(host.clientId) &&
+                (host.threadId === undefined || host.threadId === callerThreadId) &&
+                supportsOperation(host, "open"),
+            ),
+            (host) => host.authorize?.(input.scope) ?? Effect.succeed(true),
+          )).map((host) => host.queue),
         )
       : undefined;
-    const serverAuthorizedForDev = checksPairedDevPlacement
-      ? currentServer.authorize
-        ? yield* currentServer.authorize(input.scope)
-        : true
-      : false;
-    let remoteDevServersReady = false;
-    if (
-      checksPairedDevPlacement &&
-      input.operation === "open" &&
-      input.remoteDevServer !== undefined &&
-      candidates.length === 0 &&
-      authorizedNonStandingDesktopQueues?.size === 0 &&
-      serverAuthorizedForDev
-    ) {
-      remoteDevServersReady = currentServer.probeDevServers
-        ? yield* currentServer.probeDevServers(input.scope)
-        : (currentServer.devServers?.() ?? false);
-    }
 
     const deferred = yield* Deferred.make<unknown, PreviewAutomationError>();
     let browserReason: PreviewAutomationNoAvailableHostError["browserReason"];
     let desktopRefusal:
       | { context: PreviewAutomationRequestErrorContext; reason: string }
       | undefined;
-    const wantsDesktop = input.operation === "open" && isDesktopOpen(input.input);
     const reuseDisabled = input.operation === "open" && isReuseDisabled(input.input);
     const route = yield* SynchronizedRef.modify(state, (current) => {
       const assignmentKey = hostAssignmentKey(input.scope);
@@ -1263,12 +1228,8 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
       const sharedThreadId = serverConnection?.personalBrowser
         ? callerThreadId
         : (input.sharedThreadId ?? callerThreadId);
-      const chromiumCandidate = current.clients.get(HOST_CHROMIUM_CLIENT_ID);
-      const hostChromium =
-        chromiumCandidate?.environmentId === input.scope.environmentId
-          ? chromiumCandidate
-          : undefined;
-      const chromiumThreadId = input.sharedThreadId ?? callerThreadId;
+      // Chromium on this host keeps the tabs it has. Agents open new ones only in the other two.
+      const firefox = serverConnection?.remoteFirefox ? serverConnection : undefined;
       const supportsRequest = (host: ClientConnection) =>
         (input.operation !== "requestTakeover" || host.personalBrowser) &&
         (input.pageGuard === undefined || isServerClient(host.clientId)) &&
@@ -1294,10 +1255,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
             right.focusOrder - left.focusOrder,
         );
       const envHosts = Array.from(current.clients.values()).filter(
-        (host) =>
-          host.threadId === undefined &&
-          host.environmentId === input.scope.environmentId &&
-          host !== hostChromium,
+        (host) => host.threadId === undefined && host.environmentId === input.scope.environmentId,
       );
       const desktopEnvHost = sortHosts(
         envHosts.filter((host) => !isServerClient(host.clientId)),
@@ -1318,8 +1276,6 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
       };
 
       const lastHost = previous && current.clients.get(previous.clientId);
-      // The handler asks for a desktop itself when it sends a development server.
-      const asksForDesktop = wantsDesktop && input.loopbackInput === undefined;
       const asksForPersonal = isSharedOpen(input.input);
       const byHand = selectedLive ? selected : asksForPersonal ? undefined : desktopEnvHost;
       const opensOnStanding =
@@ -1330,8 +1286,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
         // allowed by hand stays available, whoever has the thread.
         (asksForDesktop
           ? (asksForPersonal && standing !== undefined) || !(byHand && supportsRequest(byHand))
-          : input.desktop !== undefined &&
-            !(input.desktop.website && serverConnection?.remoteFirefox));
+          : input.desktop !== undefined && !(input.desktop.website && firefox));
 
       const nonStandingDesktopCanOpen = (host: ClientConnection | undefined) =>
         host !== undefined &&
@@ -1342,12 +1297,16 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
           : true);
       const selectedCanOpen = selectedLive && nonStandingDesktopCanOpen(selected);
       const desktopEnvCanOpen = nonStandingDesktopCanOpen(desktopEnvHost);
-      const hasAuthorizedOpenDesktop =
-        standing !== undefined || undecided || selectedCanOpen || desktopEnvCanOpen;
+      const openDesktop = selectedCanOpen
+        ? selected
+        : desktopEnvCanOpen
+          ? desktopEnvHost
+          : undefined;
 
       let connection: ClientConnection | undefined;
       let explicitTabRoute = false;
       let allowAssignedTab = false;
+      let onOpenDesktop = false;
       let onRemoteDevServer = false;
 
       if (input.tabId !== undefined) {
@@ -1362,19 +1321,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
           serverConnection.liveTabs.some(
             (tab) => tab.threadId === sharedThreadId && tab.tabId === input.tabId,
           );
-        const chromiumOwnsTab =
-          hostChromium !== undefined &&
-          (current.tabRoutes.get(
-            tabRouteKey(input.scope.environmentId, chromiumThreadId, input.tabId),
-          )?.queue === hostChromium.queue ||
-            hostChromium.liveTabs.some(
-              (tab) => tab.threadId === chromiumThreadId && tab.tabId === input.tabId,
-            ));
-        if (chromiumOwnsTab) {
-          explicitTabRoute = true;
-          if (!supportsRequest(hostChromium)) return reject("unsupported");
-          connection = hostChromium;
-        } else if (desktopRoute && !isServerClient(desktopRoute.clientId)) {
+        if (desktopRoute && !isServerClient(desktopRoute.clientId)) {
           explicitTabRoute = true;
           const host = current.clients.get(desktopRoute.clientId);
           if (
@@ -1419,25 +1366,19 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
         if (!supportsRequest(lastHost)) return reject("unsupported");
         connection = lastHost;
         allowAssignedTab = true;
-      } else if (
-        input.operation === "open" &&
-        input.remoteDevServer !== undefined &&
-        !hasAuthorizedOpenDesktop &&
-        serverConnection?.remoteFirefox &&
-        serverConnection.personalBrowser &&
-        (serverConnection.devServers ? serverConnection.devServers() : remoteDevServersReady) &&
-        supportsRequest(serverConnection)
-      ) {
-        connection = serverConnection;
-        onRemoteDevServer = true;
-        allowAssignedTab = false;
-      } else if (
-        input.loopbackInput !== undefined &&
-        hostChromium &&
-        !hasAuthorizedOpenDesktop
-      ) {
-        connection = hostChromium;
-        allowAssignedTab = !isReuseDisabled(input.loopbackInput);
+      } else if (input.operation === "open" && !asksForDesktop) {
+        if (openDesktop && input.desktop && !(input.desktop.website && firefox)) {
+          // A dev server opens there in two steps, which also works with older desktops.
+          connection = openDesktop;
+          onOpenDesktop = input.desktop.website;
+          allowAssignedTab = !isReuseDisabled(input.input);
+        } else if (firefox) {
+          connection = firefox;
+          onRemoteDevServer = input.remoteDevServer !== undefined;
+          allowAssignedTab = !reuseDisabled;
+        } else {
+          return reject(desktops.length > 0 && input.desktop ? "undecided" : "noBrowser");
+        }
       } else if (wantsDesktop) {
         if (selectedEntry !== undefined) {
           if (!selectedLive) return reject("disconnected");
@@ -1449,14 +1390,6 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
         } else {
           return reject("disconnected");
         }
-      } else if (
-        input.operation === "open" &&
-        serverConnection &&
-        supportsRequest(serverConnection)
-      ) {
-        // Routine preview_open defaults to the server browser, even alongside a scoped personal tab.
-        connection = serverConnection;
-        allowAssignedTab = !reuseDisabled;
       } else if (assignedIsServer) {
         // A server tab may only support a subset. Never redirect its action to a desktop tab.
         if (!supportsRequest(assignedConnection)) return reject("unsupported");
@@ -1471,15 +1404,6 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
       ) {
         connection = serverConnection;
       } else if (
-        input.operation !== "open" &&
-        !selectedLive &&
-        hostChromium &&
-        previous?.queue === hostChromium.queue
-      ) {
-        // A new turn continues on the loopback page the agent last used.
-        if (!supportsRequest(hostChromium)) return reject("unsupported");
-        connection = hostChromium;
-      } else if (
         selectedEntry !== undefined &&
         !selectedLive &&
         serverConnection &&
@@ -1490,7 +1414,6 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
         connection = serverConnection;
       } else if (
         !inventory &&
-        input.operation !== "open" &&
         previous &&
         !isServerClient(previous.clientId) &&
         !hasLiveAssignment &&
@@ -1499,20 +1422,10 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
       ) {
         return reject("disconnected");
       } else if (selectedEntry !== undefined) {
-        // An ordinary open wants the server browser, so its absence is not a lost native tab.
-        if (!selectedLive) return reject(input.operation === "open" ? undefined : "disconnected");
+        if (!selectedLive) return reject("disconnected");
         if (!supportsRequest(selected)) return reject("unsupported");
         connection = selected;
         allowAssignedTab = true;
-      } else if (input.operation === "open") {
-        // The rules above chose no standing desktop, so working on one now is no reason to use it.
-        if (reuseDisabled || !hasLiveAssignment || assignedConnection.standing) {
-          connection = defaultEnvHost;
-        } else if (supportsRequest(assignedConnection)) {
-          connection = assignedConnection;
-          allowAssignedTab = true;
-        }
-        if (!connection && desktops.length > 0 && input.desktop) return reject("undecided");
       } else if (hasLiveAssignment) {
         if (!supportsRequest(assignedConnection)) {
           return reject(!isServerClient(assignedConnection.clientId) ? "unsupported" : undefined);
@@ -1525,12 +1438,11 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
       }
 
       const onServer = connection !== undefined && isServerClient(connection.clientId);
-      if (wantsDesktop && onServer && input.loopbackInput === undefined)
-        return reject("unsupported");
+      if (asksForDesktop && onServer) return reject("unsupported");
       if (!connection) {
         return reject(selected ? "unsupported" : undefined);
       }
-      // First open may install Chromium for ten minutes; keep it alive without replaying effects.
+      // Remote Firefox starts on demand; keep a slow first open alive without replaying effects.
       const timeoutMs =
         input.timeoutMs ?? (input.operation === "open" && connection.preferred ? 660_000 : 15_000);
       const canReuseAssignedTab =
@@ -1588,9 +1500,6 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
             // A tab stays with its desktop after the conversation moves to another one.
             ...desktops,
             serverConnection,
-            hostChromium?.liveTabs.some((tab) => tab.threadId === chromiumThreadId)
-              ? hostChromium
-              : undefined,
           ].filter(
             (host, index, all): host is ClientConnection =>
               host !== undefined &&
@@ -1599,44 +1508,24 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
               supportsOperation(host, "status"),
           )
         : [];
-      const onDesktop = connection.standing && input.desktop !== undefined;
-      const onLoopback = connection === hostChromium && input.loopbackInput !== undefined;
+      const onDesktop = onOpenDesktop || (connection.standing && input.desktop !== undefined);
       // Tell the agent before it opens anything.
-      const usesDesktop =
-        standing !== undefined ||
-        (serverConnection?.personalBrowser === true && (selectedCanOpen || desktopEnvCanOpen));
-      const chromium = serverConnection?.remoteFirefox ? hostChromium : serverConnection;
+      const usesDesktop = standing !== undefined || openDesktop !== undefined;
       // Also when the desktop that has the thread is away and this host has no browser instead.
-      const mustChoose =
-        undecided || (desktops.length > 0 && !standing && !selectedLive && !defaultEnvHost);
-      const website = serverConnection?.remoteFirefox
-        ? FIREFOX_NAME
-        : mustChoose
-          ? UNDECIDED_NAME
-          : standing
-            ? DESKTOP_NAME
-            : serverConnection && CHROMIUM_NAME;
-      const opensIn = () => {
-        const remoteDevServer =
-          serverAuthorizedForDev &&
-          serverConnection?.personalBrowser === true &&
-          serverConnection.remoteFirefox &&
-          serverConnection.devServers?.() === true;
-        const devServer = mustChoose
-          ? UNDECIDED_NAME
-          : usesDesktop
-            ? DESKTOP_NAME
-            : remoteDevServer
-              ? FIREFOX_NAME
-              : chromium && CHROMIUM_NAME;
-        return { ...(website && { website }), ...(devServer && { devServer }) };
-      };
+      const mustChoose = undecided || (desktops.length > 0 && !usesDesktop && !firefox);
+      const desktopName = mustChoose ? UNDECIDED_NAME : usesDesktop ? DESKTOP_NAME : undefined;
+      const opensIn = () => ({
+        website: firefox ? FIREFOX_NAME : (desktopName ?? NO_BROWSER_NAME),
+        devServer:
+          desktopName ??
+          (!firefox ? NO_BROWSER_NAME : firefox.devServers?.() ? FIREFOX_NAME : NO_DEV_SERVER_NAME),
+      });
       return [
         {
           connection,
           onDesktop,
           onRemoteDevServer,
-          onLoopback,
+          onHost: onServer,
           opensIn,
           requestId,
           requestContext: context,
@@ -1646,9 +1535,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
             ? input.desktop?.input
             : onRemoteDevServer
               ? input.remoteDevServer?.input
-              : onLoopback
-                ? input.loopbackInput
-                : input.input,
+              : input.input,
           secondaryStatusHosts,
         },
         { ...current, pending, requestSequence: current.requestSequence + 1 },
@@ -1676,7 +1563,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
     }
     if (route.onDesktop) input.onDesktop?.();
     if (route.onRemoteDevServer) input.remoteDevServer?.onSelected?.();
-    if (route.onLoopback) input.onLoopback?.();
+    if (route.onHost) input.onHost?.();
     const sharedThreadId = input.sharedThreadId ?? callerThreadId;
     const request = dispatchToConnection<A>({
       scope: input.scope,

@@ -316,7 +316,7 @@ it.effect(
       const open = broker.invoke<number>({
         scope,
         operation: "open",
-        input: {},
+        input: { profileId: "agent" },
       });
       const delayed = yield* open.pipe(Effect.forkScoped);
       yield* Deferred.await(started);
@@ -422,6 +422,7 @@ it.effect(
         { clientId: SERVER_BROWSER_AUTOMATION_CLIENT_ID, environmentId },
         {
           preferred: true,
+          remoteFirefox: true,
           authorize: authorizeOwnerBrowser((id) =>
             Effect.succeed({ ...liveThreadShell(id), ...(ownerSubject ? { ownerSubject } : {}) }),
           ),
@@ -505,7 +506,7 @@ it.effect(
         capabilities: new Set(["preview"] as const),
       });
 
-      // Routine preview_open defaults to ServerBrowser; profileId: "shared" routes to desktop.
+      // Routine preview_open defaults to remote Firefox; profileId: "shared" routes to desktop.
       const openedServer = yield* broker.invoke<{ tabId: PreviewTabId }>({
         scope: scopeFor(rootId),
         sharedThreadId: rootId,
@@ -583,7 +584,7 @@ it.effect(
       expect(desktopRequests.length).toBe(desktopBeforeChild);
 
       // Disconnecting desktop must NOT silently cross explicit desktop tabId OR an implicit
-      // (no tabId) mutation after a desktop-bound call over to ServerBrowser.
+      // (no tabId) mutation after a desktop-bound call over to remote Firefox.
       expect(
         yield* broker.invoke({
           scope: scopeFor(rootId),
@@ -647,7 +648,7 @@ it.effect(
 
 // Catches routine preview_open failing during a scoped personal-tab watch session or a finished scoped run leaving later turns stuck disconnected.
 it.effect(
-  "defaults preview_open to ServerBrowser alongside a scoped personal tab and recovers after the run ends",
+  "defaults preview_open to remote Firefox alongside a scoped personal tab and recovers after the run ends",
   () =>
     Effect.gen(function* () {
       const broker = yield* make;
@@ -681,7 +682,7 @@ it.effect(
       const serverReady = yield* Deferred.make<void>();
       const serverEvents = yield* broker.connect(
         { clientId: SERVER_BROWSER_AUTOMATION_CLIENT_ID, environmentId },
-        { preferred: true },
+        { preferred: true, remoteFirefox: true },
       );
       yield* serverEvents.pipe(
         Stream.runForEach((event) =>
@@ -752,7 +753,7 @@ it.effect(
       });
       expect(status.tabs.map((tab) => tab.tabId)).toEqual([personalTabId, serverTabId]);
 
-      // Routine preview_open defaults to ServerBrowser even while scoped watch is active, and follow-up calls without tabId stay on it.
+      // Routine preview_open defaults to remote Firefox even while scoped watch is active, and follow-up calls without tabId stay on it.
       const opened = yield* broker.invoke<{ tabId: PreviewTabId }>({
         scope: invokeScope,
         sharedThreadId: threadId,
@@ -790,7 +791,7 @@ it.effect(
 
       // After the scoped run ends and disconnects, an implicit (no tabId) mutation from the
       // previously desktop-assigned session must still fail disconnected (not land on a server tab),
-      // while preview_status / preview_open recovers onto ServerBrowser.
+      // while preview_status / preview_open recovers onto remote Firefox.
       yield* Fiber.interrupt(scopedFiber);
       currentShell = { ...currentShell, activeRunId: RunId.make("run:next-turn") };
       expect(
@@ -833,7 +834,7 @@ it.effect("keeps live browsers reachable across turns and native tab shares", ()
         { clientId, environmentId },
         scoped
           ? { threadId, isScopeActive: () => Effect.succeed(true) }
-          : { preferred: true, personalBrowser: true },
+          : { preferred: true, personalBrowser: true, remoteFirefox: true },
       );
       const tabId = PreviewTabId.make(tab);
       const fiber = yield* events.pipe(
@@ -896,12 +897,12 @@ it.effect("keeps live browsers reachable across turns and native tab shares", ()
     expect(seen).toEqual([]);
     expect((yield* invoke("turn-3", "snapshot")).tabId).toBe("native-3");
 
-    // An ordinary open needs the server browser, so its absence is not a lost native tab.
+    // Without remote Firefox or a desktop an ordinary open says so. It is not a lost native tab.
     yield* Fiber.interrupt(renewed);
     yield* Fiber.interrupt(server);
-    expect((yield* Effect.flip(invoke("turn-3", "open"))).message).toContain(
-      "server-owned browser",
-    );
+    expect(yield* Effect.flip(invoke("turn-3", "open"))).toMatchObject({
+      browserReason: "noBrowser",
+    });
   }).pipe(Effect.provide(NodeCrypto.layer)),
 );
 
@@ -1063,8 +1064,9 @@ it.effect("keeps a conversation's new tabs on the desktop where the person uses 
     expect(yield* Fiber.join(waiting)).toMatchObject({ _tag: "PreviewAutomationTimeoutError" });
     expect(seen).toEqual(["mac:open"]);
     silent = false;
-    // The desktop that has the conversation is away, so the page opens on the host.
-    expect((yield* invoke("open")).host).toBe("server");
+    // The desktop that has the conversation is away. Neither the other one nor Chromium on the host
+    // gets the page.
+    expect(yield* Effect.flip(invoke("open"))).toMatchObject({ browserReason: "undecided" });
     yield* newer.stop;
 
     // A grant for one run, from a desktop that knows no standing choice, keeps working beside it.
