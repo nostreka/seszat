@@ -1,5 +1,15 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -9,6 +19,7 @@ import { assert, it } from "@effect/vitest";
 import {
   ANTIGRAVITY_DEFAULT_MODEL,
   CommandId,
+  EnvironmentId,
   MessageId,
   ProjectId,
   ProviderDriverKind,
@@ -31,7 +42,10 @@ import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import { TestClock } from "effect/testing";
 
+import * as ServerConfig from "../config.ts";
+import { ServerEnvironmentIdentity } from "../environment/ServerEnvironment.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import { SourceRecordingLive } from "../sourceRecording/runtimeLayer.ts";
 import { withCheckpointRestoreReservation } from "../workspace/workspaceLease.ts";
 import { makeAntigravityAdapter } from "./Adapters/AntigravityAdapter.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -56,7 +70,7 @@ const antigravityThread = (
   name: string,
   options: Pick<
     ProviderReplayHarness.ProviderReplayLayerOptions,
-    "conversationContext" | "projectService" | "settings"
+    "conversationContext" | "projectService" | "settings" | "sourceRecording"
   > = {},
 ) => {
   const fakeAgy = makeFakeAgy({ appendsSystemPrompt: true });
@@ -634,6 +648,80 @@ it.effect("restores a removed worktree for a conversation with working locations
   );
 });
 
+// Catches a moved thread folder reported as "Provider turn failed." when Seszat refused the copied
+// marker before the provider saw the turn, and a real provider failure blamed on the folder.
+it.effect("explains why it refused a moved thread folder", () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "turn-start-moved-")));
+  const folder = join(root, "scratch");
+  const moved = join(root, "other-disk");
+  mkdirSync(folder);
+  writeFileSync(join(folder, "notes.txt"), "keep me");
+  const { fakeAgy, layer, start } = antigravityThread("antigravity-moved-folder", {
+    sourceRecording: SourceRecordingLive.pipe(
+      Layer.provide(
+        Layer.succeed(ServerEnvironmentIdentity, {
+          getEnvironmentId: Effect.succeed(EnvironmentId.make("moved-folder-test")),
+        }),
+      ),
+      Layer.provide(ServerConfig.layerTest(root, { prefix: "moved-folder-" })),
+      Layer.provide(SqlitePersistence.layerMemory),
+      Layer.provide(NodeCrypto.layer),
+      Layer.provide(NodeServices.layer),
+      Layer.orDie,
+    ),
+  });
+  return Effect.gen(function* () {
+    const { send, dispatch, orchestrator } = yield* start;
+    yield* orchestrator.dispatch({
+      type: "thread.metadata.update",
+      commandId: CommandId.make("own-folder"),
+      threadId,
+      workspaceRoot: folder,
+    });
+    yield* send(undefined);
+    const errorOf = (turn: Effect.Success<ReturnType<typeof dispatch>>) =>
+      turn.projection.turnItems.find((item) => item.type === "error" && item.runId === turn.run.id);
+
+    cpSync(folder, moved, { recursive: true });
+    rmSync(folder, { recursive: true });
+    symlinkSync(moved, folder);
+    const marker = join(moved, ".seszat-source-recording", "location-moved-folder-test.json");
+    const recorded = readFileSync(marker, "utf8");
+
+    const refused = yield* dispatch(undefined);
+    assert.equal(refused.run.status, "failed");
+    const refusal = errorOf(refused);
+    assert.equal(refusal?.title, "Working location unavailable");
+    assert.equal(refusal?.type === "error" && refusal.failure.class, "unknown");
+    const message = refusal?.type === "error" ? refusal.failure.message : "";
+    assert.include(message, `could not prepare the working folder ${folder}`);
+    assert.include(message, `${marker} identifies ${folder}`);
+    assert.include(message, "Check this location");
+    assert.equal(fakeAgy.agys.flatMap((agy) => agy.prompts).length, 1);
+    assert.equal(readFileSync(marker, "utf8"), recorded);
+    assert.equal(readFileSync(join(moved, "notes.txt"), "utf8"), "keep me");
+    assert.equal(refused.projection.runs[0]?.status, "completed");
+
+    // Following the advice registers the folder again.
+    rmSync(marker);
+    yield* send(undefined);
+
+    fakeAgy.control.failNextPrompt = true;
+    const failed = yield* dispatch(undefined);
+    assert.equal(failed.run.status, "failed");
+    const failure = errorOf(failed);
+    assert.equal(failure?.title, "Provider error");
+    assert.equal(failure?.type === "error" && failure.failure.class, "provider_error");
+    assert.include(
+      failure?.type === "error" ? failure.failure.message : "",
+      "Model quota exhausted",
+    );
+  }).pipe(
+    Effect.ensuring(Effect.sync(() => rmSync(root, { recursive: true, force: true }))),
+    Effect.provide(layer),
+  );
+});
+
 // Rejects checkpoint.rollback when another run arrived since the user confirmed, leaving history
 // and workspace files intact, while matching and omitted expectedLatestRunId still roll back.
 it.effect("guards checkpoint.rollback against a newer run with expectedLatestRunId", () => {
@@ -731,10 +819,7 @@ it.effect("guards checkpoint.rollback against a newer run with expectedLatestRun
       expectedLatestRunId: turn2.run.id,
     });
     const afterRewindTurn2 = yield* waitRolledBack(turn2.run.id);
-    assert.equal(
-      afterRewindTurn2.runs.find((run) => run.id === turn1.run.id)?.status,
-      "completed",
-    );
+    assert.equal(afterRewindTurn2.runs.find((run) => run.id === turn1.run.id)?.status, "completed");
     assert.equal(readFileSync(note, "utf8"), "v1");
 
     // Rolled-back runs are ignored when checking expectedLatestRunId: turn 1 is now latest.

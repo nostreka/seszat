@@ -22,9 +22,9 @@ export interface FakeAgy {
 
 /**
  * A stand-in for `agy acp` that answers every prompt at once; `control.failNextStart` makes the
- * next process fail to start. Each process records the system
- * prompt append it started with and the sessions it opened, so tests can see when Seszat
- * starts a fresh session and when it resumes one.
+ * next process fail to start and `control.failNextPrompt` makes it refuse the next prompt. Each
+ * process records the system prompt append it started with and the sessions it opened, so tests
+ * can see when Seszat starts a fresh session and when it resumes one.
  */
 export function makeFakeAgy(options: { readonly appendsSystemPrompt: boolean }) {
   const initializeResult = {
@@ -45,7 +45,7 @@ export function makeFakeAgy(options: { readonly appendsSystemPrompt: boolean }) 
     modelConfigId: undefined,
   });
   const agys: Array<FakeAgy> = [];
-  const control = { failNextStart: false };
+  const control = { failNextStart: false, failNextPrompt: false };
   let sessions = 0;
   const makeRuntime = (input: AntigravityAdapterRuntimeInput) =>
     Effect.sync(() => {
@@ -133,6 +133,10 @@ export function makeFakeAgy(options: { readonly appendsSystemPrompt: boolean }) 
           promptOptions?: { readonly dispatched?: Deferred.Deferred<void> },
         ) =>
           Effect.gen(function* () {
+            if (control.failNextPrompt) {
+              control.failNextPrompt = false;
+              return yield* EffectAcpErrors.AcpRequestError.internalError("Model quota exhausted");
+            }
             agy.prompts.push(
               payload.prompt.map((block) => (block.type === "text" ? block.text : "")).join("\n"),
             );
