@@ -34,6 +34,11 @@ import {
   TrimmedNonEmptyString,
   type PullRequestAction,
   type PullRequestBaseState,
+  type PullRequestDispatchReleaseInput,
+  type PullRequestDispatchReleaseResult,
+  type PullRequestReleaseOptions,
+  type PullRequestReleaseSelection,
+  type PullRequestReleaseStatus,
   type PullRequestCheck,
   type PullRequestStackHead,
   type PullRequestActor,
@@ -154,6 +159,14 @@ import {
   IMMEDIATELY_MERGEABLE,
 } from "./gitHubPullRequestJson.ts";
 import { readGitHubBaseState } from "./gitHubBaseState.ts";
+import {
+  dispatchGitHubRelease,
+  type GitHubReleaseRefusedError,
+  type GitHubReleaseRepository,
+  gitHubReleaseRepository,
+  readGitHubReleaseOptions,
+  readGitHubReleaseStatus,
+} from "./gitHubReleases.ts";
 import {
   gitHubActionsJobId,
   tailLogLines,
@@ -368,6 +381,7 @@ export class GitHubDeliveryRefusedError extends Schema.TaggedError<GitHubDeliver
 
 export type GitHubPullRequestApiError =
   | GitHubDeliveryRefusedError
+  | GitHubReleaseRefusedError
   | GitHubBranchDeletionRefusedError
   | GitHubMergeMethodUnavailableError
   | GitHubStackActionError
@@ -386,6 +400,13 @@ export type GitHubPullRequestApiError =
   | GitHubWorkflowApprovalHeadChangedError
   | SourceControlRateLimit.SourceControlRateLimitPausedError
   | GitHubViewerLoginUnavailableError;
+
+interface GitHubReleaseTarget {
+  readonly cwd: string;
+  readonly host: string;
+  readonly repository: string;
+  readonly base: string;
+}
 
 const isGraphQlClientError = (error: unknown): error is GraphQLClientError.GraphQLClientError =>
   GraphQLClientError.isGraphQLClientError(error);
@@ -944,6 +965,20 @@ export class GitHubPullRequestApi extends Context.Service<
       readonly number: number;
       readonly sinceBaseSha?: string | undefined;
     }) => Effect.Effect<PullRequestBaseState, GitHubPullRequestApiError>;
+    readonly getReleaseOptions: (
+      input: GitHubReleaseTarget,
+    ) => Effect.Effect<PullRequestReleaseOptions, GitHubPullRequestApiError>;
+    readonly getReleaseStatus: (
+      input: GitHubReleaseTarget & {
+        readonly mergeSha: string;
+        readonly selection: PullRequestReleaseSelection;
+        readonly runId?: number | undefined;
+      },
+    ) => Effect.Effect<PullRequestReleaseStatus, GitHubPullRequestApiError>;
+    readonly dispatchRelease: (
+      input: GitHubReleaseTarget &
+        Pick<PullRequestDispatchReleaseInput, "workflowId" | "inputs" | "expectedSha">,
+    ) => Effect.Effect<PullRequestDispatchReleaseResult, GitHubPullRequestApiError>;
     readonly runPullRequestAction: (input: {
       readonly cwd: string;
       readonly repository: string;
@@ -2451,6 +2486,22 @@ export const make = Effect.gen(function* () {
     batchKey: GitHubGraphQlClient.batchKey,
   }).pipe(RequestResolver.batchN(FILES_VIEWED_PER_REQUEST));
 
+  const withReleases = <A, E extends GitHubPullRequestApiError>(
+    operation: string,
+    input: GitHubReleaseTarget,
+    use: (repository: GitHubReleaseRepository) => Effect.Effect<A, E | Schema.SchemaError>,
+  ): Effect.Effect<A, GitHubPullRequestApiError> => {
+    const { owner, name } = parseRepositorySelector(input.repository);
+    const repository = `${owner}/${name}`;
+    return use(gitHubReleaseRepository(api.rest, { host: input.host, operation, repository })).pipe(
+      Effect.mapError((error) =>
+        Schema.isSchemaError(error)
+          ? new GitHubPullRequestReadError({ cwd: input.cwd, operation, cause: error })
+          : error,
+      ),
+    );
+  };
+
   return GitHubPullRequestApi.of({
     withVerifiedCredential,
     revalidateChecks,
@@ -3320,6 +3371,21 @@ export const make = Effect.gen(function* () {
         };
       },
     ),
+
+    getReleaseOptions: (input) =>
+      withReleases("getReleaseOptions", input, (repository) =>
+        readGitHubReleaseOptions({ ...input, ...repository }),
+      ),
+
+    getReleaseStatus: (input) =>
+      withReleases("getReleaseStatus", input, (repository) =>
+        readGitHubReleaseStatus({ ...input, ...repository }),
+      ),
+
+    dispatchRelease: (input) =>
+      withReleases("dispatchRelease", input, (repository) =>
+        dispatchGitHubRelease({ ...input, ...repository }),
+      ),
 
     runPullRequestAction: Effect.fn("GitHubPullRequestApi.runPullRequestAction")(function (input) {
       if (input.action === "delete-branch") {

@@ -585,6 +585,15 @@ export const make = Effect.gen(function* () {
     getBaseState: (input) =>
       cli.getPullRequestBaseState(input).pipe(Effect.mapError(fail("getBaseState"))),
 
+    getReleaseOptions: (input) =>
+      cli.getReleaseOptions(input).pipe(Effect.mapError(fail("getReleaseOptions"))),
+
+    getReleaseStatus: (input) =>
+      cli.getReleaseStatus(input).pipe(Effect.mapError(fail("getReleaseStatus"))),
+
+    dispatchRelease: (input) =>
+      cli.dispatchRelease(input).pipe(Effect.mapError(fail("dispatchRelease"))),
+
     getChangeRequest: (input) =>
       readChecks(input).pipe(
         Effect.map((pullRequest): ProviderChangeRequestDetail => ({
@@ -944,6 +953,9 @@ export const make = Effect.gen(function* () {
     getChangeRequestChecks: inRepository(provider.getChangeRequestChecks),
     getMergeCommitChecks: inRepository(provider.getMergeCommitChecks),
     getBaseState: inRepository(provider.getBaseState),
+    getReleaseOptions: inRepository(provider.getReleaseOptions),
+    getReleaseStatus: inRepository(provider.getReleaseStatus),
+    dispatchRelease: inRepository(provider.dispatchRelease),
     getChangeRequest: inRepository(provider.getChangeRequest),
     getChangeRequestActivity: inRepository(provider.getChangeRequestActivity),
     getReviewThreadComments: inRepository(provider.getReviewThreadComments),

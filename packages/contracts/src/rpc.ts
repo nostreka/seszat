@@ -306,6 +306,10 @@ import {
   PullRequestBaseState,
   PullRequestBaseStateInput,
   PullRequestChangeBreakdown,
+  PullRequestDispatchReleaseInput,
+  PullRequestDispatchReleaseResult,
+  PullRequestReleaseState,
+  PullRequestReleaseStateInput,
   PullRequestCommentInput,
   PullRequestCommentUpdateInput,
   PullRequestDetail,
@@ -823,6 +827,8 @@ export const WS_METHODS = {
   pullRequestsFilesViewed: "pullRequests.filesViewed",
   pullRequestsChangeBreakdown: "pullRequests.changeBreakdown",
   pullRequestsBaseState: "pullRequests.baseState",
+  pullRequestsReleaseState: "pullRequests.releaseState",
+  pullRequestsDispatchRelease: "pullRequests.dispatchRelease",
   pullRequestsSetFilesViewed: "pullRequests.setFilesViewed",
   pullRequestsRerunChecks: "pullRequests.rerunChecks",
   pullRequestsRunAction: "pullRequests.runAction",
@@ -1595,6 +1601,18 @@ const WsPullRequestsChangeBreakdownRpc = Rpc.make(WS_METHODS.pullRequestsChangeB
 const WsPullRequestsBaseStateRpc = Rpc.make(WS_METHODS.pullRequestsBaseState, {
   payload: PullRequestBaseStateInput,
   success: PullRequestBaseState,
+  error: PullRequestRpcError,
+});
+
+const WsPullRequestsReleaseStateRpc = Rpc.make(WS_METHODS.pullRequestsReleaseState, {
+  payload: PullRequestReleaseStateInput,
+  success: PullRequestReleaseState,
+  error: PullRequestRpcError,
+});
+
+const WsPullRequestsDispatchReleaseRpc = Rpc.make(WS_METHODS.pullRequestsDispatchRelease, {
+  payload: PullRequestDispatchReleaseInput,
+  success: PullRequestDispatchReleaseResult,
   error: PullRequestRpcError,
 });
 
@@ -3193,6 +3211,8 @@ export const WsPullRequestRpcGroup = RpcGroup.make(
   WsPullRequestsFilesViewedRpc,
   WsPullRequestsChangeBreakdownRpc,
   WsPullRequestsBaseStateRpc,
+  WsPullRequestsReleaseStateRpc,
+  WsPullRequestsDispatchReleaseRpc,
   WsPullRequestsSetFilesViewedRpc,
   WsPullRequestsRerunChecksRpc,
   WsPullRequestsRunActionRpc,

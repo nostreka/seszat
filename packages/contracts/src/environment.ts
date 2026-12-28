@@ -158,6 +158,7 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   threadPullRequestWatch: Schema.optionalKey(Schema.Boolean),
   pullRequestGitHubDelivery: Schema.optionalKey(Schema.Boolean),
   pullRequestBaseState: Schema.optionalKey(Schema.Boolean),
+  pullRequestReleases: Schema.optionalKey(Schema.Boolean),
   pullRequestStackActions: Schema.optionalKey(Schema.Boolean),
   projectCloneTracking: Schema.optionalKey(Schema.Boolean),
   /** Server keeps `pinned` and `archived` from project.update. Older servers drop them. */
