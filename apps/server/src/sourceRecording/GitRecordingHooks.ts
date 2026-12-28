@@ -684,7 +684,7 @@ async function outdatedHookFiles(
   return { writes, removals };
 }
 
-async function verifyLocation(input: GitRecordingHookLocation) {
+async function verifyDirectories(input: GitRecordingHookLocation) {
   const directories = await input.runGit(input.cwd, [
     "rev-parse",
     "--path-format=absolute",
@@ -694,15 +694,31 @@ async function verifyLocation(input: GitRecordingHookLocation) {
   if (directories !== `${input.gitDirectory}\n${input.gitCommonDirectory}\n`) {
     throw new Error("Git recorder location no longer matches its Git directories");
   }
-  let backend = "";
+}
+
+/** Refuses a repository the recorder cannot work in. Returns the hooks directory Git uses there. */
+async function verifyConfig(input: GitRecordingHookLocation) {
+  const values = new Map<string, string>();
   try {
-    backend = (await input.runGit(input.cwd, ["config", "--get", "extensions.refStorage"])).trim();
+    const output = await input.runGit(input.cwd, [
+      "config",
+      "--path",
+      "--null",
+      "--get-regexp",
+      "^(core\\.hookspath|extensions\\.refstorage)$",
+    ]);
+    for (const entry of output.split("\0")) {
+      const separator = entry.indexOf("\n");
+      // The last value wins, as it does for Git.
+      if (separator > 0) values.set(entry.slice(0, separator), entry.slice(separator + 1));
+    }
   } catch (error) {
-    if (!(typeof error === "object" && error !== null && "code" in error && error.code === 1))
-      throw error;
+    if (errorCode(error) !== 1) throw error;
   }
+  const backend = values.get("extensions.refstorage");
   if (backend && backend !== "files")
     throw new Error(`Unsupported Git reference backend: ${backend}`);
+  return values.get("core.hookspath");
 }
 
 export async function installGitRecordingHooks(
@@ -710,7 +726,8 @@ export async function installGitRecordingHooks(
 ): Promise<void> {
   if (HostProcess.Platform.defaultValue() === "win32")
     throw new Error("Git source recording hooks require a POSIX environment");
-  await verifyLocation(input);
+  await verifyDirectories(input);
+  await verifyConfig(input);
   await input.runGit(input.cwd, [
     "check-ref-format",
     gitRecordingRefPrefix(input.locationId) + "probe",
@@ -896,7 +913,8 @@ export async function readGitRecordingOwner(
 }
 
 /**
- * Read-only: whether this location's recorder is installed and current. Callbacks still
+ * Read-only: whether this location's recorder is installed and current. The caller has just
+ * validated the location, Git directories included. Callbacks still
  * running are not a fault here: the importer owns their evidence.
  */
 export async function checkGitRecordingHooks(
@@ -910,7 +928,6 @@ async function checkHooks(
   installing: boolean,
 ): Promise<{ ready: boolean; error: string | null }> {
   try {
-    await verifyLocation(input);
     const paths = gitRecordingHookPaths(input);
     if (!installing && (await readOptional(NodePath.join(paths.common, "operation.json"))) !== null)
       throw new Error("Git recorder installation is incomplete");
@@ -934,7 +951,7 @@ async function checkHooks(
       registered.spoolDirectory !== input.spoolDirectory
     )
       throw new Error("Git directory is bound to another source location");
-    if ((await configValues(input.runGit, input.cwd, false, true)).at(-1) !== paths.hooks)
+    if ((await verifyConfig(input)) !== paths.hooks)
       throw new Error("Effective core.hooksPath bypasses the Git recorder");
     // The persisted wrappers may name a removed immutable release. Only bless the
     // current ones, whose interpreter is checked below.
