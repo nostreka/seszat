@@ -4959,10 +4959,43 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     });
   });
 
-  const isUnreadSteer = (item: OrchestrationV2TurnItem) =>
+  const isSteer = (item: OrchestrationV2TurnItem) =>
     item.type === "user_message" &&
-    item.status === "pending" &&
     (item.inputIntent === "steer" || item.inputIntent === "promoted_queued_to_steer");
+  const isUnreadSteer = (item: OrchestrationV2TurnItem) =>
+    item.status === "pending" && isSteer(item);
+
+  // A steer's item reads completed until an adapter takes the message, so one that never left the
+  // outbox looks delivered. Once its run ended without it, it is as unread as a pending one.
+  const unsentSteers = Effect.fn("Orchestrator.unsentSteers")(function* (
+    threadId: ThreadId,
+    runIds?: ReadonlyArray<RunId>,
+  ) {
+    const unsent = yield* effectOutbox.listUnsentSteers(threadId);
+    if (unsent.length === 0) return [];
+    const { runs } = yield* projectionStore.getThreadRecords(threadId, ["runs"]);
+    const latest = latestStartedRun(runs);
+    const items: Array<OrchestrationV2TurnItem> = [];
+    for (const { messageId, cancelled } of unsent) {
+      const item = yield* projectionStore.getTurnItem({
+        threadId,
+        itemId: idAllocator.derive.userTurnItem({ messageId }),
+      });
+      if (item === null || item.status !== "completed" || !isSteer(item)) continue;
+      if (item.runId === null || (runIds !== undefined && !runIds.includes(item.runId))) continue;
+      const run = runs.find((candidate) => candidate.id === item.runId);
+      // A message with its own run was already sent on.
+      if (run === undefined || isActiveRun(run) || run.userMessageId === messageId) continue;
+      // The conversation moved on without it; sending it now would answer an old state.
+      if (latest?.id !== run.id && latest?.id !== latestRestartContinuation(runs, run).id) continue;
+      // The worker turns a steer still waiting at a completed turn into its follow-up.
+      if (!cancelled && run.status === "completed") continue;
+      if (cancelled || (yield* effectOutbox.withdrawUnsentSteer(threadId, messageId))) {
+        items.push(item);
+      }
+    }
+    return items;
+  });
 
   const requeueUnreadSteers = Effect.fn("Orchestrator.requeueUnreadSteers")(function* (
     threadId: ThreadId,
@@ -4973,7 +5006,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       turnItemStatuses: ["pending"],
       ...(runIds === undefined ? {} : { turnItemRunIds: runIds }),
     });
-    const unread = turnItems.filter(isUnreadSteer);
+    const unread = [...turnItems.filter(isUnreadSteer), ...(yield* unsentSteers(threadId, runIds))];
     if (unread.length === 0) return;
     const messageIds = unread.flatMap((item) =>
       item.type === "user_message" ? [item.messageId] : [],
