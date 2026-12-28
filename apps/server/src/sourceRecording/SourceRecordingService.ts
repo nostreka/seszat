@@ -324,6 +324,39 @@ export const layer = Layer.effect(
           result.exitCode === 0 && isOid(result.stdout.trim()) ? result.stdout.trim() : null,
         ),
       );
+    /** HEAD's commit and branch, and whether the folder matches that commit exactly. */
+    const readHead = (location: SourceLocation) =>
+      checkpoints.readHead(location.cwd).pipe(
+        // A folder whose status fails can still be recorded with a full snapshot.
+        Effect.catch(() =>
+          Effect.map(resolve(location, "HEAD"), (head) => ({ head, branch: null, clean: false })),
+        ),
+      );
+    /**
+     * The commit of `snapshotRef`, null when absent, and the branch `origin` calls its default
+     * with its commit. Null for the branch leaves other remotes and unusual refs to Git's own lookup.
+     */
+    const readBaselineRefs = Effect.fn("SourceRecordingService.readBaselineRefs")(function* (
+      location: SourceLocation,
+      snapshotRef: string,
+    ) {
+      const { stdout } = yield* command(location, [
+        "for-each-ref",
+        "--format=%(refname) %(objecttype) %(objectname) %(symref)",
+        snapshotRef,
+        "refs/remotes/origin/HEAD",
+      ]);
+      let snapshotCommit: string | null = null;
+      let target: { readonly ref: string; readonly commit: string } | null = null;
+      for (const line of stdout.split("\n")) {
+        const [ref, type, commit, symref] = line.split(" ");
+        if (type !== "commit" || commit === undefined) continue;
+        if (ref === snapshotRef) snapshotCommit = commit;
+        else if (ref === "refs/remotes/origin/HEAD" && symref?.startsWith("refs/remotes/origin/"))
+          target = { ref: symref, commit };
+      }
+      return { snapshotCommit, target };
+    });
     /** Update refs without the recorder's own hooks. */
     const updateRefs = Effect.fn("SourceRecordingService.updateRefs")(function* (
       operation: string,
@@ -914,11 +947,9 @@ export const layer = Layer.effect(
         cwd: location.cwd,
         checkpointRef: CheckpointRef.make(`${prefix(location)}${key}/snapshot`),
       };
-      if (cleanHead === null) {
-        yield* checkpoints.captureCheckpoint(input);
-      } else {
-        yield* checkpoints.captureHeadCheckpoint({ ...input, head: cleanHead });
-      }
+      if (cleanHead !== null)
+        return yield* checkpoints.captureHeadCheckpoint({ ...input, head: cleanHead });
+      yield* checkpoints.captureCheckpoint(input);
       const result = yield* resolve(location, input.checkpointRef);
       if (result === null)
         return yield* new SourceRecordingError({ message: "Source snapshot was not retained." });
@@ -1016,18 +1047,30 @@ export const layer = Layer.effect(
                 message: "Source baseline journal identity mismatch.",
               });
           } else {
-            const headCommit =
-              location.kind === "git-worktree" ? yield* resolve(location, "HEAD") : null;
-            const branch =
-              location.kind === "git-worktree"
-                ? (yield* command(
-                    location,
-                    ["symbolic-ref", "--quiet", "--short", "HEAD"],
-                    true,
-                  )).stdout.trim() || null
-                : null;
+            const isGit = location.kind === "git-worktree";
+            const [{ head: headCommit, branch, clean }, refs] = isGit
+              ? yield* Effect.all(
+                  [
+                    readHead(location),
+                    readBaselineRefs(location, `${prefix(location)}baseline-${id}/snapshot`),
+                  ],
+                  { concurrency: 2 },
+                )
+              : [
+                  { head: null, branch: null, clean: false },
+                  { snapshotCommit: null, target: null },
+                ];
+            if (refs.snapshotCommit !== null)
+              return yield* new SourceRecordingError({
+                message:
+                  "A source baseline snapshot survived without its metadata. Refusing to reinterpret it as the current working tree.",
+              });
             let targetRef = input.targetRef ?? null;
-            if (location.kind === "git-worktree" && input.targetRef === undefined) {
+            let targetCommit: string | null = null;
+            if (isGit && input.targetRef === undefined && refs.target !== null) {
+              targetRef = refs.target.ref;
+              if (input.pinnedTargetCommit === undefined) targetCommit = refs.target.commit;
+            } else if (isGit && input.targetRef === undefined) {
               const remote = yield* git
                 .resolvePrimaryRemoteName(location.cwd)
                 .pipe(Effect.orElseSucceed(() => null));
@@ -1036,10 +1079,8 @@ export const layer = Layer.effect(
                 if (name) targetRef = `refs/remotes/${remote}/${name}`;
               }
             }
-            const targetCommit =
-              targetRef && location.kind === "git-worktree"
-                ? yield* resolve(location, input.pinnedTargetCommit ?? targetRef)
-                : null;
+            if (isGit && targetRef && targetCommit === null)
+              targetCommit = yield* resolve(location, input.pinnedTargetCommit ?? targetRef);
             if (input.targetRef && targetCommit === null)
               return yield* new SourceRecordingError({
                 message: `Source target ${input.targetRef} could not be resolved.`,
@@ -1054,24 +1095,8 @@ export const layer = Layer.effect(
                       true,
                     )).stdout.trim()
                   : "";
-            const existingSnapshot =
-              location.kind === "git-worktree"
-                ? yield* resolve(location, `${prefix(location)}baseline-${id}/snapshot`)
-                : null;
-            if (existingSnapshot)
-              return yield* new SourceRecordingError({
-                message:
-                  "A source baseline snapshot survived without its metadata. Refusing to reinterpret it as the current working tree.",
-              });
-            const cleanHead =
-              location.kind === "git-worktree"
-                ? yield* checkpoints
-                    .resolveCleanHead(location.cwd)
-                    .pipe(Effect.orElseSucceed(() => null))
-                : null;
-            const snapshotHead = cleanHead === headCommit ? cleanHead : null;
             const dirtyStatus =
-              location.kind === "git-worktree" && snapshotHead === null
+              isGit && !clean
                 ? (yield* command(location, [
                     "status",
                     "--porcelain=v1",
@@ -1079,10 +1104,9 @@ export const layer = Layer.effect(
                     "--untracked-files=all",
                   ])).stdout
                 : "";
-            const snapshotCommit =
-              location.kind === "git-worktree"
-                ? yield* snapshot(location, `baseline-${id}`, snapshotHead)
-                : null;
+            const snapshotCommit = isGit
+              ? yield* snapshot(location, `baseline-${id}`, clean ? headCommit : null)
+              : null;
             baseline = {
               id,
               locationId: location.id,
@@ -1138,19 +1162,10 @@ export const layer = Layer.effect(
                 yield* importSpool(location);
                 yield* importReflog(location);
               }
-              const headCommit =
-                location.kind === "git-worktree" ? yield* resolve(location, "HEAD") : null;
-              const cleanHead =
-                location.kind === "git-worktree"
-                  ? yield* checkpoints
-                      .resolveCleanHead(location.cwd)
-                      .pipe(Effect.orElseSucceed(() => null))
-                  : null;
-              const snapshotHead = cleanHead === headCommit ? cleanHead : null;
-              const snapshotCommit =
-                location.kind === "git-worktree"
-                  ? yield* snapshot(location, id, snapshotHead)
-                  : null;
+              if (location.kind !== "git-worktree")
+                return { headCommit: null, snapshotCommit: null };
+              const { head: headCommit, clean } = yield* readHead(location);
+              const snapshotCommit = yield* snapshot(location, id, clean ? headCommit : null);
               return { headCommit, snapshotCommit };
             }),
           );

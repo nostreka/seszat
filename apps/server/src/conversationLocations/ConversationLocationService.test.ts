@@ -2162,7 +2162,12 @@ it.live(
       yield* fixture.commit({ "AGENTS.md": "first" });
       yield* submit("initial");
       const before = yield* store.current(threadId);
-      yield* fixture.commit({ "AGENTS.md": "replacement" });
+      // Only the listing knows instruction files; an imported one is looked up on its own.
+      yield* fixture.commit({
+        "AGENTS.md": "replacement",
+        "CLAUDE.md": "@docs/rule.md",
+        "docs/rule.md": "imported",
+      });
       const execute = fixture.driver.execute;
       for (const fault of ["error", "exit", "truncated", "partial"] as const) {
         let discovered = false;
@@ -2201,7 +2206,7 @@ it.live(
       yield* submit("success");
       assert.isTrue(
         (yield* store.current(threadId))!.locations[0]!.instructions.some(
-          (rule) => rule.content === "replacement",
+          (rule) => rule.content === "imported",
         ),
       );
     }).pipe(Effect.scoped, Effect.provide(managedReadLayer())),

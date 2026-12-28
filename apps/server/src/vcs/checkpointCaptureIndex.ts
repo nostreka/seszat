@@ -48,6 +48,29 @@ const hex = (value: string) => (Hash.string(value) >>> 0).toString(16).padStart(
 /** Names every capture index of a scope, whatever folder it captured. */
 export const scopeDirectoryPrefix = (scopeRefPrefix: string) => `${hex(scopeRefPrefix)}-`;
 
+/**
+ * The digest Git writes at the end of an index over all of it, entry flags included. Null when
+ * there is none.
+ */
+export const indexChecksum = Effect.fn("GitVcsDriver.checkpoints.indexChecksum")(
+  function* (fileSystem: FileSystem.FileSystem, indexPath: string) {
+    const file = yield* fileSystem.open(indexPath, { flag: "r" });
+    const { size } = yield* file.stat;
+    // Header is 12 bytes; the trailer is a SHA-1 or SHA-256 digest, read as the last 32 bytes.
+    if (size < 44n) return null;
+    const tail = yield* file.readAlloc(32, { position: size - 32n });
+    if (Option.isNone(tail) || tail.value.length !== 32) return null;
+    // `index.skipHash` writes a zero trailer, which identifies nothing.
+    if (tail.value.subarray(12).every((byte) => byte === 0)) return null;
+    return Buffer.from(tail.value).toString("hex");
+  },
+  (effect) =>
+    effect.pipe(
+      Effect.scoped,
+      Effect.orElseSucceed(() => null),
+    ),
+);
+
 export const storeRoot = (path: Path.Path, gitCommonDir: string) =>
   path.join(gitCommonDir, DIRECTORY);
 
@@ -110,24 +133,7 @@ export const make = (
   fileSystem: FileSystem.FileSystem,
   path: Path.Path,
 ) => {
-  const checksum = Effect.fn("GitVcsDriver.checkpoints.indexChecksum")(
-    function* (indexPath: string) {
-      const file = yield* fileSystem.open(indexPath, { flag: "r" });
-      const { size } = yield* file.stat;
-      // Header is 12 bytes; the trailer is a SHA-1 or SHA-256 digest, read as the last 32 bytes.
-      if (size < 44n) return null;
-      const tail = yield* file.readAlloc(32, { position: size - 32n });
-      if (Option.isNone(tail) || tail.value.length !== 32) return null;
-      // `index.skipHash` writes a zero trailer, which identifies nothing.
-      if (tail.value.subarray(12).every((byte) => byte === 0)) return null;
-      return Buffer.from(tail.value).toString("hex");
-    },
-    (effect) =>
-      effect.pipe(
-        Effect.scoped,
-        Effect.orElseSucceed(() => null),
-      ),
-  );
+  const checksum = (indexPath: string) => indexChecksum(fileSystem, indexPath);
 
   const locate = (input: {
     readonly gitCommonDir: string;
