@@ -609,6 +609,12 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
               candidate.effect_type = 'provider-turn.interrupt'
               AND active.effect_type = 'provider-turn.steer'
             )
+            -- Preparing a workspace or a delegated task can take minutes and only affects later
+            -- turns. The running turn takes a steer meanwhile.
+            AND NOT (
+              candidate.effect_type = 'provider-turn.steer'
+              AND active.effect_type IN ('conversation.location.change', 'model-routing.allocate')
+            )
             -- Capacity backoff can last days. A cancelled task can also still be waiting on
             -- disk recovery, but its allocation can no longer start a child. Let the parent
             -- proceed while the worker settles the allocation and releases any reservation.
