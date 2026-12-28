@@ -19,6 +19,7 @@ import {
 } from "@seszat/contracts";
 import { formatConversationContext } from "@seszat/shared/conversationContext";
 import * as HostProcess from "@seszat/shared/HostProcess";
+import * as NodeSqliteClient from "@seszat/shared/nodeSqliteClient";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -1340,16 +1341,18 @@ export const layer = Layer.effect(
       wrap(
         Effect.gen(function* () {
           yield* threads.getThreadRecords(threadId, []);
-          const snapshot = yield* sql.withTransaction(
-            Effect.gen(function* () {
-              return {
-                entries: yield* store.list(threadId, true),
-                desiredRevision: yield* store.latestRevision(threadId),
-                appliedRevision: yield* store.appliedRevision(threadId),
-                operations: yield* store.operations(threadId),
-              };
-            }),
-          );
+          const snapshot = yield* sql
+            .withTransaction(
+              Effect.gen(function* () {
+                return {
+                  entries: yield* store.list(threadId, true),
+                  desiredRevision: yield* store.latestRevision(threadId),
+                  appliedRevision: yield* store.appliedRevision(threadId),
+                  operations: yield* store.operations(threadId),
+                };
+              }),
+            )
+            .pipe(NodeSqliteClient.readOnly);
           const active: Array<ConversationLocationsResult["attachments"][number]> = [];
           const expiredCandidates: Array<ConversationLocationsResult["attachments"][number]> = [];
           for (const entry of snapshot.entries) {
