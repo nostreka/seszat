@@ -12,6 +12,7 @@ import {
   NoGitDownloads,
   RepositoryHooks,
 } from "../vcs/GitVcsDriver.ts";
+import { indexChecksum } from "../vcs/checkpointCaptureIndex.ts";
 import { removeEmptyDirectory } from "../vcs/removeEmptyDirectory.ts";
 import {
   httpsLoginFingerprint,
@@ -494,6 +495,18 @@ export function makeManagedRepositoryGit({
     failWith("The folder of this repository read could not be inspected."),
   );
 
+  // Every turn inspects its views again. These answers cannot change while their key is the same:
+  // a commit names its files, and an index checksum covers all entries with their flags.
+  const missingLfsFiles = new Map<string, boolean>();
+  const plainIndexes = new Map<
+    string,
+    { readonly checksum: string; readonly submodules: ReadonlyArray<string> }
+  >();
+  const remember = <Value>(answers: Map<string, Value>, key: string, value: Value) => {
+    if (answers.size >= 512) answers.clear();
+    answers.set(key, value);
+  };
+
   const isIncomplete = Effect.fnUntraced(function* (
     view: ReadonlyArray<string>,
     cwd: string,
@@ -515,11 +528,38 @@ export function makeManagedRepositoryGit({
       if (exitCode > 1) return yield* failure("Git could not search this repository's files.");
       return exitCode === 0;
     });
+    const known = missingLfsFiles.get(commitSha);
+    if (known !== undefined) return known;
     // Views keep Git LFS files as pointers. Only repositories that use LFS need the full search.
-    return (
+    const missing =
       (yield* matches("filter=lfs", ":(top,glob)**/.gitattributes")) &&
-      (yield* matches("^version https://git-lfs.github.com/spec/", ":(top)"))
+      (yield* matches("^version https://git-lfs.github.com/spec/", ":(top)"));
+    remember(missingLfsFiles, commitSha, missing);
+    return missing;
+  });
+
+  /** The view's submodules, or null when an entry is marked so that status does not look at it. */
+  const readIndex = Effect.fnUntraced(function* (admin: string, cwd: string) {
+    const indexPath = path.join(admin, "index");
+    const checksum = yield* indexChecksum(fs, indexPath);
+    const known = plainIndexes.get(admin);
+    if (checksum !== null && known?.checksum === checksum) return known.submodules;
+    const index = yield* run(
+      cwd,
+      ["--git-dir", admin, "--work-tree", cwd, "ls-files", "-v", "--stage", "-z"],
+      { timeoutMs: 120_000, maxOutputBytes: MAX_LISTING_BYTES },
     );
+    if (index.exitCode !== 0) return null;
+    const submodules: Array<string> = [];
+    for (const entry of index.stdout.split("\0")) {
+      if (entry === "") continue;
+      if (!entry.startsWith("H ")) return null;
+      if (entry.startsWith("H 160000 ")) submodules.push(entry.slice(entry.indexOf("\t") + 1));
+    }
+    // An index replaced during the listing would pair one's checksum with the other's entries.
+    if (checksum !== null && (yield* indexChecksum(fs, indexPath)) === checksum)
+      remember(plainIndexes, admin, { checksum, submodules });
+    return submodules;
   });
 
   /**
@@ -563,17 +603,8 @@ export function makeManagedRepositoryGit({
       return invalid;
 
     // Status trusts entries marked skip-worktree or assume-unchanged without looking at the files.
-    const index = yield* run(cwd, [...view, "ls-files", "-v", "--stage", "-z"], {
-      timeoutMs: 120_000,
-      maxOutputBytes: MAX_LISTING_BYTES,
-    });
-    if (index.exitCode !== 0) return invalid;
-    const submodules: Array<string> = [];
-    for (const entry of index.stdout.split("\0")) {
-      if (entry === "") continue;
-      if (!entry.startsWith("H ")) return invalid;
-      if (entry.startsWith("H 160000 ")) submodules.push(entry.slice(entry.indexOf("\t") + 1));
-    }
+    const submodules = yield* readIndex(admin, cwd);
+    if (submodules === null) return invalid;
     return {
       state: extra ? ("extra" as const) : ("clean" as const),
       incomplete: yield* isIncomplete(view, cwd, commitSha, submodules),

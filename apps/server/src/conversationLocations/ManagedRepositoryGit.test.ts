@@ -266,6 +266,8 @@ test("checks out exactly the commit and notices every change to the view", (f) =
     ];
     for (const change of changes) {
       const cwd = yield* open();
+      // Seen clean before, as on every turn, so nothing remembered may hide the change.
+      assert.deepEqual(yield* inspect(cwd), { state: "clean", incomplete: false });
       change(cwd);
       assert.deepEqual(yield* inspect(cwd), invalid, String(change));
     }
