@@ -61,6 +61,7 @@ export const CodexProviderCapabilities = {
     supportsNativeResume: true,
     supportsActiveSteering: true,
     activeSteeringDuringCompaction: true,
+    reportsSteerReads: true,
     supportsSteeringByInterruptRestart: true,
     supportsQueuedMessages: true,
     terminalStatusQuality: "strong",

@@ -766,6 +766,21 @@ it.effect.each([
       const records = yield* threadManagement.getThreadRecords(threadId, ["runs", "messages"]);
       const taskMessage = records.messages.find((message) => message.scheduledTaskId === task.id)!;
       const trackedRun = records.runs.find((run) => run.id === taskMessage.runId)!;
+      if (outcome.mode === "auto") {
+        // The run ends below by hand, so let the turn read the steer first.
+        yield* threadManagement
+          .streamStoredEventsFrom({ threadId, afterSequence: 0, eventType: "turn-item.updated" })
+          .pipe(
+            Stream.filter(
+              ({ event }) =>
+                event.type === "turn-item.updated" &&
+                event.payload.type === "user_message" &&
+                event.payload.messageId === taskMessage.id &&
+                event.payload.status === "completed",
+            ),
+            Stream.runHead,
+          );
+      }
 
       assert.isTrue((yield* service.list()).tasks[0]?.lastRunInProgress);
 

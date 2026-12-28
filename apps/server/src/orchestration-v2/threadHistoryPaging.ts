@@ -1167,8 +1167,8 @@ function pendingRequestIdsOf(
   );
 }
 
-// Clients build the answer panel of an open question or approval from its row,
-// and a run that kept working pushes that row out of the newest turns.
+// Clients build the answer panel of an open question or approval from its row, and keep a steer
+// by the composer until the agent reads it. A run that kept working pushes both out of the newest turns.
 function isRetainedDependency(
   item: OrchestrationV2TurnItem,
   pendingRequestIds: ReadonlySet<string>,
@@ -1176,7 +1176,10 @@ function isRetainedDependency(
   return (
     item.type === "run_interrupt_request" ||
     ((item.type === "user_input_request" || item.type === "approval_request") &&
-      pendingRequestIds.has(String(item.requestId)))
+      pendingRequestIds.has(String(item.requestId))) ||
+    (item.type === "user_message" &&
+      item.status === "pending" &&
+      (item.inputIntent === "steer" || item.inputIntent === "promoted_queued_to_steer"))
   );
 }
 

@@ -4965,8 +4965,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const isUnreadSteer = (item: OrchestrationV2TurnItem) =>
     item.status === "pending" && isSteer(item);
 
-  // A steer's item reads completed until an adapter takes the message, so one that never left the
-  // outbox looks delivered. Once its run ended without it, it is as unread as a pending one.
+  // Where the provider reports no reads, a steer's item starts completed, so one that never left
+  // the outbox looks delivered. Once its run ended without it, it is as unread as a pending one.
   const unsentSteers = Effect.fn("Orchestrator.unsentSteers")(function* (
     threadId: ThreadId,
     runIds?: ReadonlyArray<RunId>,
@@ -5015,6 +5015,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       messageIds,
     });
     const firstSteers = yield* effectOutbox.firstSteers(threadId, messageIds);
+    const waiting = new Set(
+      (yield* effectOutbox.listUnsentSteers(threadId)).flatMap((steer) =>
+        steer.cancelled ? [] : [steer.messageId],
+      ),
+    );
     const placed = [];
     for (const item of unread) {
       const run = projection.runs.find((candidate) => candidate.id === item.runId);
@@ -5031,6 +5036,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         (yield* awaitsCheckpointCapture(run))
       ) {
         continue;
+      }
+      if (waiting.has(message.id)) {
+        // The worker turns a steer still waiting at a completed turn into its follow-up.
+        if (run.status === "completed") continue;
+        yield* effectOutbox.withdrawUnsentSteer(threadId, message.id);
       }
       // Stop drops a steer it reached; say so, as the adapter does for steers it still held.
       if (yield* projectionStore.hasRunInterruptRequest(threadId, run.id)) {
@@ -9219,6 +9229,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         readonly providerInstanceId: ProviderInstanceId;
         readonly modelSwitch?: OrchestrationV2ModelSwitch | undefined;
         readonly ordinal?: number;
+        /** The adapter completes the item once the agent read it. */
+        readonly unread?: boolean;
       }) {
         const message: OrchestrationV2ConversationMessage = {
           ...(input.reactionItemIds ? { reactionItemIds: input.reactionItemIds } : {}),
@@ -9267,10 +9279,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           nativeItemRef: null,
           parentItemId: null,
           ordinal: messageInput.ordinal ?? (yield* nextTurnItemOrdinal(input.projection)),
-          status: "completed",
+          status: messageInput.unread ? "pending" : "completed",
           title: null,
           startedAt: now,
-          completedAt: now,
+          completedAt: messageInput.unread ? null : now,
           updatedAt: now,
           type: "user_message",
           messageId: input.messageId,
@@ -9390,6 +9402,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         providerTurnId: providerTurn.id,
         providerThreadId: providerThread.id,
         providerInstanceId: targetRun.providerInstanceId,
+        // Wakes keep their own delivery record.
+        unread:
+          session.providerSession.capabilities.turns.reportsSteerReads === true &&
+          input.delegatedCompletion === undefined &&
+          input.notification === undefined,
       });
       yield* Ref.update(input.effects, (existing) => [
         ...existing,
@@ -23417,7 +23434,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     hasUnsettledCheckpointCapture,
     hasUnreadSteer: Effect.fn("Orchestrator.hasUnreadSteer")(
       function* (threadId: ThreadId, messageId: MessageId) {
-        // The item starts completed. A provider that buffers the steer marks it pending during delivery.
+        // An item starts completed unless the provider reports reads, so ask the outbox as well.
         if ((yield* effectOutbox.listUnsettledSteerEffectIds(threadId, messageId)).length > 0) {
           return true;
         }

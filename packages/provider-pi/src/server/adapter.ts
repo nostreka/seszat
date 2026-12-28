@@ -2910,15 +2910,19 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
               !pendingPromptResponses.some(
                 (pending) => pending.providerTurnId === responseTurn.providerTurn.id,
               );
+            if (pendingPrompt?.messageId !== undefined && responseTurn !== null) {
+              const queued =
+                event["success"] === true &&
+                recordString(recordField(event, "data"), "disposition") === "queued";
+              if (queued) responseTurn.unreadSteers.push(pendingPrompt.messageId);
+              // Pi took a steer it did not queue at once, and never reads one it rejected.
+              yield* emitSteerStatus(
+                responseTurn,
+                pendingPrompt.messageId,
+                queued ? "pending" : "completed",
+              );
+            }
             if (event["success"] === true) {
-              if (
-                pendingPrompt?.messageId !== undefined &&
-                responseTurn !== null &&
-                recordString(recordField(event, "data"), "disposition") === "queued"
-              ) {
-                responseTurn.unreadSteers.push(pendingPrompt.messageId);
-                yield* emitSteerStatus(responseTurn, pendingPrompt.messageId, "pending");
-              }
               // Consumed input may emit no agent_settled; probe idle behind preceding native events.
               if (
                 responseTurn !== null &&
@@ -4426,6 +4430,8 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
                     providerTurnId: turn.providerTurn.id,
                     kind: "steer",
                   });
+                  // Pi answers a compaction without reporting it as read.
+                  yield* emitSteerStatus(turn, steerInput.message.messageId, "completed");
                 } else if (payload !== null) {
                   yield* sendPrompt({
                     providerTurnId: turn.providerTurn.id,
