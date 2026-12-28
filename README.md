@@ -23,6 +23,7 @@ We built Seszat to give developers that foundation as a standalone service. We�
 - **Give a conversation its own tools.** Register an agent with `client.applicationAgents.register` and pass `applicationAgentId` to `client.threads.create`. Use the registration’s `bind` method for an existing thread.
 - **Delegate across machines.** An agent can hand a task to another agent on the same host or a paired host, follow up with the same agent, and collect the result. The receiving host chooses a model under its own routing rules.
 - **Share a browser tab across clients.** An agent’s `preview_open` uses the owner’s connected desktop browser or their paired remote Firefox. A client can call `preview.open` with `runtime: "server"` to open an isolated browser on the server. Agents can work in the tabs it opens. Use `preview.list` and `subscribePreviewEvents` to find tabs, including those opened by local subagents. Connect to `/api/preview-stream/ws` to watch or take control. Private control hides the page from agents and other viewers. Disconnecting keeps the agent paused until you explicitly release control.
+- **Give someone a temporary link to a development server.** Where the embedding application publishes them, `devLinks.create` opens one loopback HTTP port to anyone who has the link, for 24 hours or until revoked. See [Public links to a development server](#public-links-to-a-development-server).
 
 A single host stores history in SQLite and can run on its own. Seszat sends no product telemetry. Model providers and tools you authorize may still send data to their own services.
 
@@ -220,6 +221,20 @@ An optional shared service can supply preferences and coordinate allocations. It
 An application that embeds Seszat can keep the preferences itself. It passes `settingsService` in its host layers, which returns a loopback origin and a token, and serves `/v1/preferences` there. A response adds `record`, a stable ID, and requests then carry `?record=<id>&after=<revision>`. The application answers 204 when nothing changed and 409 for another record. Writes carry `at` (when the edit was made) and `seen` (the last revision its server had), so a late edit from an offline computer need not replace a newer one.
 
 Nothing is shared until the owner runs `seszat settings-sync connect --host`. A running server joins within a minute, and stops as soon after `settings-sync disconnect`. When it joins, it compares its provider, model, keybinding and worktree preferences with the record. If any differ, it changes nothing and `settings-sync status` lists them (`--json` for the application). Connect again with `--use shared` or `--use local` to choose. Disconnect from another service first and restart the server once. Model policy, sign-ins, paths and execution permissions are never part of the record.
+
+## Public links to a development server
+
+A public link opens one HTTP port on the host's loopback to anyone who has the link, in any browser and without signing in. It works for 24 hours or until it is revoked. Nothing else on the host can be reached through it, and Seszat's own port is refused. The page must use relative addresses for its API and hot reload.
+
+Seszat keeps the list and decides every connection. The embedding application owns the public transport. It passes `devLinks` in its host layers, publishes the list on its gateway and opens connections through the `dial` function it receives (see `HostDevLinksContext` in `apps/server/src/HostExtension.ts`). Without it, the environment does not advertise the `devLinks` capability and agents do not see the tools.
+
+- `client.rpc("devLinks.create", { threadId, port, path })` returns the link. Another call for the same thread and port returns the same link with the new path and does not extend it. A host has at most 16 links.
+- `client.rpc("devLinks.revoke", { id })` closes open connections at once, even while the gateway is unreachable.
+- `client.subscribe("devLinks.subscribe", {})` streams the list and whether the gateway is connected.
+
+These calls need the `orchestration:operate` scope, also to read the list, because the URL is the credential. Only the environment owner's clients can make them. Other people on the host, guests and linked environments cannot. Agents in the owner's own conversations have `share_dev_server` and `stop_sharing_dev_server` for that conversation's links.
+
+Links survive a server restart, and a stopped development server keeps its link. Settling, archiving or deleting the thread ends its links. Turning off `enablePreviewTunnel`, or a managed policy that does, closes connections and refuses new ones until it is on again.
 
 ## Personal Work for an assistant
 

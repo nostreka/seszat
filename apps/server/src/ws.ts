@@ -202,6 +202,7 @@ import * as Workflows from "./workflows/Workflows.ts";
 import * as WorkflowRuntime from "./workflows/WorkflowRuntime.ts";
 import * as SecretRequests from "./secrets/SecretRequests.ts";
 import * as GuestShareService from "./guest/GuestShareService.ts";
+import * as DevLinks from "./preview/DevLinks.ts";
 import {
   SHELL_EVENT_BATCH_SIZE,
   applyShellStreamWireOptions,
@@ -2195,6 +2196,7 @@ export const layerWsRpc = (
         new WorkflowRequestError({ message: error.message });
       const secretRequests = yield* SecretRequests.SecretRequests;
       const guestShares = yield* GuestShareService.GuestShareService;
+      const devLinks = yield* DevLinks.DevLinks;
       const pullRequests = yield* PullRequestService.PullRequestService;
       const issues = yield* IssueService.IssueService;
       const threadIssues = yield* ThreadIssueService.ThreadIssueService;
@@ -3820,6 +3822,12 @@ export const layerWsRpc = (
           Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
             Effect.andThen(guestShares.create(input)),
           ),
+        [WS_METHODS.devLinksCreate]: (input) =>
+          Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
+            Effect.andThen(devLinks.create(input)),
+          ),
+        [WS_METHODS.devLinksRevoke]: (input) => devLinks.revoke(input.id),
+        [WS_METHODS.devLinksSubscribe]: () => devLinks.subscribe,
         [WS_METHODS.secretsAnswerRequest]: (input) =>
           Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
             Effect.andThen(secretRequests.answer(input)),
@@ -5431,6 +5439,7 @@ export const layer = Layer.unwrap(
       yield* secrets.getOrCreateRandom("browser-operator", 32),
     );
     const previewTunnel = yield* PreviewTunnel;
+    const devLinks = yield* DevLinks.DevLinks;
     const verifyThreadRead = makeThreadReadVerifier(
       yield* secrets.getOrCreateRandom("thread-read-operator", 32),
     );
@@ -5579,6 +5588,7 @@ export const layer = Layer.unwrap(
               Layer.provide(Layer.succeed(PeerLinks.PeerLinks, peerLinks)),
               Layer.provide(Layer.succeed(PeerLinkRequests.PeerLinkRequests, peerLinkRequests)),
               Layer.provide(Layer.succeed(PeerThreadRelay.PeerThreadRelay, peerThreadRelay)),
+              Layer.provide(Layer.succeed(DevLinks.DevLinks, devLinks)),
               Layer.provide(Layer.succeed(PeerClientPairing.PeerClientPairing, peerClientPairing)),
               Layer.provide(Layer.succeed(ThreadHandoff.ThreadHandoff, threadHandoff)),
               Layer.provide(

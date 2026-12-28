@@ -176,6 +176,81 @@ describe("RPC scope middleware", () => {
   );
 });
 
+it.effect("lets the owner's operating sessions use dev links, not readers or other people", () =>
+  Effect.gen(function* () {
+    const tested = [
+      WS_METHODS.devLinksCreate,
+      WS_METHODS.devLinksRevoke,
+      WS_METHODS.devLinksSubscribe,
+    ] as const;
+    const group = WsRpcGroup.omit(
+      ...[...WsRpcGroup.requests.keys()].filter(
+        (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, (typeof tested)[number]> =>
+          !(tested as ReadonlyArray<string>).includes(tag),
+      ),
+    );
+    const input = { threadId: ThreadId.make("thread:dev"), port: 3000 };
+    const link = {
+      ...input,
+      id: "link",
+      url: "https://label.link.example.test/",
+      path: "/",
+      createdAt: "2026-12-28T08:00:00.000Z",
+      expiresAt: "2026-12-29T08:00:00.000Z",
+    };
+    const snapshot = { available: true, online: true, links: [link] };
+    const handled: Array<string> = [];
+    const handlers = group.toLayer({
+      [WS_METHODS.devLinksCreate]: () =>
+        Effect.sync(() => {
+          handled.push("create");
+          return link;
+        }),
+      [WS_METHODS.devLinksRevoke]: () => Effect.sync(() => void handled.push("revoke")),
+      [WS_METHODS.devLinksSubscribe]: () =>
+        Stream.sync(() => {
+          handled.push("subscribe");
+          return snapshot;
+        }),
+    });
+    const clientWith = (...access: Parameters<typeof RpcAuthorization.layer>) =>
+      RpcTest.makeClient(group).pipe(
+        Effect.provide(Layer.merge(handlers, RpcAuthorization.layer(...access))),
+      );
+    const operate = [AuthOrchestrationReadScope, AuthOrchestrationOperateScope];
+
+    const reader = yield* clientWith([AuthOrchestrationReadScope]);
+    // Another admitted person holds the same scopes, even for a thread of their own.
+    const person = yield* clientWith(operate, {
+      checkAccess: () => Effect.succeed({ sees: true, owns: true }),
+    });
+    for (const [client, requiredPermission] of [
+      [reader, AuthOrchestrationOperateScope],
+      [person, AuthEnvironmentMaintainScope],
+    ] as const) {
+      const refused = { _tag: "EnvironmentAuthorizationError", requiredPermission };
+      expect(yield* client[WS_METHODS.devLinksCreate](input).pipe(Effect.flip)).toMatchObject(
+        refused,
+      );
+      expect(
+        yield* client[WS_METHODS.devLinksRevoke]({ id: "link" }).pipe(Effect.flip),
+      ).toMatchObject(refused);
+      expect(
+        yield* client[WS_METHODS.devLinksSubscribe]({}).pipe(Stream.runCollect, Effect.flip),
+      ).toMatchObject(refused);
+    }
+    expect(handled).toEqual([]);
+
+    const owner = yield* clientWith(operate);
+    expect(yield* owner[WS_METHODS.devLinksCreate](input)).toEqual(link);
+    yield* owner[WS_METHODS.devLinksRevoke]({ id: "link" });
+    expect(
+      Array.from(yield* owner[WS_METHODS.devLinksSubscribe]({}).pipe(Stream.runCollect)),
+    ).toEqual([snapshot]);
+    expect(handled).toEqual(["create", "revoke", "subscribe"]);
+  }).pipe(Effect.scoped),
+);
+
 it.effect("allows issue reads but requires a source-control grant before commenting", () =>
   Effect.gen(function* () {
     const tested = [WS_METHODS.issuesList, WS_METHODS.issuesComment] as const;

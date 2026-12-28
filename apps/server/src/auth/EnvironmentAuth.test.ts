@@ -446,6 +446,33 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
       }).pipe(Effect.provide(layerEnvironmentAuth({ mode: "web", host: "192.168.1.50" }))),
     );
 
+    // Its scopes match an owner's client, so this alone keeps the WebSocket API from a linked host.
+    it.effect("refuses a linked environment's session on the WebSocket API", () =>
+      Effect.gen(function* () {
+        const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+        const link = yield* serverAuth.issueMcpClientSession({
+          label: "Seszat · A",
+          access: "full-access",
+          peerLink: true,
+          client: requestMetadata,
+        });
+        const { ticket } = yield* serverAuth.issueWebSocketTicket(link);
+        const host = "192.168.1.50:3773";
+        for (const request of [
+          { url: "/ws", cookies: {}, headers: { host, authorization: `Bearer ${link.token}` } },
+          { url: `/ws?wsTicket=${Redacted.value(ticket)}`, cookies: {}, headers: { host } },
+        ]) {
+          const refused = yield* serverAuth
+            .authenticateWebSocketUpgrade(request as never, "rpc")
+            .pipe(Effect.flip);
+          expect(refused).toMatchObject({
+            _tag: "ServerAuthInvalidCredentialError",
+            diagnostic: "MCP client sessions are only accepted by the MCP endpoint.",
+          });
+        }
+      }).pipe(Effect.provide(layerEnvironmentAuth({ mode: "web", host: "192.168.1.50" }))),
+    );
+
     it.effect("keeps a requested MCP client lifetime past the sign-in default", () =>
       Effect.gen(function* () {
         const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;

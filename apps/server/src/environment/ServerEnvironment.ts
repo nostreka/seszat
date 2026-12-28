@@ -18,6 +18,7 @@ import * as Schema from "effect/Schema";
 
 import packageJson from "../../package.json" with { type: "json" };
 import * as ServerConfig from "../config.ts";
+import { HostDevLinks } from "../HostExtension.ts";
 import { databaseMigrationHead } from "../persistence/databaseMigrationHead.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -200,6 +201,7 @@ export const make = Effect.gen(function* () {
 
   const databaseMigration = databaseMigrationHead(serverConfig.dbPath);
   const windowsDrivePaths = yield* opensWindowsDrivePaths();
+  const publishesDevLinks = (yield* HostDevLinks) !== undefined;
   const baseDescriptor: Omit<ExecutionEnvironmentDescriptor, "label" | "platform"> = {
     environmentId,
     serverVersion: packageJson.version,
@@ -291,6 +293,7 @@ export const make = Effect.gen(function* () {
       voicePcm16: true,
       dictationChoice: true,
       serverBrowser: true,
+      ...(publishesDevLinks ? { devLinks: true } : {}),
       peerLinks: true,
       threadHandoffBlocked: true,
       threadHandoffReservation: true,

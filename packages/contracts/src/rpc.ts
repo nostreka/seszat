@@ -296,6 +296,13 @@ import {
   GuestShareCreateInput,
   GuestShareCreateResult,
 } from "./guestShare.ts";
+import {
+  DevLink,
+  DevLinkCreateInput,
+  DevLinkError,
+  DevLinkRevokeInput,
+  DevLinksSnapshot,
+} from "./devLinks.ts";
 import { PullRequestReviewGuideResult } from "./pullRequestReviewGuide.ts";
 import {
   PullRequestActionInput,
@@ -804,6 +811,9 @@ export const WS_METHODS = {
   secretsAnswerRequest: "secrets.answerRequest",
   secretsStorePasted: "secrets.storePasted",
   guestShareCreate: "guestShare.create",
+  devLinksCreate: "devLinks.create",
+  devLinksRevoke: "devLinks.revoke",
+  devLinksSubscribe: "devLinks.subscribe",
   scheduledTasksListWebhookDeliveries: "scheduledTasks.listWebhookDeliveries",
   scheduledTasksGetWebhookDelivery: "scheduledTasks.getWebhookDelivery",
 
@@ -2995,6 +3005,24 @@ const WsGuestShareCreateRpc = Rpc.make(WS_METHODS.guestShareCreate, {
   error: Schema.Union([GuestShareCreateError, EnvironmentAuthorizationError]),
 });
 
+const WsDevLinksCreateRpc = Rpc.make(WS_METHODS.devLinksCreate, {
+  payload: DevLinkCreateInput,
+  success: DevLink,
+  error: Schema.Union([DevLinkError, EnvironmentAuthorizationError]),
+});
+
+const WsDevLinksRevokeRpc = Rpc.make(WS_METHODS.devLinksRevoke, {
+  payload: DevLinkRevokeInput,
+  error: EnvironmentAuthorizationError,
+});
+
+const WsDevLinksSubscribeRpc = Rpc.make(WS_METHODS.devLinksSubscribe, {
+  payload: Schema.Struct({}),
+  success: DevLinksSnapshot,
+  error: EnvironmentAuthorizationError,
+  stream: true,
+});
+
 const WsSecretsAnswerRequestRpc = Rpc.make(WS_METHODS.secretsAnswerRequest, {
   payload: SecretRequestAnswerInput,
   error: Schema.Union([SecretRequestError, EnvironmentAuthorizationError]),
@@ -3092,6 +3120,9 @@ export const WsServerRpcGroup = RpcGroup.make(
   WsIssueTrackersConnectRpc,
   WsIssueTrackersBindProjectRpc,
   WsGuestShareCreateRpc,
+  WsDevLinksCreateRpc,
+  WsDevLinksRevokeRpc,
+  WsDevLinksSubscribeRpc,
   WsServerProbeRpc,
   WsServerGetConfigRpc,
   WsServerRefreshProvidersRpc,

@@ -6,6 +6,7 @@ import { NodeHttpServer } from "@effect/platform-node";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  DevLinkError,
   AuthPersonClientScopes,
   AuthSessionId,
   DeviceId,
@@ -88,6 +89,8 @@ import * as McpToolAccessTestkit from "./McpToolAccess.testkit.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
 import * as PreviewAutomationBroker from "./PreviewAutomationBroker.ts";
 import { OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
+import { HostDevLinks } from "../HostExtension.ts";
+import * as DevLinks from "../preview/DevLinks.ts";
 import { PreviewToolkit } from "./toolkits/preview/tools.ts";
 import { PreviewControlsToolkit } from "./toolkits/previewControls/tools.ts";
 import { ProjectToolkit } from "./toolkits/project/tools.ts";
@@ -526,6 +529,85 @@ it.effect("tells a thread started from another computer why it cannot use the ow
     }
     expect(requests).toEqual([]);
   }).pipe(Effect.provide(makeLayerTest(linkedThreads)));
+});
+
+// Catches the public link tools reaching a server that cannot publish, a subagent, or another
+// conversation's links.
+it.effect("shares dev servers only from the owner's own conversation, where links exist", () => {
+  const link = (id: string, thread: ThreadId, port: number) => ({
+    id,
+    url: `https://${id}.link.example.test/`,
+    threadId: thread,
+    port,
+    path: "/",
+    createdAt: "2026-12-28T08:00:00.000Z",
+    expiresAt: "2026-12-29T08:00:00.000Z",
+  });
+  const revoked: Array<string> = [];
+  const layer = McpHttpServer.layerDevLinksToolkit.pipe(
+    Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+    Layer.provideMerge(McpToolAccessTestkit.liveThreadsLayer),
+    Layer.provideMerge(
+      Layer.mock(DevLinks.DevLinks)({
+        create: ({ threadId: id, port }) =>
+          port === 1
+            ? Effect.fail(new DevLinkError({ reason: "not_listening" }))
+            : Effect.succeed(link("new", id, port)),
+        list: Effect.succeed([
+          link("mine", threadId, 3000),
+          link("other", ThreadId.make("thread-other"), 3000),
+        ]),
+        revoke: (id) => Effect.sync(() => void revoked.push(id)),
+      }),
+    ),
+  );
+  const names = Effect.map(McpServer.McpServer, (server) =>
+    server.tools.map(({ tool }) => tool.name),
+  );
+  return Effect.gen(function* () {
+    expect(yield* names.pipe(Effect.provide(layer))).toEqual([]);
+    yield* Effect.gen(function* () {
+      expect(yield* names).toEqual(["share_dev_server", "stop_sharing_dev_server"]);
+      expect((yield* callTool("share_dev_server", { port: 3000 })).structuredContent).toEqual({
+        id: "new",
+        url: "https://new.link.example.test/",
+        expiresAt: "2026-12-29T08:00:00.000Z",
+      });
+      expect(JSON.stringify(yield* callTool("share_dev_server", { port: 1 }))).toContain(
+        "Nothing is listening",
+      );
+      const stopped = yield* callTool("stop_sharing_dev_server", { port: 3000 });
+      expect(stopped.structuredContent).toEqual({ stoppedPorts: [3000] });
+      expect(
+        (yield* callTool("stop_sharing_dev_server", { id: "other" })).structuredContent,
+      ).toEqual({ stoppedPorts: [] });
+      expect(revoked).toEqual(["mine"]);
+
+      const server = yield* McpServer.McpServer;
+      const child = yield* server
+        .callTool({ name: "share_dev_server", arguments: { port: 3000 } })
+        .pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, {
+            ...invocation,
+            thread: { ...invocation.thread, subagent: true },
+          }),
+          Effect.provideService(McpSchema.McpServerClient, client),
+        );
+      expect(child.isError).toBe(true);
+      expect(JSON.stringify(child.content)).toContain("asks its parent");
+    }).pipe(
+      Effect.provide(
+        layer.pipe(
+          Layer.provide(
+            Layer.succeed(HostDevLinks, () => ({
+              publish: async () => ({ host: "link.example.test" }),
+              close: () => {},
+            })),
+          ),
+        ),
+      ),
+    );
+  });
 });
 
 // Catches a dev server missing remote Firefox while no desktop is authorized, or overriding one that is.

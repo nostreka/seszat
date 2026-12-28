@@ -43,6 +43,40 @@ export class HostSettingsServiceReader extends Context.Reference<
   () => HostSettingsService | undefined
 >("seszat/HostSettingsServiceReader", { defaultValue: () => () => undefined }) {}
 
+/** One public link to a development server on this machine. `label` is its only secret; never log it. */
+export interface HostDevLink {
+  readonly id: string;
+  readonly label: string;
+  readonly port: number;
+  readonly expiresAt: number;
+}
+
+export interface HostDevLinksPublisher {
+  /**
+   * Full replacement of the published list. Resolves with the current public host once the gateway
+   * accepted it, e.g. "link.nostreka.org"; an empty list disconnects. Rejects with an Error whose
+   * `code` is "unavailable" | "forbidden".
+   */
+  readonly publish: (links: ReadonlyArray<HostDevLink>) => Promise<{ readonly host: string }>;
+  readonly close: () => void;
+}
+
+export interface HostDevLinksContext {
+  /**
+   * One raw connection to the link's loopback port. Refuses a revoked/expired/unknown id, the
+   * server's own port and a disabled preview tunnel, with a `DevLinkError` whose `reason` says
+   * which. The stream is destroyed when the link ends.
+   */
+  readonly dial: (linkId: string, signal: AbortSignal) => Promise<import("node:stream").Duplex>;
+  /** Gateway connection went up or down. The host reconnects by itself with the last published list. */
+  readonly onStatus: (online: boolean) => void;
+}
+
+/** Undefined where nothing publishes links, which hides the feature. */
+export class HostDevLinks extends Context.Reference<
+  ((context: HostDevLinksContext) => HostDevLinksPublisher) | undefined
+>("seszat/HostDevLinks", { defaultValue: () => undefined }) {}
+
 // Only the embedding executable supplies these layers. Standalone launches never
 // resolve code from the user's working directory, environment or saved settings.
 export interface HostLayers {
@@ -51,6 +85,8 @@ export interface HostLayers {
   readonly settingsService?: () => HostSettingsService | undefined;
   /** Finish locally recorded revocations before recovery starts. Return the shutdown hook. */
   readonly peerSessions?: (sessions: HostPeerSessions) => Promise<() => void>;
+  /** Called once per server start. Without it, public links to development servers are unavailable. */
+  readonly devLinks?: (context: HostDevLinksContext) => HostDevLinksPublisher;
   readonly routes?: Layer.Layer<never, never, HostServices | HttpRouter.HttpRouter>;
   readonly tools?: (
     register: typeof McpHttpServer.seszatToolkitRegistration,
