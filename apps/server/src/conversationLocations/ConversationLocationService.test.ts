@@ -297,6 +297,7 @@ function makeHarness(
           settledScratchRoot: Effect.succeedSome(root),
           ensureScratchProject: Effect.succeed({ projectId: ProjectId.make("project:scratch") }),
           isScratchProject: (projectId) => Effect.succeed(projectId === "project:scratch"),
+          isThreadScratchFolder: (folder) => Effect.succeed(path.dirname(folder) === root),
           folderForThread: ({ threadId }) =>
             Effect.succeedSome(path.join(root, encodeURIComponent(threadId))),
           namedProjectsRoot: path.join(root, "projects"),

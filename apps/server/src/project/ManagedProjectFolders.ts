@@ -135,6 +135,11 @@ export class ManagedProjectFolders extends Context.Service<
     readonly settledScratchRoot: Effect.Effect<Option.Option<string>>;
     readonly ensureScratchProject: Effect.Effect<{ readonly projectId: ProjectId }, ScratchError>;
     readonly isScratchProject: (projectId: ProjectId) => Effect.Effect<boolean>;
+    /** Only a direct child of the scratch root used for this thread's owner. */
+    readonly isThreadScratchFolder: (
+      folder: string,
+      ownerSubject: string | null | undefined,
+    ) => Effect.Effect<boolean, OwnerUsers.OwnerUserMissingError>;
     /**
      * `ownerSubject` is whose thread it is. An owner with their own Linux user gets the folder
      * in their home, created as them; anyone else's is in this server's scratch folder.
@@ -408,6 +413,22 @@ const make = Effect.gen(function* () {
       ),
     );
 
+  const scratchOwner = (subject: string | null | undefined) =>
+    Option.isSome(ownerUsers) && ownerUsers.value.configured
+      ? ownerUsers.value.forOwner(subject)
+      : Effect.undefined;
+
+  const isThreadScratchFolder: ManagedProjectFolders["Service"]["isThreadScratchFolder"] =
+    Effect.fnUntraced(function* (folder, ownerSubject) {
+      const owner = yield* scratchOwner(ownerSubject);
+      if (owner === undefined)
+        return yield* isScratchFolder(fileSystem, path, config.baseDir, folder);
+      return (
+        path.resolve(folder) === folder &&
+        path.dirname(folder) === OwnerUsers.ownerScratchRoot(owner)
+      );
+    });
+
   const folderForThread: ManagedProjectFolders["Service"]["folderForThread"] = Effect.fn(
     "ManagedProjectFolders.folderForThread",
   )(function* (input) {
@@ -418,14 +439,9 @@ const make = Effect.gen(function* () {
     const date = DateTime.formatIso(yield* DateTime.now).slice(0, 10);
     const words = folderWords(input.text);
     const id = input.threadId.toLowerCase().replace(/[^a-z0-9]/g, "");
-    const owner =
-      Option.isNone(ownerUsers) || !ownerUsers.value.configured
-        ? undefined
-        : yield* ownerUsers.value
-            .forOwner(input.ownerSubject)
-            .pipe(
-              Effect.mapError((cause) => new ScratchFolderError({ folder: root.value, cause })),
-            );
+    const owner = yield* scratchOwner(input.ownerSubject).pipe(
+      Effect.mapError((cause) => new ScratchFolderError({ folder: root.value, cause })),
+    );
     if (owner !== undefined && Option.isSome(ownerUsers)) {
       const ownerRoot = OwnerUsers.ownerScratchRoot(owner);
       // The same names as below; their user creates the folder, so it is theirs to write.
@@ -589,6 +605,7 @@ const make = Effect.gen(function* () {
     settledScratchRoot,
     ensureScratchProject,
     isScratchProject,
+    isThreadScratchFolder,
     folderForThread,
     namedProjectsRoot,
     createNamedProject,

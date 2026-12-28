@@ -128,16 +128,19 @@ export const pack = Effect.fn("HandoffScratch.pack")(
   }),
 );
 
-export const unpack = Effect.fn("HandoffScratch.unpack")(function* (file: string, cwd: string) {
+export const invalid = new OrchestratorMcpFailure({
+  code: "invalid_request",
+  message: "The No project folder could not be unpacked safely.",
+});
+
+export const unpack = Effect.fn("HandoffScratch.unpack")(function* (
+  archive: Uint8Array,
+  cwd: string,
+) {
   const paths = new Set<string>();
   let bytes = 0;
   let refused = false;
-  const invalid = new OrchestratorMcpFailure({
-    code: "invalid_request",
-    message: "The No project folder could not be unpacked safely.",
-  });
   const fs = yield* FileSystem.FileSystem;
-  const archive = yield* fs.readFile(file).pipe(Effect.mapError(() => invalid));
   // pack always starts with the "./" directory. Reject compression before tar can auto-detect it.
   if (archive.byteLength > MAX_HANDOFF_BUNDLE_BYTES || archive[0] !== 0x2e || archive[1] !== 0x2f) {
     return yield* invalid;

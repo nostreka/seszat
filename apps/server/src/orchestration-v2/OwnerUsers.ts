@@ -68,6 +68,14 @@ export class OwnerUsers extends Context.Service<
     readonly forOwner: (
       ownerSubject: string | null | undefined,
     ) => Effect.Effect<OwnerUser | undefined, OwnerUserMissingError>;
+    /** Run as the owner without requiring access to the server's working directory or files. */
+    readonly run: (
+      owner: OwnerUser,
+      input: Pick<
+        ProcessRunner.ProcessRunInput,
+        "command" | "args" | "stdin" | "onStdoutChunk" | "maxOutputBytes" | "outputMode" | "timeout"
+      >,
+    ) => Effect.Effect<ProcessRunner.ProcessRunOutput, ProcessRunner.ProcessRunError>;
     /**
      * Creates `folder` in `root` as the owner's user, so it is theirs. False when a folder of
      * that name already exists, as a non-recursive mkdir reports it.
@@ -123,27 +131,21 @@ const make = Effect.fn("OwnerUsers.make")(function* () {
     },
   );
 
+  const run: OwnerUsers["Service"]["run"] = (owner, { command, args, ...options }) =>
+    runner.run({
+      ...options,
+      command: "sudo",
+      args: ["--non-interactive", `--user=${owner.user}`, "--", RUN_AS_LAUNCHER, command, ...args],
+      // The server's own directory may be closed to the other user.
+      cwd: "/",
+    });
+
   const runFolderScript = (owner: OwnerUser, script: string, root: string, folder: string) =>
-    runner
-      .run({
-        command: "sudo",
-        args: [
-          "--non-interactive",
-          `--user=${owner.user}`,
-          "--",
-          RUN_AS_LAUNCHER,
-          "sh",
-          "-c",
-          script,
-          "sh",
-          root,
-          folder,
-        ],
-        // The server's own directory may be closed to the other user.
-        cwd: "/",
-        timeout: "15 seconds",
-      })
-      .pipe(Effect.mapError((cause) => new OwnerFolderError({ user: owner.user, folder, cause })));
+    run(owner, {
+      command: "sh",
+      args: ["-c", script, "sh", root, folder],
+      timeout: "15 seconds",
+    }).pipe(Effect.mapError((cause) => new OwnerFolderError({ user: owner.user, folder, cause })));
 
   const claimFolder: OwnerUsers["Service"]["claimFolder"] = Effect.fn("OwnerUsers.claimFolder")(
     function* (owner, root, folder) {
@@ -170,7 +172,7 @@ const make = Effect.fn("OwnerUsers.make")(function* () {
     });
   });
 
-  return OwnerUsers.of({ configured, forOwner, claimFolder, ensurePrivateFolder });
+  return OwnerUsers.of({ configured, forOwner, run, claimFolder, ensurePrivateFolder });
 });
 
 export const layer = Layer.effect(OwnerUsers, make());

@@ -132,6 +132,9 @@ const make = Effect.gen(function* () {
     "ThreadImportService.importThread",
   )(function* (input) {
     const threadId = yield* importedThreadId(input.source);
+    // The scratch project's ID is still required in the reply to older peers.
+    // Store the conversation like a local No folder thread.
+    const projectId = input.scratch === undefined ? input.projectId : null;
     const created = yield* imports.withLock(
       threadId,
       Effect.gen(function* () {
@@ -148,7 +151,7 @@ const make = Effect.gen(function* () {
             createdBy: "agent",
             creationSource: "mcp",
             id: threadId,
-            projectId: input.projectId,
+            projectId,
             title: input.title,
             ...(input.group ? { group: input.group } : {}),
             providerInstanceId: input.modelSelection.instanceId,
@@ -156,7 +159,7 @@ const make = Effect.gen(function* () {
             runtimeMode: input.runtimeMode,
             interactionMode: input.interactionMode,
             branch: workspace === undefined ? (input.branch ?? null) : workspace.branch,
-            worktreePath,
+            worktreePath: projectId === null ? null : worktreePath,
             workspaceRoot: worktreePath ?? input.workspaceRoot ?? null,
             linkedPullRequest: null,
             branchPullRequest: null,
@@ -232,7 +235,8 @@ const make = Effect.gen(function* () {
         }
         // A retry, or the loser of a race, continues the thread only as the import that made it.
         if (landed !== null) {
-          if (landed.projectId !== input.projectId) {
+          // A retry across an upgrade may find a scratch import in the old project.
+          if (landed.projectId !== projectId && landed.projectId !== input.projectId) {
             return yield* new ThreadImportProjectMismatchError({
               threadId,
               existingProjectId: landed.projectId,
