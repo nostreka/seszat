@@ -4,8 +4,8 @@ import { IsoDateTime, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
 
 /**
  * A dev link opens one HTTP port on this server's loopback to anyone who has its URL, until it
- * expires or is revoked. The URL is the credential, so only sessions that could reach the port
- * through the preview tunnel may read it.
+ * expires or is revoked. The URL is the credential, so only the environment owner's sessions that
+ * may operate threads can read it.
  */
 export const DEV_LINK_TTL_MS = 24 * 60 * 60 * 1000;
 export const DEV_LINK_LIMIT = 16;

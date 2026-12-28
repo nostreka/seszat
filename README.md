@@ -232,7 +232,7 @@ Seszat keeps the list and decides every connection. The embedding application ow
 - `client.rpc("devLinks.revoke", { id })` closes open connections at once, even while the gateway is unreachable.
 - `client.subscribe("devLinks.subscribe", {})` streams the list and whether the gateway is connected.
 
-These calls need the `terminal:operate` scope, as the preview tunnel does, because the URL is the credential. Agents in the owner's own conversations have `share_dev_server` and `stop_sharing_dev_server` for that conversation's links.
+These calls need the `orchestration:operate` scope, also to read the list, because the URL is the credential. Only the environment owner's clients can make them. Other people on the host, guests and linked environments cannot. Agents in the owner's own conversations have `share_dev_server` and `stop_sharing_dev_server` for that conversation's links.
 
 Links survive a server restart, and a stopped development server keeps its link. Settling, archiving or deleting the thread ends its links. Turning off `enablePreviewTunnel`, or a managed policy that does, closes connections and refuses new ones until it is on again.
 

@@ -110,11 +110,11 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [ORCHESTRATION_V2_WS_METHODS.forceStopThread]: AuthOrchestrationOperateScope,
   // A guest link hands thread access to someone outside, like a pairing link.
   [WS_METHODS.guestShareCreate]: AuthAccessWriteScope,
-  // A dev link opens a port the preview tunnel already lets this session reach. Its URL is the
-  // credential, so reading the list takes the same scope.
-  [WS_METHODS.devLinksCreate]: AuthTerminalOperateScope,
-  [WS_METHODS.devLinksRevoke]: AuthTerminalOperateScope,
-  [WS_METHODS.devLinksSubscribe]: AuthTerminalOperateScope,
+  // Whoever drives an agent can already have it share a port. The URL is the credential, so
+  // reading the list takes the same scope.
+  [WS_METHODS.devLinksCreate]: AuthOrchestrationOperateScope,
+  [WS_METHODS.devLinksRevoke]: AuthOrchestrationOperateScope,
+  [WS_METHODS.devLinksSubscribe]: AuthOrchestrationOperateScope,
   [WS_METHODS.peerLinksLink]: AuthAccessWriteScope,
   [WS_METHODS.peerLinksUnlink]: AuthAccessWriteScope,
   // A link lets every agent here reach the other environment: Settings' bar. Answers that make no
