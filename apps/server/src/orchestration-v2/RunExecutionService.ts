@@ -81,6 +81,8 @@ import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 import { userFacingDatabaseErrorMessage } from "./UserFacingErrors.ts";
 
+const isSourceRecordingError = Schema.is(SourceRecordingError);
+
 export interface ProviderEventRoutingState {
   readonly ownedThreadIds: ReadonlySet<ThreadId>;
   // After root settlement, new children belong to the live run unless their coordinator still holds this run open.
@@ -878,6 +880,7 @@ export const layer: Layer.Layer<
         readonly terminal: ProviderTerminalEvent;
         readonly completedAt?: DateTime.Utc;
         readonly failureItemPersisted: boolean;
+        readonly failureTitle?: string | undefined;
         readonly refreshAfterTurn: Effect.Effect<void>;
         readonly writeIfRunCurrent?: {
           readonly activeAttemptId: RunAttemptId;
@@ -1148,6 +1151,7 @@ export const layer: Layer.Layer<
                       providerTurnId: input.terminal.providerTurnId,
                       itemOrdinal: input.terminal.failureItemOrdinal,
                       failure: input.terminal.failure,
+                      title: input.failureTitle,
                       occurredAt: completedAt,
                     }),
                   },
@@ -2707,6 +2711,18 @@ export const layer: Layer.Layer<
                     ),
                   ),
         );
+        const prepareFolder = (cwd: string, baselineKey: string) =>
+          sources
+            .prepare({ threadId: input.run.threadId, runId: input.run.id, cwd, baselineKey })
+            .pipe(
+              Effect.mapError(
+                (cause) =>
+                  new SourceRecordingError({
+                    message: `Seszat could not prepare the working folder ${cwd}, so it did not start the provider. ${cause.message} Check this location, then retry the turn.`,
+                    cause,
+                  }),
+              ),
+            );
         const prepareSource =
           input.runtimePolicy.cwd === null
             ? Effect.fail(
@@ -2714,31 +2730,17 @@ export const layer: Layer.Layer<
                   message: "Source recording requires a known working directory.",
                 }),
               )
-            : sources
-                .prepare({
-                  threadId: input.run.threadId,
-                  runId: input.run.id,
-                  cwd: input.runtimePolicy.cwd,
-                  baselineKey: input.run.id,
-                })
-                .pipe(
-                  Effect.andThen(
-                    Effect.forEach(
-                      input.runtimePolicy.workspace?.folders.filter(
-                        (folder) =>
-                          folder.isGitRepository && folder.path !== input.runtimePolicy.cwd,
-                      ) ?? [],
-                      (folder) =>
-                        sources.prepare({
-                          threadId: input.run.threadId,
-                          runId: input.run.id,
-                          cwd: folder.path,
-                          baselineKey: `${input.run.id}:${folder.path}`,
-                        }),
-                      { discard: true },
-                    ),
+            : prepareFolder(input.runtimePolicy.cwd, input.run.id).pipe(
+                Effect.andThen(
+                  Effect.forEach(
+                    input.runtimePolicy.workspace?.folders.filter(
+                      (folder) => folder.isGitRepository && folder.path !== input.runtimePolicy.cwd,
+                    ) ?? [],
+                    (folder) => prepareFolder(folder.path, `${input.run.id}:${folder.path}`),
+                    { discard: true },
                   ),
-                );
+                ),
+              );
         let returnedToQueue = false;
         yield* Effect.andThen(shouldStart, prepareSource).pipe(
           Effect.andThen(startTurn),
@@ -2751,8 +2753,11 @@ export const layer: Layer.Layer<
               Effect.forkDetach,
             ),
           ),
-          Effect.catchCause((cause) =>
-            Effect.logError("orchestration V2 provider turn start failed", {
+          Effect.catchCause((cause) => {
+            const failure = Cause.squash(cause);
+            // Seszat refused the folder; the provider never received the turn.
+            const sourceFailure = isSourceRecordingError(failure) ? failure : undefined;
+            return Effect.logError("orchestration V2 provider turn start failed", {
               runId: input.run.id,
               cause,
             }).pipe(
@@ -2760,7 +2765,7 @@ export const layer: Layer.Layer<
               Effect.andThen(Fiber.interrupt(providerEventFiber)),
               Effect.andThen(Ref.get(latestProviderThread)),
               Effect.tap((providerThread) =>
-                input.returnToQueue !== undefined && refusedForBackgroundWork(Cause.squash(cause))
+                input.returnToQueue !== undefined && refusedForBackgroundWork(failure)
                   ? input
                       .returnToQueue(providerThread)
                       .pipe(Effect.tap((queued) => Effect.sync(() => (returnedToQueue = queued))))
@@ -2786,11 +2791,19 @@ export const layer: Layer.Layer<
                               openRunOwnedSubagents: openSubagents,
                               terminal: makeFailedTerminalEvent(
                                 makeProviderFailure({
-                                  cause: Cause.squash(cause),
-                                  class: Exit.isFailure(shouldStart) ? "unknown" : "provider_error",
+                                  cause: failure,
+                                  message: sourceFailure?.message,
+                                  class:
+                                    sourceFailure !== undefined || Exit.isFailure(shouldStart)
+                                      ? "unknown"
+                                      : "provider_error",
                                 }),
                                 latestItemOrdinal + 1,
                               ),
+                              failureTitle:
+                                sourceFailure === undefined
+                                  ? undefined
+                                  : "Working location unavailable",
                               failureItemPersisted: false,
                               refreshAfterTurn,
                             }),
@@ -2807,8 +2820,8 @@ export const layer: Layer.Layer<
                     cause: { start: cause, write: writeCause },
                   }),
               ),
-            ),
-          ),
+            );
+          }),
         );
       }),
     } satisfies RunExecutionServiceV2Shape);

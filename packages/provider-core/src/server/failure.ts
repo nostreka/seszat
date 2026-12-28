@@ -436,6 +436,8 @@ export function makeProviderFailureTurnItem(input: {
   readonly providerTurnId: ProviderTurnId;
   readonly itemOrdinal: number;
   readonly failure: OrchestrationV2ProviderFailure;
+  // For a failure outside the provider.
+  readonly title?: string | undefined;
   readonly retry?: OrchestrationV2ProviderRetry;
   readonly retryStartedAt?: DateTime.Utc;
   readonly occurredAt: DateTime.Utc;
@@ -456,7 +458,9 @@ export function makeProviderFailureTurnItem(input: {
     parentItemId: null,
     ordinal: input.itemOrdinal,
     status: "failed",
-    title: input.failure.class === "usage_limit" ? "Usage limit reached" : "Provider error",
+    title:
+      input.title ??
+      (input.failure.class === "usage_limit" ? "Usage limit reached" : "Provider error"),
     startedAt: input.retryStartedAt ?? input.occurredAt,
     completedAt: input.occurredAt,
     updatedAt: input.occurredAt,

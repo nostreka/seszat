@@ -199,6 +199,8 @@ export const enabledInstanceSettings = (variant: {
 
 export interface ProviderReplayLayerOptions {
   readonly modelRoutingEffects?: Layer.Layer<ModelRoutingService | ProviderRegistry>;
+  /** Records real folders; without it every folder is accepted unread. */
+  readonly sourceRecording?: typeof sourceRecordingTestLayer;
   readonly managedFolders?: Layer.Layer<ManagedProjectFolders.ManagedProjectFolders>;
   readonly conversationContext?: ConversationContextSnapshot;
   /** The projects worktree recovery finds; without it there are none. */
@@ -464,7 +466,7 @@ export function layerWithRegistry<Error>(
         }),
       ),
     ),
-    Layer.provide(sourceRecordingTestLayer),
+    Layer.provide(options.sourceRecording ?? sourceRecordingTestLayer),
     Layer.provide(
       options.conversationContext === undefined
         ? Layer.empty
