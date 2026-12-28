@@ -944,6 +944,101 @@ export const PullRequestBaseState = Schema.Struct({
 });
 export type PullRequestBaseState = typeof PullRequestBaseState.Type;
 
+const CommitSha = TrimmedNonEmptyString.check(Schema.isPattern(/^[0-9a-f]{40}$/));
+
+/** Releases belong to a repository's branch, so these name no pull request. */
+const PullRequestReleaseTarget = {
+  projectId: ProjectId,
+  host: TrimmedNonEmptyString,
+  repository: TrimmedNonEmptyString,
+  expectedAccountId: TrimmedNonEmptyString,
+  base: GitRefName,
+};
+
+/** What the owner picked from an earlier run. */
+export const PullRequestReleaseSelection = Schema.Struct({
+  workflowId: PositiveInt,
+  job: Schema.NonEmptyString,
+  step: Schema.NonEmptyString,
+  /** A release file's name, in which `{sha}`, `{tag}` and `{version}` stand for the run's own. */
+  asset: Schema.NonEmptyString,
+  environment: Schema.optional(TrimmedNonEmptyString),
+});
+export type PullRequestReleaseSelection = typeof PullRequestReleaseSelection.Type;
+
+/**
+ * Only hosts advertising pullRequestReleases answer this. Without `selection` it lists what there
+ * is to pick from. `selection` and `mergeSha` go together.
+ */
+export const PullRequestReleaseStateInput = Schema.Struct({
+  ...PullRequestReleaseTarget,
+  selection: Schema.optional(PullRequestReleaseSelection),
+  mergeSha: Schema.optional(CommitSha),
+  runId: Schema.optional(PositiveInt),
+});
+export type PullRequestReleaseStateInput = typeof PullRequestReleaseStateInput.Type;
+
+export const PullRequestReleaseOptions = Schema.Struct({
+  /** Successful runs on the base branch that published a release file. */
+  runs: Schema.Array(
+    Schema.Struct({
+      runId: PositiveInt,
+      workflowId: PositiveInt,
+      name: Schema.String,
+      sha: TrimmedNonEmptyString,
+      steps: Schema.Array(
+        Schema.Struct({
+          job: Schema.String,
+          step: Schema.String,
+          /** The files that appeared during this step. */
+          assets: Schema.optional(Schema.Array(Schema.String)),
+        }),
+      ),
+      assets: Schema.Array(Schema.String),
+    }),
+  ),
+  environments: Schema.Array(Schema.String),
+});
+export type PullRequestReleaseOptions = typeof PullRequestReleaseOptions.Type;
+
+export const PullRequestReleaseStatus = Schema.Struct({
+  state: Schema.Literals(["published", "waiting", "missing", "failed", "superseded", "unknown"]),
+  /** A short code such as "no-run" or "tag-moved". */
+  reason: Schema.optional(Schema.String),
+  runId: Schema.optional(PositiveInt),
+  sha: Schema.optional(TrimmedNonEmptyString),
+  assetId: Schema.optional(PositiveInt),
+  releaseId: Schema.optional(PositiveInt),
+  /** GitHub's latest deployment there succeeded with the change in it. Absent when not known. */
+  live: Schema.optional(Schema.Boolean),
+  /** What that deployment runs, which can be newer than the release. */
+  deploymentSha: Schema.optional(TrimmedNonEmptyString),
+  /** Comes with "missing": the tip of the base branch, which contains the change. */
+  baseSha: Schema.optional(TrimmedNonEmptyString),
+});
+export type PullRequestReleaseStatus = typeof PullRequestReleaseStatus.Type;
+
+export const PullRequestReleaseState = Schema.Union([
+  PullRequestReleaseStatus,
+  PullRequestReleaseOptions,
+]);
+export type PullRequestReleaseState = typeof PullRequestReleaseState.Type;
+
+/** Only hosts advertising pullRequestReleases support this. The caller keeps it from repeating. */
+export const PullRequestDispatchReleaseInput = Schema.Struct({
+  ...PullRequestReleaseTarget,
+  workflowId: PositiveInt,
+  inputs: Schema.Record(Schema.String, Schema.String).check(Schema.isMaxProperties(25)),
+  expectedSha: CommitSha,
+});
+export type PullRequestDispatchReleaseInput = typeof PullRequestDispatchReleaseInput.Type;
+
+/** Without `runId` GitHub may have started the run. An error means that it did not. */
+export const PullRequestDispatchReleaseResult = Schema.Struct({
+  runId: Schema.optional(PositiveInt),
+});
+export type PullRequestDispatchReleaseResult = typeof PullRequestDispatchReleaseResult.Type;
+
 export const PullRequestActionInput = Schema.Struct({
   /** Guard an immediate GitHub merge or update against retargeting. Requires account and full head. */
   expectedBaseBranch: Schema.optional(TrimmedNonEmptyString),

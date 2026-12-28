@@ -8,6 +8,8 @@ import * as Schema from "effect/Schema";
 import {
   OrchestrationProjectShell,
   PullRequestActionInput,
+  PullRequestDispatchReleaseInput,
+  PullRequestReleaseStateInput,
   PullRequestRerunChecksInput,
   SourceControlProviderKind,
 } from "@seszat/contracts";
@@ -108,6 +110,32 @@ const project = Schema.decodeUnknownSync(OrchestrationProjectShell)({
   updatedAt: "2026-12-27T10:00:00.000Z",
 });
 
+const serviceLayer = (github: PullRequestProviderApi) =>
+  PullRequestService.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        Layer.succeed(
+          PullRequestProviderRegistry.PullRequestProviderRegistry,
+          PullRequestProviderRegistry.fromProviders([github]),
+        ),
+        Layer.mock(ProjectService.ProjectService)({
+          topologyRevision: Effect.succeed(1),
+          getShell: () => Effect.succeed(Option.some(project)),
+          listShells: () => Effect.succeed([project]),
+        }),
+        Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({}),
+        Layer.mock(SourceControlProviderRegistry.SourceControlProviderRegistry)({
+          get: () => Effect.succeed({} as never),
+        }),
+        Layer.mock(PullRequestFilesViewed.PullRequestFilesViewedRepository)({}),
+        Layer.mock(PullRequestReadCache.PullRequestReadCache)({ invalidate: () => Effect.void }),
+        SourceControlRateLimit.layer,
+        ServerSettings.layerTest(),
+      ),
+    ),
+    Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+  );
+
 function mergeWithLostReply(headAfter: string) {
   let state: "open" | "merged" = "open";
   let merges = 0;
@@ -148,30 +176,6 @@ function mergeWithLostReply(headAfter: string) {
         );
       }),
   } as unknown as PullRequestProviderApi;
-  const layer = PullRequestService.layer.pipe(
-    Layer.provide(
-      Layer.mergeAll(
-        Layer.succeed(
-          PullRequestProviderRegistry.PullRequestProviderRegistry,
-          PullRequestProviderRegistry.fromProviders([github]),
-        ),
-        Layer.mock(ProjectService.ProjectService)({
-          topologyRevision: Effect.succeed(1),
-          getShell: () => Effect.succeed(Option.some(project)),
-          listShells: () => Effect.succeed([project]),
-        }),
-        Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({}),
-        Layer.mock(SourceControlProviderRegistry.SourceControlProviderRegistry)({
-          get: () => Effect.succeed({} as never),
-        }),
-        Layer.mock(PullRequestFilesViewed.PullRequestFilesViewedRepository)({}),
-        Layer.mock(PullRequestReadCache.PullRequestReadCache)({ invalidate: () => Effect.void }),
-        SourceControlRateLimit.layer,
-        ServerSettings.layerTest(),
-      ),
-    ),
-    Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
-  );
   const action = Schema.decodeUnknownSync(PullRequestActionInput)({
     projectId: "test",
     host: "github.com",
@@ -187,7 +191,7 @@ function mergeWithLostReply(headAfter: string) {
     Effect.flatMap((service) => service.runAction(action)),
     Effect.result,
     Effect.map((result) => ({ result, merges })),
-    Effect.provide(layer),
+    Effect.provide(serviceLayer(github)),
     Effect.scoped,
     Effect.runPromise,
   );
@@ -206,4 +210,70 @@ it("keeps the error when another commit was merged", async () => {
   const { result, merges } = await mergeWithLostReply("b".repeat(40));
   expect(result._tag).toBe("Failure");
   expect(merges).toBe(1);
+});
+
+it("follows and starts releases only as the named account in the named repository", async () => {
+  const calls: string[] = [];
+  const answer = (name: string, value: object) => () =>
+    Effect.sync(() => {
+      calls.push(name);
+      return value;
+    });
+  const github = {
+    kind: "github",
+    capabilities: { actions: [], mergeMethods: [] },
+    readsPublicHostWithoutCheckout: true,
+    withVerifiedCredential: (_: unknown, use: (identity: object) => Effect.Effect<unknown>) =>
+      use({ viewer: "kacper", accountId: "12", credentialFingerprint: "one" }),
+    getReleaseOptions: answer("options", { runs: [], environments: [] }),
+    getReleaseStatus: answer("status", { state: "published" }),
+    dispatchRelease: answer("dispatch", { runId: 42 }),
+  } as unknown as PullRequestProviderApi;
+  const target = {
+    projectId: "test",
+    host: "github.com",
+    repository: "example/project",
+    expectedAccountId: "12",
+    base: "main",
+  };
+  const followed = {
+    ...target,
+    mergeSha: "a".repeat(40),
+    selection: { workflowId: 5, job: "publish", step: "Publish", asset: "app.zip" },
+  };
+  const started = { ...target, workflowId: 5, inputs: {}, expectedSha: "a".repeat(40) };
+  const run = (input: object, pinned = true) =>
+    PullRequestService.PullRequestService.pipe(
+      Effect.flatMap((service) => {
+        const call =
+          "expectedSha" in input
+            ? service.dispatchRelease(
+                Schema.decodeUnknownSync(PullRequestDispatchReleaseInput)(input),
+              )
+            : service.releaseState(Schema.decodeUnknownSync(PullRequestReleaseStateInput)(input));
+        return pinned
+          ? service.withRoutingCredential(
+              Schema.decodeUnknownSync(PullRequestReleaseStateInput)(input),
+              call as Effect.Effect<object, PullRequestService.PullRequestError>,
+            )
+          : (call as Effect.Effect<object, PullRequestService.PullRequestError>);
+      }),
+      Effect.result,
+      Effect.provide(serviceLayer(github)),
+      Effect.scoped,
+      Effect.runPromise,
+    );
+
+  expect(await run(target)).toMatchObject({ _tag: "Success", success: { runs: [] } });
+  expect(await run(followed)).toMatchObject({ _tag: "Success", success: { state: "published" } });
+  expect(await run(started)).toMatchObject({ _tag: "Success", success: { runId: 42 } });
+  expect(calls).toEqual(["options", "status", "dispatch"]);
+  for (const input of [target, followed, started]) {
+    expect((await run({ ...input, expectedAccountId: "13" }))._tag).toBe("Failure");
+    expect((await run({ ...input, host: "github.example.com" }))._tag).toBe("Failure");
+    expect((await run(input, false))._tag).toBe("Failure");
+  }
+  // Half a request must not be answered as if it asked for the options.
+  expect((await run({ ...target, mergeSha: "a".repeat(40) }))._tag).toBe("Failure");
+  expect(calls).toHaveLength(3);
 });

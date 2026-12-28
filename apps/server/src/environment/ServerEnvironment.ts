@@ -265,6 +265,7 @@ export const make = Effect.gen(function* () {
       threadPullRequestWatch: true,
       pullRequestGitHubDelivery: true,
       pullRequestBaseState: true,
+      pullRequestReleases: true,
       pullRequestStackActions: true,
       threadPullRequestLinking: true,
       serverResolvedCommandContext: true,

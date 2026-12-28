@@ -15,6 +15,11 @@ import type {
   PullRequestCapabilities,
   PullRequestChecksState,
   PullRequestBaseState,
+  PullRequestDispatchReleaseInput,
+  PullRequestDispatchReleaseResult,
+  PullRequestReleaseOptions,
+  PullRequestReleaseSelection,
+  PullRequestReleaseStatus,
   PullRequestCheck,
   PullRequestChecks,
   PullRequestFileViewed,
@@ -514,6 +519,27 @@ export interface PullRequestProviderApi {
       readonly sinceBaseSha?: string | undefined;
     },
   ) => Effect.Effect<PullRequestBaseState, PullRequestProviderError>;
+
+  /** Earlier runs that published from the base branch, to pick a step and a file from. */
+  readonly getReleaseOptions?: (
+    input: ProviderRepositoryRef & { readonly base: string },
+  ) => Effect.Effect<PullRequestReleaseOptions, PullRequestProviderError>;
+
+  /** Whether the picked step has published the merged change. */
+  readonly getReleaseStatus?: (
+    input: ProviderRepositoryRef & {
+      readonly base: string;
+      readonly mergeSha: string;
+      readonly selection: PullRequestReleaseSelection;
+      readonly runId?: number | undefined;
+    },
+  ) => Effect.Effect<PullRequestReleaseStatus, PullRequestProviderError>;
+
+  /** Starts a workflow once. Without `runId` it may have started; a failure means it did not. */
+  readonly dispatchRelease?: (
+    input: ProviderRepositoryRef &
+      Pick<PullRequestDispatchReleaseInput, "base" | "workflowId" | "inputs" | "expectedSha">,
+  ) => Effect.Effect<PullRequestDispatchReleaseResult, PullRequestProviderError>;
 
   readonly getChangeRequest: (
     input: ProviderRepositoryRef & { readonly number: number },

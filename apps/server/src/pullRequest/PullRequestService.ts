@@ -29,6 +29,10 @@ import {
   type PullRequestActionInput,
   type PullRequestBaseState,
   type PullRequestBaseStateInput,
+  type PullRequestDispatchReleaseInput,
+  type PullRequestDispatchReleaseResult,
+  type PullRequestReleaseState,
+  type PullRequestReleaseStateInput,
   type PullRequestRerunChecksInput,
   type PullRequestActivity,
   type PullRequestArtifactsInput,
@@ -230,6 +234,8 @@ export function selectGitHubRetry(
 }
 
 const credentialNamespace = Symbol("pullRequestCredentialNamespace");
+/** Enough to find the project, for reads that concern no single pull request. */
+type RepositoryRef = Omit<PullRequestRef, "number">;
 type CredentialRef = PullRequestRef & { readonly [credentialNamespace]?: string };
 
 export class PullRequestService extends Context.Service<
@@ -251,7 +257,7 @@ export class PullRequestService extends Context.Service<
       input: PullRequestRoutingIdentityInput,
     ) => Effect.Effect<PullRequestRoutingIdentityResult, PullRequestError>;
     readonly withRoutingCredential: <A, E, R>(
-      input: PullRequestRef,
+      input: RepositoryRef,
       operation: Effect.Effect<A, E, R>,
     ) => Effect.Effect<A, E | PullRequestError, R>;
     readonly summary: (
@@ -325,6 +331,12 @@ export class PullRequestService extends Context.Service<
     readonly baseState: (
       input: PullRequestBaseStateInput,
     ) => Effect.Effect<PullRequestBaseState, PullRequestError>;
+    readonly releaseState: (
+      input: PullRequestReleaseStateInput,
+    ) => Effect.Effect<PullRequestReleaseState, PullRequestError>;
+    readonly dispatchRelease: (
+      input: PullRequestDispatchReleaseInput,
+    ) => Effect.Effect<PullRequestDispatchReleaseResult, PullRequestError>;
     readonly readsMergeCommitChecks: (kind: SourceControlProviderKind) => boolean;
     readonly watchFingerprint: (
       input: PullRequestRef,
@@ -776,6 +788,15 @@ function withRateLimitBackoff(
     ...(api.getBaseState === undefined
       ? {}
       : { getBaseState: wrap("getBaseState", api.getBaseState) }),
+    ...(api.getReleaseOptions === undefined
+      ? {}
+      : { getReleaseOptions: wrap("getReleaseOptions", api.getReleaseOptions) }),
+    ...(api.getReleaseStatus === undefined
+      ? {}
+      : { getReleaseStatus: wrap("getReleaseStatus", api.getReleaseStatus) }),
+    ...(api.dispatchRelease === undefined
+      ? {}
+      : { dispatchRelease: interactive("dispatchRelease", api.dispatchRelease) }),
     ...(api.getChangeRequestSummary === undefined
       ? {}
       : {
@@ -1462,7 +1483,7 @@ const make = Effect.gen(function* () {
 
   // Null for a host whose reads need a checkout, which only a project has.
   const hostRepository = Effect.fn("PullRequestService.hostRepository")(function* (
-    ref: PullRequestRef,
+    ref: RepositoryRef,
   ) {
     const host = ref.host?.trim().toLowerCase();
     if (host === undefined) return null;
@@ -1500,7 +1521,7 @@ const make = Effect.gen(function* () {
     });
   });
 
-  const requireProject = (ref: PullRequestRef): Effect.Effect<SupportedProject, PullRequestError> =>
+  const requireProject = (ref: RepositoryRef): Effect.Effect<SupportedProject, PullRequestError> =>
     ref.projectId === HOST_PULL_REQUESTS_PROJECT_ID
       ? hostRepository(ref).pipe(
           Effect.flatMap((found) =>
@@ -1510,9 +1531,7 @@ const make = Effect.gen(function* () {
       : requireCheckout(ref);
 
   // Azure derives organization from the checkout; require the matching repository.
-  const requireCheckout = (
-    ref: PullRequestRef,
-  ): Effect.Effect<SupportedProject, PullRequestError> =>
+  const requireCheckout = (ref: RepositoryRef): Effect.Effect<SupportedProject, PullRequestError> =>
     listWorkspaceProjects({ projectId: ref.projectId }).pipe(
       Effect.flatMap(({ supported }): Effect.Effect<SupportedProject, PullRequestError> => {
         const own = supported[0];
@@ -4209,6 +4228,82 @@ const make = Effect.gen(function* () {
       .pipe(Effect.mapError(toPullRequestError("baseState")));
   });
 
+  /** The named repository through the named account, never another checkout or sign-in. */
+  const releaseTarget = Effect.fn("PullRequestService.releaseTarget")(function* (
+    operation: string,
+    input: PullRequestReleaseStateInput | PullRequestDispatchReleaseInput,
+  ) {
+    const project = yield* requireProject(input);
+    const identity = yield* routingCredential;
+    if (
+      identity?.accountId !== input.expectedAccountId ||
+      project.host !== input.host.toLowerCase() ||
+      project.repository.toLowerCase() !== input.repository.toLowerCase()
+    ) {
+      return yield* new PullRequestOperationError({
+        operation,
+        detail: "The repository and the signed-in account could not be verified.",
+      });
+    }
+    return {
+      api: project.api,
+      target: {
+        cwd: project.project.workspaceRoot,
+        repository: project.repository,
+        host: project.host,
+        base: input.base,
+      },
+    };
+  });
+
+  const releaseState: PullRequestService["Service"]["releaseState"] = Effect.fn(
+    "PullRequestService.releaseState",
+  )(function* ({ selection, mergeSha, runId, ...input }) {
+    const operation = "releaseState";
+    const { api, target } = yield* releaseTarget(operation, input);
+    if (api.getReleaseOptions === undefined || api.getReleaseStatus === undefined) {
+      return yield* new PullRequestOperationError({
+        operation,
+        detail: "This host cannot follow releases.",
+      });
+    }
+    if (selection === undefined && mergeSha === undefined && runId === undefined) {
+      return yield* api
+        .getReleaseOptions(target)
+        .pipe(Effect.mapError(toPullRequestError(operation)));
+    }
+    if (selection === undefined || mergeSha === undefined) {
+      return yield* new PullRequestOperationError({
+        operation,
+        detail: "A release is followed by its selection and the merge commit together.",
+      });
+    }
+    return yield* api
+      .getReleaseStatus({ ...target, selection, mergeSha, runId })
+      .pipe(Effect.mapError(toPullRequestError(operation)));
+  });
+
+  const dispatchRelease: PullRequestService["Service"]["dispatchRelease"] = Effect.fn(
+    "PullRequestService.dispatchRelease",
+  )(function* (input) {
+    const operation = "dispatchRelease";
+    const { api, target } = yield* releaseTarget(operation, input);
+    if (api.dispatchRelease === undefined) {
+      return yield* new PullRequestOperationError({
+        operation,
+        detail: "This host cannot start releases.",
+      });
+    }
+    return yield* api
+      .dispatchRelease({
+        ...target,
+        workflowId: input.workflowId,
+        inputs: input.inputs,
+        expectedSha: input.expectedSha,
+      })
+      .pipe(Effect.mapError(toPullRequestError(operation)));
+  });
+
   const watchFingerprintCache = yield* Cache.makeWith(
     (key: string) => {
       const input = refOfCacheKey(key);
@@ -5477,6 +5572,8 @@ const make = Effect.gen(function* () {
         ),
     mergeCommitChecks,
     baseState,
+    releaseState,
+    dispatchRelease,
     readsMergeCommitChecks: (kind) =>
       registry.loaded().some((api) => api.kind === kind && api.getMergeCommitChecks !== undefined),
     watchFingerprint: credentialCached((input) =>

@@ -74,10 +74,17 @@ describe("RPC authorization scopes", () => {
     }
   });
 
-  it("requires source-control write access for both GitHub delivery methods", () => {
-    for (const method of [WS_METHODS.pullRequestsRerunChecks, WS_METHODS.pullRequestsRunAction]) {
+  it("requires source-control write access for every GitHub delivery write", () => {
+    for (const method of [
+      WS_METHODS.pullRequestsRerunChecks,
+      WS_METHODS.pullRequestsRunAction,
+      WS_METHODS.pullRequestsDispatchRelease,
+    ]) {
       expect(requiredScopeForRpcMethod(method)).toBe(AuthSourceControlWriteScope);
     }
+    expect(requiredScopeForRpcMethod(WS_METHODS.pullRequestsReleaseState)).toBe(
+      requiredScopeForRpcMethod(WS_METHODS.pullRequestsBaseState),
+    );
   });
 
   it("still lets readers load settings the way installed Swift clients ask", () => {
