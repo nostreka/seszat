@@ -444,7 +444,7 @@ const carrySavedAntigravityAccount = (
 
 /**
  * One failed check after a ready one is often transient, so its retained catalog stays offered.
- * Codex warns only when it answered but its model list timed out, as on a busy machine, so its
+ * Codex warns only when it answered without its model list, as on a busy or offline machine, so its
  * catalog also outlives repeated warnings. Other drivers can warn about a lost sign-in.
  */
 const retainsReadyCatalog = (

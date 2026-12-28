@@ -1,5 +1,15 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
-import { hasCodexModelDiscovery, shouldRefreshCodexProviderOnInterval } from "./CodexProvider.ts";
+import { CodexSettings, ProviderDriverKind, ProviderInstanceId } from "@seszat/contracts";
+import { withInstanceIdentity } from "@seszat/provider-core/server/instanceIdentity";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import {
+  checkCodexProviderStatus,
+  hasCodexModelDiscovery,
+  shouldRefreshCodexProviderOnInterval,
+} from "./CodexProvider.ts";
+import { mergeProviderSnapshot } from "./ProviderRegistry.ts";
 
 // Catches a healthy instance keeping an old catalog forever or probing an unrelated provider.
 it("refreshes only the selected remote catalog when due", () => {
@@ -33,3 +43,43 @@ it("refreshes only the selected remote catalog when due", () => {
     true,
   );
 });
+
+// Catches a check made before the network is up replacing the catalog with custom models only.
+it.effect("keeps the known models when the remote catalog comes back empty", () =>
+  Effect.gen(function* () {
+    const settings = Schema.decodeSync(CodexSettings)({
+      enabled: true,
+      customModels: [{ slug: "custom", name: "Custom" }],
+    });
+    const check = (slugs: ReadonlyArray<string>) =>
+      checkCodexProviderStatus(settings, () =>
+        Effect.succeed({
+          account: { account: null, requiresOpenaiAuth: false },
+          modelDiscovery: true,
+          version: "0.180.0",
+          models: slugs.map((slug) => ({ slug, name: slug, isCustom: false, capabilities: null })),
+          skills: [],
+        }),
+      ).pipe(
+        Effect.map(
+          withInstanceIdentity({
+            instanceId: ProviderInstanceId.make("codex_pool"),
+            driverKind: ProviderDriverKind.make("codex"),
+            displayName: undefined,
+            accentColor: undefined,
+            continuationGroupKey: "codex",
+          }),
+        ),
+      );
+    const online = yield* check(["remote"]);
+    const offline = yield* check([]);
+    const merged = mergeProviderSnapshot(online, offline);
+
+    expect(online.status).toBe("ready");
+    expect(merged.modelsRetained).toBe(true);
+    expect(merged.models.map((model) => model.slug).toSorted()).toEqual(["custom", "remote"]);
+    expect(shouldRefreshCodexProviderOnInterval(offline, true, Date.parse(offline.checkedAt))).toBe(
+      true,
+    );
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
