@@ -1735,6 +1735,11 @@ type ShellForkRunRow = {
   readonly item_count: number;
 };
 
+type ShellProviderThreadRow = PayloadRow & {
+  readonly provider_thread_id: string;
+  readonly thread_id: string;
+};
+
 type ShellItemCountRow = {
   readonly thread_id: string;
   readonly item_count: number;
@@ -1877,6 +1882,32 @@ const encodeForkRunIds = Schema.encodeEffect(forkRunIdsJson);
 const decodeThreadPayload = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationV2AppThreadJsonSchema),
 );
+/** More rows than a large host lists, so only deleted and long unread rows ever leave. */
+const DECODED_ROW_LIMIT = 10_000;
+
+/**
+ * Keeps the last decode of each row and reuses it while the row's stored text is the same, so a
+ * hit can never be stale. A shell snapshot decodes every listed thread, and between two
+ * snapshots few of them change. Callers share the decoded value and must not mutate it.
+ */
+function decodeChangedRows<A, E, R>(decode: (payload: string) => Effect.Effect<A, E, R>) {
+  const rows = new Map<string, { readonly payload: string; readonly value: A }>();
+  return (id: string, payload: string): Effect.Effect<A, E, R> => {
+    const known = rows.get(id);
+    // Move the row to the end: the map's order is the eviction order.
+    rows.delete(id);
+    if (known?.payload === payload) {
+      rows.set(id, known);
+      return Effect.succeed(known.value);
+    }
+    return Effect.map(decode(payload), (value) => {
+      rows.set(id, { payload, value });
+      if (rows.size > DECODED_ROW_LIMIT) rows.delete(rows.keys().next().value!);
+      return value;
+    });
+  };
+}
+
 const decodeRunPayload = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationV2RunJsonSchema),
 );
@@ -5863,7 +5894,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 ),
           (fields !== undefined && !fields.includes("subagents")) ||
           (filter?.remoteTasksForClosureOnly &&
-            (thread.deletedAt !== null || (thread.settledAt === null && thread.archivedAt === null))) ||
+            (thread.deletedAt !== null ||
+              (thread.settledAt === null && thread.archivedAt === null))) ||
           (window === undefined &&
             matchesNothing(
               filter?.subagentIds,
@@ -12340,13 +12372,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
 
     const selectShellProviderThreadRows = (threadIds?: ReadonlyArray<ThreadId>) =>
       threadIds === undefined
-        ? sql<PayloadRow & { readonly thread_id: string }>`
-            SELECT thread_id, payload_json
+        ? sql<ShellProviderThreadRow>`
+            SELECT provider_thread_id, thread_id, payload_json
             FROM orchestration_v2_projection_provider_threads
             WHERE thread_id IS NOT NULL
           `
-        : sql<PayloadRow & { readonly thread_id: string }>`
-            SELECT thread_id, payload_json
+        : sql<ShellProviderThreadRow>`
+            SELECT provider_thread_id, thread_id, payload_json
             FROM orchestration_v2_projection_provider_threads
             WHERE thread_id IN (SELECT value FROM json_each(${encodeIdList(threadIds)}))
           `;
@@ -12448,7 +12480,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
     const pendingBackgroundDataByThreadId = Effect.fn(
       "ProjectionStore.pendingBackgroundDataByThreadId",
     )(function* (input: {
-      readonly providerThreadRows: ReadonlyArray<PayloadRow & { readonly thread_id: string }>;
+      readonly providerThreadRows: ReadonlyArray<ShellProviderThreadRow>;
       readonly pendingTurnItemRows: ReadonlyArray<ShellPendingTurnItemRow>;
     }) {
       const providerThreadsByThreadId = new Map<
@@ -12456,7 +12488,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         Array<OrchestrationV2ThreadProjection["providerThreads"][number]>
       >();
       for (const row of input.providerThreadRows) {
-        const providerThread = yield* decodeProviderThreadPayload(row.payload_json);
+        const providerThread = yield* decodeShellProviderThread(
+          row.provider_thread_id,
+          row.payload_json,
+        );
         const threadId =
           row.thread_id.length > 0 ? ThreadId.make(row.thread_id) : providerThread.appThreadId;
         if (threadId === null) {
@@ -12616,6 +12651,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
       );
 
+    const decodeShellThread = decodeChangedRows(decodeThreadPayload);
+    const decodeShellProviderThread = decodeChangedRows(decodeProviderThreadPayload);
+
     const shellThreadStateFromRow =
       /* Runs once per shell row; the enclosing snapshot or thread read owns the span. */
       Effect.fnUntraced(function* (input: {
@@ -12631,7 +12669,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         >;
       }) {
         const { row, itemCount, providerThreadsByThreadId, pendingTurnItemsByThreadId } = input;
-        const thread = yield* decodeThreadPayload(row.payload_json);
+        const thread = yield* decodeShellThread(row.thread_id, row.payload_json);
         const latestUserAuthoredMessageAt =
           row.latest_user_authored_message_at === null
             ? null
