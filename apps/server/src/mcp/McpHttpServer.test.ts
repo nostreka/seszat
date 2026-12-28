@@ -214,13 +214,17 @@ const client = McpSchema.McpServerClient.of({
   },
   getClient: Effect.die("unused"),
 });
-const layerTest = McpHttpServer.layerPreviewToolkit.pipe(
-  Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
-  Layer.provideMerge(McpToolAccessTestkit.liveThreadsLayer),
-  Layer.provideMerge(PreviewAutomationBroker.layer),
-  Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-http-server-test-" })),
-  Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
-);
+const makeLayerTest = (threads: typeof McpToolAccessTestkit.liveThreadsLayer) =>
+  McpHttpServer.layerPreviewToolkit.pipe(
+    Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+    Layer.provideMerge(threads),
+    Layer.provideMerge(PreviewAutomationBroker.layer),
+    Layer.provideMerge(
+      ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-http-server-test-" }),
+    ),
+    Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+  );
+const layerTest = makeLayerTest(McpToolAccessTestkit.liveThreadsLayer);
 
 const snapshotResult = {
   url: "http://example.test/",
@@ -495,6 +499,34 @@ it.effect("opens pages without a profile on the desktop that takes agent tabs", 
     });
   }).pipe(Effect.provide(layerTest)),
 );
+
+// Catches a thread from another computer hearing that the browser is starting, and trying again.
+it.effect("tells a thread started from another computer why it cannot use the owner's tabs", () => {
+  const linkedThreads = Layer.effect(
+    ThreadManagementService.ThreadManagementService,
+    Effect.map(ThreadManagementService.ThreadManagementService, (threads) => ({
+      ...threads,
+      getThreadShell: (id: ThreadId) =>
+        Effect.succeed({
+          ...McpToolAccessTestkit.liveThreadShell(id),
+          linkOrigin: { sessionId: "link", label: "Laptop" },
+        }),
+    })),
+  ).pipe(Layer.provide(McpToolAccessTestkit.liveThreadsLayer));
+  return Effect.gen(function* () {
+    const requests = yield* serveSnapshots(SERVER_BROWSER_AUTOMATION_CLIENT_ID, {}, true);
+    for (const [name, args] of [
+      ["preview_status", {}],
+      ["preview_open", { url: "https://example.com" }],
+      ["preview_open", { target: { kind: "environment-port", port: 8080 } }],
+    ] as const) {
+      const refused = yield* callTool(name, args);
+      expect(refused.isError).toBe(true);
+      expect(JSON.stringify(refused.content)).toContain("started from another computer");
+    }
+    expect(requests).toEqual([]);
+  }).pipe(Effect.provide(makeLayerTest(linkedThreads)));
+});
 
 // Catches a dev server missing remote Firefox while no desktop is authorized, or overriding one that is.
 it.effect("opens dev servers in remote Firefox only while no desktop is authorized", () =>
@@ -1282,9 +1314,7 @@ it.effect("checks each preview_act action against that action's own input", () =
         modifiers: ["Control"],
       });
       expect(desktopModClick.isError).toBe(true);
-      expect(JSON.stringify(desktopModClick.content)).toContain(
-        "Use a plain click there, or open the page in the server browser.",
-      );
+      expect(JSON.stringify(desktopModClick.content)).toContain("Use a plain click there.");
       expect((yield* callTool("preview_act", { action: "click", x: 1, y: 1 })).isError).toBe(true);
       expect(inputs).toHaveLength(beforeDesktopMod);
 

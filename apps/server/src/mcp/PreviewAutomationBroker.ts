@@ -1487,8 +1487,8 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
         desktopRefusal = {
           context,
           reason: hasClickModifiers
-            ? "Connected desktop tabs do not support click modifiers. Use a plain click there, or open the page in the server browser."
-            : "Use a single locator click on a shared desktop tab. For coordinates, multiple clicks or drags, open the page in the server browser, or ask the user to update Nostreka.",
+            ? "Connected desktop tabs do not support click modifiers. Use a plain click there."
+            : "Use a single locator click on a shared desktop tab. For coordinates, multiple clicks or drags, ask the user to update Nostreka.",
         };
         return [undefined, current] as const;
       }
