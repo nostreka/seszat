@@ -118,6 +118,8 @@ export const layer = Layer.effect(
           }
         });
 
+        // Relative paths Git just listed as tracked, for a pinned revision.
+        const tracked = new Set<string>();
         if (location.gitDirectory !== null) {
           const excludeArgs = [...excludedDirectories].map(
             (name) => `:(glob,exclude)**/${name}/**`,
@@ -167,7 +169,10 @@ export const layer = Layer.effect(
           if (standardFiles.stdoutTruncated || ignoredLocalFiles.stdoutTruncated)
             return yield* fail("Instruction paths exceed 8 MiB.");
           for (const file of standardFiles.stdout.split("\0"))
-            if (file) yield* add(path.join(location.cwd, file));
+            if (file) {
+              if (managed) tracked.add(file);
+              yield* add(path.join(location.cwd, file));
+            }
           for (const file of ignoredLocalFiles.stdout.split("\0"))
             if (file && !file.endsWith("/")) yield* add(path.join(location.cwd, file));
         } else {
@@ -213,11 +218,12 @@ export const layer = Layer.effect(
               if (
                 relative === ".." ||
                 relative.startsWith(".." + path.sep) ||
-                path.isAbsolute(relative)
+                path.isAbsolute(relative) ||
+                tracked.has(relative)
               )
                 continue;
               const unreadable = () => fail(`Cannot verify whether Git tracks ${relative}.`);
-              const tracked = yield* git
+              const listing = yield* git
                 .execute({
                   cwd: location.cwd,
                   operation: "conversation.instructions.tracked",
@@ -225,12 +231,12 @@ export const layer = Layer.effect(
                 })
                 .pipe(Effect.mapError(unreadable));
               if (
-                tracked.exitCode !== 0 ||
-                tracked.stdoutTruncated ||
-                (tracked.stdout && !tracked.stdout.endsWith("\0"))
+                listing.exitCode !== 0 ||
+                listing.stdoutTruncated ||
+                (listing.stdout && !listing.stdout.endsWith("\0"))
               )
                 return yield* unreadable();
-              if (!tracked.stdout) {
+              if (!listing.stdout) {
                 fileCache.set(sourcePath, null);
                 return null;
               }
