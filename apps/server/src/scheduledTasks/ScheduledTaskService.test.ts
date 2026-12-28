@@ -1647,84 +1647,82 @@ it.effect("a task paused while the scheduler checks for a queued run does not st
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
-it.effect(
-  "skips admission.blockedReason on idle webhook ticks while still blocking pending dispatches",
-  () =>
-    Effect.gen(function* () {
-      // Catches: idle webhook-coalescing ticks running statfs admission checks when no pending webhooks are due.
-      const sql = yield* SqlClient.SqlClient;
-      const captureWebhookTick = (work: Ref.Ref<Effect.Effect<void> | null>) => ({
-        register: <E, R>(name: string, tick: Effect.Effect<void, E, R>) =>
-          name === "webhook-coalescing"
-            ? Effect.context<R>().pipe(
-                Effect.flatMap((context) =>
-                  Ref.set(work, tick.pipe(Effect.orDie, Effect.provideContext(context))),
-                ),
-              )
-            : Effect.void,
-      });
+it.effect("skips admission.blockedReason on idle webhook ticks while still blocking pending dispatches", () =>
+  Effect.gen(function* () {
+    // Catches: idle webhook-coalescing ticks running statfs admission checks when no pending webhooks are due.
+    const sql = yield* SqlClient.SqlClient;
+    const captureWebhookTick = (work: Ref.Ref<Effect.Effect<void> | null>) => ({
+      register: <E, R>(name: string, tick: Effect.Effect<void, E, R>) =>
+        name === "webhook-coalescing"
+          ? Effect.context<R>().pipe(
+              Effect.flatMap((context) =>
+                Ref.set(work, tick.pipe(Effect.orDie, Effect.provideContext(context))),
+              ),
+            )
+          : Effect.void,
+    });
 
-      const webhookWork = yield* Ref.make<Effect.Effect<void> | null>(null);
-      const admissionChecks = yield* Ref.make(0);
-      yield* Effect.gen(function* () {
-        yield* ScheduledTaskService.ScheduledTaskService;
-        const tick = yield* Ref.get(webhookWork);
-        assert.isNotNull(tick);
-        // First tick discovers no pending webhooks and records idle; subsequent ticks skip admission.
-        yield* tick!;
-        assert.equal(yield* Ref.get(admissionChecks), 1);
-        yield* tick!;
-        yield* tick!;
-        assert.equal(yield* Ref.get(admissionChecks), 1);
+    const webhookWork = yield* Ref.make<Effect.Effect<void> | null>(null);
+    const admissionChecks = yield* Ref.make(0);
+    yield* Effect.gen(function* () {
+      yield* ScheduledTaskService.ScheduledTaskService;
+      const tick = yield* Ref.get(webhookWork);
+      assert.isNotNull(tick);
+      // First tick discovers no pending webhooks and records idle; subsequent ticks skip admission.
+      yield* tick!;
+      assert.equal(yield* Ref.get(admissionChecks), 1);
+      yield* tick!;
+      yield* tick!;
+      assert.equal(yield* Ref.get(admissionChecks), 1);
 
-        // A pending row inserted directly does not reach this instance's idle hint; a fresh
-        // instance sees it on boot.
-        const taskId = ScheduledTaskId.make("task:webhook-blocked");
-        yield* insertRow(
-          sql,
-          { id: taskId, next: null, status: "never", enabled: 1 },
-          "2026-11-05T00:00:00.000Z",
-        );
-        yield* sql`
+      // A pending row inserted directly does not reach this instance's idle hint; a fresh
+      // instance sees it on boot.
+      const taskId = ScheduledTaskId.make("task:webhook-blocked");
+      yield* insertRow(
+        sql,
+        { id: taskId, next: null, status: "never", enabled: 1 },
+        "2026-11-05T00:00:00.000Z",
+      );
+      yield* sql`
         INSERT INTO scheduled_task_webhook_pending
           (delivery_id, task_id, coalesce_key, due_at, state, task_json, request_json, delivery_ids_json)
         VALUES ('del-1', ${taskId}, 'default', 0, 'pending', '{}', '{}', '["del-1"]')
       `;
-      }).pipe(
-        Effect.provide(
-          makeScheduledTaskServiceLayer({
-            sql,
-            scheduler: captureWebhookTick(webhookWork),
-            blockedReason: Ref.update(admissionChecks, (count) => count + 1).pipe(Effect.as(null)),
-          }),
-        ),
-      );
+    }).pipe(
+      Effect.provide(
+        makeScheduledTaskServiceLayer({
+          sql,
+          scheduler: captureWebhookTick(webhookWork),
+          blockedReason: Ref.update(admissionChecks, (count) => count + 1).pipe(Effect.as(null)),
+        }),
+      ),
+    );
 
-      // When a due pending webhook exists and disk space is low, admission still blocks it and records last_run_error.
-      const blockedWork = yield* Ref.make<Effect.Effect<void> | null>(null);
-      const blockedChecks = yield* Ref.make(0);
-      yield* Effect.gen(function* () {
-        yield* ScheduledTaskService.ScheduledTaskService;
-        const tick = yield* Ref.get(blockedWork);
-        assert.isNotNull(tick);
-        yield* tick!;
-        assert.equal(yield* Ref.get(blockedChecks), 1);
-        const [row] = yield* sql<{ readonly last_run_error: string | null }>`
+    // When a due pending webhook exists and disk space is low, admission still blocks it and records last_run_error.
+    const blockedWork = yield* Ref.make<Effect.Effect<void> | null>(null);
+    const blockedChecks = yield* Ref.make(0);
+    yield* Effect.gen(function* () {
+      yield* ScheduledTaskService.ScheduledTaskService;
+      const tick = yield* Ref.get(blockedWork);
+      assert.isNotNull(tick);
+      yield* tick!;
+      assert.equal(yield* Ref.get(blockedChecks), 1);
+      const [row] = yield* sql<{ readonly last_run_error: string | null }>`
         SELECT last_run_error FROM scheduled_tasks WHERE task_id = 'task:webhook-blocked'
       `;
-        assert.equal(row?.last_run_error, "Disk space critically low.");
-      }).pipe(
-        Effect.provide(
-          makeScheduledTaskServiceLayer({
-            sql,
-            scheduler: captureWebhookTick(blockedWork),
-            blockedReason: Ref.update(blockedChecks, (count) => count + 1).pipe(
-              Effect.as("Disk space critically low." as string | null),
-            ),
-          }),
-        ),
-      );
-    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+      assert.equal(row?.last_run_error, "Disk space critically low.");
+    }).pipe(
+      Effect.provide(
+        makeScheduledTaskServiceLayer({
+          sql,
+          scheduler: captureWebhookTick(blockedWork),
+          blockedReason: Ref.update(blockedChecks, (count) => count + 1).pipe(
+            Effect.as("Disk space critically low." as string | null),
+          ),
+        }),
+      ),
+    );
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
 it.effect(

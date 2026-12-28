@@ -29,6 +29,7 @@ import { scratchFolders } from "../peer/RemoteDelegation.testkit.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import { buildBoundedThreadProjection } from "./threadHistoryPaging.ts";
 
 const modelSelection = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" };
 const threadId = ThreadId.make("thread:steer-delivery");
@@ -112,8 +113,7 @@ const makeProvider = Effect.fnUntraced(function* (options: {
         }),
       ),
     ),
-    /** The agent works on, then reads the steer. */
-    workThenRead: Effect.fnUntraced(function* (text: string) {
+    workOn: Effect.fnUntraced(function* () {
       const { turn, emit } = yield* Deferred.await(firstTurn);
       const now = yield* DateTime.now;
       yield* emit({
@@ -140,6 +140,9 @@ const makeProvider = Effect.fnUntraced(function* (options: {
           streaming: false,
         },
       });
+    }),
+    read: Effect.fnUntraced(function* (text: string) {
+      const { turn, emit } = yield* Deferred.await(firstTurn);
       yield* emit({
         type: "steer.updated",
         driver: base.driver,
@@ -240,7 +243,19 @@ it.live("a steer is unread from acceptance and then stands where the agent read 
     yield* Effect.gen(function* () {
       yield* startWork();
       assert.deepEqual(itemFrom(yield* send("steer")), [["pending", true]]);
-      yield* provider.workThenRead("steer");
+      yield* provider.workOn();
+      yield* until((p) => p.turnItems.some((item) => item.type === "assistant_message"));
+      // A client that opens the thread late still gets it, however much work followed.
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const { projection } = buildBoundedThreadProjection({
+        ...(yield* orchestrator.getThreadSnapshotWindow(threadId, { rowLimit: 1 })),
+        policy: { maxRawTurns: 1, maxItems: 1, maxEncodedBytes: 1_048_576 },
+      });
+      assert.isUndefined(
+        projection.visibleTurnItems.find(({ item }) => item.type === "user_message"),
+      );
+      assert.equal(itemOf(projection, "steer")?.status, "pending");
+      yield* provider.read("steer");
       const read = yield* until((p) => itemOf(p, "steer")?.status === "completed");
       assert.deepEqual(
         read.turnItems

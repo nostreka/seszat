@@ -11790,7 +11790,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             if (projection.thread.deletedAt !== null)
               return yield* new ProjectionStoreThreadNotFoundError({ threadId });
             const detachedPrompt = yield* readDetachedPrompt(threadId, projection, options);
-            // Pending requests outlive their turn's window; clients read their prompt from the card.
+            // Pending requests and unread steers outlive their turn's window; clients show them from the item.
             const retainedIds = new Set(projection.turnItems.map((item) => item.id));
             const pendingCards = (yield* decodeRows(
               decodeTurnItemPayload,
@@ -11805,6 +11805,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                   AND json_extract(item.payload_json, '$.requestId') = request.runtime_request_id
                 WHERE request.thread_id = ${threadId} AND request.status = 'pending'
                   AND item.thread_id = ${threadId}
+                UNION ALL
+                SELECT payload_json
+                FROM orchestration_v2_projection_turn_items
+                  INDEXED BY orchestration_v2_projection_turn_items_active_ordinal_idx
+                WHERE thread_id = ${threadId} AND status = 'pending' AND type = 'user_message'
+                  AND status IN ('pending', 'running', 'waiting')
+                  AND json_extract(payload_json, '$.inputIntent') IN ('steer', 'promoted_queued_to_steer')
               `,
             )).filter((item) => !retainedIds.has(item.id));
             const windowProjection =
