@@ -7081,6 +7081,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                   AND CASE WHEN json_valid(item.payload_json)
                     THEN json_extract(item.payload_json, '$.inputIntent') IN ('steer', 'promoted_queued_to_steer')
                     ELSE 0 END
+                UNION
+                -- Steers a restart cancelled before any worker claimed them.
+                SELECT thread_id FROM orchestration_v2_effect_outbox
+                WHERE status = 'cancelled' AND effect_type = 'provider-turn.steer'
+                  AND attempt_count = 0
               `;
             case "delegated-completions":
               return sql`

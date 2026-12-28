@@ -346,6 +346,18 @@ export interface EffectOutboxV2Shape {
     threadId: ThreadId,
     messageId?: MessageId,
   ) => Effect.Effect<ReadonlyArray<string>, EffectOutboxError>;
+  /** Messages whose latest steer no worker ever claimed, so no provider can have it. */
+  readonly listUnsentSteers: (
+    threadId: ThreadId,
+  ) => Effect.Effect<
+    ReadonlyArray<{ readonly messageId: MessageId; readonly cancelled: boolean }>,
+    EffectOutboxError
+  >;
+  /** Withdraws a message's waiting steer. False when a worker claimed it first. */
+  readonly withdrawUnsentSteer: (
+    threadId: ThreadId,
+    messageId: MessageId,
+  ) => Effect.Effect<boolean, EffectOutboxError>;
   readonly listByCommandId: (
     commandId: CommandId,
   ) => Effect.Effect<ReadonlyArray<OrchestrationEffectV2>, EffectOutboxError>;
@@ -746,6 +758,60 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
               (cause) => new EffectOutboxError({ operation: "list-unsettled-steers", cause }),
             ),
           ),
+      ),
+      listUnsentSteers: Effect.fn("EffectOutbox.listUnsentSteers")(
+        (threadId) =>
+          sql<{ readonly message_id: string; readonly status: string }>`
+            SELECT json_extract(steer.payload_json, '$.messageId') AS message_id, steer.status
+            FROM orchestration_v2_effect_outbox AS steer
+            WHERE steer.thread_id = ${threadId}
+              AND steer.status IN ('pending', 'cancelled')
+              AND steer.effect_type = 'provider-turn.steer'
+              AND steer.attempt_count = 0
+              AND NOT EXISTS (
+                SELECT 1 FROM orchestration_v2_effect_outbox AS later
+                WHERE later.thread_id = steer.thread_id
+                  AND later.effect_type = 'provider-turn.steer'
+                  AND later.rowid > steer.rowid
+                  AND json_extract(later.payload_json, '$.messageId') =
+                    json_extract(steer.payload_json, '$.messageId')
+              )
+            ORDER BY steer.rowid
+          `,
+        (effect) =>
+          effect.pipe(
+            NodeSqliteClient.readOnly,
+            Effect.map((rows) =>
+              rows.map(({ message_id, status }) => ({
+                messageId: MessageId.make(message_id),
+                cancelled: status === "cancelled",
+              })),
+            ),
+            Effect.mapError(
+              (cause) => new EffectOutboxError({ operation: "list-unsent-steers", cause }),
+            ),
+          ),
+      ),
+      withdrawUnsentSteer: Effect.fn("EffectOutbox.withdrawUnsentSteer")(
+        function* (threadId, messageId) {
+          const now = DateTime.formatIso(yield* DateTime.now);
+          const rows = yield* sql<{ readonly effect_id: string }>`
+            UPDATE orchestration_v2_effect_outbox
+            SET status = 'cancelled', completed_at = ${now}, updated_at = ${now},
+                last_error = 'The turn ended before the steer was sent.'
+            WHERE thread_id = ${threadId}
+              AND status = 'pending'
+              AND effect_type = 'provider-turn.steer'
+              AND attempt_count = 0
+              AND json_extract(payload_json, '$.messageId') = ${messageId}
+            RETURNING effect_id
+          `;
+          yield* service.signalCancellations(rows.map(({ effect_id }) => effect_id));
+          return rows.length > 0;
+        },
+        Effect.mapError(
+          (cause) => new EffectOutboxError({ operation: "withdraw-unsent-steer", cause }),
+        ),
       ),
       notifyAvailable,
       awaitAvailable: (lane) => Queue.take(available[lane]),
