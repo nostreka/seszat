@@ -7,6 +7,7 @@ import * as Schema from "effect/Schema";
 import {
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
   PREVIEW_RECORDING_STOP_TIMEOUT_MS,
+  PreviewAutomationNoAvailableHostError,
   PreviewAutomationRecordingTransferError,
   PreviewAutomationRecordingDesktopUpdateRequiredError,
   PreviewAutomationRecordingArtifact,
@@ -100,6 +101,19 @@ const invoke = Effect.fn("PreviewToolkit.invoke")(function* <A>(
   const scope = yield* McpInvocationContext.requireThreadMcpCapability("preview");
   const threads = yield* ThreadManagementService.ThreadManagementService;
   const broker = yield* PreviewAutomationBroker.PreviewAutomationBroker;
+  // Every browser refuses such a thread. Say why here, before routing reports a missing browser.
+  const shell = yield* threads
+    .getThreadShell(scope.thread.threadId)
+    .pipe(Effect.orElseSucceed(() => null));
+  if (shell?.linkOrigin !== undefined)
+    return yield* new PreviewAutomationNoAvailableHostError({
+      browserReason: "linkedThread",
+      operation,
+      environmentId: scope.environmentId,
+      threadId: scope.thread.threadId,
+      providerSessionId: scope.thread.providerSessionId,
+      providerInstanceId: scope.thread.providerInstanceId,
+    });
   const sharedThreadId = yield* resolveSharedPreviewThreadId(
     scope.thread.threadId,
     threads.getThreadShell,

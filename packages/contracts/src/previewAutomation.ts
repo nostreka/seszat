@@ -804,7 +804,14 @@ export class PreviewAutomationNoAvailableHostError extends Schema.TaggedError<Pr
   {
     ...PreviewAutomationScopeErrorFields,
     browserReason: Schema.optional(
-      Schema.Literals(["disconnected", "unsupported", "unauthorized", "undecided", "noBrowser"]),
+      Schema.Literals([
+        "disconnected",
+        "unsupported",
+        "unauthorized",
+        "undecided",
+        "noBrowser",
+        "linkedThread",
+      ]),
     ),
     clientId: Schema.optional(TrimmedNonEmptyString),
     connectionId: Schema.optional(PreviewAutomationConnectionId),
@@ -823,6 +830,8 @@ export class PreviewAutomationNoAvailableHostError extends Schema.TaggedError<Pr
       return "Nothing was opened. Seszat cannot tell which of the user's Nostreka browsers should open this page. Ask the user to choose Open new tabs here in one of them, then try again.";
     if (this.browserReason === "noBrowser")
       return "Nothing was opened. No browser for agent tabs is available. Ask the user to turn on Open agent tabs in this Nostreka on their computer, or to connect Browser (remote tabs) in Fleet. If Browser is already connected, it takes over once the tabs in this host's own browser are closed. For work the user need not see, use a headless browser of your own, such as agent-browser.";
+    if (this.browserReason === "linkedThread")
+      return "This thread was started from another computer, so it cannot use the browser tabs of this computer's owner. Nothing is broken, and trying again will not help. For work the user need not see, use a headless browser of your own, such as agent-browser. To show the user a page in a tab, ask them to start a thread on this computer itself.";
     if (this.browserReason === "unauthorized")
       return "The selected browser is no longer authorized for this run.";
     return `No preview automation host is available for ${this.operation} in environment ${this.environmentId}. The server-owned browser may be starting or reconnecting. Retry preview_status, then call preview_open if no tab is available. If it remains unavailable, report the browser connection failure.`;
