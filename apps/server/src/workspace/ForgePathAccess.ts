@@ -85,23 +85,29 @@ export function makeForgePathAccess({
     const relative = path.relative(root, target);
     return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
   };
-  const hasMarker = Effect.fnUntraced(function* (target: string) {
-    let directory = target;
-    while (true) {
-      for (const name of [MANAGED_REFERENCE_MARKER, FORGE_CHECKOUT_MARKER_FILE]) {
-        const marker = yield* fs.stat(path.join(directory, name)).pipe(
+  // Every folder up to the root is looked at anyway, so a busy event loop is waited for once.
+  const hasMarker = (target: string) => {
+    const directories = [target];
+    for (let parent = path.dirname(target); parent !== directories.at(-1); ) {
+      directories.push(parent);
+      parent = path.dirname(parent);
+    }
+    return Effect.forEach(
+      directories.flatMap((directory) => [
+        path.join(directory, MANAGED_REFERENCE_MARKER),
+        path.join(directory, FORGE_CHECKOUT_MARKER_FILE),
+      ]),
+      (marker) =>
+        fs.stat(marker).pipe(
+          Effect.as(true),
           Effect.catchIf(
             (error) => error.reason._tag === "NotFound" || error.reason._tag === "BadResource",
-            () => Effect.succeed(null),
+            () => Effect.succeed(false),
           ),
-        );
-        if (marker !== null) return true;
-      }
-      const parent = path.dirname(directory);
-      if (parent === directory) return false;
-      directory = parent;
-    }
-  });
+        ),
+      { concurrency: "unbounded" },
+    ).pipe(Effect.map((found) => found.includes(true)));
+  };
   const isForgeMirror = Effect.fn("ForgePathAccess.isForgeMirror")(function* (target: string) {
     const canonical = yield* resolveTarget(target);
     const requested = path.resolve(target);

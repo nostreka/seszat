@@ -95,6 +95,23 @@ index 3f8f1f1d151de7f87f23afebe74ca017d13e2fe9..4ecce2093977538686d806b58412aa53
  export const layerProxyProcess = options => Layer.effectContext(Effect.gen(function* () {
    if (globalThis.process.platform === "win32") {
      return yield* Effect.fail(PlatformError.systemError({
+diff --git a/dist/NodeFileSystem.js b/dist/NodeFileSystem.js
+index c419d1bcca690b9dbd75998bd9d6e27f31a50a73..b5c94d5730b52ac294931c7c6cea69463be42a43 100644
+--- a/dist/NodeFileSystem.js
++++ b/dist/NodeFileSystem.js
+@@ -406,7 +406,11 @@ const readLink = /*#__PURE__*/(() => {
+ })();
+ // == realPath
+ const realPath = /*#__PURE__*/(() => {
+-  const nodeRealPath = /*#__PURE__*/effectify(process.platform === "win32" ? NFS.realpath.native : NFS.realpath, /*#__PURE__*/handleErrnoException("FileSystem", "realPath"), /*#__PURE__*/handleBadArgument("realPath"));
++  // `NFS.realpath` checks every path component in a separate turn of the event loop. macOS keeps
++  // it because its native call also changes the case of a path to the one on disk. Elsewhere
++  // resolve `..` first, as `NFS.realpath` does, not after following a link before it.
++  const resolved = (path, callback) => NFS.realpath.native(Path.resolve(path), callback);
++  const nodeRealPath = /*#__PURE__*/effectify(process.platform === "win32" ? NFS.realpath.native : process.platform === "darwin" ? NFS.realpath : resolved, /*#__PURE__*/handleErrnoException("FileSystem", "realPath"), /*#__PURE__*/handleBadArgument("realPath"));
+   return path => nodeRealPath(path);
+ })();
+ // == rename
 diff --git a/dist/internal/proxyProcess.js b/dist/internal/proxyProcess.js
 index aa481514522573c3d707c362e8bce49ac43af1fa..a0e25e8365adf3e6ec80f4665a8dab46bd7b1081 100644
 --- a/dist/internal/proxyProcess.js
