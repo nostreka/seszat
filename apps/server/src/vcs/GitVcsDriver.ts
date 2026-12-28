@@ -2455,6 +2455,43 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
     }, Effect.scoped),
   };
 
+  const readHead = Effect.fn("GitVcsDriver.checkpoints.readHead")(function* (cwd: string) {
+    // One status reads everything, so a moving HEAD cannot pair one commit with another's cleanliness.
+    const status = yield* execute({
+      operation: "GitVcsDriver.checkpoints.readHead",
+      cwd,
+      args: [
+        "-c",
+        "core.fsmonitor=false",
+        "status",
+        "--porcelain=v2",
+        "--branch",
+        "--untracked-files=normal",
+        "--ignore-submodules=none",
+      ],
+      // A status that refreshes the index would take the lock a user's Git command needs.
+      env: { GIT_OPTIONAL_LOCKS: "0" },
+      maxOutputBytes: 4_096,
+      outputMode: "truncate",
+    });
+    const lines = status.stdout.split("\n").filter((line) => line.length > 0);
+    // The headers come first, so they are complete even when a long list of changes is cut off.
+    const header = (name: string) =>
+      lines.find((line) => line.startsWith(`# branch.${name} `))?.slice(`# branch.${name} `.length);
+    const oid = header("oid");
+    const head = oid !== undefined && /^[0-9a-f]{40,64}$/.test(oid) ? oid : null;
+    const branch = header("head") ?? null;
+    return {
+      head,
+      branch: branch === "(detached)" ? null : branch,
+      clean:
+        head !== null &&
+        !status.stdoutTruncated &&
+        lines.every((line) => line.startsWith("# ")) &&
+        !(yield* hasFlaggedIndexEntries(cwd)),
+    } satisfies VcsDriver.VcsHeadState;
+  });
+
   const checkpoints: VcsDriver.VcsCheckpointOps = {
     prepareCheckpoint,
     // A kept index that turns out stale costs one more capture, rebuilt as before.
@@ -2467,31 +2504,11 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
         Effect.catchTags({ StaleCaptureIndex: (error) => Effect.die(error) }),
       ),
 
+    readHead,
+
     resolveCleanHead: Effect.fn("GitVcsDriver.checkpoints.resolveCleanHead")(function* (cwd) {
-      // One status reads both, so a moving HEAD cannot pair one commit with another's cleanliness.
-      const status = yield* execute({
-        operation: "GitVcsDriver.checkpoints.resolveCleanHead",
-        cwd,
-        args: [
-          "-c",
-          "core.fsmonitor=false",
-          "status",
-          "--porcelain=v2",
-          "--branch",
-          "--untracked-files=normal",
-          "--ignore-submodules=none",
-        ],
-        // A status that refreshes the index would take the lock a user's Git command needs.
-        env: { GIT_OPTIONAL_LOCKS: "0" },
-        maxOutputBytes: 4_096,
-        outputMode: "truncate",
-      });
-      if (status.stdoutTruncated) return null;
-      const lines = status.stdout.split("\n").filter((line) => line.length > 0);
-      if (lines.some((line) => !line.startsWith("# "))) return null;
-      const head = lines.find((line) => line.startsWith("# branch.oid "))?.slice(13);
-      if (head === undefined || !/^[0-9a-f]{40,64}$/.test(head)) return null;
-      return (yield* hasFlaggedIndexEntries(cwd)) ? null : head;
+      const { head, clean } = yield* readHead(cwd);
+      return clean ? head : null;
     }),
 
     captureHeadCheckpoint: Effect.fn("GitVcsDriver.checkpoints.captureHeadCheckpoint")(
@@ -2538,6 +2555,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
             commit.stdout.trim(),
           ],
         });
+        return commit.stdout.trim();
       },
     ),
 

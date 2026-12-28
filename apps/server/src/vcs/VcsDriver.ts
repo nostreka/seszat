@@ -42,6 +42,14 @@ export interface VcsCheckpointRange {
   readonly unchanged: boolean;
 }
 
+export interface VcsHeadState {
+  /** Null before the first commit. */
+  readonly head: string | null;
+  /** Null when HEAD is detached. */
+  readonly branch: string | null;
+  readonly clean: boolean;
+}
+
 export interface VcsCaptureHeadCheckpointInput {
   readonly cwd: string;
   readonly checkpointRef: CheckpointRef;
@@ -105,10 +113,15 @@ export interface VcsCheckpointOps {
    * Null otherwise. One status, where a capture stages the whole worktree.
    */
   readonly resolveCleanHead: (cwd: string) => Effect.Effect<string | null, VcsError>;
-  /** Snapshots a folder that was clean at `head` from that commit, without reading its files. */
+  /** HEAD's commit and branch with that cleanliness, all from the same status. */
+  readonly readHead: (cwd: string) => Effect.Effect<VcsHeadState, VcsError>;
+  /**
+   * Snapshots a folder that was clean at `head` from that commit, without reading its files.
+   * Returns the snapshot's commit.
+   */
   readonly captureHeadCheckpoint: (
     input: VcsCaptureHeadCheckpointInput,
-  ) => Effect.Effect<void, VcsError>;
+  ) => Effect.Effect<string, VcsError>;
   readonly hasCheckpointRef: (
     input: Omit<VcsRestoreCheckpointInput, "fallbackToHead">,
   ) => Effect.Effect<boolean, VcsError>;

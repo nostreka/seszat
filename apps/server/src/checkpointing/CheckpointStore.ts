@@ -12,6 +12,7 @@ import type {
   VcsCaptureCheckpointInput,
   VcsCheckpointOps,
   VcsCheckpointRange,
+  VcsHeadState,
 } from "../vcs/VcsDriver.ts";
 import { isNonRepositoryGitStderr } from "../vcs/GitVcsDriverCore.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
@@ -92,10 +93,16 @@ export class CheckpointStore extends Context.Service<
      */
     readonly resolveCleanHead: (cwd: string) => Effect.Effect<string | null, CheckpointStoreError>;
 
-    /** Snapshots a folder that was clean at `head` from that commit, without reading its files. */
+    /** HEAD's commit and branch with that cleanliness, all from the same status. */
+    readonly readHead: (cwd: string) => Effect.Effect<VcsHeadState, CheckpointStoreError>;
+
+    /**
+     * Snapshots a folder that was clean at `head` from that commit, without reading its files.
+     * Returns the snapshot's commit.
+     */
     readonly captureHeadCheckpoint: (
       input: CaptureHeadCheckpointInput,
-    ) => Effect.Effect<void, CheckpointStoreError>;
+    ) => Effect.Effect<string, CheckpointStoreError>;
 
     readonly hasCheckpointRef: (
       input: Omit<RestoreCheckpointInput, "fallbackToHead">,
@@ -181,6 +188,13 @@ export const make = Effect.gen(function* () {
     return yield* checkpoints.resolveCleanHead(cwd);
   });
 
+  const readHead: CheckpointStore["Service"]["readHead"] = Effect.fn("CheckpointStore.readHead")(
+    function* (cwd) {
+      const checkpoints = yield* resolveCheckpoints(cwd);
+      return yield* checkpoints.readHead(cwd);
+    },
+  );
+
   const captureHeadCheckpoint: CheckpointStore["Service"]["captureHeadCheckpoint"] = Effect.fn(
     "CheckpointStore.captureHeadCheckpoint",
   )(function* (input) {
@@ -264,6 +278,7 @@ export const make = Effect.gen(function* () {
     prepareProjectCheckpoint,
     captureCheckpoint,
     resolveCleanHead,
+    readHead,
     captureHeadCheckpoint,
     hasCheckpointRef,
     copyCheckpointRef,

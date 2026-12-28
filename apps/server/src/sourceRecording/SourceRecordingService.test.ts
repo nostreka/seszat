@@ -697,3 +697,51 @@ it.live("keeps recording when the other environment leaves and takes over on the
     }).pipe(Effect.provide(development.layer, { local: true }));
   }).pipe(Effect.provide(installed.layer), Effect.scoped);
 });
+
+it.live("names the branch, remote default and merge base a baseline started from", () => {
+  // Catches: one combined ref or status read attributing the wrong commit, branch or changes.
+  const harness = makeHarness();
+  return Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const root = yield* fs.makeTempDirectoryScoped({ prefix: "source-baseline-" });
+    const recording = yield* SourceRecordingService.SourceRecordingService;
+    const upstream = yield* makeRepository(root, "upstream");
+    const cwd = path.join(root, "clone");
+    yield* git(root, ["clone", "-q", upstream, cwd]);
+    const base = yield* git(cwd, ["rev-parse", "HEAD"]);
+    yield* git(cwd, ["switch", "-q", "-c", "feature/work"]);
+    yield* git(cwd, ["commit", "-q", "--allow-empty", "-m", "mine"]);
+    const head = yield* git(cwd, ["rev-parse", "HEAD"]);
+    yield* git(upstream, ["commit", "-q", "--allow-empty", "-m", "theirs"]);
+    yield* git(cwd, ["fetch", "-q"]);
+    const target = yield* git(cwd, ["rev-parse", "origin/main"]);
+    const prepare = (key: string) =>
+      recording.prepare({ threadId, runId: null, cwd, baselineKey: key });
+
+    const clean = yield* prepare("clean");
+    assert.deepInclude(clean, {
+      branch: "feature/work",
+      headCommit: head,
+      targetRef: "refs/remotes/origin/main",
+      targetCommit: target,
+      baseCommit: base,
+      dirtyStatus: "",
+    });
+    assert.strictEqual(yield* git(cwd, ["rev-parse", `${clean.snapshotCommit}^`]), head);
+
+    yield* fs.writeFileString(path.join(cwd, "new.txt"), "new");
+    yield* git(cwd, ["checkout", "-q", "--detach"]);
+    const dirty = yield* prepare("dirty");
+    assert.deepInclude(dirty, { branch: null, headCommit: head, dirtyStatus: "?? new.txt\0" });
+    assert.strictEqual(yield* git(cwd, ["show", `${dirty.snapshotCommit}:new.txt`]), "new");
+
+    // The remote deleted its default branch, so nothing names a target any more.
+    yield* git(cwd, ["update-ref", "-d", "refs/remotes/origin/main"]);
+    assert.deepInclude(yield* prepare("no target"), {
+      targetRef: null,
+      targetCommit: null,
+      baseCommit: head,
+    });
+  }).pipe(Effect.scoped, Effect.provide(harness.layer));
+});
