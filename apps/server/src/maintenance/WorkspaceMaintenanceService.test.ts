@@ -1769,3 +1769,91 @@ it.effect("protects a worktree behind a symlink under its real path as well", ()
     expect(yield* fs.exists(real("terminal"))).toBe(false);
   }).pipe(Effect.scoped, Effect.provide(retentionLayer)),
 );
+
+it.effect("ignores benign Linux FUSE stat warnings in sudo lsof fallback while rejecting other stderr", () =>
+  Effect.gen(function* () {
+    const directScan = Effect.succeed({
+      paths: ["/direct/cwd"],
+      inaccessibleFiles: ["/proc/42/fd"],
+    });
+    const makeRunner = (
+      stderr: string,
+      overrides?: Partial<ProcessRunner.ProcessRunOutput>,
+    ): {
+      runner: ProcessRunner.ProcessRunner["Service"];
+      calls: Array<ProcessRunner.ProcessRunInput>;
+    } => {
+      const calls: Array<ProcessRunner.ProcessRunInput> = [];
+      return {
+        calls,
+        runner: {
+          run: (input) => {
+            calls.push(input);
+            return Effect.succeed({
+              code: 0 as ProcessRunner.ProcessRunOutput["code"],
+              signal: null,
+              stdout: "p42\nfcwd\nn/privileged/worktree\n",
+              stderr,
+              timedOut: false,
+              stdoutTruncated: false,
+              stderrTruncated: false,
+              stdoutInvalidUtf8: false,
+              stderrInvalidUtf8: false,
+              ...overrides,
+            });
+          },
+        },
+      };
+    };
+
+    const fuseStderr = [
+      "lsof: WARNING: can't stat() fuse.gvfsd-fuse file system /run/user/1000/gvfs",
+      "      Output information may be incomplete.",
+      "lsof: WARNING: can't stat() fuse.portal file system /run/user/1000/doc",
+      "      Output information may be incomplete.",
+      "lsof: WARNING: can't stat() fuse file system /run/user/1000/app",
+      "      Output information may be incomplete.",
+    ].join("\n");
+    const ok = makeRunner(fuseStderr);
+    const snapshot = yield* WorkspaceMaintenanceService.readLinuxProcessCwds(ok.runner, {
+      uid: 1000,
+      directScan,
+    });
+    expect(snapshot).toEqual({
+      available: true,
+      cwds: ["/direct/cwd", "/privileged/worktree"],
+      reason: null,
+    });
+    expect(ok.calls).toHaveLength(1);
+    expect(ok.calls[0]?.command).toBe("sudo");
+    expect(ok.calls[0]?.args).toEqual(["-n", "lsof", "-n", "-P", "-a", "-u", "1000", "-Fn"]);
+    expect(ok.calls[0]?.maxOutputBytes).toBe(32 * 1024 * 1024);
+
+    for (const badStderr of [
+      "lsof: WARNING: can't stat() ext4 file system /work\n      Output information may be incomplete.\n",
+      "      Output information may be incomplete.\n",
+      `${fuseStderr}\nlsof: WARNING: output may be incomplete\n`,
+      "sudo: a password is required\n",
+    ]) {
+      const bad = makeRunner(badStderr);
+      const rejected = yield* WorkspaceMaintenanceService.readLinuxProcessCwds(bad.runner, {
+        uid: 1000,
+        directScan,
+      });
+      expect(rejected.available).toBe(false);
+      expect(rejected.cwds).toEqual([]);
+    }
+
+    const nonZero = makeRunner(fuseStderr, {
+      code: 1 as ProcessRunner.ProcessRunOutput["code"],
+    });
+    const rejectedNonZero = yield* WorkspaceMaintenanceService.readLinuxProcessCwds(
+      nonZero.runner,
+      {
+        uid: 1000,
+        directScan,
+      },
+    );
+    expect(rejectedNonZero.available).toBe(false);
+  }),
+);

@@ -59,7 +59,8 @@ const SUBAGENT_IDLE_MS = Duration.toMillis(Duration.hours(48));
 const SOFT_PRESSURE = 0.75;
 const HARD_PRESSURE = 0.85;
 const PROCESS_SCAN_TIMEOUT = Duration.seconds(10);
-const PRIVILEGED_PROCESS_SCAN_MAX_BYTES = 1024 * 1024;
+// Busy Linux desktops exceed 1 MiB of lsof output.
+const PRIVILEGED_PROCESS_SCAN_MAX_BYTES = 32 * 1024 * 1024;
 // Busy Macs exceed 5 MiB of lsof output.
 const MAC_PROCESS_SCAN_MAX_BYTES = 32 * 1024 * 1024;
 const MAX_GIT_OUTPUT_BYTES = 4 * 1024 * 1024;
@@ -464,14 +465,36 @@ export function processUsesWorkspace(
   );
 }
 
-const isCompleteScan = (output: ProcessRunner.ProcessRunOutput) =>
+const LINUX_FUSE_LSOF_WARNING =
+  /^lsof: WARNING: can't stat\(\) fuse(?:\.\S+)? file system \/.*$/u;
+const LSOF_INCOMPLETE_CONTINUATION = /^\s+Output information may be incomplete\.$/u;
+
+// Root cannot stat() unprivileged user FUSE mounts (e.g. gvfs, xdg-document-portal).
+// lsof still inspects /proc/<pid> completely and exits 0; mountinfo protects mounts separately.
+const stripBenignLinuxLsofWarnings = (stderr: string): string => {
+  const lines = stderr.split(/\r?\n/u);
+  const remaining: Array<string> = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    if (LINUX_FUSE_LSOF_WARNING.test(line)) {
+      if (i + 1 < lines.length && LSOF_INCOMPLETE_CONTINUATION.test(lines[i + 1]!)) {
+        i += 1;
+      }
+      continue;
+    }
+    remaining.push(line);
+  }
+  return remaining.join("\n");
+};
+
+const isCompleteScan = (output: ProcessRunner.ProcessRunOutput, stderr = output.stderr) =>
   output.code === 0 &&
   !output.timedOut &&
   !output.stdoutTruncated &&
   !output.stderrTruncated &&
   !output.stdoutInvalidUtf8 &&
   !output.stderrInvalidUtf8 &&
-  output.stderr.trim().length === 0;
+  stderr.trim().length === 0;
 
 const scanLinuxProc = (ownUid: number) => {
   const processFailure = (detail: string, cause?: unknown) =>
@@ -596,7 +619,7 @@ export const readLinuxProcessCwds = Effect.fn("WorkspaceMaintenance.readLinuxPro
     const privileged = yield* runner
       .run({
         command: "sudo",
-        args: ["-n", "lsof", "-P", "-a", "-u", String(ownUid), "-Fn"],
+        args: ["-n", "lsof", "-n", "-P", "-a", "-u", String(ownUid), "-Fn"],
         timeout: PROCESS_SCAN_TIMEOUT,
         maxOutputBytes: PRIVILEGED_PROCESS_SCAN_MAX_BYTES,
       })
@@ -610,7 +633,7 @@ export const readLinuxProcessCwds = Effect.fn("WorkspaceMaintenance.readLinuxPro
       } satisfies ProcessCwdSnapshot;
     }
     const output = privileged.value;
-    if (!isCompleteScan(output)) {
+    if (!isCompleteScan(output, stripBenignLinuxLsofWarnings(output.stderr))) {
       return {
         available: false,
         cwds: [],
