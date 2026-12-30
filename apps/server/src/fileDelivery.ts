@@ -80,7 +80,7 @@ const request = Effect.fn("fileDelivery.request")(
 export const deliveryEnabled = Effect.fn("fileDelivery.support")(function* (
   caller: DeliveryCaller,
 ) {
-  if (!(yield* HostFileService)?.()) return false;
+  if (!(yield* HostFileService)) return false;
   const response = yield* request(caller, "");
   if (response.status === 404) return false;
   if (response.status !== 200) return yield* Effect.fail("offline");

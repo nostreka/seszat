@@ -7,8 +7,14 @@ import { FetchHttpClient } from "effect/http";
 import { HostFileService } from "./HostExtension.ts";
 import { createAttachmentId } from "./attachmentStore.ts";
 import { ServerConfig } from "./config.ts";
-import { deliverFile, operationFor } from "./fileDelivery.ts";
+import { deliverFile, deliveryEnabled, operationFor } from "./fileDelivery.ts";
 import { publications } from "./mcp/toolkits/attachment/publications.ts";
+
+it.effect("disables delivery on a standalone server", () =>
+  Effect.gen(function* () {
+    expect(yield* deliveryEnabled({ threadId: ThreadId.make("local") })).toBe(false);
+  }),
+);
 
 it.effect("restores a chain in order and starts fresh only for an absent retained copy", () => {
   const threadId = ThreadId.make("local");

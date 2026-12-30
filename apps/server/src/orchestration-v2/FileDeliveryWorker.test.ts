@@ -134,17 +134,25 @@ const publish = Effect.fnUntraced(function* (threadId: ThreadId, pending: boolea
   return { op, itemId, id };
 });
 
-for (const mode of ["disabled", "absent", "enabled", "stale"] as const) {
-  it.effect(`reconciles an offline send and publication when the bridge is ${mode}`, () => {
-    let online = false;
-    let stale = mode === "stale";
+for (const [initial, mode] of [
+  ["offline", "enabled"],
+  ["offline", "disabled"],
+  ["pending", "enabled"],
+  ["pending", "disabled"],
+  ["pending", "unsupported"],
+] as const) {
+  it.effect(`${initial} send and publication survive a bridge outage (${mode})`, () => {
+    let phase: "offline" | "pending" | "missing" | "online" = initial;
     const writes: URL[] = [];
     const bridge: typeof fetch = async (input, init) => {
-      if (!online && !stale) throw new Error("offline");
+      if (phase === "offline") throw new Error("offline");
       const url = new URL(String(input));
-      if (url.pathname === "/files/deliveries")
-        return Response.json({ enabled: stale || mode === "enabled" });
-      if (stale) return Response.json({}, { status: 503 });
+      if (url.pathname === "/files/deliveries") {
+        if (phase === "online" && mode === "unsupported")
+          return new Response(null, { status: 404 });
+        return Response.json({ enabled: phase === "pending" || mode === "enabled" });
+      }
+      if (phase === "pending") return Response.json({}, { status: 503 });
       if (init?.method !== "PUT") return Response.json({}, { status: 404 });
       await new Response(init.body).arrayBuffer();
       writes.push(url);
@@ -198,34 +206,50 @@ for (const mode of ["disabled", "absent", "enabled", "stale"] as const) {
         expect(files).toEqual(messages[0]!.attachments);
         const item = turnItems.find((item) => item.type === "dynamic_tool")!;
         const output = item.output as {
-          publishedFile: { delivery?: { state: string }; sourcePath?: string };
+          publishedFile: { delivery?: { state: string }; sourcePath?: string; fileRef?: unknown };
         };
         expect(output.publishedFile.sourcePath).toBe(
           output.publishedFile.delivery ? "/trusted/work.pdf" : undefined,
         );
-        return [files[0]!.delivery?.state, output.publishedFile.delivery?.state];
+        return [files[0]!, output.publishedFile];
       });
       yield* updateDeliveries();
-      expect(yield* read).toEqual(stale ? ["pending", "pending"] : [undefined, undefined]);
+      const before = yield* read;
+      expect(before.map((file) => file.delivery?.state)).toEqual(
+        initial === "pending" ? ["pending", "pending"] : [undefined, undefined],
+      );
       expect(yield* sql`SELECT * FROM file_delivery_items`).toHaveLength(2);
-      stale = false;
-      online = true;
+      phase = "missing";
+      yield* updateDeliveries();
+      expect(yield* read).toEqual(before);
+      expect(yield* sql`SELECT * FROM file_delivery_items`).toHaveLength(2);
+      phase = "online";
       yield* updateDeliveries();
       expect(yield* sql`SELECT * FROM file_delivery_items`).toHaveLength(0);
       if (mode === "enabled") {
-        expect(yield* read).toEqual(["confirmed", "confirmed"]);
+        for (const file of yield* read) {
+          expect(file.delivery?.state).toBe("confirmed");
+          expect(file.fileRef).toMatchObject({
+            itemId: "doc",
+            revisionId: "r1",
+            delivery: "confirmed",
+          });
+        }
         expect(writes.map((url) => url.searchParams.get("messageId")).sort()).toEqual([
           "original",
           messageId,
         ]);
       } else {
-        expect(yield* read).toEqual([undefined, undefined]);
+        for (const file of yield* read) {
+          expect(file.delivery).toBeUndefined();
+          expect(file.fileRef).toBeUndefined();
+        }
         expect(writes).toHaveLength(0);
       }
     }).pipe(
       Effect.provide(layer),
       Effect.provideService(HostFileService, () =>
-        online && mode === "absent" ? undefined : { url: "http://127.0.0.1:1234", token: "test" },
+        phase === "missing" ? undefined : { url: "http://127.0.0.1:1234", token: "test" },
       ),
       Effect.provideService(FetchHttpClient.Fetch, bridge),
     );
