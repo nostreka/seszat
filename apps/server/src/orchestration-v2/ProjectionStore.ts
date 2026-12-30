@@ -132,7 +132,7 @@ import {
 } from "@seszat/shared/toolOutput";
 import { normalizeProjectPathForComparison } from "@seszat/shared/path";
 import { TURN_FOLD_CLASSIFICATION_TEXT_MAX_CHARS } from "@seszat/shared/turnFoldReplies";
-import { threadHtmlRenderAttachmentIds } from "../attachmentStore.ts";
+import { deliveredFileFromToolItem, threadHtmlRenderAttachmentIds } from "../attachmentStore.ts";
 import { DELEGATED_TASK_MESSAGE_CONDITION } from "./delegatedTaskMessage.ts";
 import { isEventTurnMessageId } from "./applicationEventTurn.ts";
 import {
@@ -180,6 +180,18 @@ import {
   type TurnFoldCandidateRun,
 } from "./threadHistoryPaging.ts";
 import { routineSpan } from "@seszat/shared/observability";
+
+/** `file` is null for what the thread stores but nobody handed over, such as a recording or an app snapshot. */
+export interface ThreadAttachment {
+  readonly id: string;
+  readonly file: { readonly name: string; readonly mimeType: string } | null;
+}
+
+interface AttachmentRow {
+  readonly id: string;
+  readonly name: string | null;
+  readonly mime_type: string | null;
+}
 
 export class ProjectionStoreApplyEventError extends Schema.TaggedError<ProjectionStoreApplyEventError>()(
   "ProjectionStoreApplyEventError",
@@ -787,6 +799,11 @@ export interface ProjectionStoreV2Shape {
     threadId: ThreadId,
     options?: { readonly includeShownByLiveFork?: boolean },
   ) => Effect.Effect<ReadonlyArray<string>, ProjectionStoreV2Error>;
+  /** `getThreadAttachmentIds` with the names of files that the person or an agent handed over. */
+  readonly getThreadAttachments: (
+    threadId: ThreadId,
+    options?: { readonly includeShownByLiveFork?: boolean },
+  ) => Effect.Effect<ReadonlyArray<ThreadAttachment>, ProjectionStoreV2Error>;
   readonly getThreadHistoryPage: (
     threadId: ThreadId,
     cursor: string,
@@ -9367,7 +9384,19 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       ), -1) BETWEEN ${from} AND ${through}
     `;
 
-    const runAttachmentIds = Effect.fn("ProjectionStore.runAttachmentIds")(function* (
+    const attachmentColumns = sql.literal(`
+      json_extract(attachment.value, '$.id') AS id,
+      json_extract(attachment.value, '$.name') AS name,
+      json_extract(attachment.value, '$.mimeType') AS mime_type`);
+    const fromRow = (row: AttachmentRow): ThreadAttachment => ({
+      id: row.id,
+      file:
+        row.name === null || row.mime_type === null
+          ? null
+          : { name: row.name, mimeType: row.mime_type },
+    });
+
+    const runAttachments = Effect.fn("ProjectionStore.runAttachments")(function* (
       threadId: ThreadId,
       from: number,
       through: number,
@@ -9383,8 +9412,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           ? sql`${hasRenderMarker} AND ${itemInRuns}`
           : sql`CASE WHEN ${itemInRuns} THEN ${hasRenderMarker} ELSE 0 END`;
       const [messages, renders, answerFiles] = yield* Effect.all([
-        sql<{ id: string }>`
-      SELECT DISTINCT json_extract(attachment.value, '$.id') AS id
+        sql<AttachmentRow>`
+      SELECT DISTINCT ${attachmentColumns}
       FROM orchestration_v2_projection_messages AS message,
         json_each(message.payload_json, '$.attachments') AS attachment
       WHERE message.thread_id = ${threadId}
@@ -9397,8 +9426,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         AND item.type = 'dynamic_tool'
         AND ${isRenderInRuns}
     `,
-        sql<{ id: string }>`
-      SELECT DISTINCT json_extract(attachment.value, '$.id') AS id
+        sql<AttachmentRow>`
+      SELECT DISTINCT ${attachmentColumns}
       FROM orchestration_v2_projection_turn_items AS item,
         json_each(item.payload_json, '$.questionAnswer.attachmentsByQuestionId') AS question,
         json_each(question.value) AS attachment
@@ -9408,35 +9437,38 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
     `,
       ]);
       return [
-        ...messages.map((row) => row.id),
-        ...answerFiles.map((row) => row.id),
-        ...threadHtmlRenderAttachmentIds(
-          threadId,
-          renders.map((row) => {
-            const item = parseEncodedPayload(row.payload_json);
-            return {
-              toolName: typeof item.toolName === "string" ? item.toolName : null,
-              output: item.output,
-            };
-          }),
-        ),
+        ...messages.map(fromRow),
+        ...answerFiles.map(fromRow),
+        ...renders.flatMap((row): ReadonlyArray<ThreadAttachment> => {
+          const payload = parseEncodedPayload(row.payload_json);
+          const item = {
+            toolName: typeof payload.toolName === "string" ? payload.toolName : null,
+            output: payload.output,
+          };
+          return threadHtmlRenderAttachmentIds(threadId, [item]).map((id) => ({
+            id,
+            file: deliveredFileFromToolItem(item),
+          }));
+        }),
       ];
     });
 
-    const unshownRunAttachmentIds = Effect.fn("ProjectionStore.unshownRunAttachmentIds")(function* (
+    const unshownRunAttachments = Effect.fn("ProjectionStore.unshownRunAttachments")(function* (
       threadId: ThreadId,
       from: number,
       through: number,
     ) {
-      const candidates = yield* runAttachmentIds(threadId, from, through);
+      const candidates = yield* runAttachments(threadId, from, through);
       if (from <= -1 || candidates.length === 0) return candidates;
-      const retained = new Set(yield* runAttachmentIds(threadId, -1, from - 1));
-      return candidates.filter((id) => !retained.has(id));
+      const retained = new Set(
+        (yield* runAttachments(threadId, -1, from - 1)).map((attachment) => attachment.id),
+      );
+      return candidates.filter((attachment) => !retained.has(attachment.id));
     });
 
     // Deleting a fork also frees what its deleted sources kept only for it.
-    const getThreadAttachmentIds: ProjectionStoreV2Shape["getThreadAttachmentIds"] = Effect.fn(
-      "ProjectionStore.getThreadAttachmentIds",
+    const getThreadAttachments: ProjectionStoreV2Shape["getThreadAttachments"] = Effect.fn(
+      "ProjectionStore.getThreadAttachments",
     )(
       function* (threadId, options) {
         const deletedSources = yield* sql<{ thread_id: ThreadId }>`
@@ -9468,7 +9500,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               Effect.flatMap((shown) =>
                 shown.with_fork === null
                   ? Effect.succeed([])
-                  : unshownRunAttachmentIds(source, afterRun(shown.without_fork), shown.with_fork),
+                  : unshownRunAttachments(source, afterRun(shown.without_fork), shown.with_fork),
               ),
             ),
         );
@@ -9481,21 +9513,28 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           WHERE thread.thread_id = ${threadId}
             AND json_extract(message.value, '$.status') = 'pending'
         `;
-        return [
-          ...new Set([
-            ...(yield* unshownRunAttachmentIds(
-              threadId,
-              options?.includeShownByLiveFork ? -1 : afterRun(own.with_fork),
-              Number.MAX_SAFE_INTEGER,
-            )),
-            ...guestFiles.map((row) => row.id),
-            ...released.flat(),
-          ]),
+        const attachments = [
+          ...(yield* unshownRunAttachments(
+            threadId,
+            options?.includeShownByLiveFork ? -1 : afterRun(own.with_fork),
+            Number.MAX_SAFE_INTEGER,
+          )),
+          ...guestFiles.map((row) => ({ id: row.id, file: null })),
+          ...released.flat(),
         ];
+        return [...new Map(attachments.map((attachment) => [attachment.id, attachment])).values()];
       },
       (effect, threadId) =>
         effect.pipe(Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause }))),
     );
+
+    const getThreadAttachmentIds: ProjectionStoreV2Shape["getThreadAttachmentIds"] = (
+      threadId,
+      options,
+    ) =>
+      getThreadAttachments(threadId, options).pipe(
+        Effect.map((attachments) => attachments.map((attachment) => attachment.id)),
+      );
 
     const getMessagesById = Effect.fn("ProjectionStore.getMessagesById")(
       function* (threadId: ThreadId, messageIds: ReadonlyArray<MessageId>) {
@@ -13800,6 +13839,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       hasActiveRunInThreadTree: readOnReader(hasActiveRunInThreadTree),
       searchThreadStream,
       getThreadAttachmentIds: readOnReader(getThreadAttachmentIds),
+      getThreadAttachments: readOnReader(getThreadAttachments),
     } satisfies ProjectionStoreV2Shape;
   }),
 );

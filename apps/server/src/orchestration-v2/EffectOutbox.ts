@@ -164,6 +164,17 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
     type: Schema.Literal("attachment.cleanup"),
     attachmentIds: Schema.Array(Schema.String),
     skipReferenced: Schema.optional(Schema.Boolean),
+    /** Files the thread sent or received. Their names are gone once the thread's content is. */
+    keep: Schema.optional(
+      Schema.Struct({
+        /** The main conversation. `parentThreadId` names one on another computer. */
+        threadId: Schema.String,
+        parentThreadId: Schema.optional(Schema.String),
+        files: Schema.Array(
+          Schema.Struct({ id: Schema.String, name: Schema.String, mimeType: Schema.String }),
+        ),
+      }),
+    ),
   }),
   Schema.Struct({
     type: Schema.Literal("thread-content.purge"),

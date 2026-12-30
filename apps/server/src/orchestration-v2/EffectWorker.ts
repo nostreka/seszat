@@ -732,6 +732,7 @@ export const layerExecutor: Layer.Layer<
               );
               yield* resourceCleanup.cleanupAttachments(
                 request.attachmentIds.filter((id) => !referenced.has(id)),
+                request.keep,
               );
             }).pipe(
               Effect.mapError(
@@ -1112,6 +1113,9 @@ export const layerWithOptions = (
 
           const wait = modelRoutingWait(exit.cause);
           const waitingForRouting = wait !== undefined;
+          // The file may exist nowhere else, so this waits for as long as the host is away.
+          const waitingForHost =
+            effect.request.type === "attachment.cleanup" && effect.request.keep !== undefined;
           const failure = Cause.findErrorOption(exit.cause);
           const error =
             effect.request.type === "source.location.restore" &&
@@ -1149,7 +1153,8 @@ export const layerWithOptions = (
                   effect.request.type === "conversation.location.change" ||
                   (effect.attemptCount >= maxAttempts &&
                     (!ownsStartingRun(effect.request) || cannotSettleRun(exit.cause)))) &&
-                !waitingForRouting
+                !waitingForRouting &&
+                !waitingForHost
               ? yield* outbox
                   .fail({ effectId: effect.id, workerId, error })
                   .pipe(Effect.onError((cause) => terminalizeClaim(effect, cause)))
@@ -1158,10 +1163,12 @@ export const layerWithOptions = (
                     effectId: effect.id,
                     workerId,
                     error,
-                    preserveAttemptBudget: waitingForRouting,
+                    preserveAttemptBudget: waitingForRouting || waitingForHost,
                     delayMs: waitingForRouting
                       ? routingRetryDelay(wait.retryAfterMs)
-                      : Math.min(30_000, 100 * 2 ** Math.max(0, effect.attemptCount - 1)),
+                      : waitingForHost
+                        ? 30_000
+                        : Math.min(30_000, 100 * 2 ** Math.max(0, effect.attemptCount - 1)),
                   })
                   .pipe(Effect.onError((cause) => requeueClaim(effect, cause)));
           if (!updated) {

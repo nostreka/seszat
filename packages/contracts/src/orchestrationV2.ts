@@ -4096,6 +4096,8 @@ export const OrchestrationV2Command = Schema.Union([
     retention: Schema.optional(Schema.Struct({ settledAt: Schema.NullOr(IsoDateTime) })),
     /** Delete only a thread with no runs and no messages; otherwise succeed without a change. */
     onlyIfUnused: Schema.optional(Schema.Boolean),
+    /** The person deletes the thread's files too. Without it, a host that keeps files gets them first. */
+    deleteFiles: Schema.optional(Schema.Boolean),
   }),
   Schema.Struct({ type: Schema.Literal("thread.message.react"), ...reactFields }),
   Schema.Struct({

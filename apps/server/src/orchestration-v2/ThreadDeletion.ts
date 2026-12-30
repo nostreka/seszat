@@ -6,7 +6,7 @@ import type {
 import type * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 
-import { preserveRunRecordedFields } from "./ProjectionStore.ts";
+import { preserveRunRecordedFields, type ThreadAttachment } from "./ProjectionStore.ts";
 import { updateRunLifecycle } from "./RunUpdates.ts";
 import type { PendingOrchestrationEffectV2 } from "./EffectOutbox.ts";
 import type * as IdAllocator from "@seszat/provider-core/server/IdAllocator";
@@ -29,7 +29,9 @@ export const planThreadDeletion = Effect.fn("ThreadDeletion.planThreadDeletion")
     | "subagents"
     | "providerSessions"
   >;
-  readonly attachmentIds: ReadonlyArray<string>;
+  readonly attachments: ReadonlyArray<ThreadAttachment>;
+  /** The thread itself, or the main conversation of a subagent or side chat. */
+  readonly conversation: Pick<OrchestrationV2ThreadProjection["thread"], "id" | "delegatedFrom">;
   readonly now: DateTime.Utc;
   readonly idAllocator: IdAllocator.IdAllocatorV2["Service"];
 }): Effect.fn.Return<ThreadDeletionPlan, IdAllocator.IdAllocatorV2Error> {
@@ -279,20 +281,40 @@ export const planThreadDeletion = Effect.fn("ThreadDeletion.planThreadDeletion")
     threadId: command.threadId,
     request: { type: "preview.cleanup" },
   });
-  const attachmentIds = Array.from(new Set(input.attachmentIds));
+  const attachmentIds = input.attachments.map((attachment) => attachment.id);
+  const files = command.deleteFiles
+    ? []
+    : input.attachments.flatMap(({ id, file }) => (file === null ? [] : [{ id, ...file }]));
+  const purge: PendingOrchestrationEffectV2 = {
+    id: `effect:${command.commandId}:thread-content.purge`,
+    commandId: command.commandId,
+    threadId: command.threadId,
+    request: { type: "thread-content.purge" },
+  };
+  // A host can take long to accept files, and a waiting effect holds up the thread's later ones.
+  if (files.length > 0) effects.push(purge);
   if (attachmentIds.length > 0) {
     effects.push({
       id: `effect:${command.commandId}:attachment.cleanup`,
       commandId: command.commandId,
       threadId: command.threadId,
-      request: { type: "attachment.cleanup", attachmentIds },
+      request: {
+        type: "attachment.cleanup",
+        attachmentIds,
+        ...(files.length > 0
+          ? {
+              keep: {
+                threadId: input.conversation.id,
+                ...(input.conversation.delegatedFrom
+                  ? { parentThreadId: input.conversation.delegatedFrom.threadId }
+                  : {}),
+                files,
+              },
+            }
+          : {}),
+      },
     });
   }
-  effects.push({
-    id: `effect:${command.commandId}:thread-content.purge`,
-    commandId: command.commandId,
-    threadId: command.threadId,
-    request: { type: "thread-content.purge" },
-  });
+  if (files.length === 0) effects.push(purge);
   return { events, effects };
 });

@@ -12,6 +12,7 @@ import {
   resolveAttachmentPathById,
 } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
+import { HostAttachments, type KeptAttachment, type KeptConversation } from "../hostAttachments.ts";
 import * as DeviceService from "../device/DeviceService.ts";
 import * as PreviewManager from "../preview/Manager.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
@@ -35,6 +36,8 @@ export class ResourceCleanupService extends Context.Reference<{
   readonly cleanupDevices: (threadId: ThreadId) => Effect.Effect<void, ResourceCleanupError>;
   readonly cleanupAttachments: (
     attachmentIds: ReadonlyArray<string>,
+    /** Files that a host which keeps them must have before they are removed here. */
+    keep?: KeptConversation & { readonly files: ReadonlyArray<KeptAttachment> },
   ) => Effect.Effect<void, ResourceCleanupError>;
 }>("t3/orchestration-v2/ResourceCleanupService", {
   defaultValue: () => ({
@@ -54,6 +57,7 @@ export const layer = Layer.effect(
     const devices = yield* DeviceService.DeviceService;
     const fileSystem = yield* FileSystem.FileSystem;
     const config = yield* ServerConfig.ServerConfig;
+    const hostAttachments = yield* HostAttachments;
     const scheduledTasks = yield* ScheduledTaskService.ScheduledTaskService;
     return {
       cleanupScheduledTasks: Effect.fn("ResourceCleanupService.cleanupScheduledTasks")(function (
@@ -107,6 +111,7 @@ export const layer = Layer.effect(
       }),
       cleanupAttachments: Effect.fn("ResourceCleanupService.cleanupAttachments")(function (
         attachmentIds: ReadonlyArray<string>,
+        keep,
       ) {
         return Effect.forEach(
           attachmentIds,
@@ -123,9 +128,14 @@ export const layer = Layer.effect(
                     relativePath: `${attachmentId}.${extension}`,
                   })
                 : null);
+            const file = keep?.files.find((candidate) => candidate.id === attachmentId);
             return path === null
               ? Effect.void
-              : removeAttachmentFiles(fileSystem, path).pipe(
+              : (keep && file
+                  ? hostAttachments.keep({ conversation: keep, file, path })
+                  : Effect.void
+                ).pipe(
+                  Effect.andThen(removeAttachmentFiles(fileSystem, path)),
                   Effect.mapError(
                     (cause) =>
                       new ResourceCleanupError({ operation: "attachment", attachmentId, cause }),

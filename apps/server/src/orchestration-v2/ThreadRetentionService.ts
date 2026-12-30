@@ -473,7 +473,7 @@ export const layer = Layer.effect(
         for (const row of failedCleanup) {
           const request = yield* decodeCleanupRequest(row.payload_json);
           if (request.type === "attachment.cleanup")
-            yield* resourceCleanup.cleanupAttachments(request.attachmentIds);
+            yield* resourceCleanup.cleanupAttachments(request.attachmentIds, request.keep);
           if (request.type === "terminal.cleanup")
             yield* resourceCleanup.cleanupTerminals(threadId);
           yield* sql`

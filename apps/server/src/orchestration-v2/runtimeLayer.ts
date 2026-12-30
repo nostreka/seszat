@@ -1,4 +1,5 @@
 import { ServerSettingsService } from "../serverSettings.ts";
+import * as HostAttachments from "../hostAttachments.ts";
 import * as Effect from "effect/Effect";
 import * as ApplicationAgents from "./ApplicationAgents.ts";
 import * as AutomaticWorkAdmission from "../maintenance/AutomaticWorkAdmission.ts";
@@ -645,7 +646,12 @@ export const layerProduction = Layer.mergeAll(
   layerAgentSessionImporterProvided,
   EffectOutbox.layerPruneWorker.pipe(Layer.provide(EffectOutbox.layer)),
 ).pipe(
-  Layer.provide(ResourceCleanupService.layer.pipe(Layer.provide(layerScheduledTaskProvided))),
+  Layer.provide(
+    ResourceCleanupService.layer.pipe(
+      Layer.provide(layerScheduledTaskProvided),
+      Layer.provide(HostAttachments.layer),
+    ),
+  ),
   Layer.provide(AutomaticWorkAdmission.layerRecovering),
   // One instance: every preparation must see the storage the others hold.
   Layer.provideMerge(layerStorageReservations),
