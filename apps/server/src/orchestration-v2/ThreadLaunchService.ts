@@ -1988,6 +1988,9 @@ const make = Effect.gen(function* () {
                 title: input.title,
                 ...(input.titleRenamed === true ? { titleRenamed: true } : {}),
                 modelSelection,
+                ...("complexity" in choice && input.applicationAgent === undefined
+                  ? { autoModelTier: choice.complexity }
+                  : {}),
                 runtimeMode: input.runtimeMode,
                 interactionMode: input.interactionMode,
                 branch: initialBranch,

@@ -543,6 +543,10 @@ export function continuationStartRetryDelayMs(
   return CONTINUATION_START_RETRY_DELAYS_MS[failedStarts - 1];
 }
 
+export const CUT_TURN_CAUTION =
+  "Your last turn was cut short, so a command or other action it started may have finished or may still be running. Before you repeat one that changes state, confirm it did not take effect and is not still running; if you cannot tell, say so instead of repeating it.";
+export const CONTINUE_PROMPT = `Continue where you left off. ${CUT_TURN_CAUTION}`;
+
 const DELEGATED_DELIVERY_START_RETRY_DELAYS_MS = [5_000, 30_000];
 
 export interface DelegatedDeliveryStartRetryPlan {

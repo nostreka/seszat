@@ -155,6 +155,39 @@ const isModeRefusal = (error: OrchestratorMcpFailure) =>
  * or forgotten, or the thread or run there is gone. Anything else (the other
  * machine asleep, a dropped route) is worth retrying.
  */
+/**
+ * The models the task's thread there ran on, when a usage limit moved it off the recorded one.
+ * One without a known family makes the task's family unknown, so a review that must differ
+ * from it is refused rather than given to a model that did the work.
+ */
+function switchedModels(
+  task: Pick<OrchestrationV2Subagent, "providerInstanceId" | "model" | "routing">,
+  answer: OrchestratorMcpThreadRun | undefined,
+  runs: ReadonlyArray<OrchestratorMcpThreadRun> = [],
+) {
+  const recorded = task.routing?.modelFamily;
+  if (answer === undefined || recorded === undefined) return undefined;
+  const isRecorded = (run: OrchestratorMcpThreadRun) =>
+    run.providerInstanceId === task.providerInstanceId && run.model === task.model;
+  const worked = runs.filter((run) => run.startedAt !== null);
+  if ([answer, ...worked].every(isRecorded)) return undefined;
+  const family = (run: OrchestratorMcpThreadRun) =>
+    run.modelFamily ?? (isRecorded(run) ? recorded : "unknown");
+  const families = new Set([
+    ...(task.routing?.earlierFamilies ?? []),
+    recorded,
+    ...worked.map(family),
+  ]);
+  const modelFamily = families.has("unknown") ? "unknown" : family(answer);
+  families.delete("unknown");
+  families.delete(modelFamily);
+  return {
+    selection: { instanceId: answer.providerInstanceId, model: answer.model },
+    modelFamily,
+    earlierFamilies: [...families],
+  };
+}
+
 const isFinal = (error: OrchestratorMcpFailure) =>
   error.code === "capability_denied" ||
   error.code === "thread_not_found" ||
@@ -377,6 +410,7 @@ const make = Effect.gen(function* () {
     stoppedThere: "ran-out" | "stopped" | undefined,
     stopCount?: number,
     executedModel?: string,
+    switched?: ReturnType<typeof switchedModels>,
   ) {
     const attempt = yield* random.uuidV4();
     yield* threads
@@ -390,6 +424,7 @@ const make = Effect.gen(function* () {
         ...(stoppedThere === undefined ? {} : { stoppedThere }),
         ...(stopCount === undefined ? {} : { stopCount }),
         ...(executedModel === undefined ? {} : { executedModel }),
+        ...(switched === undefined ? {} : { switched }),
       })
       .pipe(
         Effect.catch((error) =>
@@ -501,6 +536,7 @@ const make = Effect.gen(function* () {
     // Linked peers read newest first without a cursor; this scan runs forward.
     let afterPosition = -1;
     let run: OrchestratorMcpThreadRun | undefined;
+    let runs: ReadonlyArray<OrchestratorMcpThreadRun> | undefined;
     let remainingItems = 0;
     let tailProbed = false;
     while (true) {
@@ -514,6 +550,7 @@ const make = Effect.gen(function* () {
         maxCharsPerItem: failed && remainingItems > 100 ? 1 : 20_000,
         afterPosition,
       });
+      runs ??= read.recentRuns;
       run ??= read.recentRuns.find((candidate) => candidate.runId === runId);
       reply =
         read.items.findLast(
@@ -551,7 +588,7 @@ const make = Effect.gen(function* () {
     }
     reply = error ?? reply;
     const executedModel = run?.executedModel ?? undefined;
-    if (reply === undefined) return { text: undefined, executedModel };
+    if (reply === undefined) return { text: undefined, executedModel, run, runs };
     let text = reply.text ?? "";
     let textOffset = reply.textTruncated ? (reply.nextTextOffset ?? null) : null;
     while (textOffset !== null) {
@@ -570,6 +607,8 @@ const make = Effect.gen(function* () {
     return {
       text: run === undefined ? text : withExecutedModelNote(text, run.model, run.executedModel),
       executedModel,
+      run,
+      runs,
     };
   });
 
@@ -884,6 +923,7 @@ const make = Effect.gen(function* () {
       "ran-out",
       undefined,
       result.executedModel,
+      switchedModels(task, result.run, result.runs),
     );
     return yield* settled(parentThreadId, taskId);
   });

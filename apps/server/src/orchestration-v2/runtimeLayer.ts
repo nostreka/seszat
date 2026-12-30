@@ -497,6 +497,7 @@ const layerRoutingEffectExecutorProvided = modelRoutingEffectsLayer.pipe(
   Layer.provide(
     Layer.mergeAll(
       layerLocationEffectExecutorProvided,
+      EffectOutbox.layer,
       layerModelRoutingProvided,
       layerThreadManagementProvided,
       layerProviderTurnStartServiceProvided,
@@ -572,6 +573,7 @@ const routedReplayWorker = EffectWorker.layerWithOptions({ maxAttempts: 1 }).pip
       modelRoutingEffectsLayer.pipe(
         Layer.provide(
           Layer.mergeAll(
+            EffectOutbox.layer,
             layerEffectExecutorProvided,
             layerThreadManagementProvided,
             layerProviderTurnStartServiceProvided,

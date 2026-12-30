@@ -22,6 +22,7 @@ import * as Schema from "effect/Schema";
 import { updateRunLifecycle } from "./RunUpdates.ts";
 import * as DelegateLaunches from "./DelegateLaunches.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
+import { isModelSwitchMessage } from "./limitModelSwitch.ts";
 import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@seszat/provider-core/server/IdAllocator";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -442,10 +443,22 @@ export const make = Effect.gen(function* () {
           cancelledBackgroundNativeIds.add(rosterTask.taskId);
         }
       };
+      const continuationRun =
+        continueAfterRestart && trigger === "startup"
+          ? restartContinuationRun(
+              { ...projection, providerSessions: sessionsLiveAtStart(projection, stoppedThisPass) },
+              now,
+            )
+          : undefined;
+      // Auto's new model never saw the thread, so its unsent turn has no native thread to continue.
+      const unsentModelSwitch = (run: OrchestrationV2ThreadProjection["runs"][number]) =>
+        run.startedAt === null &&
+        run.id !== continuationRun?.id &&
+        isModelSwitchMessage(run.userMessageId);
       const unstartedRuns = runs.filter(
         (run) =>
           run.status === "starting" &&
-          neverStarted(run) &&
+          (neverStarted(run) || unsentModelSwitch(run)) &&
           !projection.providerTurns.some((turn) => turn.runAttemptId === run.activeAttemptId) &&
           !projection.runtimeRequests.some(
             (request) =>
@@ -499,10 +512,11 @@ export const make = Effect.gen(function* () {
             queuedMessages.some(
               (message) =>
                 message.id === run.userMessageId &&
-                !retryableMessageIds.has(message.id) &&
-                message.notification === undefined &&
-                message.delegatedCompletion === undefined &&
-                (message.scheduledTaskId !== undefined || message.creationSource === "mcp"),
+                (unsentModelSwitch(run) ||
+                  (!retryableMessageIds.has(message.id) &&
+                    message.notification === undefined &&
+                    message.delegatedCompletion === undefined &&
+                    (message.scheduledTaskId !== undefined || message.creationSource === "mcp"))),
             ),
           )
         : [];
@@ -633,13 +647,6 @@ export const make = Effect.gen(function* () {
         });
       }
       runs = runs.filter((run) => !keptRuns.some((kept) => kept.id === run.id));
-      const continuationRun =
-        continueAfterRestart && trigger === "startup"
-          ? restartContinuationRun(
-              { ...projection, providerSessions: sessionsLiveAtStart(projection, stoppedThisPass) },
-              now,
-            )
-          : undefined;
       // A completed continuation releases what agents queued behind the cut run. Without one, their
       // queue stays free to start after recovery, unless a person stopped the run or still has to
       // answer it.

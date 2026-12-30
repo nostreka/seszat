@@ -774,6 +774,7 @@ export const layerExecutor: Layer.Layer<
                 ),
               );
           case "model-routing.allocate":
+          case "model-routing.switch":
           case "conversation.location.change":
           case "source.location.restore":
             return Effect.fail(
