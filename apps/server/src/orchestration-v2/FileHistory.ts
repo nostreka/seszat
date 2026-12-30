@@ -19,8 +19,8 @@ const collect = Effect.fnUntraced(function* (threadId: ThreadId) {
   const rows = yield* sql<{ file: string; message_id: string | null }>`
     SELECT a.value file, m.message_id FROM orchestration_v2_projection_messages m,
       json_each(m.payload_json, '$.attachments') a
-    WHERE m.thread_id=${threadId} AND m.role='user'
-      AND m.payload_json->>'createdBy'='user' AND m.payload_json->>'senderSubject' IS NULL
+    WHERE m.thread_id=${threadId} AND m.payload_json->>'senderSubject' IS NULL
+      AND ((m.role='user' AND m.payload_json->>'createdBy'='user') OR m.role='assistant')
     UNION ALL
     SELECT a.value, 'async-answer:' || json_extract(i.payload_json, '$.questionAnswer.requestId')
     FROM orchestration_v2_projection_turn_items i,
