@@ -1335,14 +1335,19 @@ function runExecutedModel(
 function threadRun(
   projection: Pick<OrchestrationV2ThreadProjection, "providerTurns">,
   run: OrchestrationV2Run,
+  providers: ReadonlyArray<ServerProvider>,
 ): OrchestratorMcpThreadRun {
   const executedModel = runExecutedModel(projection, run);
+  const modelFamily = providers
+    .find(({ instanceId }) => instanceId === run.modelSelection.instanceId)
+    ?.models.find(({ slug }) => slug === run.modelSelection.model)?.capabilities?.modelFamily;
   return {
     runId: run.id,
     ordinal: run.ordinal,
     status: run.status,
     providerInstanceId: run.modelSelection.instanceId,
     model: run.modelSelection.model,
+    ...(modelFamily === undefined ? {} : { modelFamily }),
     ...(executedModel === null ? {} : { executedModel }),
     requestedAt: DateTime.formatIso(run.requestedAt),
     startedAt: run.startedAt === null ? null : DateTime.formatIso(run.startedAt),
@@ -3793,6 +3798,8 @@ const make = Effect.gen(function* () {
             if (!isModelFamily(family) || family === "unknown")
               return yield* failure("invalid_request", `The model family of ${id} is unavailable.`);
             excluded.add(family);
+            for (const earlier of source?.routing?.earlierFamilies ?? [])
+              if (isModelFamily(earlier)) excluded.add(earlier);
           }
         }
         return yield* Effect.uninterruptibleMask((restore) =>
@@ -4169,9 +4176,8 @@ const make = Effect.gen(function* () {
             // A retry between starts has no active turn. Stop still has to reach it.
             (run.status === "queued" &&
               (run.delegatedTaskId === input.taskId || run.id === current.childRunId)) ||
-            (run.id === current.childRunId &&
-              run.status === "failed" &&
-              run.restartContinuationOfRunId !== undefined),
+            // So does a failed turn that another model or attempt is about to continue.
+            (run.id === current.childRunId && run.status === "failed"),
         )
       ) {
         if (yield* cancelOrphan) return { taskId: input.taskId, status: "cancelled" };
@@ -4604,13 +4610,14 @@ const make = Effect.gen(function* () {
         firstPage,
       );
       const effectiveRunLimit = input.runLimit ?? (firstPage ? DEFAULT_THREAD_RUN_LIMIT : 0);
+      const providers = effectiveRunLimit === 0 ? [] : yield* loadProviders;
       const recentRuns =
         effectiveRunLimit === 0
           ? []
           : target.runs
               .toSorted((left, right) => right.ordinal - left.ordinal)
               .slice(0, effectiveRunLimit)
-              .map((run) => threadRun(target, run));
+              .map((run) => threadRun(target, run, providers));
       const { items, start } = timelineItemsWithinBudget(
         {
           thread,

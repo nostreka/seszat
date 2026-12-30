@@ -56,6 +56,11 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
     runtimeMode: RuntimeMode,
     interactionMode: ProviderInteractionMode,
   }),
+  /** Continues a run its usage limit ended on another model, where Auto chose the thread's model. */
+  Schema.Struct({
+    type: Schema.Literal("model-routing.switch"),
+    sourceRunId: RunId,
+  }),
   Schema.Struct({
     type: Schema.Literal("provider-runtime.continue"),
     sourceRunId: RunId,
@@ -182,6 +187,7 @@ export const REPLAY_SAFE_EFFECT_TYPES_AFTER_PROCESS_LOSS = [
   "source.location.restore",
   "conversation.location.change",
   "model-routing.allocate",
+  "model-routing.switch",
   "provider-runtime.continue",
   "provider-session.detach",
   "provider-thread.rollback",
@@ -224,6 +230,7 @@ const EFFECT_LANE_BY_TYPE: Record<OrchestrationEffectRequestV2["type"], EffectLa
   "conversation.location.change": "turns",
   "source.location.restore": "turns",
   "model-routing.allocate": "turns",
+  "model-routing.switch": "turns",
   "thread-title.generate": "titles",
   "checkpoint.capture": "housekeeping",
   "provider-thread.rollback": "housekeeping",
@@ -613,13 +620,13 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             -- turns. The running turn takes a steer meanwhile.
             AND NOT (
               candidate.effect_type = 'provider-turn.steer'
-              AND active.effect_type IN ('conversation.location.change', 'model-routing.allocate')
+              AND active.effect_type IN ('conversation.location.change', 'model-routing.allocate', 'model-routing.switch')
             )
             -- Capacity backoff can last days. A cancelled task can also still be waiting on
             -- disk recovery, but its allocation can no longer start a child. Let the parent
             -- proceed while the worker settles the allocation and releases any reservation.
             AND NOT (
-              active.effect_type = 'model-routing.allocate'
+              active.effect_type IN ('model-routing.allocate', 'model-routing.switch')
               AND (active.status = 'pending' OR EXISTS (
                 SELECT 1 FROM orchestration_v2_projection_subagents AS task
                 WHERE task.subagent_id = json_extract(active.payload_json, '$.taskId')

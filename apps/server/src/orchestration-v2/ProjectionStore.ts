@@ -5184,7 +5184,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         FROM orchestration_v2_effect_outbox
         WHERE thread_id = ${threadId}
           AND status IN ('pending', 'running')
-          AND effect_type = 'provider-runtime.continue'
+          AND effect_type IN ('provider-runtime.continue', 'model-routing.switch')
           AND effect_id GLOB 'effect:restart-continuation:*'`
             : sql``
         }

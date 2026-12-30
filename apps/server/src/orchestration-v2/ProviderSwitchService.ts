@@ -53,6 +53,8 @@ export interface ProviderSwitchServiceV2Shape {
       "thread" | "providerSessions" | "providerThreads"
     >;
     readonly targetModelSelection: ModelSelection;
+    /** The host moves a delegated thread off a model that reached its usage limit. */
+    readonly allocated?: boolean;
   }) => Effect.Effect<ProviderSwitchPlanV2, ProviderSwitchPlanError>;
 }
 
@@ -75,9 +77,9 @@ export const layer: Layer.Layer<
     const adapters = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
     return ProviderSwitchServiceV2.of({
       plan: Effect.fn("ProviderSwitchService.plan")(
-        function* ({ projection, targetModelSelection }) {
+        function* ({ projection, targetModelSelection, allocated }) {
           const current = projection.thread.modelSelection;
-          if (isDelegatedSelectionChange(projection.thread, targetModelSelection))
+          if (!allocated && isDelegatedSelectionChange(projection.thread, targetModelSelection))
             return yield* new ProviderSwitchPlanError({
               threadId: projection.thread.id,
               targetProviderInstanceId: targetModelSelection.instanceId,

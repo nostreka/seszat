@@ -1300,3 +1300,94 @@ it.effect("ranks proxied providers by the budgets their proxy publishes", () =>
     );
   }),
 );
+
+it.effect("moves an open delegation to another model of its tier and keeps its exclusions", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const directory = yield* Effect.acquireRelease(
+        Effect.promise(() =>
+          NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "seszat-routing-reallocate-")),
+        ),
+        (path) => Effect.promise(() => NodeFSP.rm(path, { recursive: true, force: true })),
+      );
+      const instance = (driver: string, model: string, modelFamily: string) =>
+        Schema.decodeSync(ServerProvider)({
+          instanceId: driver,
+          driver,
+          enabled: true,
+          installed: true,
+          version: null,
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-09-08T00:00:00.000Z",
+          models: [{ slug: model, name: model, isCustom: false, capabilities: { modelFamily } }],
+        });
+      const target = (harness: string, model: string) => ({ harness, model });
+      const tiers = Object.fromEntries(
+        ["routine", "standard", "complex", "all_in"].map((tier) => [
+          tier,
+          {
+            enabled: true,
+            targets: [
+              target("codex", "gpt"),
+              target("claudeAgent", "opus"),
+              target("antigravity", "gemini"),
+            ],
+          },
+        ]),
+      );
+      const deps = Layer.mergeAll(
+        configLayerTest(directory, directory).pipe(Layer.provide(NodeServices.layer)),
+        Layer.mock(ServerEnvironmentIdentity)({
+          getEnvironmentId: Effect.succeed(EnvironmentId.make("reallocate-test")),
+        }),
+        Layer.mock(ProviderRegistry)({
+          getProviders: Effect.succeed([
+            instance("codex", "gpt", "openai"),
+            instance("claudeAgent", "opus", "anthropic"),
+            instance("antigravity", "gemini", "google"),
+          ]),
+        }),
+        noHttp,
+        NodeServices.layer,
+      );
+      yield* Effect.gen(function* () {
+        const routing = yield* ModelRoutingService;
+        yield* routing.publishPolicy({
+          expectedRevision: null,
+          policy: decodePolicy({ schemaVersion: 2, classes: tiers }),
+        });
+        const executionId = "limited-review";
+        const first = yield* routing.allocate({
+          executionId,
+          complexity: "standard",
+          role: "reviewer",
+          excludeFamilies: ["openai"],
+        });
+        const second = (yield* routing.reallocate({ executionId, limited: [first.selection] }))!;
+        // Never the excluded family, and never the model that just refused.
+        expect(new Set([first.modelFamily, second.modelFamily])).toEqual(
+          new Set(["anthropic", "google"]),
+        );
+        const { allocations } = yield* routing.getState;
+        expect(allocations.map((row) => row.allocationId)).toEqual([second.allocationId]);
+        yield* routing.beforeStart({
+          allocationId: second.allocationId,
+          threadId: ThreadId.make("child"),
+          runId: RunId.make("continued"),
+        });
+        expect((yield* routing.getState).allocations[0]?.state).toBe("active");
+        // Both allowed models are spent: wait, do not fall back to the excluded family.
+        const none = yield* routing
+          .reallocate({ executionId, limited: [first.selection, second.selection] })
+          .pipe(Effect.flip);
+        expect(none).toMatchObject({ retryable: true, exhausted: true });
+        yield* routing.releaseExecution(executionId);
+        expect(yield* routing.reallocate({ executionId })).toBeNull();
+      }).pipe(
+        Effect.provide(layer.pipe(Layer.provide(deps))),
+        Effect.provide(SqlitePersistence.layerMemory.pipe(Layer.provide(NodeServices.layer))),
+      );
+    }),
+  ),
+);

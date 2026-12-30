@@ -28,13 +28,12 @@ import {
   ThreadId,
   TurnItemId,
 } from "@seszat/contracts";
-import * as Queue from "effect/Queue";
 import * as Deferred from "effect/Deferred";
 import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
 import {
   type CapturedTurn,
-  makeCapturingCodexAdapter,
+  makeBufferedAdapter,
 } from "../../testkit/CapturingCodexAdapter.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import { scratchFolders } from "../peer/RemoteDelegation.testkit.ts";
@@ -846,7 +845,7 @@ it.layer(layerTest)("location changes", (it) => {
     NodeCrypto.layer,
     ServerSettings.layerTest(),
     Layer.mock(RemoteDelegation)({}),
-    Layer.mock(ProviderRegistry)({}),
+    Layer.mock(ProviderRegistry)({ getProviders: Effect.succeed([]) }),
     Layer.mock(ScheduledTaskService)({}),
     Layer.mock(SecretRequests)({}),
     Layer.mock(GitVcsDriver)({}),
@@ -1285,26 +1284,6 @@ it.layer(layerTest)("location changes", (it) => {
       }),
   );
 });
-
-// The fake can finish a turn before the orchestration worker subscribes to its live events.
-function makeBufferedAdapter(
-  ...args: Parameters<typeof makeCapturingCodexAdapter>
-): ProviderAdapter.ProviderAdapter["Service"] {
-  const base = makeCapturingCodexAdapter(...args);
-  return {
-    ...base,
-    openSession: (input) =>
-      Effect.gen(function* () {
-        const session = yield* base.openSession(input);
-        const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
-        yield* session.events.pipe(
-          Stream.runForEach((e) => Queue.offer(events, e)),
-          Effect.forkScoped({ startImmediately: true }),
-        );
-        return { ...session, events: Stream.fromQueue(events) };
-      }),
-  };
-}
 
 // A child's reports and completion used to queue when the host withheld the owner's library.
 it.live.each(["isolated", "shared", "linked", "restart", "mixed"] as const)(

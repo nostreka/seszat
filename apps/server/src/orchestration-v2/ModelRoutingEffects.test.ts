@@ -28,7 +28,8 @@ import * as Layer from "effect/Layer";
 import { ConversationLocationStore } from "../conversationLocations/ConversationLocationStore.ts";
 import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
 import { OrchestrationEffectExecutorV2 } from "./EffectWorker.ts";
-import type { OrchestrationEffectV2 } from "./EffectOutbox.ts";
+import { EffectOutboxV2, type OrchestrationEffectV2 } from "./EffectOutbox.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import { layer as modelRoutingEffectsLayer } from "./ModelRoutingEffects.ts";
 import {
   type ModelRoutingRequirement,
@@ -149,6 +150,8 @@ const runAllocation = (input: {
           }),
           Layer.mock(ConversationLocationService)(input.locations ?? {}),
           Layer.succeed(OrchestrationEffectExecutorV2, { execute: () => Effect.void }),
+          ServerSettings.layerTest(),
+          Layer.mock(EffectOutboxV2)({ hasUndeliveredStop: () => Effect.succeed(false) }),
           Layer.mock(ThreadManagementService)({
             getThreadProjection: () =>
               Effect.die(

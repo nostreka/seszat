@@ -67,11 +67,13 @@ export function makeSubagentChildThread(input: {
   // A child keeps its parent's owner and sharing; each person's view of it starts fresh.
   // The remote parent delegated the parent thread, not its subagents.
   // Nor does a subagent take part in its parent's move, or join its group.
+  // Its task's allocation, not the parent's tier, decides what it switches to.
   const {
     personalStates: _parentViews,
     delegatedFrom: _delegatedFrom,
     handoff: _handoff,
     group: _group,
+    autoModelTier: _autoModelTier,
     ...parentThread
   } = input.parentThread;
   return {

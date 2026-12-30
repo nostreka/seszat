@@ -8,6 +8,7 @@ import {
   CommandId,
   EventId,
   MessageId,
+  ModelFamily,
   type ModelSelection,
   OrchestratorMcpDelegateTaskResult,
   OrchestratorMcpFailure,
@@ -120,6 +121,8 @@ interface BoxThread {
   readonly restart: Ref.Ref<{ readonly of: RunId; readonly reply: string } | null>;
   /** The model the provider there reported running the task's run. */
   readonly executedModel: Ref.Ref<string | null>;
+  /** The model that answered there after a usage limit, with its family when the box knows it. */
+  readonly switched: Ref.Ref<{ readonly model: string; readonly family?: string } | null>;
   /** The run each wait asked for, in order. */
   readonly waitedFor: Ref.Ref<ReadonlyArray<RunId | undefined>>;
   /** The thread's run ends with a task of its own still running, whose result wakes it again. */
@@ -171,6 +174,7 @@ const makeBoxThread = Effect.gen(function* () {
     nestedRunId: yield* Ref.make(boxWakeRunId),
     restart: yield* Ref.make<{ readonly of: RunId; readonly reply: string } | null>(null),
     executedModel: yield* Ref.make<string | null>(null),
+    switched: yield* Ref.make<{ readonly model: string; readonly family?: string } | null>(null),
     waitedFor: yield* Ref.make<ReadonlyArray<RunId | undefined>>([]),
     nested: yield* Ref.make(false),
     nestedWaiting: yield* Deferred.make<void>(),
@@ -240,6 +244,7 @@ const boxToolkitLayer = (thread: BoxThread) => {
       const model = yield* Ref.get(thread.executedModel);
       const sent = yield* Ref.get(thread.sent);
       const laterEnded = yield* Deferred.isDone(thread.laterFinished);
+      const switched = yield* Ref.get(thread.switched);
       return shell === null
         ? (null as never)
         : {
@@ -247,7 +252,16 @@ const boxToolkitLayer = (thread: BoxThread) => {
             runs: runless
               ? []
               : [
-                  runOf(status),
+                  ...(switched === null
+                    ? [runOf(status)]
+                    : [
+                        { ...runOf("failed"), id: RunId.make("run:box-limited") },
+                        {
+                          ...runOf(status),
+                          ordinal: 2,
+                          modelSelection: { ...modelSelection, model: switched.model },
+                        },
+                      ]),
                   ...(sent.length === 0
                     ? []
                     : [
@@ -573,7 +587,27 @@ const boxToolkitLayer = (thread: BoxThread) => {
         ),
       ),
       Layer.provide(
-        Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: Ref.get(thread.switched).pipe(
+            Effect.map((switched) =>
+              switched?.family === undefined
+                ? []
+                : [
+                    {
+                      ...receiverProvider,
+                      instanceId: modelSelection.instanceId,
+                      models: [
+                        {
+                          ...receiverProvider.models[0]!,
+                          slug: switched.model,
+                          capabilities: { modelFamily: ModelFamily.make(switched.family) },
+                        },
+                      ],
+                    },
+                  ],
+            ),
+          ),
+        }),
       ),
       Layer.provide(Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({})),
       Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
@@ -870,6 +904,7 @@ const seedRemoteTask = (
   laptopEnv: Effect.Success<ReturnType<typeof makeLaptop>>,
   thread: BoxThread,
   clientRequestId = "suite-on-box",
+  modelFamily?: string,
 ) =>
   Effect.gen(function* () {
     const remoteChild = {
@@ -889,6 +924,20 @@ const seedRemoteTask = (
       driver,
       modelSelection,
       remoteChild,
+      ...(modelFamily === undefined
+        ? {}
+        : {
+            routing: {
+              requirements: {
+                complexity: "standard",
+                excludeFamilies: [],
+                differentFromTaskIds: [],
+              },
+              state: "selected",
+              modelFamily,
+              reason: "first pick",
+            },
+          }),
     });
     const event = recorded.storedEvents.find((stored) => stored.event.type === "subagent.updated");
     if (event?.event.type !== "subagent.updated") return yield* Effect.die("Missing remote task");
@@ -1751,6 +1800,39 @@ it.effect("a task's result is its own run's whole last reply, not a later run's"
       expect(waits.every((runId) => runId === boxRunId)).toBe(true);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+// A reviewer that must differ from the task was given to the model that finished it.
+it.effect.each([
+  { family: "anthropic", modelFamily: "anthropic", earlierFamilies: ["google"] },
+  { family: undefined, modelFamily: "unknown", earlierFamilies: ["google"] },
+])(
+  "records the model a usage limit there moved the task to ($modelFamily)",
+  ({ family, modelFamily, earlierFamilies }) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const a = yield* makeLaptop(database, offers);
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+        const { taskId } = yield* seedRemoteTask(a, thread, undefined, "google");
+        yield* Ref.set(thread.switched, { model: "opus", ...(family && { family }) });
+        yield* Ref.set(thread.reply, "Finished on the other model.");
+        yield* Ref.set(thread.status, "completed");
+        yield* Deferred.succeed(thread.finished, undefined);
+        const task = yield* taskResult(a, taskId);
+        expect(task).toMatchObject({
+          status: "completed",
+          model: "opus",
+          routing: { modelFamily, earlierFamilies },
+        });
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
 it.effect("a task whose thread there waits on its own task ends with the answer after it", () =>

@@ -1,6 +1,7 @@
 import {
   MessageId,
   type ModelSelection,
+  type OrchestrationV2ProviderFailure,
   type OrchestrationV2ProviderSession,
   type OrchestrationV2ProviderThread,
   ProviderDriverKind,
@@ -14,6 +15,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as PubSub from "effect/PubSub";
+import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 
@@ -24,11 +26,11 @@ import * as ProviderAdapter from "@seszat/provider-core/server/ProviderAdapter";
 export interface CapturedTurn {
   readonly threadId: ThreadId;
   readonly providerThreadId: ProviderThreadId;
+  readonly instanceId: ProviderInstanceId;
   readonly text: string;
 }
 
 const driver = ProviderDriverKind.make("codex");
-const instanceId = ProviderInstanceId.make("codex");
 
 const unimplemented = (detail: string) =>
   Effect.fail(new ProviderAdapter.ProviderAdapterProtocolError({ driver, detail }));
@@ -48,9 +50,14 @@ export const makeCapturingCodexAdapter = (
     readonly failStartTurn?: (
       turnInput: ProviderAdapter.ProviderAdapterTurnInput,
     ) => Effect.Effect<void, ProviderAdapter.ProviderAdapterError>;
+    /** Ends the turn with this failure, as a provider reports a refusal such as a usage limit. */
+    readonly failTurn?: (
+      turnInput: ProviderAdapter.ProviderAdapterTurnInput,
+    ) => OrchestrationV2ProviderFailure | undefined;
   },
-) =>
-  ({
+) => {
+  const instanceId = options.modelSelection.instanceId;
+  return {
     instanceId,
     driver,
     getCapabilities: () => Effect.succeed(CodexAdapterSupport.CodexProviderCapabilities),
@@ -80,7 +87,7 @@ export const makeCapturingCodexAdapter = (
         };
         const providerTurnUpdate = (
           turnInput: ProviderAdapter.ProviderAdapterTurnInput,
-          status: "running" | "completed",
+          status: "running" | "completed" | "failed",
           startedAt: DateTime.Utc,
           completedAt: DateTime.Utc | null,
         ): ProviderAdapter.ProviderAdapterEvent => ({
@@ -159,7 +166,7 @@ export const makeCapturingCodexAdapter = (
           ensureThread: (threadInput) =>
             Effect.gen(function* () {
               const createdAt = yield* DateTime.now;
-              const nativeThreadId = `${driver}:${threadInput.threadId}`;
+              const nativeThreadId = `${instanceId}:${threadInput.threadId}`;
               return {
                 id: ProviderThreadId.make(`provider-thread:${nativeThreadId}`),
                 driver,
@@ -193,9 +200,32 @@ export const makeCapturingCodexAdapter = (
                 {
                   threadId: turnInput.threadId,
                   providerThreadId: turnInput.providerThread.id,
+                  instanceId,
                   text: turnInput.message.text,
                 },
               ]);
+              const failure = options.failTurn?.(turnInput);
+              if (failure !== undefined) {
+                const failedAt = yield* DateTime.now;
+                yield* PubSub.publish(
+                  events,
+                  providerTurnUpdate(turnInput, "failed", failedAt, failedAt),
+                );
+                yield* PubSub.publish(events, {
+                  type: "turn.terminal",
+                  driver,
+                  providerThreadId: turnInput.providerThread.id,
+                  providerTurnId: ProviderTurnId.make(
+                    `provider-turn:${turnInput.threadId}:${turnInput.runOrdinal}`,
+                  ),
+                  runOrdinal: turnInput.runOrdinal,
+                  status: "failed",
+                  failure,
+                  failureItemOrdinal: turnInput.runOrdinal * 100 + 50,
+                  threadDisposition: "reusable",
+                });
+                return;
+              }
               if (options.holdTurn !== undefined) {
                 // Ends the turn later, as a live provider does; startTurn returns now.
                 // Until then the turn is running, so Stop and steering can target it.
@@ -252,4 +282,25 @@ export const makeCapturingCodexAdapter = (
           forkThread: () => unimplemented("forkThread unused in this test"),
         };
       }),
-  }) satisfies ProviderAdapter.ProviderAdapter["Service"];
+  } satisfies ProviderAdapter.ProviderAdapter["Service"];
+};
+
+// The fake can finish a turn before the orchestration worker subscribes to its live events.
+export function makeBufferedAdapter(
+  ...args: Parameters<typeof makeCapturingCodexAdapter>
+): ProviderAdapter.ProviderAdapter["Service"] {
+  const base = makeCapturingCodexAdapter(...args);
+  return {
+    ...base,
+    openSession: (input) =>
+      Effect.gen(function* () {
+        const session = yield* base.openSession(input);
+        const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
+        yield* session.events.pipe(
+          Stream.runForEach((e) => Queue.offer(events, e)),
+          Effect.forkScoped({ startImmediately: true }),
+        );
+        return { ...session, events: Stream.fromQueue(events) };
+      }),
+  };
+}

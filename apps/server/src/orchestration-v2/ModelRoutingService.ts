@@ -38,8 +38,8 @@ import {
   ProviderInstanceId,
   type ModelRoutingPolicyPutRequest,
   type ModelSelection,
-  type TaskComplexity,
-  type ModelRoutingRole,
+  TaskComplexity,
+  ModelRoutingRole,
   type ModelRoutingPolicy,
   type ModelRoutingPolicyDocument,
   type ModelRoutingAllocationRequest,
@@ -157,6 +157,8 @@ export interface ModelRoutingRequirement {
   readonly parentSelection?: ModelSelection;
   readonly excludeFamilies?: readonly string[];
   readonly policyRevision?: ModelRoutingPolicyRevision;
+  /** Models a usage limit just refused. Their reported budget can lag behind the refusal. */
+  readonly limited?: readonly ModelSelection[];
   /** The selected adapter must be able to run the delegated conversation in its actual context. */
   readonly context?: ModelRoutingContextRequirements;
 }
@@ -188,6 +190,15 @@ const requestFingerprint = Schema.Struct({
   excludeFamilies: Schema.Array(Schema.String),
 });
 const encodeFingerprint = Schema.encodeEffect(Schema.fromJsonString(requestFingerprint));
+const decodeFingerprint = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(
+    Schema.Struct({
+      complexity: TaskComplexity,
+      role: ModelRoutingRole,
+      excludeFamilies: Schema.Array(ModelFamily),
+    }),
+  ),
+);
 const decodeConnection = Schema.decodeUnknownEffect(Schema.fromJsonString(SettingsSyncConnection));
 const allocationFromRow = Schema.decodeUnknownEffect(Schema.fromJsonString(ModelRoutingAllocation));
 
@@ -457,11 +468,13 @@ const make = Effect.gen(function* () {
     capacity: 16,
     timeToLive: "1 minute",
     lookup: (endpoint: string) =>
-      http.get(`${endpoint}/v0/usage/pools`).pipe(
-        Effect.flatMap(HttpClientResponse.filterStatusOk),
-        Effect.flatMap(HttpClientResponse.schemaBodyJson(ModelRoutingPoolBudgetsPayload)),
-        Effect.timeout("3 seconds"),
-      ),
+      http
+        .get(`${endpoint}/v0/usage/pools`)
+        .pipe(
+          Effect.flatMap(HttpClientResponse.filterStatusOk),
+          Effect.flatMap(HttpClientResponse.schemaBodyJson(ModelRoutingPoolBudgetsPayload)),
+          Effect.timeout("3 seconds"),
+        ),
   });
   const budgetForModel = Effect.fn("ModelRoutingService.budgetForModel")(function* (
     provider: ServerProvider | undefined,
@@ -718,9 +731,16 @@ const make = Effect.gen(function* () {
         "Multiple local models are available. Choose a parent model or configure a routing policy.",
       );
     const exclusions = new Set(input.excludeFamilies ?? []);
-    const familyEligible = candidates.offer.filter(
+    const familyAllowed = candidates.offer.filter(
       ({ modelFamily }) =>
         exclusions.size === 0 || (modelFamily !== "unknown" && !exclusions.has(modelFamily)),
+    );
+    const familyEligible = familyAllowed.filter(
+      ({ selection }) =>
+        !input.limited?.some(
+          (limited) =>
+            limited.instanceId === selection.instanceId && limited.model === selection.model,
+        ),
     );
     const pinnedMatch = job?.pin
       ? familyEligible.find(({ selection }) => modelSelectionsEqual(job.pin!, selection))
@@ -735,7 +755,8 @@ const make = Effect.gen(function* () {
     const pinCandidateId = keepUnpinned ? pinnedMatch?.candidateId : undefined;
     if (
       eligible.length === 0 &&
-      candidates.skipped.some((s) => s.reasonCode === "model-exhausted")
+      (familyEligible.length < familyAllowed.length ||
+        candidates.skipped.some((s) => s.reasonCode === "model-exhausted"))
     ) {
       return yield* exhaustedError("The eligible local models are temporarily exhausted.");
     }
@@ -825,10 +846,8 @@ const make = Effect.gen(function* () {
       yield* sql<AllocationRow>`SELECT * FROM model_routing_allocations WHERE json_extract(allocation_json, '$.allocationId') = ${allocationId}`;
     for (const row of rows) yield* releaseExecution(row.execution_id, outcome);
   });
-  const allocate = Effect.fn("ModelRoutingService.allocate")(function* (
-    input: ModelRoutingRequirement & { readonly executionId: string },
-  ) {
-    const excludedFamilies = yield* decodeFamilies(input.excludeFamilies ?? []).pipe(
+  const normalizedFamilies = (families: readonly string[] = []) =>
+    decodeFamilies(families).pipe(
       Effect.mapError(
         (cause) =>
           new ModelRoutingError({
@@ -839,83 +858,69 @@ const make = Effect.gen(function* () {
           }),
       ),
     );
-    const fingerprint = yield* encodeFingerprint({
-      complexity: input.complexity,
-      role: input.role,
-      excludeFamilies: [...new Set(input.excludeFamilies ?? [])].sort(),
-    });
-    yield* sql`INSERT INTO model_routing_allocations (execution_id, wire_execution_id, request_json)
-      VALUES (${input.executionId}, ${wireId(input.executionId)}, ${fingerprint}) ON CONFLICT DO NOTHING`;
-    const [row] = yield* read(input.executionId);
-    if (row?.release_requested) return yield* routingError("This model allocation was cancelled.");
-    if (row === undefined || row.request_json !== fingerprint)
-      return yield* routingError("Allocation identity was reused for different requirements.");
-    let allocation: ModelRoutingAllocation;
-    if (row.allocation_json !== null) allocation = yield* allocationFromRow(row.allocation_json);
-    else {
-      const admit = Effect.fn("ModelRoutingService.admit")(function* (
-        revised?: ModelRoutingPolicyDocument,
-      ) {
-        const prepared = yield* prepare(input, revised);
-        const body: ModelRoutingAllocationRequest = {
-          environmentId,
-          executionId: ModelRoutingExecutionId.make(row.wire_execution_id),
-          attempt: 1,
-          policyRevision: prepared.policyRevision,
-          complexity: input.complexity,
-          role: input.role,
-          excludedFamilies,
-          candidates: prepared.offer,
-          ...(prepared.pinCandidateId ? { pinCandidateId: prepared.pinCandidateId } : {}),
-        };
-        const response = yield* request(
-          MODEL_ROUTING_PATHS.allocations,
-          ModelRoutingAllocationResponse,
-          body,
-          (store, request) => store.allocate(request, prepared.defaultPolicy),
-        );
-        if (response.status === "allocated") {
-          const { allocation } = response;
-          if (
-            allocation.executionId !== body.executionId ||
-            allocation.environmentId !== environmentId ||
-            !prepared.offer.some(
-              (candidate) =>
-                candidate.candidateId === modelRoutingCandidateId(allocation) &&
-                candidate.modelFamily === allocation.modelFamily &&
-                candidate.localTargetRef === allocation.localTargetRef,
-            )
+  // One coordinator decision. A later attempt of the same execution supersedes the earlier one.
+  const decide = Effect.fn("ModelRoutingService.decide")(function* (
+    input: ModelRoutingRequirement,
+    wireExecutionId: string,
+    attempt: number,
+  ) {
+    const excludedFamilies = yield* normalizedFamilies(input.excludeFamilies);
+    const admit = Effect.fn("ModelRoutingService.admit")(function* (
+      revised?: ModelRoutingPolicyDocument,
+    ) {
+      const prepared = yield* prepare(input, revised);
+      const body: ModelRoutingAllocationRequest = {
+        environmentId,
+        executionId: ModelRoutingExecutionId.make(wireExecutionId),
+        attempt,
+        policyRevision: prepared.policyRevision,
+        complexity: input.complexity,
+        role: input.role,
+        excludedFamilies,
+        candidates: prepared.offer,
+        ...(prepared.pinCandidateId ? { pinCandidateId: prepared.pinCandidateId } : {}),
+      };
+      const response = yield* request(
+        MODEL_ROUTING_PATHS.allocations,
+        ModelRoutingAllocationResponse,
+        body,
+        (store, request) => store.allocate(request, prepared.defaultPolicy),
+      );
+      if (response.status === "allocated") {
+        const { allocation } = response;
+        if (
+          allocation.executionId !== body.executionId ||
+          allocation.environmentId !== environmentId ||
+          !prepared.offer.some(
+            (candidate) =>
+              candidate.candidateId === modelRoutingCandidateId(allocation) &&
+              candidate.modelFamily === allocation.modelFamily &&
+              candidate.localTargetRef === allocation.localTargetRef,
           )
-            return yield* routingError(
-              "The coordinator selected a model outside this host's offer.",
-            );
-        }
-        return response;
+        )
+          return yield* routingError("The coordinator selected a model outside this host's offer.");
+      }
+      return response;
+    });
+    let response = yield* admit();
+    if (response.status === "policyStale") response = yield* admit(response.document);
+    if (response.status === "waiting")
+      return yield* new ModelRoutingError({
+        message: response.reason,
+        retryable: true,
+        exhausted: true,
+        retryAfterMs: response.retryAfterMs,
+        availableAt: response.availableAt,
       });
-      let response = yield* admit();
-      if (response.status === "policyStale") response = yield* admit(response.document);
-      if (response.status === "waiting")
-        return yield* new ModelRoutingError({
-          message: response.reason,
-          retryable: true,
-          exhausted: true,
-          retryAfterMs: response.retryAfterMs,
-          availableAt: response.availableAt,
-        });
-      if (response.status === "unsatisfiable") return yield* routingError(response.reason);
-      if (response.status === "policyStale")
-        return yield* routingError(
-          "The shared policy changed while allocating; retrying with a fresh offer.",
-          true,
-        );
-      allocation = response.allocation;
-      yield* sql`UPDATE model_routing_allocations SET allocation_json = ${yield* encodeAllocation(allocation)} WHERE execution_id = ${input.executionId}`;
-    }
-    const [current] = yield* read(input.executionId);
-    if (current?.release_requested) {
-      yield* settleExecution(input.executionId);
-      return yield* routingError("This model allocation was cancelled.");
-    }
+    if (response.status === "unsatisfiable") return yield* routingError(response.reason);
+    if (response.status === "policyStale")
+      return yield* routingError(
+        "The shared policy changed while allocating; retrying with a fresh offer.",
+        true,
+      );
+    return response.allocation;
+  });
+  const decisionFrom = Effect.fnUntraced(function* (allocation: ModelRoutingAllocation) {
     if (allocation.localTargetRef === null)
       return yield* routingError("The recorded allocation has no local target.");
     // The offer uses a local provider instance as its opaque handle.
@@ -932,6 +937,64 @@ const make = Effect.gen(function* () {
       policyRevision: allocation.policyRevision,
     };
   });
+  const allocate = Effect.fn("ModelRoutingService.allocate")(function* (
+    input: ModelRoutingRequirement & { readonly executionId: string },
+  ) {
+    yield* normalizedFamilies(input.excludeFamilies);
+    const fingerprint = yield* encodeFingerprint({
+      complexity: input.complexity,
+      role: input.role,
+      excludeFamilies: [...new Set(input.excludeFamilies ?? [])].sort(),
+    });
+    yield* sql`INSERT INTO model_routing_allocations (execution_id, wire_execution_id, request_json)
+      VALUES (${input.executionId}, ${wireId(input.executionId)}, ${fingerprint}) ON CONFLICT DO NOTHING`;
+    const [row] = yield* read(input.executionId);
+    if (row?.release_requested) return yield* routingError("This model allocation was cancelled.");
+    if (row === undefined || row.request_json !== fingerprint)
+      return yield* routingError("Allocation identity was reused for different requirements.");
+    let allocation: ModelRoutingAllocation;
+    if (row.allocation_json !== null) allocation = yield* allocationFromRow(row.allocation_json);
+    else {
+      allocation = yield* decide(input, row.wire_execution_id, 1);
+      yield* sql`UPDATE model_routing_allocations SET allocation_json = ${yield* encodeAllocation(allocation)} WHERE execution_id = ${input.executionId}`;
+    }
+    const [current] = yield* read(input.executionId);
+    if (current?.release_requested) {
+      yield* settleExecution(input.executionId);
+      return yield* routingError("This model allocation was cancelled.");
+    }
+    return yield* decisionFrom(allocation);
+  });
+
+  /**
+   * Another model for an open delegated execution whose own reached a usage limit. It keeps the
+   * tier, role and family exclusions the task was delegated with. Null when nothing is allocated.
+   */
+  const reallocate = Effect.fn("ModelRoutingService.reallocate")(function* (
+    input: Pick<ModelRoutingRequirement, "limited" | "context" | "parentSelection"> & {
+      readonly executionId: string;
+    },
+  ) {
+    const [row] = yield* read(input.executionId);
+    if (row === undefined || row.allocation_json === null || row.release_requested) return null;
+    const requirements = yield* decodeFingerprint(row.request_json);
+    const previous = yield* allocationFromRow(row.allocation_json);
+    const allocation = yield* decide(
+      { ...input, ...requirements },
+      row.wire_execution_id,
+      previous.attempt + 1,
+    );
+    yield* sql`UPDATE model_routing_allocations
+      SET allocation_json = ${yield* encodeAllocation(allocation)}, ever_started = 0
+      WHERE execution_id = ${input.executionId} AND release_requested = 0`;
+    const [current] = yield* read(input.executionId);
+    // A close that landed meanwhile settled the attempt before this one.
+    if (current === undefined || current.release_requested) {
+      yield* settleExecution(input.executionId);
+      return null;
+    }
+    return yield* decisionFrom(allocation);
+  });
 
   // Charge one admission per independent job. The scope covers the prompt or the
   // launch, never subsequent turns. Only normal routing metadata reaches the store.
@@ -939,6 +1002,7 @@ const make = Effect.gen(function* () {
     job: IndependentJob & {
       readonly complexity: TaskComplexity;
       readonly context?: ModelRoutingContextRequirements;
+      readonly limited?: readonly ModelSelection[];
     },
   ) {
     const executionId = JOB_PREFIX + NodeCrypto.randomUUID();
@@ -958,6 +1022,7 @@ const make = Effect.gen(function* () {
       complexity: job.complexity,
       job,
       ...(job.context ? { context: job.context } : {}),
+      ...(job.limited ? { limited: job.limited } : {}),
     });
     return { selection: decision.selection, reason: decision.reason };
   });
@@ -1433,6 +1498,8 @@ const make = Effect.gen(function* () {
       ),
     allocate: (input: ModelRoutingRequirement & { readonly executionId: string }) =>
       allocate(input).pipe(Effect.mapError(normalize)),
+    reallocate: (input: Parameters<typeof reallocate>[0]) =>
+      reallocate(input).pipe(Effect.mapError(normalize)),
     remoteAllocation: (threadId: ThreadId) =>
       read(threadId).pipe(
         Effect.flatMap(([row]) =>

@@ -24,6 +24,8 @@ import * as EffectOutbox from "./EffectOutbox.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import {
   type BackgroundWorkLossCause,
+  CONTINUE_PROMPT,
+  CUT_TURN_CAUTION,
   awaitingProviderThreadId,
   cancelledRosterTaskWork,
   cancelledTurnItemWork,
@@ -37,9 +39,6 @@ import {
   restartContinuationNote,
 } from "./RestartBackgroundNote.ts";
 
-const CUT_TURN_CAUTION =
-  "Your last turn was cut short, so a command or other action it started may have finished or may still be running. Before you repeat one that changes state, confirm it did not take effect and is not still running; if you cannot tell, say so instead of repeating it.";
-const CONTINUE_PROMPT = `Continue where you left off. ${CUT_TURN_CAUTION}`;
 /** For a turn that started before the continuation, which then skips itself. */
 export const OVERTAKEN_CONTINUATION_NOTE = `Note: once you have handled the message below, continue where you left off. ${CUT_TURN_CAUTION}`;
 
