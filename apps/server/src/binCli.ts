@@ -17,6 +17,7 @@ import {
   HostDevLinks,
   HostPeerLinks,
   HostSettingsServiceReader,
+  HostFileService,
   type HostLayers,
 } from "./HostExtension.ts";
 import type { acpMcpBridgeCommand, acpMcpCallCommand } from "./cli/acpMcpBridge.ts";
@@ -279,6 +280,7 @@ export function runCli(host?: HostLayers) {
     Effect.flatMap((command) => Command.run(command, { version: packageJson.version })),
     Effect.scoped,
     Effect.provideService(HostExtension, host),
+    Effect.provideService(HostFileService, host?.fileService),
     Effect.provideService(HostPeerLinks, host?.peerLinks ?? (() => [])),
     Effect.provideService(HostDevLinks, host?.devLinks),
     Effect.provideService(HostSettingsServiceReader, host?.settingsService ?? (() => undefined)),

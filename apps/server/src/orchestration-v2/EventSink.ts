@@ -17,6 +17,8 @@ import {
   ThreadId,
   ThreadTokenUsageSnapshot,
 } from "@seszat/contracts";
+import { HostFileService } from "../HostExtension.ts";
+import { pendingPublication, trackDeliveries } from "./deliveryItems.ts";
 import * as ProviderCommitBatch from "./ProviderCommitBatch.ts";
 import * as ThreadViewers from "./ThreadViewers.ts";
 import * as Context from "effect/Context";
@@ -331,6 +333,7 @@ const layerBase: Layer.Layer<
   EventSinkV2,
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
+    const deliversFiles = !!(yield* HostFileService);
     const conversationLocations = yield* ConversationLocationStore;
     const sourceLocations = yield* SourceLocationStore;
     const threadViewers = yield* ThreadViewers.ThreadViewers;
@@ -709,7 +712,11 @@ const layerBase: Layer.Layer<
 
     const applyStoredEvents =
       /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
-      Effect.fnUntraced(function* (storedEvents: ReadonlyArray<OrchestrationV2StoredEvent>) {
+      Effect.fnUntraced(function* (
+        storedEvents: ReadonlyArray<OrchestrationV2StoredEvent>,
+        command?: string,
+      ) {
+        if (deliversFiles) yield* trackDeliveries(sql, storedEvents, command);
         for (const { event } of storedEvents) {
           if (event.type === "thread.created" && event.initialContext !== undefined) {
             yield* inheritConversationLocations(
@@ -869,6 +876,11 @@ const layerBase: Layer.Layer<
         input.effects.length === 0 &&
         input.onlyIf === undefined &&
         input.commandId === undefined &&
+        !(
+          deliversFiles &&
+          event.type === "turn-item.updated" &&
+          pendingPublication(event.payload)
+        ) &&
         input.unlessNativeThreadOwned === undefined &&
         prepareInsert &&
         projectionStore.prepareProgress &&
@@ -1342,7 +1354,7 @@ const layerBase: Layer.Layer<
               new Error(`Command ${input.commandId} produced no orchestration events.`),
             );
           }
-          const outcomes = yield* applyStoredEvents(storedEvents);
+          const outcomes = yield* applyStoredEvents(storedEvents, input.commandType);
           const cancelledEffectIds = yield* cancelUnsettledEffects(
             input.threadId,
             input.cancelUnsettledEffects,

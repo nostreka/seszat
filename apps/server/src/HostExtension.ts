@@ -31,7 +31,7 @@ export class HostPeerLinks extends Context.Reference<() => ReadonlyArray<HostPee
   { defaultValue: () => () => [] },
 ) {}
 
-/** Where the embedding application serves `/v1/preferences`. The token must not outlive the endpoint. */
+/** Private loopback endpoint. Its token must not outlive the service. */
 export interface HostSettingsService {
   /** An http://127.0.0.1 origin. */
   readonly url: string;
@@ -39,6 +39,10 @@ export interface HostSettingsService {
 }
 
 /** Read for every request, because the endpoint can move. Undefined while it is not running. */
+export class HostFileService extends Context.Reference<
+  (() => HostSettingsService | undefined) | undefined
+>("seszat/HostFileService", { defaultValue: () => undefined }) {}
+
 export class HostSettingsServiceReader extends Context.Reference<
   () => HostSettingsService | undefined
 >("seszat/HostSettingsServiceReader", { defaultValue: () => () => undefined }) {}
@@ -81,6 +85,8 @@ export class HostDevLinks extends Context.Reference<
 // resolve code from the user's working directory, environment or saved settings.
 export interface HostLayers {
   readonly peerLinks?: () => ReadonlyArray<HostPeerLink>;
+  /** Authenticated loopback origin for /files/deliveries. Resolve again on every call. */
+  readonly fileService?: () => HostSettingsService | undefined;
   /** Used only after the owner runs `settings-sync connect --host`. */
   readonly settingsService?: () => HostSettingsService | undefined;
   /** Finish locally recorded revocations before recovery starts. Return the shutdown hook. */

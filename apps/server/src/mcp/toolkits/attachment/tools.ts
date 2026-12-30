@@ -90,7 +90,7 @@ const PublishTool = Tool.make("t3_attachment_publish", {
   ...shared,
   dependencies: [...shared.dependencies, DocumentText.DocumentText, Path.Path],
   description:
-    "Deliver a result here. Pass an absolute regular file path (full access) or your pending attachment. Give a short distinguishing scope, stable clientRequestId for retries and revisionOf. For updates use only seszat_document_list rows with publishTool seszat_attachment_publish. Success means attached here, not saved to Files.",
+    "Deliver a result here. Pass an absolute regular file path (full access) or your pending attachment. Give a short distinguishing scope, stable clientRequestId for retries and revisionOf. For updates use only seszat_document_list rows with publishTool seszat_attachment_publish. Attached here. Only delivery.state confirmed means saved in Files. If pending or failed, report that state.",
   parameters: Schema.Struct({
     path: Schema.optional(Schema.NonEmptyString),
     attachment: Schema.optional(McpAttachmentInput),

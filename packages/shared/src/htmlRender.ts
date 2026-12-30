@@ -1,4 +1,4 @@
-import { readFileRef, type FileRef } from "@seszat/contracts";
+import { publicationMetadata, type FileDelivery, type FileRef } from "@seszat/contracts";
 import { STANDARD_THEME_COLORS, type ThemeAppearance, type ThemeColors } from "./themePalettes.ts";
 import { GENERIC_MIME_TYPES } from "./image.ts";
 import {
@@ -37,6 +37,8 @@ export interface HtmlRenderReference {
   readonly version?: number;
   readonly revisionOf?: string;
   readonly fileRef?: FileRef;
+  readonly delivery?: FileDelivery;
+  readonly sourcePath?: string;
   readonly title: string;
   readonly height: number;
   readonly heights?: ReadonlyArray<readonly [width: number, height: number]>;
@@ -74,8 +76,18 @@ function isRenderId(value: unknown): value is string {
 
 export function readHtmlRenderReference(value: unknown): HtmlRenderReference | undefined {
   if (typeof value !== "object" || value === null) return undefined;
-  const { attachmentId, title, height, heights, fileId, version, revisionOf, fileRef } =
-    value as Record<string, unknown>;
+  const {
+    attachmentId,
+    title,
+    height,
+    heights,
+    fileId,
+    version,
+    revisionOf,
+    fileRef,
+    delivery,
+    sourcePath,
+  } = value as Record<string, unknown>;
   if (
     !isRenderId(attachmentId) ||
     typeof title !== "string" ||
@@ -85,7 +97,7 @@ export function readHtmlRenderReference(value: unknown): HtmlRenderReference | u
     return undefined;
   }
   const measured = readMeasuredHeights(heights);
-  const ref = readFileRef(fileRef);
+
   return {
     attachmentId,
     ...(isRenderId(fileId) &&
@@ -94,7 +106,7 @@ export function readHtmlRenderReference(value: unknown): HtmlRenderReference | u
     version > 0
       ? { fileId, version, ...(isRenderId(revisionOf) ? { revisionOf } : {}) }
       : {}),
-    ...(ref === undefined ? {} : { fileRef: ref }),
+    ...publicationMetadata({ fileRef, delivery, sourcePath }),
     title: title.trim().slice(0, HTML_RENDER_MAX_TITLE_LENGTH) || "HTML",
     height: clampHtmlRenderHeight(height),
     ...(measured === undefined ? {} : { heights: measured }),
@@ -120,6 +132,8 @@ export function htmlRenderReferencesEqual(left: HtmlRenderReference, right: Html
     left.version === right.version &&
     left.revisionOf === right.revisionOf &&
     fileRefsEqual(left.fileRef, right.fileRef) &&
+    left.sourcePath === right.sourcePath &&
+    JSON.stringify(left.delivery) === JSON.stringify(right.delivery) &&
     left.title === right.title &&
     left.height === right.height &&
     (left.heights ?? []).length === (right.heights ?? []).length &&

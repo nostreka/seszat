@@ -1,7 +1,8 @@
 import {
   isProviderSendTurnSupportedImageMimeType,
   PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
-  readFileRef,
+  publicationMetadata,
+  type FileDelivery,
   type FileRef,
 } from "@seszat/contracts";
 import * as Predicate from "effect/Predicate";
@@ -66,6 +67,9 @@ interface CompactToolOutput {
     mimeType: string;
     sizeBytes: number;
     fileRef?: FileRef;
+    delivery?: FileDelivery;
+    sourcePath?: string;
+    fullSizeBytes?: number;
   };
   [MCP_APP_OUTPUT_KEY]?: McpAppReference;
   thread?: { threadId: string; title?: string; link?: string };
@@ -223,7 +227,6 @@ export function compactDynamicToolOutput(
         Number.isSafeInteger(sizeBytes) &&
         sizeBytes > 0
       ) {
-        const fileRef = readFileRef(file.fileRef);
         const fileId = boundedId(file.fileId);
         const revisionOf = boundedId(file.revisionOf);
         output.publishedFile = {
@@ -237,7 +240,14 @@ export function compactDynamicToolOutput(
           name,
           mimeType,
           sizeBytes,
-          ...(fileRef === undefined ? {} : { fileRef }),
+          ...(typeof file.fullSizeBytes === "number" &&
+            Number.isSafeInteger(file.fullSizeBytes) &&
+            file.fullSizeBytes > sizeBytes && { fullSizeBytes: file.fullSizeBytes }),
+          ...publicationMetadata({
+            fileRef: file.fileRef,
+            delivery: file.delivery,
+            sourcePath: file.sourcePath,
+          }),
         };
       }
     }

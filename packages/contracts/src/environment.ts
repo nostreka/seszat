@@ -267,6 +267,7 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   /** Reads `fileRef` of this version on attachments and HTML renders. Read legacy ids where it is
       absent or another version. */
   fileRefVersion: ForwardCompatibleOptional(PositiveInt),
+  fileDeliveryVersion: ForwardCompatibleOptional(PositiveInt),
   /** Max count-windowed stream chunks a single WebSocket Ack releases when `?ackWindow=<n>` is set. */
   wsAckWindow: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
 });

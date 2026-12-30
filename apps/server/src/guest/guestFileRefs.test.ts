@@ -12,6 +12,20 @@ const fileRef = {
   delivery: "confirmed",
   projectId: "SECRET-project",
 };
+it("keeps delivery selectors, operation ids and confirmed source paths private", () => {
+  const attachment = {
+    id: "a",
+    delivery: { operationId: "operation", state: "confirmed" },
+    sourcePath: "/file",
+    reuse: { itemId: "doc", revisionId: "version" },
+    fileRef,
+  };
+  expect(withoutFileRefs(attachment)).toEqual({ id: "a" });
+  expect(withoutFileRefs(JSON.stringify({ publishedFile: attachment }), true)).toBe(
+    JSON.stringify({ publishedFile: { id: "a" } }),
+  );
+});
+
 const page = { htmlRender: { attachmentId: "page", fileRef, title: "Report" }, done: true };
 const clean = { htmlRender: { attachmentId: "page", title: "Report" }, done: true };
 const encodings: ReadonlyArray<readonly [string, (value: unknown) => string]> = [

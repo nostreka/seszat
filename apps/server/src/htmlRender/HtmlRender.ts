@@ -1,3 +1,4 @@
+import { deliverFile } from "../fileDelivery.ts";
 import { checkPublication } from "../documentPublication.ts";
 import { OrchestratorMcpFailure } from "@seszat/contracts";
 import type { ThreadId } from "@seszat/contracts";
@@ -11,6 +12,7 @@ import {
   HTML_RENDER_MAX_TITLE_LENGTH,
   HTML_RENDER_MEASURE_FONTS,
   HTML_RENDER_MEASURE_WIDTHS,
+  htmlRenderFileName,
   htmlRenderTheme,
   htmlRenderThemeFragment,
   prepareHtmlRenderBootstrap,
@@ -246,6 +248,8 @@ export class HtmlRender extends Context.Service<
       input: HtmlRenderSource & {
         readonly threadId: ThreadId;
         readonly title: string;
+        readonly parentThreadId?: string | null | undefined;
+        readonly messageId?: string | undefined;
         readonly revisionOf?: string | undefined;
         readonly scope?: string | undefined;
         readonly clientRequestId?: string | undefined;
@@ -549,6 +553,7 @@ const FileIndex = Schema.fromJsonString(
           scope: Schema.optional(Schema.String),
           requestId: Schema.optional(Schema.String),
           fingerprint: Schema.optional(Schema.String),
+          sourcePath: Schema.optional(Schema.String),
           heights: Schema.optional(Schema.Array(Schema.Tuple([Schema.Int, Schema.Int]))),
           bootstrapStart: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
           bootstrapLength: Schema.Int.check(Schema.isGreaterThan(0)),
@@ -589,6 +594,29 @@ function candidates(files: typeof FileIndex.Type.files) {
     };
   });
 }
+export const htmlDeliveryFile = Effect.fn("HtmlRender.deliveryFile")(function* (
+  threadId: ThreadId,
+  id: string,
+) {
+  const load = makeIndex(
+    (yield* ServerConfig.ServerConfig).stateDir,
+    yield* Path.Path,
+    yield* FileSystem.FileSystem,
+  );
+  for (const versions of (yield* load(threadId)).files) {
+    const n = versions.findIndex((v) => v.attachmentId === id);
+    if (n < 0) continue;
+    const entry = versions[n]!;
+    return {
+      id,
+      name: htmlRenderFileName(entry.title ?? "HTML"),
+      mimeType: "text/html",
+      revisionOf: versions[n - 1]?.attachmentId,
+      sourcePath: entry.sourcePath,
+    };
+  }
+});
+
 export const htmlCandidates = Effect.fn("HtmlRender.candidates")(function* (threadId: ThreadId) {
   const load = makeIndex(
     (yield* ServerConfig.ServerConfig).stateDir,
@@ -798,6 +826,8 @@ const make = Effect.gen(function* () {
     input: HtmlRenderSource & {
       readonly threadId: ThreadId;
       readonly title: string;
+      readonly parentThreadId?: string | null | undefined;
+      readonly messageId?: string | undefined;
       readonly revisionOf?: string | undefined;
       readonly scope?: string | undefined;
       readonly clientRequestId?: string | undefined;
@@ -826,7 +856,7 @@ const make = Effect.gen(function* () {
     };
     const heights = yield* measure(html);
     // Only the index commit is serialized. Concurrent updates cannot both extend the same version.
-    return yield* writes.withPermits(1)(
+    const savedPage = yield* writes.withPermits(1)(
       Effect.gen(function* () {
         const { threadId, clientRequestId } = input;
         const revisionOf = input.revisionOf === "new" ? undefined : input.revisionOf;
@@ -848,6 +878,7 @@ const make = Effect.gen(function* () {
             return {
               ...baseReference,
               attachmentId: saved.attachmentId,
+              sourcePath: saved.sourcePath,
               fileId: file[0].attachmentId,
               version: position + 1,
               ...(revisionOf ? { revisionOf } : {}),
@@ -876,6 +907,7 @@ const make = Effect.gen(function* () {
           requestId: clientRequestId,
           fingerprint,
           heights,
+          sourcePath: "path" in input ? input.path : undefined,
           bootstrapStart: html.indexOf(bootstrap),
           bootstrapLength: bootstrap.length,
         };
@@ -889,20 +921,8 @@ const make = Effect.gen(function* () {
           Effect.andThen(fileSystem.rename(index + ".tmp", index)),
           Effect.onError(() => fileSystem.remove(filePath, { force: true }).pipe(Effect.ignore)),
         );
-        return reference;
+        return { ...reference, sourcePath: entry.sourcePath };
       }).pipe(
-        Effect.tap((reference) =>
-          mcpSessions.recordHtmlRender(
-            input.threadId,
-            {
-              html: source,
-              path: "path" in input ? input.path : undefined,
-              title: input.title,
-              height: input.height,
-            },
-            reference,
-          ),
-        ),
         Effect.mapError((cause) =>
           cause instanceof OrchestratorMcpFailure || isHtmlRenderStoreError(cause)
             ? cause
@@ -911,6 +931,31 @@ const make = Effect.gen(function* () {
         Effect.uninterruptible,
       ),
     );
+    const { sourcePath, ...page } = savedPage;
+    const delivered = yield* deliverFile(
+      input,
+      config.attachmentsDir,
+      {
+        id: page.attachmentId,
+        name: htmlRenderFileName(page.title),
+        mimeType: "text/html",
+        revisionOf: page.revisionOf,
+        sourcePath,
+      },
+      true,
+    ).pipe(Effect.provideService(FileSystem.FileSystem, fileSystem));
+    const reference = { ...page, ...delivered };
+    yield* mcpSessions.recordHtmlRender(
+      input.threadId,
+      {
+        html: source,
+        path: "path" in input ? input.path : undefined,
+        title: input.title,
+        height: input.height,
+      },
+      reference,
+    );
+    return reference;
   });
 
   const preview = Effect.fn("HtmlRender.preview")(function* (

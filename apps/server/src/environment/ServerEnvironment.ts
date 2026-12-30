@@ -19,7 +19,7 @@ import * as Schema from "effect/Schema";
 
 import packageJson from "../../package.json" with { type: "json" };
 import * as ServerConfig from "../config.ts";
-import { HostDevLinks } from "../HostExtension.ts";
+import { HostDevLinks, HostFileService } from "../HostExtension.ts";
 import { databaseMigrationHead } from "../persistence/databaseMigrationHead.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -323,6 +323,7 @@ export const make = Effect.gen(function* () {
       scheduledSignals: true,
       htmlPreviewTheme: true,
       fileRefVersion: FILE_REF_VERSION,
+      ...((yield* HostFileService) ? { fileDeliveryVersion: 1 } : {}),
       wsAckWindow: MAX_SOCKET_ACK_WINDOW,
     },
   };

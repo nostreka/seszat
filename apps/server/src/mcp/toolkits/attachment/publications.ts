@@ -8,9 +8,12 @@ import {
   resolveAttachmentPath,
 } from "../../../attachmentStore.ts";
 import * as ServerConfig from "../../../config.ts";
+import { publicationResultFields } from "../../../documentPublication.ts";
 import { unavailable } from "../../threadAccess.ts";
 
 export const Published = Schema.Struct({
+  ...publicationResultFields,
+  fullSizeBytes: Schema.optionalKey(Schema.Int),
   id: Schema.String,
   name: Schema.String,
   mimeType: Schema.String,
@@ -27,6 +30,7 @@ const Index = Schema.fromJsonString(
       Schema.Struct({
         requestId: Schema.optional(Schema.String),
         fingerprint: Schema.String,
+        sourcePath: Schema.optional(Schema.String),
         scope: Schema.String,
         file: Published,
       }),

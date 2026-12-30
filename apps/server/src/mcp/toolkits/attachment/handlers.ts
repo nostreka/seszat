@@ -5,12 +5,19 @@ import { makeIsServerInternalPath } from "../../../auth/serverInternalPaths.ts";
 import { htmlCandidates } from "../../../htmlRender/HtmlRender.ts";
 import {
   type Candidate,
+  publicationContext,
   checkPublication,
   invalidPublication,
 } from "../../../documentPublication.ts";
+import { deliverFile, deliveryEnabled } from "../../../fileDelivery.ts";
 import { capture } from "./capture.ts";
 import { publications } from "./publications.ts";
-import { type ChatAttachment, MessageId, OrchestratorMcpFailure } from "@seszat/contracts";
+import {
+  type ChatAttachment,
+  MessageId,
+  OrchestratorMcpFailure,
+  PROVIDER_SEND_TURN_MAX_FILE_BYTES,
+} from "@seszat/contracts";
 import { stableStringify } from "@seszat/shared/stableStringify";
 import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
@@ -160,7 +167,7 @@ export const layer = McpToolAccess.toLayer(
           const scope = yield* McpInvocationContext.McpInvocationContext;
           const { thread } = yield* McpInvocationContext.requireThreadScope(scope, "publish");
           const paths = yield* Path.Path;
-          const { stateDir } = yield* ServerConfig;
+          const { stateDir, attachmentsDir } = yield* ServerConfig;
           const key = createDeterministicAttachmentId(thread.threadId, thread.threadId);
           if (!key) return yield* unavailable();
           return yield* withWorkspaceLease(
@@ -187,6 +194,11 @@ export const layer = McpToolAccess.toLayer(
                 thread.threadId,
                 stableStringify(input),
               )!;
+              const context = { threadId: thread.threadId, ...(yield* publicationContext(caller)) };
+              const result = (file: (typeof index.entries)[number]["file"], sourcePath?: string) =>
+                deliverFile(context, attachmentsDir, { ...file, sourcePath }, true).pipe(
+                  Effect.map((delivered) => ({ publishedFile: { ...file, ...delivered } })),
+                );
               const retry =
                 clientRequestId &&
                 index.entries.find((entry) => entry.requestId === clientRequestId);
@@ -195,7 +207,7 @@ export const layer = McpToolAccess.toLayer(
                   return yield* invalidPublication(
                     "clientRequestId already used for a different publication.",
                   );
-                return { publishedFile: retry.file };
+                return yield* result(retry.file, retry.sourcePath);
               }
               const candidates = index.candidates(
                 paths
@@ -230,7 +242,10 @@ export const layer = McpToolAccess.toLayer(
                     id,
                     name,
                     mimeType,
-                    sizeBytes,
+                    sizeBytes: Math.min(sizeBytes, PROVIDER_SEND_TURN_MAX_FILE_BYTES),
+                    ...(sizeBytes > PROVIDER_SEND_TURN_MAX_FILE_BYTES && {
+                      fullSizeBytes: sizeBytes,
+                    }),
                     fileId: previous?.fileId ?? id,
                     version: (previous?.version ?? 0) + 1,
                     ...(previous ? { revisionOf: previous.revisionId } : {}),
@@ -239,6 +254,7 @@ export const layer = McpToolAccess.toLayer(
                     .append({
                       requestId: clientRequestId,
                       fingerprint,
+                      sourcePath: path,
                       scope: input.scope ?? name,
                       file,
                     })
@@ -247,11 +263,11 @@ export const layer = McpToolAccess.toLayer(
                       Effect.uninterruptible,
                     );
                   if (attachment) yield* uploadOwners.forget(attachment.id);
-                  return { publishedFile: file };
+                  return yield* result(file, path);
                 });
               if (attachment) return yield* publish(attachment);
               return yield* Effect.acquireUseRelease(
-                capture(path!),
+                capture(path!, deliveryEnabled(context).pipe(Effect.orElseSucceed(() => false))),
                 (pending) =>
                   publish(pending).pipe(
                     Effect.catch((error) =>

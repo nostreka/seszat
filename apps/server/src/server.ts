@@ -234,6 +234,7 @@ import * as PendingSettleScripts from "./orchestration-v2/PendingSettleScripts.t
 import * as ThreadSettlementService from "./orchestration-v2/ThreadSettlementService.ts";
 import * as IdleCompactionService from "./orchestration-v2/IdleCompactionService.ts";
 import { OrchestratorV2 } from "./orchestration-v2/Orchestrator.ts";
+import { startFileDelivery } from "./orchestration-v2/FileDeliveryWorker.ts";
 import * as BackgroundCompactionService from "./orchestration-v2/BackgroundCompactionService.ts";
 import * as ThreadPullRequestService from "./orchestration-v2/ThreadPullRequestService.ts";
 import * as ThreadIssueService from "./orchestration-v2/ThreadIssueService.ts";
@@ -1130,6 +1131,17 @@ const layerMakeServer = Layer.unwrap(
     const layerServerApplication = Layer.mergeAll(
       // Discard unused forks before runtime shutdown closes the provider connections.
       layerBackgroundCompactionWorker,
+      host?.fileService
+        ? Layer.effectDiscard(startFileDelivery).pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                ProjectionStoreV2.layer,
+                RuntimeLayer.layerEventSink,
+                IdAllocator.layer,
+              ),
+            ),
+          )
+        : Layer.empty,
       layerRoutes,
       layerHttpListening,
       layerDesktopReadySignal,

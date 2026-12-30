@@ -36,6 +36,7 @@ import * as Schema from "effect/Schema";
 import { McpAttachmentInput } from "./attachment/input.ts";
 import { McpSchema, McpServer, Tool } from "effect/ai";
 import { FetchHttpClient } from "effect/http";
+import { HostFileService } from "../../HostExtension.ts";
 
 import {
   OrchestratorCommandRejectedError,
@@ -90,7 +91,7 @@ import {
 import * as PeerForwarding from "../../peer/PeerForwarding.ts";
 import * as PeerLinkRequests from "../../peer/PeerLinkRequests.ts";
 import * as PeerLinks from "../../peer/PeerLinks.ts";
-import { htmlRenderFromToolItem } from "@seszat/shared/toolOutput";
+import { htmlRenderFromToolItem, publishedFileFromToolItem } from "@seszat/shared/toolOutput";
 
 const layerOrchestratorToolkit = McpHttpServer.layerOrchestratorToolkit.pipe(
   Layer.provide(HandoffTestkit.layerUnused),
@@ -1399,6 +1400,102 @@ const documentTools = Effect.gen(function* () {
     );
   return { call, list, fs, attachmentsDir };
 });
+
+it.effect(
+  "offers published copies to the host once, using the confirmed base for each revision",
+  () => {
+    const versions = new Map<string, unknown>();
+    const writes: Array<{ params: URLSearchParams; bytes: number; thread: string | null }> = [];
+    const bridge: typeof fetch = async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/files/deliveries") return Response.json({ enabled: true });
+      const operationId = url.pathname.split("/").at(-1)!;
+      if (init?.method === "PUT") {
+        const body = new Response(init.body);
+        let bytes = 0;
+        for await (const chunk of body.body!) bytes += chunk.byteLength;
+        writes.push({
+          params: url.searchParams,
+          bytes,
+          thread: new Headers(init.headers).get("x-seszat-thread-id"),
+        });
+        versions.set(operationId, {
+          state: "confirmed",
+          operationId,
+          fileRef: {
+            version: 1,
+            spaceId: "personal",
+            origin: "file",
+            delivery: "confirmed",
+            itemId: "document",
+            revisionId: "r" + writes.length,
+            currentRevisionId: "r" + writes.length,
+          },
+        });
+      }
+      return versions.has(operationId)
+        ? Response.json(versions.get(operationId))
+        : Response.json({}, { status: 404 });
+    };
+    return Effect.gen(function* () {
+      const { call, fs, attachmentsDir } = yield* documentTools;
+      const path = attachmentsDir + "/first.txt";
+      yield* fs.writeFileString(path, "report");
+      const toolName = "seszat_attachment_publish";
+      const args = { path, scope: "report", revisionOf: "new", clientRequestId: "report" };
+      const first = yield* call(toolName, args);
+      const file = publishedFileFromToolItem({ toolName, output: first.content });
+      expect(file).toMatchObject({
+        sourcePath: path,
+        delivery: { state: "confirmed" },
+        fileRef: { revisionId: "r1" },
+      });
+      expect(writes[0]).toMatchObject({ bytes: 6, thread: threadId });
+      yield* fs.writeFileString(path, "changed");
+      expect((yield* call(toolName, args)).structuredContent).toEqual(first.structuredContent);
+      expect(writes).toHaveLength(1);
+      const revision = yield* call(toolName, {
+        ...args,
+        revisionOf: file!.id,
+        clientRequestId: "report2",
+      });
+      expect(revision.structuredContent).toMatchObject({
+        publishedFile: { fileRef: { revisionId: "r2" }, revisionOf: file!.id },
+      });
+      expect(writes[1]!.params.get("itemId")).toBe("document");
+      expect(writes[1]!.params.get("baseRevisionId")).toBe("r1");
+      const page = yield* call("html_render", {
+        html: "<p>report</p>",
+        height: 240,
+        title: "Page",
+      });
+      expect(
+        htmlRenderFromToolItem({ toolName: "html_render", output: page.content }),
+      ).toMatchObject({ fileRef: { revisionId: "r3" } });
+      expect(writes[2]!.params.get("name")).toBe("Page.html");
+      expect(writes[2]!.bytes).toBeGreaterThan(13);
+      const large = attachmentsDir + "/large.bin";
+      yield* fs.writeFileString(large, "x");
+      const size = 50 * 1024 * 1024 + 1;
+      yield* fs.truncate(large, size);
+      const big = yield* call(toolName, { ...args, path: large, clientRequestId: "large" });
+      expect(publishedFileFromToolItem({ toolName, output: big.content })).toMatchObject({
+        fullSizeBytes: size,
+        sizeBytes: size - 1,
+        fileRef: { revisionId: "r4" },
+      });
+      expect(writes[3]!.bytes).toBe(size);
+    }).pipe(
+      Effect.provide(attachmentLayer),
+      Effect.provideService(HostFileService, () => ({
+        url: "http://127.0.0.1:1234",
+        token: "test",
+      })),
+      Effect.provideService(FetchHttpClient.Fetch, bridge),
+    );
+  },
+  30000,
+);
 
 it.effect(
   "lists the right update tool for an attachment and inline page with the same HTML name",

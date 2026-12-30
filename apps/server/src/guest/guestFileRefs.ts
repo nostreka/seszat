@@ -141,7 +141,9 @@ export function withoutFileRefText(text: string): string {
 export function withoutFileRefs<T>(value: T, inTool = false): T {
   if (typeof value === "string") {
     if (!inTool) return value;
-    const parsed = value.includes("fileRef") ? Option.getOrUndefined(decodeJson(value)) : undefined;
+    const parsed = /fileRef|sourcePath|operationId|reuse/.test(value)
+      ? Option.getOrUndefined(decodeJson(value))
+      : undefined;
     if (!Predicate.isObjectOrArray(parsed)) return withoutFileRefText(value) as T;
     const kept = withoutFileRefs(parsed, true);
     return kept === parsed ? value : (JSON.stringify(kept) as T);
@@ -155,7 +157,13 @@ export function withoutFileRefs<T>(value: T, inTool = false): T {
   const tool = inTool || type === "dynamic_tool" || type === "command_execution";
   const entries = Object.entries(value);
   const kept = entries
-    .filter(([key]) => key !== "fileRef")
+    .filter(
+      ([key, entry]) =>
+        key !== "fileRef" &&
+        key !== "reuse" &&
+        key !== "sourcePath" &&
+        !(key === "delivery" && Predicate.isObject(entry) && "operationId" in entry),
+    )
     .map(([key, entry]) => [key, withoutFileRefs(entry, tool)] as const);
   return kept.length < entries.length ||
     kept.some(([key, entry]) => entry !== (value as Record<string, unknown>)[key])
