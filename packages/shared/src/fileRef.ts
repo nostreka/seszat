@@ -41,11 +41,33 @@ export function legacyFileRef(input: {
   };
 }
 
-export const attachmentFileRef = (
+type PublishedAttachment = Pick<ChatAttachment, "id" | "fileRef"> & {
+  readonly fileId?: string;
+  readonly version?: number;
+};
+
+export function attachmentFileRef(
   spaceId: string,
-  attachment: Pick<ChatAttachment, "id" | "fileRef">,
-): FileRef =>
-  attachment.fileRef ?? legacyFileRef({ spaceId, origin: "attachment", legacyId: attachment.id });
+  attachment: PublishedAttachment,
+  known: ReadonlyArray<PublishedAttachment> = [],
+): FileRef {
+  if (attachment.fileRef) return attachment.fileRef;
+  const fileId = attachment.fileId ?? attachment.id;
+  const current = known.reduce(
+    (latest, candidate) =>
+      candidate.fileId === fileId && (candidate.version ?? 0) > (latest.version ?? 0)
+        ? candidate
+        : latest,
+    attachment,
+  );
+  return legacyFileRef({
+    spaceId,
+    origin: "attachment",
+    legacyId: fileId,
+    revisionId: attachment.id,
+    currentRevisionId: current.id,
+  });
+}
 
 /**
  * Pages are versions of one file only when `html_render` chained them, which gives them one
