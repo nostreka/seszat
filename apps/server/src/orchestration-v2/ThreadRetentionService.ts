@@ -1,3 +1,4 @@
+import { createDeterministicAttachmentId } from "../attachmentStore.ts";
 import { sameRecordedDirectoryIdentity } from "../sourceRecording/SourceLocationRegistry.ts";
 import {
   canonicalRemovalPath,
@@ -616,6 +617,15 @@ export const layer = Layer.effect(
               cause: "Temporary files still in use or protected.",
             });
           }
+        }
+        const key = createDeterministicAttachmentId(threadId, threadId);
+        if (key) {
+          const directory = path.join(config.stateDir, "attachment-versions");
+          yield* fs.remove(path.join(directory, key), { recursive: true, force: true });
+          yield* fs.remove(path.join(directory, key + ".json"), { force: true });
+          yield* fs.remove(path.join(config.stateDir, "html-versions", key + ".json"), {
+            force: true,
+          });
         }
         // Native history deletion is irreversible, so it waits for owned checkpoint and workspace cleanup.
         const nativeRows = yield* sql<{

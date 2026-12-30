@@ -1,3 +1,11 @@
+import * as Path from "effect/Path";
+import { withWorkspaceLease } from "../../../workspace/workspaceLease.ts";
+import { ServerConfig } from "../../../config.ts";
+import { makeIsServerInternalPath } from "../../../auth/serverInternalPaths.ts";
+import { htmlCandidates } from "../../../htmlRender/HtmlRender.ts";
+import { checkPublication, invalidPublication } from "../../../documentPublication.ts";
+import { capture } from "./capture.ts";
+import { publications } from "./publications.ts";
 import { type ChatAttachment, MessageId, OrchestratorMcpFailure } from "@seszat/contracts";
 import { stableStringify } from "@seszat/shared/stableStringify";
 import * as Digest from "effect/crypto/Digest";
@@ -6,6 +14,7 @@ import * as Hex from "effect/encoding/Hex";
 import type { Tool } from "effect/ai";
 import { attachmentDownload } from "../../../assets/AssetAccess.ts";
 import {
+  createDeterministicAttachmentId,
   parseThreadSegmentFromAttachmentId,
   toSafeThreadAttachmentSegment,
 } from "../../../attachmentStore.ts";
@@ -23,6 +32,8 @@ import {
 } from "../../OrchestratorMcpService.ts";
 import {
   actingPerson,
+  assertLiveCaller,
+  loadCaller,
   assertSendableThread,
   dispatchFailure,
   newCommandId,
@@ -121,25 +132,139 @@ export const layer = McpToolAccess.toLayer(
           }),
         { linkedCallers: "allowed" },
       ),
-      t3_attachment_publish: McpToolAccess.actsAsCaller(({ attachment }) =>
+      t3_document_list: McpToolAccess.readsAsCaller(({ kind }) =>
+        Effect.gen(function* () {
+          const caller = yield* loadCaller();
+          yield* assertLiveCaller(caller);
+          const { thread } = yield* McpInvocationContext.requireThreadScope(
+            caller.scope,
+            "list documents",
+          );
+          const extension = kind.toLowerCase().replace(/^\./, "");
+          const documents = (yield* publications(thread.threadId)).candidates(extension);
+          if (extension === "html")
+            documents.push(
+              ...(yield* htmlCandidates(thread.threadId).pipe(Effect.mapError(unavailable))),
+            );
+          return { documents };
+        }),
+      ),
+      t3_attachment_publish: McpToolAccess.actsAsCaller((input) =>
         Effect.gen(function* () {
           const scope = yield* McpInvocationContext.McpInvocationContext;
           const { thread } = yield* McpInvocationContext.requireThreadScope(scope, "publish");
-          if (
-            !Claims.attachmentIsPendingUpload(attachment) ||
-            !uploadOwners.owns(attachment.id, McpInvocationContext.pendingUploadOwner(scope))
-          ) {
-            return yield* new OrchestratorMcpFailure({
-              code: "invalid_request",
-              message: "Publish only a pending upload prepared in this thread.",
-            });
-          }
-          const { attachments } = yield* Claims.claimPendingAttachments({
-            threadId: thread.threadId,
-            attachments: [attachment],
-          }).pipe(Effect.mapError(unavailable));
-          yield* uploadOwners.forget(attachment.id);
-          return { publishedFile: attachments[0]! };
+          const paths = yield* Path.Path;
+          const { stateDir } = yield* ServerConfig;
+          const key = createDeterministicAttachmentId(thread.threadId, thread.threadId);
+          if (!key) return yield* unavailable();
+          return yield* withWorkspaceLease(
+            paths.join(stateDir, "attachment-versions", key),
+            Effect.gen(function* () {
+              const caller = yield* loadCaller();
+              yield* assertLiveCaller(caller);
+              const { attachment, path, clientRequestId, revisionOf } = input;
+              if ((attachment === undefined) === (path === undefined))
+                return yield* invalidPublication("Provide exactly one of path or attachment.");
+              if (
+                path !== undefined &&
+                (scope.capabilities.has("own-user") ||
+                  caller.limits.runtimeMode !== "full-access" ||
+                  (yield* (yield* makeIsServerInternalPath)(path)))
+              ) {
+                return yield* new OrchestratorMcpFailure({
+                  code: "capability_denied",
+                  message: "This path is unavailable. Use your own prepared upload.",
+                });
+              }
+              const index = yield* publications(thread.threadId);
+              const fingerprint = createDeterministicAttachmentId(
+                thread.threadId,
+                stableStringify(input),
+              )!;
+              const retry =
+                clientRequestId &&
+                index.entries.find((entry) => entry.requestId === clientRequestId);
+              if (retry) {
+                if (retry.fingerprint !== fingerprint)
+                  return yield* invalidPublication(
+                    "clientRequestId already used for a different publication.",
+                  );
+                return { publishedFile: retry.file };
+              }
+              const candidates = index.candidates(
+                paths
+                  .extname(attachment?.name ?? path!)
+                  .slice(1)
+                  .toLowerCase(),
+              );
+              const legacy =
+                attachment !== undefined && !clientRequestId && !input.scope && !revisionOf;
+              const error = checkPublication(input, candidates, legacy);
+              if (error) return yield* error;
+              const previous = candidates.find((c) => c.revisionId === revisionOf);
+              if (
+                attachment &&
+                (!Claims.attachmentIsPendingUpload(attachment) ||
+                  !uploadOwners.owns(attachment.id, McpInvocationContext.pendingUploadOwner(scope)))
+              ) {
+                return yield* invalidPublication(
+                  "Publish only a pending upload prepared in this thread.",
+                );
+              }
+              const claim = (pending: ChatAttachment) =>
+                Claims.claimPendingAttachments({
+                  threadId: thread.threadId,
+                  attachments: [pending],
+                }).pipe(Effect.mapError((error) => invalidPublication(error.message)));
+              const publish = (pending: ChatAttachment) =>
+                Effect.gen(function* () {
+                  const claimed = yield* claim(pending);
+                  const { id, name, mimeType, sizeBytes } = claimed.attachments[0]!;
+                  const file = {
+                    id,
+                    name,
+                    mimeType,
+                    sizeBytes,
+                    fileId: previous?.fileId ?? id,
+                    version: (previous?.version ?? 0) + 1,
+                    ...(previous ? { revisionOf: previous.revisionId } : {}),
+                  };
+                  yield* index
+                    .append({
+                      requestId: clientRequestId,
+                      fingerprint,
+                      scope: input.scope ?? name,
+                      file,
+                    })
+                    .pipe(
+                      Effect.onError(() => Claims.releaseClaimedAttachments(claimed.claimedPaths)),
+                      Effect.uninterruptible,
+                    );
+                  if (attachment) yield* uploadOwners.forget(attachment.id);
+                  return { publishedFile: file };
+                });
+              if (attachment) return yield* publish(attachment);
+              return yield* Effect.acquireUseRelease(
+                capture(path!),
+                (pending) =>
+                  publish(pending).pipe(
+                    Effect.catch((error) =>
+                      Effect.gen(function* () {
+                        const retry = yield* index.retain(pending);
+                        return yield* new OrchestratorMcpFailure({
+                          code: error.code,
+                          message: retry
+                            ? "Only on this computer · Not saved. Retry with path: " +
+                              JSON.stringify(retry)
+                            : "Not saved. No recovery copy was made. Retry from the original while it exists.",
+                        });
+                      }),
+                    ),
+                  ),
+                (pending) => Upload.deletePendingAttachment(pending.id),
+              );
+            }),
+          );
         }),
       ),
       t3_attachment_download: McpToolAccess.readsAsCaller(({ messageId, index }) =>

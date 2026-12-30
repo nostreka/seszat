@@ -70,6 +70,7 @@ export type T3McpToolSummaryAction =
   | "mcp-server-list"
   | "mcp-server-update"
   | "mcp-server-remove"
+  | "document-list"
   | "attachment-publish"
   | "attachment-download"
   | "attachment-prepare"
@@ -505,6 +506,7 @@ const NAMESPACED_TOOLS = {
   project_update: tool(["Update", "Updating", "Updated", "a project"], "project-update"),
   project_delete: tool(["Delete", "Deleting", "Deleted", "a project"], "project-delete"),
   project_clone: tool(["Clone", "Cloning", "Cloned", "a repository"], "project-clone"),
+  document_list: tool(["List", "Listing", "Listed", "documents"], "document-list"),
   attachment_publish: tool(["Publish", "Publishing", "Published", "a file"], "attachment-publish"),
   attachment_download: tool(["Get", "Getting", "Got", "a file link"], "attachment-download"),
   attachment_prepare_upload: tool(

@@ -58,6 +58,9 @@ interface CompactToolOutput {
   status?: "rolled_back";
   htmlRender?: HtmlRenderReference;
   publishedFile?: {
+    fileId?: string;
+    revisionOf?: string;
+    version?: number;
     id: string;
     name: string;
     mimeType: string;
@@ -221,7 +224,15 @@ export function compactDynamicToolOutput(
         sizeBytes > 0
       ) {
         const fileRef = readFileRef(file.fileRef);
+        const fileId = boundedId(file.fileId);
+        const revisionOf = boundedId(file.revisionOf);
         output.publishedFile = {
+          ...(fileId &&
+          typeof file.version === "number" &&
+          Number.isSafeInteger(file.version) &&
+          file.version > 0
+            ? { fileId, version: file.version, ...(revisionOf ? { revisionOf } : {}) }
+            : {}),
           id,
           name,
           mimeType,

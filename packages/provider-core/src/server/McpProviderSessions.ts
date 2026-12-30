@@ -209,7 +209,8 @@ const matchingPageIndex = (kept: ReadonlyArray<KeptHtmlRender>, input: PageInput
   const sameFrame = (page: KeptHtmlRender) =>
     page.title === input.title &&
     page.height === height &&
-    page.reference.revisionOf === (input.revisionOf ?? undefined);
+    page.reference.revisionOf ===
+      (input.revisionOf === "new" ? undefined : (input.revisionOf ?? undefined));
   const path = input.path;
   // The handler refuses a call with both sources, so it published nothing to recover. Its decoder
   // reads null as an omitted source.

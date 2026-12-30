@@ -24,7 +24,10 @@ import * as McpProviderSessions from "@seszat/provider-core/server/McpProviderSe
 import * as ThreadViewers from "../../orchestration-v2/ThreadViewers.ts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
-import { threadHtmlRenderAttachmentIds } from "../../attachmentStore.ts";
+import {
+  createDeterministicAttachmentId,
+  threadHtmlRenderAttachmentIds,
+} from "../../attachmentStore.ts";
 import * as TestClock from "effect/testing/TestClock";
 import * as Layer from "effect/Layer";
 import * as HandoffTestkit from "../../peer/handoff/ThreadHandoff.testkit.ts";
@@ -294,6 +297,28 @@ it.effect("returns an HTML render reference that Codex and Claude tool rows both
       );
     const attachmentId = reference!.attachmentId;
     expect(reference).toMatchObject({ fileId: attachmentId, version: 1 });
+    const alternative = {
+      html: "<p>EX743</p>",
+      title: "Revenue",
+      height: 240,
+      scope: "EX743",
+      revisionOf: "new",
+      clientRequestId: "page-b",
+    };
+    const separate = yield* call("html_render", alternative);
+    expect(separate.structuredContent).toMatchObject({ htmlRender: { version: 1 } });
+    expect((yield* call("html_render", alternative)).structuredContent).toEqual(
+      separate.structuredContent,
+    );
+    expect(
+      (yield* call("html_render", {
+        html: "<p>New</p>",
+        title: "Revenue",
+        height: 240,
+        scope: "foo",
+        clientRequestId: "missing",
+      })).isError,
+    ).toBe(true);
     const html = "a".repeat(11_999) + "👍";
     const update = { html, title: "Revised", height: 240, revisionOf: attachmentId };
     expect((yield* call("html_read", { attachmentId }, fullAccessThreadId)).isError).toBe(true);
@@ -1168,6 +1193,26 @@ it.effect("discovers workflow stop targets and requires orchestration capability
   );
 });
 
+const attachmentLayer = Layer.merge(
+  McpHttpServer.layerAttachmentToolkit,
+  McpHttpServer.layerHtmlToolkit,
+).pipe(
+  Layer.provide(McpProviderSessions.layer),
+  Layer.provide(ThreadViewers.layer),
+  Layer.provide(PreviewBrowser.layer),
+  Layer.provide(FetchHttpClient.layer),
+  Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+  Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
+  Layer.provide(AssetSigner.layer.pipe(Layer.provideMerge(ServerSecretStore.layer))),
+  Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-attachment-" })),
+  Layer.provideMerge(
+    DocumentText.layer.pipe(
+      Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+    ),
+  ),
+  Layer.provide(NodeCrypto.layer),
+);
+
 it.effect("only the caller that prepared a pending upload can publish or discard it", () =>
   Effect.gen(function* () {
     const server = yield* McpServer.McpServer;
@@ -1238,22 +1283,159 @@ it.effect("only the caller that prepared a pending upload can publish or discard
       { ...scope, requestNamespace: "mcp-core-session-2" },
     );
     expect(discarded.isError).toBe(false);
-  }).pipe(
-    Effect.provide(
-      McpHttpServer.layerAttachmentToolkit.pipe(
-        Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
-        Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
-        Layer.provide(AssetSigner.layer.pipe(Layer.provideMerge(ServerSecretStore.layer))),
-        Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-attachment-" })),
-        Layer.provideMerge(
-          DocumentText.layer.pipe(
-            Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
-          ),
+  }).pipe(Effect.provide(attachmentLayer)),
+);
+
+it.effect("retries, variants, concurrent revisions and a failure after capture", () =>
+  Effect.gen(function* () {
+    const server = yield* McpServer.McpServer;
+    const call = (
+      name: string,
+      args: Record<string, unknown>,
+      invocation: McpInvocationContext.McpInvocationScope,
+    ) =>
+      server
+        .callTool({ name, arguments: args })
+        .pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, invocation),
+          Effect.provideService(McpSchema.McpServerClient, client),
+        );
+    const otherThread = {
+      ...scope,
+      thread: { ...scope.thread!, threadId: ThreadId.make("other-thread") },
+    };
+    const worker: McpInvocationContext.McpInvocationScope = {
+      ...scope,
+      capabilities: new Set(["orchestration", "own-user"]),
+    };
+    const toolName = "seszat_attachment_publish";
+    const { attachmentsDir } = yield* ServerConfig.ServerConfig;
+    const fs = yield* FileSystem.FileSystem;
+    yield* fs.makeDirectory(attachmentsDir, { recursive: true });
+    const path = process.cwd() + "/package.json";
+    const original = {
+      path,
+      scope: "Template A",
+      revisionOf: "new",
+      clientRequestId: "template-a",
+    };
+    expect((yield* call(toolName, original, worker)).isError).toBe(true);
+    const list = (caller = scope) => call("seszat_document_list", { kind: "json" }, caller);
+    const first = yield* call(toolName, original, scope);
+    expect(first.structuredContent).toMatchObject({
+      publishedFile: { name: "package.json", version: 1 },
+    });
+    const file = (first.structuredContent as { publishedFile: { id: string } }).publishedFile;
+    expect((yield* call(toolName, original, scope)).structuredContent).toEqual(
+      first.structuredContent,
+    );
+    const variant = { ...original, scope: "Template B", clientRequestId: "template-b" };
+    const second = yield* call(toolName, variant, scope);
+    expect(second.structuredContent).toMatchObject({ publishedFile: { version: 1 } });
+    expect((yield* list(otherThread)).structuredContent).toEqual({ documents: [] });
+    expect(declaredFailure(yield* call(toolName, { path }, scope)).message).toContain("Template B");
+    const renamed = attachmentsDir + "/renamed.json";
+    yield* fs.writeFileString(renamed, "{}");
+    const update = { ...original, path: renamed, revisionOf: file.id, clientRequestId: "update" };
+    const attempts = yield* Effect.all(
+      [
+        call(toolName, update, scope),
+        call(toolName, { ...update, clientRequestId: "race" }, scope),
+      ],
+      { concurrency: 2 },
+    );
+    expect(attempts.filter((x) => x.isError)).toHaveLength(1);
+    expect(attempts.find((x) => !x.isError)?.structuredContent).toMatchObject({
+      publishedFile: { fileId: file.id, revisionOf: file.id, version: 2 },
+    });
+    expect((yield* list()).structuredContent).toMatchObject({
+      documents: [
+        { title: "renamed.json", scope: "Template A", version: 2, fileId: file.id },
+        { title: "package.json", scope: "Template B", version: 1 },
+      ],
+    });
+    const { stateDir } = yield* ServerConfig.ServerConfig;
+    const index =
+      stateDir +
+      "/attachment-versions/" +
+      createDeterministicAttachmentId(threadId, threadId) +
+      ".json";
+    yield* fs.makeDirectory(index + ".tmp");
+    const failed = declaredFailure(
+      yield* call(toolName, { ...original, path: renamed, clientRequestId: "failed" }, scope),
+    );
+    expect(failed.message).toContain("Only on this computer");
+    const retry = JSON.parse(failed.message.split("Retry with path: ")[1]!);
+    expect(yield* fs.readFileString(retry)).toBe("{}");
+    expect((yield* list()).structuredContent).toMatchObject({
+      documents: [{ version: 2 }, { version: 1 }],
+    });
+  }).pipe(Effect.provide(attachmentLayer)),
+);
+
+it.effect("ten deliveries remain five documents after renames and an intervening EX743 page", () =>
+  Effect.gen(function* () {
+    const server = yield* McpServer.McpServer;
+    const call = (name: string, args: Record<string, unknown>) =>
+      server
+        .callTool({ name, arguments: args })
+        .pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+          Effect.provideService(McpSchema.McpServerClient, client),
+        );
+    const fs = yield* FileSystem.FileSystem;
+    const { attachmentsDir } = yield* ServerConfig.ServerConfig;
+    yield* fs.makeDirectory(attachmentsDir, { recursive: true });
+    const list = (kind: string) =>
+      call("seszat_document_list", { kind }).pipe(
+        Effect.map(
+          (result) =>
+            (
+              result.structuredContent as {
+                documents: Array<{ scope: string; revisionId: string; version: number }>;
+              }
+            ).documents,
         ),
-        Layer.provide(NodeCrypto.layer),
-      ),
-    ),
-  ),
+      );
+    for (const [label, formats] of [
+      ["two", ["xlsx", "pdf", "html"]],
+      ["EX743", ["pdf", "html"]],
+      ["three", ["xlsx", "pdf"]],
+      ["five", ["xlsx", "pdf", "html"]],
+    ] as const) {
+      for (const kind of formats) {
+        const name = label + "." + kind;
+        const scope = label === "EX743" ? label : "all racks";
+        const base = (yield* list(kind)).find((item) => item.scope === scope);
+        const relation = { scope, clientRequestId: name, revisionOf: base?.revisionId ?? "new" };
+        if (kind === "html") {
+          expect(
+            (yield* call("html_render", {
+              ...relation,
+              html: "<p>" + label + "</p>",
+              height: 240,
+              title: name,
+            })).isError,
+          ).not.toBe(true);
+        } else {
+          const path = attachmentsDir + "/" + name;
+          yield* fs.writeFileString(path, label);
+          expect(
+            (yield* call("seszat_attachment_publish", { path, ...relation })).isError,
+          ).not.toBe(true);
+        }
+      }
+    }
+    expect(yield* list("pdf")).toMatchObject([
+      { scope: "all racks", version: 3 },
+      { scope: "EX743", version: 1 },
+    ]);
+    expect(yield* list("xlsx")).toMatchObject([{ scope: "all racks", version: 3 }]);
+    expect(yield* list("html")).toMatchObject([
+      { scope: "all racks", version: 2 },
+      { scope: "EX743", version: 1 },
+    ]);
+  }).pipe(Effect.provide(attachmentLayer)),
 );
 
 // Search follows person visibility across projects while manual task execution still requires control.
