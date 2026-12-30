@@ -6,6 +6,7 @@ import * as Effect from "effect/Effect";
 import type * as FileSystem from "effect/FileSystem";
 
 import type { ChatAttachment } from "@seszat/contracts";
+import { htmlRenderFileName } from "@seszat/shared/htmlRender";
 import {
   htmlRenderFromToolItem,
   mcpAppFromToolItem,
@@ -160,7 +161,7 @@ export function deliveredFileFromToolItem(item: {
   const file = publishedFileFromToolItem(item);
   if (file) return { name: file.name, mimeType: file.mimeType };
   const page = htmlRenderFromToolItem(item);
-  return page ? { name: `${page.title.trim() || "page"}.html`, mimeType: "text/html" } : null;
+  return page ? { name: htmlRenderFileName(page.title), mimeType: "text/html" } : null;
 }
 
 export function attachmentRelativePath(attachment: ChatAttachment): string | null {

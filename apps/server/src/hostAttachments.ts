@@ -56,7 +56,9 @@ const make = Effect.gen(function* () {
       // A repeated cleanup finds the files it already handed over gone.
       if (current === undefined || !(yield* fileSystem.exists(path))) return;
       if (current.service === undefined) return yield* failed("The host is not available.");
-      const query = new URLSearchParams({ name: file.name, mime: file.mimeType });
+      // The host refuses a name that could be a path, and any client can send one.
+      const name = file.name.replace(/[\\/\p{Cc}]+/gu, " ").trim() || "File";
+      const query = new URLSearchParams({ name, mime: file.mimeType });
       const request = yield* HttpClientRequest.put(
         `${current.service.url}/v1/attachments/${encodeURIComponent(file.id)}?${query}`,
       ).pipe(

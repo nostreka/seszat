@@ -8,13 +8,16 @@ import { assert, it } from "@effect/vitest";
 import {
   ChatAttachmentId,
   CommandId,
+  EventId,
   MessageId,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
   ThreadId,
+  TurnItemId,
 } from "@seszat/contracts";
 import type * as ProviderAdapter from "@seszat/provider-core/server/ProviderAdapter";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -29,6 +32,7 @@ import * as HostAttachments from "./hostAttachments.ts";
 import { type HostAttachmentKeeper, HostAttachmentKeeperReader } from "./HostExtension.ts";
 import { CodexProviderCapabilities } from "./orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import * as EffectOutbox from "./orchestration-v2/EffectOutbox.ts";
+import * as EventSink from "./orchestration-v2/EventSink.ts";
 import * as EffectWorker from "./orchestration-v2/EffectWorker.ts";
 import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "./orchestration-v2/ProjectionStore.ts";
@@ -117,7 +121,10 @@ const layerTest = Layer.mergeAll(
 );
 
 /** A thread whose only message carries a file, then deleted. Returns what its cleanup was asked to do. */
-const deleteThreadWithFile = Effect.fn(function* (deleteFiles?: boolean) {
+const deleteThreadWithFile = Effect.fn(function* (
+  deleteFiles?: boolean,
+  options: { readonly fileName?: string; readonly pageTitle?: string } = {},
+) {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const { attachmentsDir } = yield* ServerConfig.ServerConfig;
   const fileSystem = yield* FileSystem.FileSystem;
@@ -125,7 +132,7 @@ const deleteThreadWithFile = Effect.fn(function* (deleteFiles?: boolean) {
   const file = {
     type: "file" as const,
     id: ChatAttachmentId.make(createAttachmentId(threadId, "pdf")!),
-    name: "Zażółć & more.pdf",
+    name: options.fileName ?? "Zażółć & more.pdf",
     mimeType: "application/pdf",
     sizeBytes: 5,
   };
@@ -157,6 +164,44 @@ const deleteThreadWithFile = Effect.fn(function* (deleteFiles?: boolean) {
     createdBy: "user",
     creationSource: "web",
   });
+  const page = createAttachmentId(threadId, "html")!;
+  if (options.pageTitle !== undefined) {
+    yield* fileSystem.writeFileString(`${attachmentsDir}/${page}.html`, "<p>page</p>");
+    const now = yield* DateTime.now;
+    const run = (yield* orchestrator.getThreadRecords(threadId, ["runs"])).runs[0]!;
+    yield* (yield* EventSink.EventSinkV2).write({
+      events: [
+        {
+          id: EventId.make("event:page"),
+          type: "turn-item.updated",
+          threadId,
+          driver: ProviderDriverKind.make("codex"),
+          providerInstanceId: instanceId,
+          occurredAt: now,
+          payload: {
+            id: TurnItemId.make("item:page"),
+            threadId,
+            runId: run.id,
+            nodeId: null,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            title: null,
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "dynamic_tool",
+            status: "completed",
+            toolName: "seszat.html_render",
+            input: {},
+            output: { htmlRender: { attachmentId: page, title: options.pageTitle, height: 200 } },
+          },
+        },
+      ],
+    });
+  }
   yield* orchestrator.dispatch({
     type: "thread.delete",
     commandId: CommandId.make("delete"),
@@ -170,7 +215,7 @@ const deleteThreadWithFile = Effect.fn(function* (deleteFiles?: boolean) {
     .map((effect) => effect.request)
     .find((r) => r.type === "attachment.cleanup");
   if (request?.type !== "attachment.cleanup") return assert.fail("Expected a cleanup");
-  return { file, path, request, exists: fileSystem.exists(path) };
+  return { file, page, path, request, exists: fileSystem.exists(path) };
 });
 
 it.effect("a deleted thread's file is removed only after the host has it", () =>
@@ -203,6 +248,26 @@ it.effect("a deleted thread's file is removed only after the host has it", () =>
     // A repeat after a lost answer has nothing left to hand over.
     yield* run;
     assert.equal(host.received.length, 1);
+  }).pipe(Effect.scoped, Effect.provide(layerTest)),
+);
+
+it.effect("a published page and an attachment reach the host under names it accepts", () =>
+  Effect.gen(function* () {
+    yield* listen;
+    const { cleanupAttachments } = yield* ResourceCleanup.ResourceCleanupService;
+    const { file, page, request } = yield* deleteThreadWithFile(undefined, {
+      fileName: "Oferta 2026/2027.pdf",
+      pageTitle: "Wariant A/B\\C",
+    });
+    yield* cleanupAttachments(request.attachmentIds, request.keep);
+    const names = new Map(
+      host.received.map(({ url }) => {
+        const { pathname, searchParams } = new URL(url, "http://host");
+        return [pathname.split("/").at(-1), [searchParams.get("name"), searchParams.get("mime")]];
+      }),
+    );
+    assert.deepEqual(names.get(file.id), ["Oferta 2026 2027.pdf", "application/pdf"]);
+    assert.deepEqual(names.get(page), ["Wariant A B C.html", "text/html"]);
   }).pipe(Effect.scoped, Effect.provide(layerTest)),
 );
 
