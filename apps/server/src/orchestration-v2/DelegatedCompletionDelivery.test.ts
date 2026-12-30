@@ -845,7 +845,7 @@ it.layer(layerTest)("location changes", (it) => {
     NodeCrypto.layer,
     ServerSettings.layerTest(),
     Layer.mock(RemoteDelegation)({}),
-    Layer.mock(ProviderRegistry)({}),
+    Layer.mock(ProviderRegistry)({ getProviders: Effect.succeed([]) }),
     Layer.mock(ScheduledTaskService)({}),
     Layer.mock(SecretRequests)({}),
     Layer.mock(GitVcsDriver)({}),

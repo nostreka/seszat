@@ -1335,14 +1335,19 @@ function runExecutedModel(
 function threadRun(
   projection: Pick<OrchestrationV2ThreadProjection, "providerTurns">,
   run: OrchestrationV2Run,
+  providers: ReadonlyArray<ServerProvider>,
 ): OrchestratorMcpThreadRun {
   const executedModel = runExecutedModel(projection, run);
+  const modelFamily = providers
+    .find(({ instanceId }) => instanceId === run.modelSelection.instanceId)
+    ?.models.find(({ slug }) => slug === run.modelSelection.model)?.capabilities?.modelFamily;
   return {
     runId: run.id,
     ordinal: run.ordinal,
     status: run.status,
     providerInstanceId: run.modelSelection.instanceId,
     model: run.modelSelection.model,
+    ...(modelFamily === undefined ? {} : { modelFamily }),
     ...(executedModel === null ? {} : { executedModel }),
     requestedAt: DateTime.formatIso(run.requestedAt),
     startedAt: run.startedAt === null ? null : DateTime.formatIso(run.startedAt),
@@ -4605,13 +4610,14 @@ const make = Effect.gen(function* () {
         firstPage,
       );
       const effectiveRunLimit = input.runLimit ?? (firstPage ? DEFAULT_THREAD_RUN_LIMIT : 0);
+      const providers = effectiveRunLimit === 0 ? [] : yield* loadProviders;
       const recentRuns =
         effectiveRunLimit === 0
           ? []
           : target.runs
               .toSorted((left, right) => right.ordinal - left.ordinal)
               .slice(0, effectiveRunLimit)
-              .map((run) => threadRun(target, run));
+              .map((run) => threadRun(target, run, providers));
       const { items, start } = timelineItemsWithinBudget(
         {
           thread,

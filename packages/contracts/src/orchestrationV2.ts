@@ -4933,6 +4933,14 @@ const OrchestrationV2InternalCommand = Schema.Union([
     status: Schema.Literals(["completed", "failed", "cancelled", "interrupted"]),
     result: Schema.String,
     executedModel: Schema.optional(Schema.String),
+    /** A usage limit there moved the task to other models than the one it was recorded with. */
+    switched: Schema.optional(
+      Schema.Struct({
+        selection: ModelSelection,
+        modelFamily: Schema.String,
+        earlierFamilies: Schema.Array(Schema.String),
+      }),
+    ),
     /**
      * `ran-out`: the run there ended by itself; `stopped`: a stop from here reached it. Either
      * sets `remoteChild.stoppedThere` on a task this report completes. On a task already

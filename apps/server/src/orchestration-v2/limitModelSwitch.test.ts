@@ -221,6 +221,37 @@ it.live("keeps the model a person chose", () =>
   ),
 );
 
+it.live("keeps a model a person switched to during a running turn", () =>
+  scenario(
+    { independent: () => Effect.die("a chosen model must not be replaced") },
+    ({ create, send, wait, o }) =>
+      Effect.gen(function* () {
+        yield* create(free, true);
+        yield* send("start on Auto");
+        yield* wait(threadId, (p) => p.providerTurns.some((t) => t.status === "running"));
+        yield* o.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("switch"),
+          threadId,
+          messageId: MessageId.make("switch"),
+          text: "use this one",
+          attachments: [],
+          modelSelection: spent,
+          dispatchMode: { type: "start_immediately" },
+          deliveryIntent: "restart",
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const { thread } = yield* wait(threadId, (p) => p.runs[0]?.status === "failed");
+        assert.deepEqual(thread.modelSelection, spent);
+        assert.isUndefined(thread.autoModelTier);
+        yield* Effect.sleep("500 millis");
+        assert.lengthOf((yield* o.getThreadProjection(threadId)).runs, 1);
+      }),
+    { holdFirst: true },
+  ),
+);
+
 it.live("waits for a pool to free up when all are exhausted, and Stop ends the wait", () => {
   let calls = 0;
   return scenario(

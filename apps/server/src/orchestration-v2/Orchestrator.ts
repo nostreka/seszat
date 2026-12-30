@@ -9743,6 +9743,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ...input.projection.thread,
           providerInstanceId: input.modelSelection.instanceId,
           modelSelection: input.modelSelection,
+          autoModelTier: undefined,
           updatedAt: now,
         },
       });
@@ -14513,6 +14514,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       status: command.status,
       result: command.result,
       ...(command.executedModel === undefined ? {} : { executedModel: command.executedModel }),
+      ...(command.switched === undefined || task.routing === undefined
+        ? {}
+        : {
+            providerInstanceId: command.switched.selection.instanceId,
+            model: command.switched.selection.model,
+            modelSelection: command.switched.selection,
+            routing: { ...task.routing, ...command.switched },
+          }),
       completedAt: now,
       updatedAt: now,
     };
