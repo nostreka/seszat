@@ -25,6 +25,7 @@ export * from "./providerPolicy.ts";
 export * from "./modelSelection.ts";
 export * from "./newThreadModel.ts";
 export * from "./chatAttachment.ts";
+export * from "./fileRef.ts";
 export * from "./checkpointDiff.ts";
 export * from "./sourceLocations.ts";
 export * from "./sourceLocationRestore.ts";

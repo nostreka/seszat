@@ -1,6 +1,7 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
+import { htmlRenderFromToolItem } from "@seszat/shared/toolOutput";
 import {
   ChatAttachmentId,
   CommandId,
@@ -461,6 +462,55 @@ it.effect("gives the guest a failed edit without the text it tried to write", ()
       assert.deepInclude(change, { status: "failed", fileName: "src/auth.ts" });
       assert.doesNotHaveAnyKeys(change, ["diffStr", "oldStr", "newStr"]);
     }
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("reads stored file references for the owner and hides them from the guest", () =>
+  Effect.gen(function* () {
+    const { orchestrator, guestShares, credential } = yield* shareThread;
+    const { token: session } = yield* guestShares.redeem({ credential, name: "Sam" });
+    const fileRef = {
+      version: 1,
+      spaceId: "private-space",
+      itemId: "doc1",
+      revisionId: "r1",
+      currentRevisionId: "r2",
+      origin: "html",
+      delivery: "confirmed",
+    };
+    const result = {
+      htmlRender: { attachmentId: "page-html", title: "Report", height: 200, fileRef },
+    };
+    const tool = (id: string, output: unknown) =>
+      writeItem(id, {
+        type: "dynamic_tool",
+        status: "completed",
+        toolName: "seszat.html_render",
+        input: {},
+        output,
+      });
+    const before = yield* tool("item:ref-before", result);
+    const events = yield* guestShares.stream(session);
+    // Claude keeps a result as JSON text.
+    const during = yield* tool("item:ref-during", [{ type: "text", text: JSON.stringify(result) }]);
+    for (const itemId of [before, during]) {
+      const stored = yield* orchestrator.getTurnItem({ threadId, itemId });
+      assert.isTrue(stored?.type === "dynamic_tool");
+      if (stored?.type !== "dynamic_tool") return;
+      assert.deepEqual<unknown>(htmlRenderFromToolItem(stored)?.fileRef, fileRef);
+      const shown = JSON.stringify(yield* guestShares.item(session, itemId));
+      assert.include(shown, "page-html");
+      assert.notInclude(shown, "private-space");
+    }
+    yield* orchestrator.dispatch({
+      type: "thread.guest-share.close",
+      commandId: CommandId.make("close-after-file-refs"),
+      threadId,
+    });
+    const received = JSON.stringify(Array.from(yield* Stream.runCollect(events)));
+    assert.include(received, before);
+    assert.include(received, during);
+    assert.notInclude(received, "private-space");
   }).pipe(Effect.provide(layerTest)),
 );
 

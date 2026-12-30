@@ -173,7 +173,12 @@ function formatQuestionCardAnswer(card: typeof QuestionCardPayload.Type): {
     for (const file of list) {
       if (seen.has(file.id)) continue;
       seen.add(file.id);
-      attachments.push({ id: file.id, name: file.name, mimeType: file.mimeType });
+      attachments.push({
+        id: file.id,
+        name: file.name,
+        mimeType: file.mimeType,
+        ...(file.fileRef === undefined ? {} : { fileRef: file.fileRef }),
+      });
     }
   }
   return { text, attachments };

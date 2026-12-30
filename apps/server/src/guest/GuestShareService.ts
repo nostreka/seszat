@@ -71,7 +71,7 @@ import {
 import * as DocumentText from "../provider/DocumentText.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import { guestShareView, guestThreadModel } from "./guestView.ts";
+import { guestShareView, guestThreadModel, withoutFileRefs } from "./guestView.ts";
 import {
   classifyGuestUploads,
   GUEST_UPLOAD_HEADER_BYTES,
@@ -612,9 +612,11 @@ const make = Effect.gen(function* () {
         Stream.map((item) => {
           if (endsShare(item.event)) return item;
           if (item.event.type === "turn-item.updated") rememberSent(share.id, [item.event.payload]);
-          return item.event.type === "turn-item.updated"
-            ? { ...item, event: { ...item.event, payload: withoutFileText(item.event.payload) } }
-            : item;
+          return withoutFileRefs(
+            item.event.type === "turn-item.updated"
+              ? { ...item, event: { ...item.event, payload: withoutFileText(item.event.payload) } }
+              : item,
+          );
         }),
         // A failed read closes the response without `ended`: the browser reconnects, and
         // `authorize` decides whether the link still works.
@@ -625,11 +627,13 @@ const make = Effect.gen(function* () {
     );
     const bounded = buildBoundedThreadProjection({
       snapshotSequence: snapshot.snapshotSequence,
-      projection: projectThreadProjectionForWire({
-        ...snapshot.projection,
-        turnItems: snapshot.projection.turnItems.map(withoutFileText),
-        visibleTurnItems: snapshot.projection.visibleTurnItems.map(rowWithoutFileText),
-      }),
+      projection: projectThreadProjectionForWire(
+        withoutFileRefs({
+          ...snapshot.projection,
+          turnItems: snapshot.projection.turnItems.map(withoutFileText),
+          visibleTurnItems: snapshot.projection.visibleTurnItems.map(rowWithoutFileText),
+        }),
+      ),
       pruneOffWindowMessages,
     });
     const openingSnapshot: OrchestrationV2ThreadStreamItem = {
@@ -755,7 +759,7 @@ const make = Effect.gen(function* () {
 
   const item = Effect.fn("GuestShareService.item")(function* (session: string, itemId: string) {
     const { item } = yield* threadItem(session, itemId);
-    const detail = projectTurnItemForDetail(withoutFileText(item));
+    const detail = projectTurnItemForDetail(withoutFileRefs(withoutFileText(item)));
     observe?.("guestDetail", [detail]);
     return { item: detail };
   });
@@ -774,7 +778,7 @@ const make = Effect.gen(function* () {
       page.items.map((row) => row.item),
     );
     observe?.("guestHistory", page.items);
-    const stripped = { ...page, items: page.items.map(rowWithoutFileText) };
+    const stripped = { ...page, items: withoutFileRefs(page.items.map(rowWithoutFileText)) };
     return options?.compactItemBodies === true ? compactHistoryPageForWire(stripped) : stripped;
   });
 

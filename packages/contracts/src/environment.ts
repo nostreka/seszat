@@ -5,6 +5,7 @@ import {
   EnvironmentId,
   ForwardCompatibleOptional,
   GitRefName,
+  PositiveInt,
   ProjectId,
   ThreadId,
   TrimmedNonEmptyString,
@@ -263,6 +264,9 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   gitLabIssueSummaries: Schema.optionalKey(Schema.Boolean),
   /** Keeps more than one account per standalone issue tracker; older servers keep one. */
   issueTrackerAccounts: Schema.optionalKey(Schema.Boolean),
+  /** Reads `fileRef` of this version on attachments and HTML renders. Read legacy ids where it is
+      absent or another version. */
+  fileRefVersion: ForwardCompatibleOptional(PositiveInt),
   /** Max count-windowed stream chunks a single WebSocket Ack releases when `?ackWindow=<n>` is set. */
   wsAckWindow: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
 });

@@ -31,6 +31,7 @@ import {
   MessageId,
   EnvironmentId,
   NodeId,
+  ForwardCompatibleOptional,
   ForwardCompatibleUnion,
   ForwardCompatibleUnionArray,
   hasUnknownUnionTag,
@@ -54,7 +55,8 @@ import {
 } from "./baseSchemas.ts";
 import { AuthMcpClientAccess } from "./auth.ts";
 import { AssetImageDimensions } from "./assets.ts";
-import { ChatAttachment } from "./chatAttachment.ts";
+import { ChatAttachment, ChatAttachmentInput } from "./chatAttachment.ts";
+import { FileRef } from "./fileRef.ts";
 import { ThreadGuestShare } from "./guestShare.ts";
 import { StoredThreadTags, ThreadTag } from "./threadTags.ts";
 import { ThreadTitleRegenerationOutcome } from "./threadTitle.ts";
@@ -86,7 +88,7 @@ import {
   ProviderInteractionMode,
   ProviderRequestKind,
   ProviderUserInputAnswers,
-  UserInputAttachments,
+  UserInputAttachmentsInput,
   UserInputAttachmentAnswerPayload,
   RuntimeMode,
 } from "./providerPolicy.ts";
@@ -4047,7 +4049,7 @@ export const OrchestrationV2Command = Schema.Union([
       Schema.Struct({
         messageId: MessageId,
         text: Schema.String,
-        attachments: Schema.Array(ChatAttachment),
+        attachments: Schema.Array(ChatAttachmentInput),
         context: Schema.optional(OrchestrationMessageContext),
         titleSeed: Schema.optional(TrimmedNonEmptyString),
         scheduledTaskId: Schema.optional(ScheduledTaskId),
@@ -4413,7 +4415,7 @@ export const OrchestrationV2Command = Schema.Union([
     messageId: MessageId,
     text: Schema.String,
     context: Schema.optional(OrchestrationMessageContext),
-    attachments: Schema.Array(ChatAttachment),
+    attachments: Schema.Array(ChatAttachmentInput),
     titleSeed: Schema.optional(TrimmedNonEmptyString),
     modelSelection: Schema.optional(ModelSelection),
     sourcePlanRef: Schema.optional(Schema.Struct({ threadId: ThreadId, planId: PlanId })),
@@ -4546,7 +4548,7 @@ export const OrchestrationV2Command = Schema.Union([
     runId: RunId,
     text: Schema.String,
     // Replaces all attachments; absent preserves them for older clients editing text.
-    attachments: Schema.optional(Schema.Array(ChatAttachment)),
+    attachments: Schema.optional(Schema.Array(ChatAttachmentInput)),
   }),
   Schema.Struct({
     type: Schema.Literal("runtime-request.respond"),
@@ -4565,7 +4567,7 @@ export const OrchestrationV2Command = Schema.Union([
     modelSelection: Schema.optional(ModelSelection),
     /** Start a message-mode answer in a new provider session. */
     freshContext: Schema.optional(Schema.Boolean),
-    attachmentsByQuestionId: Schema.optional(UserInputAttachments),
+    attachmentsByQuestionId: Schema.optional(UserInputAttachmentsInput),
     /** Who answered, stamped by the server. Absent when the responder is unknown. */
     createdBy: Schema.optional(OrchestrationV2Actor),
     creationSource: Schema.optional(OrchestrationV2CreationSource),
@@ -4778,7 +4780,7 @@ const OrchestrationV2InternalCommand = Schema.Union([
     shareId: GuestShareId,
     guestMessageId: GuestMessageId,
     text: Schema.String,
-    attachments: Schema.optional(Schema.Array(ChatAttachment)),
+    attachments: Schema.optional(Schema.Array(ChatAttachmentInput)),
   }),
   Schema.Struct({
     type: Schema.Literal("thread.workspace.move"),
@@ -5188,7 +5190,7 @@ export const OrchestrationV2ThreadLaunchInput = Schema.Struct({
       text: Schema.String,
       outputSchema: Schema.optional(Schema.Record(Schema.String, Schema.Json)),
       context: Schema.optional(OrchestrationMessageContext),
-      attachments: Schema.Array(ChatAttachment),
+      attachments: Schema.Array(ChatAttachmentInput),
     }),
   ),
 });
@@ -5395,6 +5397,7 @@ export const OrchestrationV2ContextAttachment = Schema.Struct({
   id: Schema.String,
   name: Schema.String,
   mimeType: Schema.String,
+  fileRef: ForwardCompatibleOptional(FileRef),
 });
 
 export const OrchestrationV2ContextMessage = Schema.Struct({
