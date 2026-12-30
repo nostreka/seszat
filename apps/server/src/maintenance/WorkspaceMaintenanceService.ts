@@ -297,6 +297,7 @@ interface CheckpointRefRow {
 export interface ProcessCwdSnapshot {
   readonly available: boolean;
   readonly cwds: ReadonlyArray<string>;
+  readonly busyRoots?: ReadonlyArray<string>;
   readonly reason: string | null;
 }
 
@@ -587,6 +588,11 @@ const scanLinuxProc = (ownUid: number) => {
   });
 };
 
+// Scoped to one managed run, including fresh scans immediately before removal.
+const ManagedSocket = Context.Reference<string | undefined>("seszat/maintenance/ManagedSocket", {
+  defaultValue: () => undefined,
+});
+
 interface LinuxPreview {
   readonly socketPath: string;
   readonly worktrees: string;
@@ -597,6 +603,7 @@ interface LinuxScanOptions {
   readonly uid?: number;
   readonly directScan?: Effect.Effect<LinuxDirectProcessSnapshot, WorkspaceMaintenanceError>;
   readonly preview?: LinuxPreview;
+  readonly requireSocket?: boolean;
 }
 
 const decodePreview = Schema.decodeUnknownSync(
@@ -675,7 +682,7 @@ export const readLinuxProcessCwds = Effect.fn("WorkspaceMaintenance.readLinuxPro
         reason: `Linux process path scan failed: ${direct.failure.message}`,
       } satisfies ProcessCwdSnapshot;
     }
-    if (direct.success.inaccessibleFiles.length === 0) {
+    if (!options?.requireSocket && direct.success.inaccessibleFiles.length === 0) {
       return {
         available: true,
         cwds: direct.success.paths,
@@ -686,12 +693,17 @@ export const readLinuxProcessCwds = Effect.fn("WorkspaceMaintenance.readLinuxPro
     if (options?.preview) {
       const busy = yield* readPreview(options.preview, ownUid);
       return Option.isSome(busy)
-        ? { available: true, cwds: [...direct.success.paths, ...busy.value], reason: null }
+        ? {
+            available: true,
+            cwds: [...direct.success.paths, ...busy.value],
+            busyRoots: busy.value,
+            reason: null,
+          }
         : {
             available: false,
             cwds: [],
             reason:
-              "The managed preview process socket was unavailable or returned an invalid scan.",
+              "The managed storage process socket was unavailable or returned an invalid scan.",
           };
     }
 
@@ -857,6 +869,7 @@ export const readHostProcessCwds = Effect.fn("WorkspaceMaintenance.readHostProce
 
 export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (options?: {
   readonly homeDir?: string;
+  readonly managedSocketPath?: string | undefined;
   readonly nowMs?: Effect.Effect<number>;
   readonly processCwds?: Effect.Effect<ProcessCwdSnapshot>;
   readonly disk?: ReturnType<typeof worktreeDisk>;
@@ -870,7 +883,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
   const processRunner = yield* ProcessRunner.ProcessRunner;
   const platform = yield* HostProcess.Platform;
   const nowMs = options?.nowMs ?? Clock.currentTimeMillis;
-  const processCwds = options?.processCwds ?? readHostProcessCwds(platform, processRunner);
+
   const disk = options?.disk ?? worktreeDisk(config.worktreesDir, path);
   const observationsPath = path.join(config.stateDir, OBSERVATIONS_FILE_NAME);
   const homeDir = options?.homeDir ?? NodeOS.homedir();
@@ -953,6 +966,24 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
   });
 
   const configuredScratchRoot = scratchFolderRoot(config.baseDir, path);
+  const processCwds = Effect.gen(function* () {
+    const socketPath = yield* ManagedSocket;
+    if (!socketPath || platform !== "linux")
+      return yield* options?.processCwds ?? readHostProcessCwds(platform, processRunner);
+    return yield* readHostProcessCwds(platform, processRunner, {
+      requireSocket: true,
+      preview: {
+        socketPath,
+        worktrees: managedRoot,
+        scratch: yield* realPathOr(configuredScratchRoot),
+      },
+    });
+  });
+  // The reader reports whole busy folders, which may contain a nested checkout.
+  const scanUsesFolder = (scan: ProcessCwdSnapshot, folder: string) =>
+    processUsesWorkspace(path, scan.cwds, folder) ||
+    scan.busyRoots?.some((root) => isWithinPath(path, folder, root)) === true;
+
   const readProjectRoots = Effect.fn("WorkspaceMaintenance.readProjectRoots")(function* () {
     const rows = yield* sql<ProjectRootRow>`
       SELECT workspace_root
@@ -1770,7 +1801,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
         reason: processes.reason ?? "Process path protection is unavailable.",
       };
     }
-    if (processUsesWorkspace(path, processes.cwds, workspacePath)) {
+    if (scanUsesFolder(processes, workspacePath)) {
       return {
         status: "protected" as const,
         reason: "A running process references a path inside this workspace.",
@@ -1822,8 +1853,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
         (cause) =>
           Effect.gen(function* () {
             const busy = yield* processCwds;
-            if (!busy.available || processUsesWorkspace(path, busy.cwds, workspacePath))
-              return yield* cause;
+            if (!busy.available || scanUsesFolder(busy, workspacePath)) return yield* cause;
             // Only clear ACLs inside still-ignored build outputs. Never touch the checkout itself.
             const remaining = yield* listGeneratedDirectories(workspacePath, before, buildBefore);
             for (const dir of remaining.directories) {
@@ -1870,7 +1900,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
   ) {
     const processes = yield* processCwds;
     if (!processes.available) return processes.reason ?? "Process path protection is unavailable.";
-    if (processUsesWorkspace(path, processes.cwds, folder))
+    if (scanUsesFolder(processes, folder))
       return "A running process references a path inside this workspace.";
     return owners && (yield* ownershipChanged(folder, owners))
       ? "Workspace ownership or activity changed during cleanup."
@@ -2207,7 +2237,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
     if (owners.some(isOpenThread)) return null;
     if (projectRoots.some((root) => isWithinPath(path, root, folder)))
       return protect("The scratch folder holds a project folder.");
-    if (processUsesWorkspace(path, processes.cwds, folder))
+    if (scanUsesFolder(processes, folder))
       return protect("A running process references a path inside this workspace.");
     const linked = yield* linkedWorktreeOutside(folder, gone).pipe(Effect.option);
     if (Option.isNone(linked))
@@ -2330,7 +2360,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
         )
           continue;
         if (ownerPaths.some((cwd) => cwd !== folder && isWithinPath(path, cwd, folder))) continue;
-        if (processUsesWorkspace(path, processes.cwds, folder)) continue;
+        if (scanUsesFolder(processes, folder)) continue;
         const info = yield* lstat(folder);
         if (!info?.isDirectory() || (yield* lstat(path.join(folder, ".git"))) !== null) continue;
         // A child must be settled for the full grace period, even under pressure.
@@ -2402,11 +2432,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
             });
             continue;
           }
-          if (
-            processUsesWorkspace(path, busy.cwds, folder) ||
-            (yield* ownershipChanged(folder, owners))
-          )
-            continue;
+          if (scanUsesFolder(busy, folder) || (yield* ownershipChanged(folder, owners))) continue;
           // Recursive rm unlinks symlinks instead of following them.
           const removed = yield* Effect.tryPromise(() =>
             NodeFSP.rm(target, { recursive: true }),
@@ -2505,7 +2531,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
       );
       discovery.warnings.push(...referenceWarnings);
       const scan =
-        !input.apply && input.managedOnly && input.previewSocketPath
+        !input.apply && input.managedOnly && !options?.managedSocketPath && input.previewSocketPath
           ? readHostProcessCwds(platform, processRunner, {
               preview: {
                 socketPath: input.previewSocketPath,
@@ -2600,7 +2626,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
             status: "retained",
             reason: "The managed reference has not reached its retention limit.",
           };
-        if (!processes.available || processUsesWorkspace(path, processes.cwds, cwd))
+        if (!processes.available || scanUsesFolder(processes, cwd))
           return {
             ...entry,
             reason: processes.reason ?? "A process may still be using the managed reference.",
@@ -2781,8 +2807,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
           };
         const ownerActivity = latestTimestamp(owners.map((owner) => owner.updatedAt));
         const previous = observations.workspaces[workspace.path];
-        const inUseByProcess =
-          processes.available && processUsesWorkspace(path, processes.cwds, workspace.path);
+        const inUseByProcess = processes.available && scanUsesFolder(processes, workspace.path);
 
         const managed = isWithinPath(path, workspace.path, managedRoot);
         if (
@@ -3178,14 +3203,20 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
 
   const previewLock = yield* Semaphore.make(1);
   return WorkspaceMaintenanceService.of({
-    run: (input) =>
-      input.apply
-        ? admission.withPermit(activity.withPermits(PREVIEW_CONCURRENCY)(run(input)))
-        : previewLock.withPermit(run(input)),
+    run: (input) => {
+      const sweep =
+        input.managedOnly && options?.managedSocketPath
+          ? Effect.provideService(run(input), ManagedSocket, options.managedSocketPath)
+          : run(input);
+      return input.apply
+        ? admission.withPermit(activity.withPermits(PREVIEW_CONCURRENCY)(sweep))
+        : previewLock.withPermit(sweep);
+    },
     cleanupOwnedWorkspace,
   });
 });
 
-export const layer = Layer.effect(WorkspaceMaintenanceService, make()).pipe(
-  Layer.provide(ProcessRunner.layer),
-);
+export const layer = Layer.effect(
+  WorkspaceMaintenanceService,
+  make({ managedSocketPath: process.env.SESZAT_MAINTENANCE_SOCKET }),
+).pipe(Layer.provide(ProcessRunner.layer));

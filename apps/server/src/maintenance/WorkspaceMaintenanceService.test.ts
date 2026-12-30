@@ -975,6 +975,7 @@ it.effect("deletes closed threads' folders whole only when the settings say so",
 /** A repository, settled threads and a service over a fixed clock for one disposable Seszat home. */
 const retentionFixture = Effect.fn(function* (options?: {
   readonly symlinkedBase?: boolean;
+  readonly managedSocketPath?: string;
   /** Keeps worktrees and scratch folders in `disk`, as on a machine with a separate work disk. */
   readonly symlinkedFolders?: boolean;
   readonly beforeRemove?: (folder: string) => Effect.Effect<void>;
@@ -1017,6 +1018,7 @@ const retentionFixture = Effect.fn(function* (options?: {
   const service = yield* WorkspaceMaintenanceService.make({
     homeDir: root,
     nowMs: Effect.sync(() => clock.nowMs),
+    managedSocketPath: options?.managedSocketPath,
     processCwds: Effect.gen(function* () {
       yield* options?.beforeProcessScan?.() ?? Effect.void;
       return { available: true, cwds: [...busy], reason: null };
@@ -1927,6 +1929,7 @@ it.effect(
         expect(yield* scan).toEqual({
           available: true,
           cwds: ["/direct/cwd", ...valid.busy],
+          busyRoots: valid.busy,
           reason: null,
         });
         if (process.platform === "linux") {
@@ -1960,4 +1963,71 @@ it.effect(
         expect(receivedBytes).toBe(0);
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("rechecks the managed Linux socket before removing closed threads' folders", () =>
+  Effect.gen(function* () {
+    if (process.platform !== "linux") return;
+    const tmp = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped({ prefix: "wm-" });
+    const socketPath = tmp + "/scan";
+    const { fs, path, root, repo, git, thread, service } = yield* retentionFixture({
+      symlinkedFolders: true,
+      managedSocketPath: socketPath,
+    });
+    const worktrees = path.join(root, "disk", "worktrees");
+    const scratch = path.join(root, "disk", "scratch");
+    const old = path.join(worktrees, "repo", "old");
+    const busy = path.join(worktrees, "repo", "busy", "nested");
+    const open = path.join(worktrees, "repo", "open");
+    const recent = path.join(worktrees, "repo", "recent");
+    for (const folder of [old, busy, open, recent]) {
+      const id = path.basename(folder);
+      git(repo, "worktree", "add", "-q", "-b", id, folder);
+      yield* thread(id, folder, folder === recent ? 47 : 72, folder !== open);
+    }
+    const idle = path.join(scratch, "idle");
+    yield* fs.makeDirectory(idle);
+    yield* thread("idle", idle, 72);
+    const late = path.join(scratch, "late");
+    yield* fs.makeDirectory(late);
+    yield* thread("late", late, 72);
+    const sweep = service.run({
+      managedOnly: true,
+      apply: true,
+      retention: { finishedHours: 48, discardLocalChanges: true, scratchHours: 48 },
+    });
+    const present = Effect.filter([old, busy, open, recent, late, idle], (folder) =>
+      fs.exists(folder),
+    );
+    expect((yield* sweep).warnings.length).toBeGreaterThan(0);
+    expect(yield* present).toHaveLength(6);
+    let scans = 0;
+    yield* Effect.acquireRelease(
+      Effect.tryPromise(
+        () =>
+          new Promise<NodeNet.Server>((resolve, reject) => {
+            const server = NodeNet.createServer((socket) => {
+              const occupied = [path.dirname(busy)];
+              if (++scans > 1) occupied.push(late);
+              socket.end(
+                JSON.stringify({
+                  version: 1,
+                  uid: process.getuid?.(),
+                  worktrees,
+                  scratch,
+                  busy: occupied,
+                }),
+              );
+            });
+            server.once("error", reject);
+            server.listen(socketPath, () => resolve(server));
+          }),
+      ),
+      (server) =>
+        Effect.promise(() => new Promise<void>((resolve) => server.close(() => resolve()))),
+    );
+    expect((yield* sweep).warnings).toEqual([]);
+    expect(yield* present).toEqual([busy, open, recent, late]);
+    expect(scans).toBeGreaterThan(1);
+  }).pipe(Effect.scoped, Effect.provide(retentionLayer)),
 );
