@@ -402,7 +402,7 @@ it.effect(
           spaceId: "personal",
           origin: "file",
           delivery: "confirmed",
-          itemId: "doc" + (url.searchParams.get("baseRevisionId") ?? revisionId),
+          itemId: url.searchParams.get("itemId") ?? "doc" + revisionId,
           revisionId,
           currentRevisionId: revisionId,
         },
@@ -445,12 +445,12 @@ it.effect(
       yield* fs.makeDirectory(attachmentsDir, { recursive: true });
       for (const id of [pdf.id, denied.id, removed.id, forwarded.id, published.id])
         yield* fs.writeFileString(attachmentsDir + "/" + id + ".pdf", "data");
-      const pages = [1, 2].map(() => ({
+      const pages = [1, 2, 3].map(() => ({
         attachmentId: createAttachmentId(threadId, "html")!,
         bootstrapStart: 0,
         bootstrapLength: 1,
       }));
-      for (const page of pages)
+      for (const page of [pages[0]!, pages[2]!])
         yield* fs.writeFileString(attachmentsDir + "/" + page.attachmentId + ".html", "page");
       yield* fs.makeDirectory(stateDir + "/html-versions", { recursive: true });
       yield* fs.writeFileString(
@@ -485,7 +485,12 @@ it.effect(
       phase = 3;
       yield* importHistory(140000);
       const counts = sql`SELECT imported,pending,unavailable,excluded FROM file_history`;
-      expect(yield* counts).toEqual([{ imported: 4, pending: 0, unavailable: 1, excluded: 2 }]);
+      expect(yield* counts).toEqual([{ imported: 3, pending: 1, unavailable: 2, excluded: 2 }]);
+      expect(writes).toHaveLength(3);
+      // Rebuild progress after restart. The middle copy is now available.
+      yield* sql`DELETE FROM file_history`;
+      yield* fs.writeFileString(attachmentsDir + "/" + pages[1]!.attachmentId + ".html", "middle");
+      yield* importHistory(150000);
       expect(writes.map((q) => q.get("attachmentId"))).toEqual([
         pdf.id,
         published.id,
@@ -495,13 +500,15 @@ it.effect(
       expect(writes[0]!.get("name")).toBe("a b.pdf");
       expect(writes[0]!.get("messageId")).toBe(messageId);
       expect(writes[3]!.get("baseRevisionId")).toBe("r3");
-      yield* sql`DELETE FROM file_history`;
-      yield* importHistory(150000);
-      expect(writes).toHaveLength(4);
+      expect(writes[4]!.get("baseRevisionId")).toBe("r4");
+      expect(writes.slice(3).map((q) => q.get("itemId"))).toEqual(["docr3", "docr3"]);
+      expect(accepted.get(operationFor(threadId, pages[2]!.attachmentId))).toMatchObject({
+        fileRef: { itemId: "docr3", currentRevisionId: "r5" },
+      });
       yield* fs.writeFileString(attachmentsDir + "/" + lost.id + ".pdf", "data");
       yield* importHistory(4000000);
-      expect(yield* counts).toEqual([{ imported: 5, pending: 0, unavailable: 0, excluded: 2 }]);
-      expect(writes).toHaveLength(5);
+      expect(yield* counts).toEqual([{ imported: 6, pending: 0, unavailable: 0, excluded: 2 }]);
+      expect(writes).toHaveLength(6);
       expect(yield* read).toEqual(original);
     }).pipe(
       Effect.provide(layer),

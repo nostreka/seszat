@@ -150,14 +150,18 @@ export const deliverFile = Effect.fn("fileDelivery.deliver")(function* (
     FileSystem.FileSystem
   > {
     // Walk only the requested publication's own history. An existing operation is authoritative,
-    // including a refusal or deletion. A missing local copy starts a new document at its successor.
+    // including a refusal or deletion. Only a live publication may start fresh after a gap.
     const missing: Array<{ source: DeliveryFile; path: string }> = [];
     const seen = new Set<string>();
     let source = file;
     let answer = yield* status(operationId);
     while (!answer) {
       const path = yield* retainedPath(attachmentsDir, source.id);
-      if (path === undefined && missing.length) break;
+      if (path === undefined && missing.length) {
+        if (caller.history)
+          return { delivery: { operationId, state: "pending", reason: "waiting_for_base" } };
+        break;
+      }
       if (!path) return failed(missing.length ? "missing_base" : "missing");
       missing.push({ source, path });
       if (!source.revisionOf) break;
