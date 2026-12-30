@@ -7,13 +7,21 @@ import {
   CommandId,
   type DelegationRouting,
   type LocationId,
+  type ModelSelection,
   type OrchestrationV2PreparedWorkspace,
   type ProjectId,
   ProviderInstanceId,
+  type RunId,
   type ThreadId,
 } from "@seszat/contracts";
 import { modelSelectionsEqual } from "@seszat/shared/model";
+import {
+  latestRootProviderFailure,
+  usageLimitBlockedRun,
+} from "@seszat/shared/orchestrationV2ThreadError";
+import { resolveProjectSettings } from "@seszat/shared/projectSettings";
 import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
@@ -32,12 +40,25 @@ import { ThreadManagementService } from "./ThreadManagementService.ts";
 import { ConversationLocationStore } from "../conversationLocations/ConversationLocationStore.ts";
 import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
 import { ProviderTurnStartServiceV2 } from "./ProviderTurnStartService.ts";
-import type { OrchestrationEffectV2 } from "./EffectOutbox.ts";
+import { EffectOutboxV2, type OrchestrationEffectV2 } from "./EffectOutbox.ts";
+import { limitedModels, modelSwitchBlocked, modelSwitchMessage } from "./limitModelSwitch.ts";
+import { restartStopRequested } from "./RestartContinuation.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
 
 const isExecutionError = Schema.is(OrchestrationEffectExecutionError);
 const digest = (value: string) => NodeCrypto.createHash("sha256").update(value).digest("hex");
 // Past this, waiting is a decision for the parent (relax families, wait, ask), not for routing.
 const MAX_SILENT_MODEL_WAIT_MS = 30 * 60_000;
+// A quota can refill before the reset it reported.
+const MAX_SWITCH_RETRY_MS = 5 * 60_000;
+
+interface SwitchDecision {
+  readonly selection: ModelSelection;
+  readonly reason: string;
+  /** Set for a delegated child, whose allocation moved. */
+  readonly allocationId?: string;
+  readonly modelFamily?: string;
+}
 
 /** Allocating is an outbox operation; provider execution starts only after its durable decision. */
 export const layer = Layer.effect(
@@ -52,6 +73,8 @@ export const layer = Layer.effect(
     const conversationLocations = yield* ConversationLocationStore;
     const locationService = yield* ConversationLocationService;
     const starts = yield* ProviderTurnStartServiceV2;
+    const settings = yield* ServerSettingsService;
+    const outbox = yield* EffectOutboxV2;
 
     /**
      * What the child will hand its adapter once it starts, read the same way
@@ -197,7 +220,8 @@ export const layer = Layer.effect(
               message: `The model family of ${reference} is unavailable.`,
               retryable: false,
             });
-          excluded.add(family);
+          for (const worked of [family, ...(source.routing?.earlierFamilies ?? [])])
+            excluded.add(worked);
         }
         const workspace = task.workspaceRequest;
         // Validate workspace eligibility and resolve its project from SQLite metadata
@@ -391,9 +415,173 @@ export const layer = Layer.effect(
       );
     });
 
+    /** Continues a limited run on another model, unless a person or the task's end decided otherwise. */
+    const switchModel = Effect.fn("ModelRoutingEffects.switchModel")(function* (
+      threadId: ThreadId,
+      sourceRunId: RunId,
+    ) {
+      const skip = (reason: string) =>
+        Effect.logInfo("orchestration-v2.model-switch.skipped", { threadId, sourceRunId, reason });
+      const now = yield* DateTime.now;
+      const nowMs = DateTime.toEpochMillis(now);
+      const records = yield* threads.getThreadRecords(
+        threadId,
+        ["runs", "turnItems", "runtimeRequests"],
+        { turnItemTypes: ["error"] },
+      );
+      const { thread } = records;
+      const source = usageLimitBlockedRun(records.runs, records.turnItems, null);
+      if (source?.id !== sourceRunId) return yield* skip("newer-run");
+      if (modelSwitchBlocked(records, source, now)) return yield* skip("not-automatic");
+      if (!modelSelectionsEqual(thread.modelSelection, source.modelSelection))
+        return yield* skip("model-changed");
+      if (
+        yield* restartStopRequested(
+          threads.getThreadRecords,
+          outbox.hasUndeliveredStop,
+          thread,
+          source,
+        )
+      )
+        return yield* skip("stop-requested");
+      const { parentThreadId } = thread.lineage;
+      const parent =
+        thread.lineage.relationshipToParent === "subagent" && parentThreadId !== null
+          ? parentThreadId
+          : undefined;
+      // The allocation belongs to the task that created the child, not to its follow-ups.
+      const task =
+        parent === undefined
+          ? undefined
+          : (yield* threads.getThreadRecords(parent, ["subagents"], {
+              subagentChildThreadIds: [threadId],
+            })).subagents.find(
+              ({ id }) => thread.forkedFrom?.type === "node" && id === thread.forkedFrom.nodeId,
+            );
+      if (parent !== undefined && (task?.routing === undefined || task.closedAt !== undefined))
+        return yield* skip("no-open-allocation");
+      const executionId = task?.id ?? (thread.delegatedFrom === undefined ? undefined : threadId);
+      const limited = limitedModels(records.runs, records.turnItems, nowMs);
+      const requirements = {
+        limited: limited.map(({ selection }) => selection),
+        context: {
+          repositoryFree: thread.projectId === null,
+          locationContext: (yield* conversationLocations.current(threadId)) !== null,
+        },
+      };
+      const current = yield* settings.getSettings;
+      const choose: Effect.Effect<SwitchDecision | null, ModelRoutingError> =
+        executionId === undefined
+          ? routing
+              .independent({
+                ...requirements,
+                settings: resolveProjectSettings(current, thread.projectId).settings,
+                projectId: thread.projectId,
+                runtimeMode: thread.runtimeMode,
+                complexity: thread.autoModelTier!,
+              })
+              .pipe(Effect.scoped)
+          : routing.reallocate({
+              ...requirements,
+              executionId,
+              parentSelection: source.modelSelection,
+            });
+      const decision = yield* choose.pipe(
+        Effect.catch((error) =>
+          Effect.gen(function* () {
+            const resets = [
+              ...limited.flatMap(({ resetAtMs }) => (resetAtMs === null ? [] : [resetAtMs])),
+              ...(error.availableAt == null ? [] : [Date.parse(error.availableAt)]),
+            ].filter((at) => at > nowMs);
+            const nextMs = resets.length === 0 ? undefined : Math.min(...resets);
+            // As when a task is first allocated, a long wait is for the parent to decide.
+            if (
+              executionId !== undefined &&
+              error.exhausted === true &&
+              (nextMs === undefined
+                ? error.availableAt === null
+                : nextMs - nowMs > MAX_SILENT_MODEL_WAIT_MS)
+            ) {
+              yield* skip("long-wait");
+              return null;
+            }
+            // Shows when the thread goes on, and still resumes it if no other model frees up first.
+            const own = limited.find(
+              ({ selection, resetAtMs }) =>
+                resetAtMs !== null && modelSelectionsEqual(selection, source.modelSelection),
+            );
+            if (executionId === undefined && own && thread.limitRecovery?.runId !== source.id) {
+              const resetAt = latestRootProviderFailure(source, records.turnItems)!.resetAt!;
+              yield* threads.dispatch({
+                type: "thread.metadata.update",
+                commandId: CommandId.make(`limit-arm-auto:${source.id}:${resetAt}`),
+                threadId,
+                limitRecovery: { runId: source.id, resetAt, autoResume: true },
+              });
+            }
+            if (!error.retryable) {
+              yield* Effect.logWarning("orchestration-v2.model-switch.unavailable", {
+                threadId,
+                sourceRunId,
+                error: error.message,
+              });
+              return null;
+            }
+            const waits = [error.retryAfterMs, nextMs === undefined ? undefined : nextMs - nowMs];
+            return yield* new ModelRoutingError({
+              message: error.message,
+              retryable: true,
+              retryAfterMs: Math.min(...waits.filter((ms) => ms !== undefined), MAX_SWITCH_RETRY_MS),
+            });
+          }),
+        ),
+      );
+      if (decision === null) return;
+      if (parent !== undefined && decision.allocationId !== undefined)
+        yield* threads.dispatch({
+          type: "delegated_task.routing.switch",
+          commandId: CommandId.make(`command:model-switch-task:${decision.allocationId}`),
+          parentThreadId: parent,
+          childThreadId: threadId,
+          allocationId: decision.allocationId,
+          selection: decision.selection,
+          modelFamily: decision.modelFamily ?? "unknown",
+          reason: decision.reason,
+        });
+      const model = (yield* providers.getProviders)
+        .find(({ instanceId }) => instanceId === decision.selection.instanceId)
+        ?.models.find(({ slug }) => slug === decision.selection.model);
+      yield* threads.dispatch({
+        ...modelSwitchMessage(sourceRunId, model?.name ?? decision.selection.model),
+        threadId,
+        modelSelection: decision.selection,
+      });
+      yield* Effect.logInfo("orchestration-v2.model-switch.dispatched", {
+        threadId,
+        sourceRunId,
+        from: source.modelSelection.model,
+        to: decision.selection.model,
+      });
+    });
+
     return OrchestrationEffectExecutorV2.of({
       execute: Effect.fn("ModelRoutingEffects.execute")(
         function* (effect, execution) {
+          if (effect.request.type === "model-routing.switch") {
+            const { sourceRunId } = effect.request;
+            // Without a continuation, the parent still waits for this run's result.
+            const settle = threads.recoverDelegatedTask(effect.threadId, {
+              settledSwitchOf: sourceRunId,
+            });
+            return yield* switchModel(effect.threadId, sourceRunId).pipe(
+              Effect.tapError((error) =>
+                execution?.willRetry === false && !isModelRoutingWaiting(error)
+                  ? settle
+                  : Effect.void,
+              ),
+              Effect.andThen(settle),
+            );
+          }
           if (effect.request.type === "model-routing.allocate") {
             return yield* allocate(
               { ...effect, request: effect.request },

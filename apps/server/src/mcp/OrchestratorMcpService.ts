@@ -3793,6 +3793,8 @@ const make = Effect.gen(function* () {
             if (!isModelFamily(family) || family === "unknown")
               return yield* failure("invalid_request", `The model family of ${id} is unavailable.`);
             excluded.add(family);
+            for (const earlier of source?.routing?.earlierFamilies ?? [])
+              if (isModelFamily(earlier)) excluded.add(earlier);
           }
         }
         return yield* Effect.uninterruptibleMask((restore) =>
@@ -4169,9 +4171,8 @@ const make = Effect.gen(function* () {
             // A retry between starts has no active turn. Stop still has to reach it.
             (run.status === "queued" &&
               (run.delegatedTaskId === input.taskId || run.id === current.childRunId)) ||
-            (run.id === current.childRunId &&
-              run.status === "failed" &&
-              run.restartContinuationOfRunId !== undefined),
+            // So does a failed turn that another model or attempt is about to continue.
+            (run.id === current.childRunId && run.status === "failed"),
         )
       ) {
         if (yield* cancelOrphan) return { taskId: input.taskId, status: "cancelled" };

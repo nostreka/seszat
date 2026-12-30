@@ -796,6 +796,11 @@ export const OrchestrationV2AppThread = Schema.Struct({
   title: TrimmedNonEmptyString,
   providerInstanceId: ProviderInstanceId,
   modelSelection: ModelSelection,
+  /**
+   * The tier Auto chose `modelSelection` from. While it is set, a usage limit moves the thread to
+   * another model of the tier. Choosing a model clears it.
+   */
+  autoModelTier: Schema.optional(TaskComplexity),
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
   branch: Schema.NullOr(GitRefName),
@@ -1366,6 +1371,8 @@ export type DelegationRoutingRequirements = typeof DelegationRoutingRequirements
 export const DelegationRouting = Schema.Struct({
   requirements: DelegationRoutingRequirements,
   modelFamily: Schema.optional(Schema.String),
+  /** Families that worked on the task before a usage limit moved it to `modelFamily`. */
+  earlierFamilies: Schema.optional(Schema.Array(Schema.String)),
   state: Schema.Literals(["pending", "selected", "unavailable"]),
   reason: Schema.String,
   allocationId: Schema.optional(TrimmedNonEmptyString),
@@ -4011,6 +4018,7 @@ export const OrchestrationV2Command = Schema.Union([
     title: TrimmedNonEmptyString,
     titleRenamed: Schema.optional(Schema.Boolean),
     modelSelection: ModelSelection,
+    autoModelTier: Schema.optional(TaskComplexity),
     runtimeMode: RuntimeMode,
     interactionMode: ProviderInteractionMode,
     branch: Schema.NullOr(GitRefName),
@@ -4420,6 +4428,11 @@ export const OrchestrationV2Command = Schema.Union([
     modelSelection: Schema.optional(ModelSelection),
     sourcePlanRef: Schema.optional(Schema.Struct({ threadId: ThreadId, planId: PlanId })),
     restartContinuationOfRunId: Schema.optional(RunId),
+    /**
+     * With `restartContinuationOfRunId` and `modelSelection`: a usage limit ended that run and Auto
+     * chose this model instead. The thread stays on Auto, and its queue follows.
+     */
+    modelSwitch: Schema.optional(Schema.Literal(true)),
     usageLimitContinuationOfRunId: Schema.optional(RunId),
     manualContinuationOfRunId: Schema.optional(RunId),
     steerFollowUpOfRunId: Schema.optional(RunId),
@@ -4940,6 +4953,17 @@ const OrchestrationV2InternalCommand = Schema.Union([
     commandId: CommandId,
     parentThreadId: ThreadId,
     taskId: NodeId,
+  }),
+  /** The task's child continues on another model because its own reached a usage limit. */
+  Schema.Struct({
+    type: Schema.Literal("delegated_task.routing.switch"),
+    commandId: CommandId,
+    parentThreadId: ThreadId,
+    childThreadId: ThreadId,
+    allocationId: TrimmedNonEmptyString,
+    selection: ModelSelection,
+    modelFamily: Schema.String,
+    reason: Schema.String,
   }),
   Schema.Struct({
     type: Schema.Literal("checkpoint.rollback.fail"),

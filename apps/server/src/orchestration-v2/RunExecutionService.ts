@@ -3,6 +3,7 @@ import {
   SourceRecordingError,
 } from "../sourceRecording/SourceRecordingService.ts";
 import { makeAssistantStreamingFilter } from "./assistantStreaming.ts";
+import { modelSwitchEffect } from "./limitModelSwitch.ts";
 import { resolveProjectSettings } from "@seszat/shared/projectSettings";
 import {
   isDelegatedAppThread,
@@ -1039,6 +1040,10 @@ export const layer: Layer.Layer<
                 scopeId: input.checkpointScope.id,
               },
             },
+            // Committed with the failure, so a parent waits for the switch instead of the failure.
+            ...(input.terminal.status === "failed" && input.terminal.failure.class === "usage_limit"
+              ? [modelSwitchEffect(input.run)]
+              : []),
           ],
           events: [
             ...cascadedSubagentEvents,
