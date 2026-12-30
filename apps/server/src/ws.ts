@@ -40,6 +40,7 @@ import {
 } from "./auth/ThreadRead.ts";
 import { listAgentTools } from "./mcp/resolveAgentTools.ts";
 import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
+import { retryDelivery } from "./orchestration-v2/FileDeliveryWorker.ts";
 import { ProjectionStoreV2 } from "./orchestration-v2/ProjectionStore.ts";
 import { CanRememberProjectApproval } from "./orchestration-v2/CommandPolicy.ts";
 import * as PeerClientPairing from "./peer/PeerClientPairing.ts";
@@ -4979,6 +4980,7 @@ export const layerWsRpc = (
           ),
         [WS_METHODS.attachmentsCreateUploadUrl]: (input) => issueAttachmentUploadUrl(input),
         [WS_METHODS.attachmentsDelete]: (input) => deletePendingAttachment(input.attachmentId),
+        [WS_METHODS.attachmentsRetryDelivery]: (input) => retryDelivery(input),
         [WS_METHODS.agentSessionsScan]: () => agentSessionScanner.scan,
         [WS_METHODS.agentSessionsImport]: (input) =>
           agentSessionImporter.importRecentAgentThreads(input),

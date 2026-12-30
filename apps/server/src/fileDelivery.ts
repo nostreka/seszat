@@ -27,6 +27,7 @@ export interface DeliveryFile {
   readonly previous?: () => DeliveryFile | undefined;
   readonly revisionOf?: string | undefined;
   readonly sourcePath?: string | undefined;
+  readonly forwarded?: boolean | undefined;
   readonly reuse?: { readonly itemId: string; readonly revisionId: string } | undefined;
 }
 export interface DeliveryResult {
@@ -47,13 +48,14 @@ const request = Effect.fn("fileDelivery.request")(
     caller: DeliveryCaller,
     suffix: string,
     upload?: { path: string; query: Record<string, string> },
+    post = false,
   ) {
     const endpoint = (yield* HostFileService)?.();
     if (!endpoint || !/^http:\/\/127\.0\.0\.1:\d+$/.test(endpoint.url) || !endpoint.token)
       return yield* Effect.fail("offline");
     const url = `${endpoint.url}/files/deliveries${suffix}`;
     const http = yield* HttpClient.HttpClient;
-    let req = HttpClientRequest.get(url);
+    let req = post ? HttpClientRequest.post(url) : HttpClientRequest.get(url);
     if (upload) {
       const file = yield* openMediaFile(upload.path).pipe(Effect.mapError(() => "invalid"));
       if (!file) return yield* Effect.fail("invalid");
@@ -91,6 +93,17 @@ export const deliveryEnabled = Effect.fn("fileDelivery.support")(function* (
   if (response.status !== 200) return yield* Effect.fail("offline");
   const support = yield* HttpClientResponse.schemaBodyJson(Support)(response);
   return support.enabled && (!history || support.history === true);
+});
+
+/** Only an existing operation can recover a selection discarded by an older server. */
+export const retryOnHost = Effect.fn("fileDelivery.retry")(function* (
+  caller: DeliveryCaller,
+  operationId: string,
+) {
+  if (!(yield* deliveryEnabled(caller))) return yield* Effect.fail("offline");
+  const { status } = yield* request(caller, `/${operationId}/retry`, undefined, true);
+  if (status !== 200 && status !== 404) return yield* Effect.fail("offline");
+  return status === 200;
 });
 
 export const operationFor = (threadId: ThreadId, id: string) =>
@@ -155,6 +168,8 @@ export const deliverFile = Effect.fn("fileDelivery.deliver")(function* (
     const seen = new Set<string>();
     let source = file;
     let answer = yield* status(operationId);
+    // A forwarded copy is never a new document, even if the operation vanished after retry.
+    if (!answer && file.forwarded && !file.reuse) return failed("unsupported");
     while (!answer) {
       const path = yield* retainedPath(attachmentsDir, source.id);
       if (path === undefined && missing.length) {

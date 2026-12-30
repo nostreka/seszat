@@ -7,6 +7,7 @@ import {
   MessageId,
   ProviderDriverKind,
   ProviderInstanceId,
+  RuntimeRequestId,
   ThreadId,
   TurnItemId,
   EventId,
@@ -30,7 +31,7 @@ import { layerMemory } from "../persistence/Sqlite.ts";
 import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
 import { EventSinkV2 } from "./EventSink.ts";
 import { importHistory } from "./FileHistory.ts";
-import { updateDeliveries } from "./FileDeliveryWorker.ts";
+import { retryDelivery, updateDeliveries } from "./FileDeliveryWorker.ts";
 import { OrchestratorV2 } from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { layerFromAdapters } from "./ProviderAdapterRegistry.ts";
@@ -555,3 +556,251 @@ it.effect(
       ),
     ),
 );
+
+it.effect("retries one failed file on every record that shows it, also after a restart", () => {
+  let online = true;
+  let known = true;
+  const states = new Map<string, unknown>();
+  const retried: string[] = [];
+  const writes: URL[] = [];
+  const bridge: typeof fetch = async (input, init) => {
+    if (!online) throw new Error("offline");
+    const url = new URL(String(input));
+    if (url.pathname === "/files/deliveries") return Response.json({ enabled: true });
+    const [, , , operationId, again] = url.pathname.split("/");
+    if (again) {
+      expect(init?.method).toBe("POST");
+      expect(new Headers(init?.headers).get("x-seszat-thread-id")).toBe("files");
+      retried.push(operationId!);
+      if (!known) return new Response(null, { status: 404 });
+      states.set(operationId!, { operationId, state: "pending" });
+    } else if (init?.method === "PUT") {
+      await new Response(init.body).arrayBuffer();
+      writes.push(url);
+      states.set(operationId!, { operationId, state: "pending" });
+    }
+    return states.has(operationId!)
+      ? Response.json(states.get(operationId!))
+      : new Response(null, { status: 404 });
+  };
+  const fileRef = {
+    version: 1,
+    spaceId: "space",
+    origin: "file",
+    delivery: "confirmed",
+    itemId: "doc",
+    revisionId: "r1",
+    currentRevisionId: "r1",
+  };
+  return Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const sink = yield* EventSinkV2;
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const { threadId, messageId, created } = yield* createThread;
+    const fs = yield* FileSystem.FileSystem;
+    const { attachmentsDir, stateDir } = yield* ServerConfig;
+    yield* fs.makeDirectory(attachmentsDir, { recursive: true });
+    const failed = (id: string, reason = "refused") => ({
+      operationId: operationFor(threadId, id),
+      state: "failed" as const,
+      reason,
+    });
+    const doc = (rest: object = {}) => {
+      const id = ChatAttachmentId.make(createAttachmentId(threadId, "pdf")!);
+      return {
+        type: "file" as const,
+        id,
+        name: "doc.pdf",
+        mimeType: "application/pdf",
+        sizeBytes: 4,
+        ...rest,
+      };
+    };
+    const sent = doc({ reuse: { itemId: "doc", revisionId: "r1" }, forwarded: true });
+    const other = doc();
+    const answer = doc({ forwarded: true });
+    const vanished = doc({ forwarded: true });
+    yield* (yield* OrchestratorV2).dispatch({
+      ...created,
+      type: "message.dispatch",
+      commandId: CommandId.make("send"),
+      messageId,
+      text: "docs",
+      attachments: [sent, other],
+      dispatchMode: { type: "defer_start" },
+    });
+    for (const file of [sent, other]) {
+      yield* fs.writeFileString(`${attachmentsDir}/${file.id}.pdf`, "data");
+      states.set(operationFor(threadId, file.id), failed(file.id));
+    }
+    yield* updateDeliveries();
+
+    const published = yield* publish(threadId, true);
+    states.set(published.op, failed(published.id));
+    yield* updateDeliveries();
+    const publication = (yield* store.getTurnItem({ threadId, itemId: published.itemId }))!;
+    if (publication.type !== "dynamic_tool") throw new Error("unexpected item");
+    const { output: _output, toolName: _tool, input: _input, ...base } = publication;
+    const pageId = createAttachmentId(threadId, "html")!;
+    yield* fs.makeDirectory(`${stateDir}/html-versions`, { recursive: true });
+    yield* fs.writeFileString(
+      `${stateDir}/html-versions/${createDeterministicAttachmentId(threadId, threadId)}.json`,
+      JSON.stringify({
+        threadId,
+        files: [[{ attachmentId: pageId, bootstrapStart: 0, bootstrapLength: 1 }]],
+      }),
+    );
+    const forgedId = createAttachmentId(threadId, "pdf")!;
+    const items = {
+      page: TurnItemId.make("page"),
+      forged: TurnItemId.make("forged"),
+      answer: TurnItemId.make("answer"),
+    };
+    const tool = (id: TurnItemId, toolName: string, output: object) => ({
+      ...base,
+      id,
+      type: "dynamic_tool" as const,
+      toolName,
+      input: {},
+      output,
+    });
+    const payloads = [
+      tool(items.page, "html_render", {
+        htmlRender: { attachmentId: pageId, title: "Page", height: 240, delivery: failed(pageId) },
+      }),
+      tool(items.forged, "seszat_attachment_publish", {
+        publishedFile: {
+          id: forgedId,
+          name: "passwd",
+          mimeType: "text/plain",
+          sizeBytes: 1,
+          sourcePath: "/etc/passwd",
+          delivery: failed(forgedId),
+        },
+      }),
+      {
+        ...base,
+        id: items.answer,
+        type: "user_input_request" as const,
+        requestId: RuntimeRequestId.make("request"),
+        questions: [],
+        questionAnswer: {
+          requestId: "request",
+          answers: {},
+          attachmentsByQuestionId: {
+            q: [{ ...answer, delivery: failed(answer.id) }],
+            second: [{ ...vanished, delivery: failed(vanished.id) }],
+          },
+        },
+      },
+    ];
+    for (const payload of payloads)
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make(`event-${payload.id}`),
+            type: "turn-item.updated",
+            threadId,
+            occurredAt: yield* DateTime.now,
+            payload: payload as never,
+          },
+        ],
+      });
+    expect(yield* sql`SELECT * FROM file_delivery_items`).toHaveLength(0);
+    const show = Effect.gen(function* () {
+      const { messages, turnItems } = yield* store.getThreadRecords(threadId, [
+        "messages",
+        "turnItems",
+      ]);
+      const attachments = messages[0]!.attachments;
+      expect(turnItems.find((item) => item.type === "user_message")!.attachments).toEqual(
+        attachments,
+      );
+      return { attachments, turnItems: JSON.stringify(turnItems) };
+    });
+    const retry = (id: string, thread = threadId) =>
+      retryDelivery({ threadId: thread, operationId: operationFor(threadId, id) });
+
+    // Nothing changes while the host is away.
+    const before = yield* show;
+    online = false;
+    expect(yield* retry(sent.id).pipe(Effect.flip)).toMatchObject({ reason: "unavailable" });
+    online = true;
+    expect(yield* show).toEqual(before);
+    for (const refused of [retry(forgedId), retry(sent.id, ThreadId.make("another"))])
+      expect(yield* refused.pipe(Effect.flip)).toMatchObject({ reason: "not_found" });
+    expect(retried).toEqual([]);
+
+    expect(yield* retry(sent.id)).toEqual({ ok: true });
+    expect(yield* retry(sent.id)).toEqual({ ok: true });
+    expect(retried).toEqual([operationFor(threadId, sent.id)]);
+    expect((yield* show).attachments).toMatchObject([
+      { delivery: { state: "pending" } },
+      { delivery: { state: "failed" } },
+    ]);
+    // Older servers discarded the selected revision after failure. Only the host can still know it.
+    known = false;
+    yield* fs.writeFileString(`${attachmentsDir}/${answer.id}.pdf`, "data");
+    const refused = yield* retry(answer.id).pipe(Effect.result);
+    yield* updateDeliveries();
+    expect(writes).toHaveLength(0);
+    expect(refused).toMatchObject({ failure: { reason: "not_retryable" } });
+    expect(yield* store.getTurnItem({ threadId, itemId: items.answer })).toMatchObject({
+      questionAnswer: { attachmentsByQuestionId: { q: [{ delivery: failed(answer.id) }] } },
+    });
+    expect(yield* sql`SELECT * FROM file_delivery_items`).toHaveLength(1);
+    known = true;
+    for (const id of [answer.id, published.id, pageId]) yield* retry(id);
+    // The rows are all that a restarted server has.
+    expect(yield* sql`SELECT item_id FROM file_delivery_items ORDER BY item_id`).toEqual(
+      [messageId, items.answer, items.page, published.itemId]
+        .sort()
+        .map((item_id) => ({ item_id })),
+    );
+    for (const id of [sent.id, answer.id, published.id, pageId]) {
+      const operationId = operationFor(threadId, id);
+      states.set(operationId, { operationId, state: "confirmed", fileRef });
+    }
+    yield* updateDeliveries();
+    expect(yield* sql`SELECT * FROM file_delivery_items`).toHaveLength(0);
+    expect((yield* show).attachments).toMatchObject([
+      { delivery: { state: "confirmed" }, fileRef },
+      { delivery: { state: "failed" } },
+    ]);
+    expect(yield* store.getTurnItem({ threadId, itemId: items.answer })).toMatchObject({
+      questionAnswer: { attachmentsByQuestionId: { q: [{ delivery: { state: "confirmed" } }] } },
+    });
+    expect(yield* store.getTurnItem({ threadId, itemId: items.page })).toMatchObject({
+      output: { htmlRender: { delivery: { state: "confirmed" }, fileRef } },
+    });
+    expect(yield* store.getTurnItem({ threadId, itemId: published.itemId })).toMatchObject({
+      output: { publishedFile: { fileRef, sourcePath: "/trusted/work.pdf" } },
+    });
+    expect(writes).toHaveLength(0);
+
+    // Even an accepted retry can lose its host record before the worker reads it.
+    yield* fs.writeFileString(`${attachmentsDir}/${vanished.id}.pdf`, "data");
+    yield* retry(vanished.id);
+    states.delete(operationFor(threadId, vanished.id));
+    yield* updateDeliveries();
+    expect(writes).toHaveLength(0);
+    expect(yield* store.getTurnItem({ threadId, itemId: items.answer })).toMatchObject({
+      questionAnswer: { attachmentsByQuestionId: { second: [{ delivery: { state: "failed" } }] } },
+    });
+    expect(yield* sql`SELECT * FROM file_delivery_items`).toHaveLength(0);
+
+    // The host never took this one, so its retained copy is handed over again.
+    known = false;
+    states.delete(operationFor(threadId, other.id));
+    yield* retry(other.id);
+    yield* updateDeliveries();
+    expect(writes.map((url) => url.searchParams.get("attachmentId"))).toEqual([other.id]);
+    states.set(operationFor(threadId, other.id), failed(other.id, "conflict"));
+    yield* updateDeliveries();
+    expect(yield* retry(other.id).pipe(Effect.flip)).toMatchObject({ reason: "not_retryable" });
+  }).pipe(
+    Effect.provide(layer),
+    Effect.provideService(HostFileService, () => ({ url: "http://127.0.0.1:1234", token: "test" })),
+    Effect.provideService(FetchHttpClient.Fetch, bridge),
+  );
+});

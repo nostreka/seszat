@@ -323,7 +323,7 @@ export const make = Effect.gen(function* () {
       scheduledSignals: true,
       htmlPreviewTheme: true,
       fileRefVersion: FILE_REF_VERSION,
-      ...((yield* HostFileService) ? { fileDeliveryVersion: 1 } : {}),
+      ...((yield* HostFileService) ? { fileDeliveryVersion: 1, fileDeliveryRetryVersion: 1 } : {}),
       wsAckWindow: MAX_SOCKET_ACK_WINDOW,
     },
   };

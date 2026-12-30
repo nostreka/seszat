@@ -157,6 +157,8 @@ export interface EventSinkV2Shape {
     readonly commandId?: CommandId;
     readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
     readonly moveTurnItemToEnd?: OrchestrationV2TurnItem["id"];
+    /** Queue the file deliveries of these records in the same transaction. */
+    readonly retryDeliveries?: boolean;
   }) => Effect.Effect<ReadonlyArray<OrchestrationV2StoredEvent>, EventSinkV2Error>;
   readonly writeWithEffects: (input: {
     /**
@@ -715,8 +717,9 @@ const layerBase: Layer.Layer<
       Effect.fnUntraced(function* (
         storedEvents: ReadonlyArray<OrchestrationV2StoredEvent>,
         command?: string,
+        retryDeliveries = false,
       ) {
-        if (deliversFiles) yield* trackDeliveries(sql, storedEvents, command);
+        if (deliversFiles) yield* trackDeliveries(sql, storedEvents, command, retryDeliveries);
         for (const { event } of storedEvents) {
           if (event.type === "thread.created" && event.initialContext !== undefined) {
             yield* inheritConversationLocations(
@@ -857,7 +860,10 @@ const layerBase: Layer.Layer<
 
     const writeEffect = Effect.fn("orchestrationV2.EventSink.write")(function* (
       input: Parameters<EventSinkV2Shape["writeWithEffects"]>[0] &
-        Pick<Parameters<EventSinkV2Shape["write"]>[0], "moveTurnItemToEnd" | "skipUnchangedNode">,
+        Pick<
+          Parameters<EventSinkV2Shape["write"]>[0],
+          "moveTurnItemToEnd" | "skipUnchangedNode" | "retryDeliveries"
+        >,
     ) {
       yield* Effect.annotateCurrentSpan({
         "orchestration_v2.command_id": input.commandId ?? null,
@@ -970,7 +976,7 @@ const layerBase: Layer.Layer<
             ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
             events: normalized,
           });
-          const outcomes = yield* applyStoredEvents(committed);
+          const outcomes = yield* applyStoredEvents(committed, undefined, input.retryDeliveries);
           yield* effectOutbox.enqueue(input.effects);
           return { committed, outcomes };
         }).pipe(Effect.withTracerEnabled(false)),

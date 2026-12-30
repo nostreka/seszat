@@ -237,6 +237,7 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.assetsPersistChatAttachments]: AuthOrchestrationOperateScope,
   [WS_METHODS.attachmentsCreateUploadUrl]: AuthOrchestrationOperateScope,
   [WS_METHODS.attachmentsDelete]: AuthOrchestrationOperateScope,
+  [WS_METHODS.attachmentsRetryDelivery]: AuthOrchestrationOperateScope,
   [WS_METHODS.mcpAppsCallTool]: AuthOrchestrationOperateScope,
   [WS_METHODS.mcpAppsToolInfo]: AuthOrchestrationReadScope,
   [WS_METHODS.mcpAppsReadResource]: AuthOrchestrationReadScope,
@@ -492,6 +493,7 @@ const PERSON_ACTS: ReadonlySet<string> = new Set([
   ORCHESTRATION_V2_WS_METHODS.forceStopThread,
   WS_METHODS.conversationLocationsRead,
   WS_METHODS.attachmentsDelete,
+  WS_METHODS.attachmentsRetryDelivery,
   WS_METHODS.secretsAnswerRequest,
 ]);
 

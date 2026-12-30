@@ -1909,6 +1909,8 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
   Layer.mock(HomeWidgets.HomeWidgetService)({}),
   Layer.mock(DevLinks.DevLinks)({}),
   Layer.mock(McpProviderSessions.McpProviderSessions)({}),
+  Layer.mock(EventSink.EventSinkV2)({}),
+  IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layer)),
   FeatureFlags.layerTest(),
 );
 

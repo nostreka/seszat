@@ -1126,7 +1126,9 @@ const layerMakeServer = Layer.unwrap(
       routerConfig: HTTP_ROUTER_CONFIG,
     }).pipe(
       // Retained Seszat RPC handlers read the store in their request context.
-      Layer.provide(ProjectionStoreV2.layer),
+      Layer.provide(
+        Layer.mergeAll(ProjectionStoreV2.layer, RuntimeLayer.layerEventSink, IdAllocator.layer),
+      ),
       withRootRequestSpans,
       Layer.tap(() => Deferred.succeed(routesReady, undefined).pipe(Effect.orDie)),
     );

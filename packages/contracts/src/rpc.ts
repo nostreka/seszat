@@ -184,6 +184,9 @@ import {
   AttachmentCreateUploadUrlInput,
   AttachmentCreateUploadUrlResult,
   AttachmentDeleteInput,
+  AttachmentRetryDeliveryError,
+  AttachmentRetryDeliveryInput,
+  AttachmentRetryDeliveryResult,
   AttachmentUploadSigningKeyError,
 } from "./assets.ts";
 import {
@@ -633,6 +636,7 @@ export const WS_METHODS = {
   assetsPersistChatAttachments: "assets.persistChatAttachments",
   attachmentsCreateUploadUrl: "attachments.createUploadUrl",
   attachmentsDelete: "attachments.delete",
+  attachmentsRetryDelivery: "attachments.retryDelivery",
 
   mcpAppsCallTool: "mcpApps.callTool",
   mcpAppsToolInfo: "mcpApps.toolInfo",
@@ -2128,6 +2132,12 @@ const WsAttachmentsDeleteRpc = Rpc.make(WS_METHODS.attachmentsDelete, {
   error: EnvironmentAuthorizationError,
 });
 
+const WsAttachmentsRetryDeliveryRpc = Rpc.make(WS_METHODS.attachmentsRetryDelivery, {
+  payload: AttachmentRetryDeliveryInput,
+  success: AttachmentRetryDeliveryResult,
+  error: Schema.Union([AttachmentRetryDeliveryError, EnvironmentAuthorizationError]),
+});
+
 const WsMcpAppsCallToolRpc = Rpc.make(WS_METHODS.mcpAppsCallTool, {
   payload: McpAppCallToolInput,
   success: McpAppCallToolResult,
@@ -3306,6 +3316,7 @@ export const WsWorkspaceRpcGroup = RpcGroup.make(
   WsAssetsPersistChatAttachmentsRpc,
   WsAttachmentsCreateUploadUrlRpc,
   WsAttachmentsDeleteRpc,
+  WsAttachmentsRetryDeliveryRpc,
   WsMcpAppsCallToolRpc,
   WsMcpAppsToolInfoRpc,
   WsMcpAppsReadResourceRpc,
