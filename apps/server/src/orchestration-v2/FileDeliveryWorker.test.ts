@@ -618,7 +618,8 @@ it.effect("retries one failed file on every record that shows it, also after a r
     };
     const sent = doc({ reuse: { itemId: "doc", revisionId: "r1" }, forwarded: true });
     const other = doc();
-    const answer = doc();
+    const answer = doc({ forwarded: true });
+    const vanished = doc({ forwarded: true });
     yield* (yield* OrchestratorV2).dispatch({
       ...created,
       type: "message.dispatch",
@@ -686,7 +687,10 @@ it.effect("retries one failed file on every record that shows it, also after a r
         questionAnswer: {
           requestId: "request",
           answers: {},
-          attachmentsByQuestionId: { q: [{ ...answer, delivery: failed(answer.id) }] },
+          attachmentsByQuestionId: {
+            q: [{ ...answer, delivery: failed(answer.id) }],
+            second: [{ ...vanished, delivery: failed(vanished.id) }],
+          },
         },
       },
     ];
@@ -734,6 +738,18 @@ it.effect("retries one failed file on every record that shows it, also after a r
       { delivery: { state: "pending" } },
       { delivery: { state: "failed" } },
     ]);
+    // Older servers discarded the selected revision after failure. Only the host can still know it.
+    known = false;
+    yield* fs.writeFileString(`${attachmentsDir}/${answer.id}.pdf`, "data");
+    const refused = yield* retry(answer.id).pipe(Effect.result);
+    yield* updateDeliveries();
+    expect(writes).toHaveLength(0);
+    expect(refused).toMatchObject({ failure: { reason: "not_retryable" } });
+    expect(yield* store.getTurnItem({ threadId, itemId: items.answer })).toMatchObject({
+      questionAnswer: { attachmentsByQuestionId: { q: [{ delivery: failed(answer.id) }] } },
+    });
+    expect(yield* sql`SELECT * FROM file_delivery_items`).toHaveLength(1);
+    known = true;
     for (const id of [answer.id, published.id, pageId]) yield* retry(id);
     // The rows are all that a restarted server has.
     expect(yield* sql`SELECT item_id FROM file_delivery_items ORDER BY item_id`).toEqual(
@@ -761,6 +777,17 @@ it.effect("retries one failed file on every record that shows it, also after a r
       output: { publishedFile: { fileRef, sourcePath: "/trusted/work.pdf" } },
     });
     expect(writes).toHaveLength(0);
+
+    // Even an accepted retry can lose its host record before the worker reads it.
+    yield* fs.writeFileString(`${attachmentsDir}/${vanished.id}.pdf`, "data");
+    yield* retry(vanished.id);
+    states.delete(operationFor(threadId, vanished.id));
+    yield* updateDeliveries();
+    expect(writes).toHaveLength(0);
+    expect(yield* store.getTurnItem({ threadId, itemId: items.answer })).toMatchObject({
+      questionAnswer: { attachmentsByQuestionId: { second: [{ delivery: { state: "failed" } }] } },
+    });
+    expect(yield* sql`SELECT * FROM file_delivery_items`).toHaveLength(0);
 
     // The host never took this one, so its retained copy is handed over again.
     known = false;

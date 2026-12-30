@@ -127,6 +127,7 @@ export const updateDeliveries = Effect.fn("fileDelivery.update")(function* () {
                   item?.type === "user_input_request" && item.questionAnswer
                     ? `async-answer:${item.questionAnswer.requestId}`
                     : undefined,
+                forwarded: "forwarded" in file && file.forwarded,
                 reuse: "reuse" in file ? file.reuse : undefined,
               }).pipe(Effect.asVoid);
             },
@@ -242,8 +243,6 @@ export const retryDelivery = Effect.fn("fileDelivery.requeue")(
       return delivery.state === "failed";
     };
     const pending = { operationId, state: "pending" as const };
-    const requeue = <A extends ChatAttachment>(file: A): A =>
-      failed(file.delivery, file.id) ? { ...file, delivery: pending } : file;
 
     const read = Effect.gen(function* () {
       const messageIds = yield* sql<{ id: MessageId }>`
@@ -266,6 +265,12 @@ export const retryDelivery = Effect.fn("fileDelivery.requeue")(
     // Another update of the same records can win the write. Start over from what it left.
     for (let attempt = 0; attempt < 3; attempt++) {
       found.length = 0;
+      let needsHostRecord = false;
+      const requeue = <A extends ChatAttachment>(file: A): A => {
+        if (!failed(file.delivery, file.id)) return file;
+        if ("forwarded" in file && file.forwarded && !file.reuse) needsHostRecord = true;
+        return { ...file, delivery: pending };
+      };
       const records = yield* read;
       const common = { threadId, occurredAt: yield* DateTime.now, cleanup: true as const };
       const events: OrchestrationV2DomainEvent[] = [];
@@ -317,7 +322,12 @@ export const retryDelivery = Effect.fn("fileDelivery.requeue")(
       if (!canRetryDelivery(refused))
         return yield* retryError("not_retryable", "Sending this file again cannot help.");
       // Reset the host first. If this server stops before the write, the file still shows as failed.
-      yield* retryOnHost({ threadId, parentThreadId: thread.lineage.parentThreadId }, operationId);
+      const known = yield* retryOnHost(
+        { threadId, parentThreadId: thread.lineage.parentThreadId },
+        operationId,
+      );
+      if (!known && needsHostRecord)
+        return yield* retryError("not_retryable", "Select the original file version again.");
       const written = yield* sink.write({
         events,
         retryDeliveries: true,
