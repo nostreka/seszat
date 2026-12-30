@@ -1,3 +1,4 @@
+import * as HostAttachments from "./hostAttachments.ts";
 import * as SettingsSync from "./settingsSync.ts";
 import * as PeerConnections from "./peerConnections/PeerConnections.ts";
 import { peerSessionRouteLayer } from "./peerConnections/http.ts";
@@ -705,6 +706,7 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   ),
   layerThreadPullRequestWorker,
   KeepAwake.layer,
+  HostAttachments.layerWorker.pipe(Layer.provide(HostAttachments.layer)),
   Layer.effectDiscard(
     Effect.gen(function* () {
       const service = yield* PullRequestSyncReactor.PullRequestSyncReactor;

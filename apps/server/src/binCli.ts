@@ -16,6 +16,7 @@ import {
   HostExtension,
   HostDevLinks,
   HostPeerLinks,
+  HostAttachmentKeeperReader,
   HostSettingsServiceReader,
   type HostLayers,
 } from "./HostExtension.ts";
@@ -282,6 +283,7 @@ export function runCli(host?: HostLayers) {
     Effect.provideService(HostPeerLinks, host?.peerLinks ?? (() => [])),
     Effect.provideService(HostDevLinks, host?.devLinks),
     Effect.provideService(HostSettingsServiceReader, host?.settingsService ?? (() => undefined)),
+    Effect.provideService(HostAttachmentKeeperReader, host?.attachmentKeeper ?? (() => undefined)),
     Effect.provide(layerCliRuntime),
     // runMain reports a fatal error with console.log, which corrupts `--json` output on stdout.
     Effect.tapCause((cause) =>

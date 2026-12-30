@@ -958,7 +958,11 @@ export const makeSeszatEffectClient = Effect.fn("SeszatSdk.makeSeszatEffectClien
         ),
       delete: (
         threadId: ThreadId,
-        deleteOptions?: { readonly onlyIfUnused?: boolean; readonly commandId?: CommandId },
+        deleteOptions?: {
+          readonly onlyIfUnused?: boolean;
+          readonly deleteFiles?: boolean;
+          readonly commandId?: CommandId;
+        },
       ) =>
         nextCommandId(deleteOptions?.commandId).pipe(
           Effect.flatMap((commandId) =>
@@ -969,6 +973,9 @@ export const makeSeszatEffectClient = Effect.fn("SeszatSdk.makeSeszatEffectClien
               ...(deleteOptions?.onlyIfUnused === undefined
                 ? {}
                 : { onlyIfUnused: deleteOptions.onlyIfUnused }),
+              ...(deleteOptions?.deleteFiles === undefined
+                ? {}
+                : { deleteFiles: deleteOptions.deleteFiles }),
             }),
           ),
         ),

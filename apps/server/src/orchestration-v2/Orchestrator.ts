@@ -21084,12 +21084,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               });
             }
           }
+          let conversation = projection.thread;
+          while (!isListedThreadLineage(conversation.lineage)) {
+            const { parentThreadId } = conversation.lineage;
+            const parent = parentThreadId === null ? null : yield* findThread(parentThreadId);
+            if (!parent) break;
+            conversation = parent;
+          }
           return yield* mapDispatchError(command)(
             planThreadDeletion({
+              conversation,
               command: deletion,
               projection,
-              attachmentIds: yield* projectionStore
-                .getThreadAttachmentIds(deletion.threadId)
+              attachments: yield* projectionStore
+                .getThreadAttachments(deletion.threadId)
                 .pipe(mapDispatchError(command)),
               now,
               idAllocator,
