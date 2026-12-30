@@ -1,3 +1,4 @@
+import type { Candidate } from "../../documentPublication.ts";
 import { ProjectId } from "@seszat/contracts";
 import { publicT3McpToolName } from "@seszat/contracts/t3McpNaming";
 import * as AssetSigner from "../../assets/AssetSigner.ts";
@@ -1373,30 +1374,83 @@ it.effect("retries, variants, concurrent revisions and a failure after capture",
   }).pipe(Effect.provide(attachmentLayer)),
 );
 
+const documentTools = Effect.gen(function* () {
+  const server = yield* McpServer.McpServer;
+  const call = (name: string, args: Record<string, unknown>) =>
+    server
+      .callTool({ name, arguments: args })
+      .pipe(
+        Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+        Effect.provideService(McpSchema.McpServerClient, client),
+      );
+  const fs = yield* FileSystem.FileSystem;
+  const { attachmentsDir } = yield* ServerConfig.ServerConfig;
+  yield* fs.makeDirectory(attachmentsDir, { recursive: true });
+  const list = (kind: string) =>
+    call("seszat_document_list", { kind }).pipe(
+      Effect.map(
+        (result) =>
+          (
+            result.structuredContent as {
+              documents: Array<typeof Candidate.Type>;
+            }
+          ).documents,
+      ),
+    );
+  return { call, list, fs, attachmentsDir };
+});
+
+it.effect(
+  "lists the right update tool for an attachment and inline page with the same HTML name",
+  () =>
+    Effect.gen(function* () {
+      const { call, list, fs, attachmentsDir } = yield* documentTools;
+      const title = "report.html";
+      const path = attachmentsDir + "/" + title;
+      const html = "<p>report</p>";
+      yield* fs.writeFileString(path, html);
+      const inputs = {
+        seszat_attachment_publish: { path },
+        html_render: { title, html, height: 240 },
+      };
+      for (const [tool, source] of Object.entries(inputs)) {
+        expect(
+          (yield* call(tool, {
+            ...source,
+            scope: "report",
+            revisionOf: "new",
+            clientRequestId: tool,
+          })).isError,
+        ).not.toBe(true);
+      }
+      const before = yield* list("html");
+      expect(before.map((row) => row.publishTool).sort()).toEqual([
+        "html_render",
+        "seszat_attachment_publish",
+      ]);
+      for (const row of before) {
+        expect(row.title).toBe(title);
+        const result = yield* call(row.publishTool, {
+          ...inputs[row.publishTool],
+          scope: row.scope,
+          revisionOf: row.revisionId,
+          clientRequestId: "update-" + row.publishTool,
+        });
+        expect(result.isError).not.toBe(true);
+      }
+      const after = yield* list("html");
+      expect(after).toHaveLength(2);
+      for (const row of before) {
+        const updated = after.find((item) => item.fileId === row.fileId);
+        expect(updated).toMatchObject({ publishTool: row.publishTool, version: 2 });
+        expect(updated?.revisionId).not.toBe(row.revisionId);
+      }
+    }).pipe(Effect.provide(attachmentLayer)),
+);
+
 it.effect("ten deliveries remain five documents after renames and an intervening EX743 page", () =>
   Effect.gen(function* () {
-    const server = yield* McpServer.McpServer;
-    const call = (name: string, args: Record<string, unknown>) =>
-      server
-        .callTool({ name, arguments: args })
-        .pipe(
-          Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
-          Effect.provideService(McpSchema.McpServerClient, client),
-        );
-    const fs = yield* FileSystem.FileSystem;
-    const { attachmentsDir } = yield* ServerConfig.ServerConfig;
-    yield* fs.makeDirectory(attachmentsDir, { recursive: true });
-    const list = (kind: string) =>
-      call("seszat_document_list", { kind }).pipe(
-        Effect.map(
-          (result) =>
-            (
-              result.structuredContent as {
-                documents: Array<{ scope: string; revisionId: string; version: number }>;
-              }
-            ).documents,
-        ),
-      );
+    const { call, list, fs, attachmentsDir } = yield* documentTools;
     for (const [label, formats] of [
       ["two", ["xlsx", "pdf", "html"]],
       ["EX743", ["pdf", "html"]],

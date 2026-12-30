@@ -23,7 +23,7 @@ const answer = (text: string) =>
 
 it("looks only at the settled answer and never reissues the correction", () => {
   const tracker = trackTemporaryOutput(MessageId.make("initial"))!;
-  const draft = answer(`[report](${root}/report.pdf)`);
+  const draft = answer(`[report](${root}/report.txt)`);
   tracker.observe({ ...draft, streaming: true });
   tracker.observe({ ...draft, phase: "commentary" });
   tracker.observe({ ...draft, delivery: "async" });
@@ -44,7 +44,7 @@ it("ignores examples, code, other threads, traversal, private originals and web 
     "/home/user/private.pdf",
     `${root}2/other.pdf`,
     `${root}/code.ts`,
-    `${root}/.private/report.pdf`,
+    `${root}/.private/report.txt`,
     `${root}/%2e%2e/out.pdf`,
     `https://example.org${root}/x.pdf`,
   ]) {
@@ -88,7 +88,7 @@ it.live(
         },
         failStartTurn: (turn) =>
           Effect.sync(() => {
-            response = `[file](${turn.runtimePolicy.cwd}/report.pdf)`;
+            response = `[file](${turn.runtimePolicy.cwd}/report.txt)`;
           }),
       });
       yield* Effect.gen(function* () {
@@ -130,6 +130,8 @@ it.live(
         const captured = yield* Ref.get(turns);
         assert.lengthOf(captured, 2);
         assert.include(captured[1]!.text, "seszat_attachment_publish");
+        assert.include(captured[1]!.text, "publishTool");
+        assert.include(captured[1]!.text, "html_render");
         assert.lengthOf(
           projection.turnItems.filter(
             (item) => item.type === "system_notice" && item.message === temporaryOutputWarning,

@@ -3,7 +3,11 @@ import { withWorkspaceLease } from "../../../workspace/workspaceLease.ts";
 import { ServerConfig } from "../../../config.ts";
 import { makeIsServerInternalPath } from "../../../auth/serverInternalPaths.ts";
 import { htmlCandidates } from "../../../htmlRender/HtmlRender.ts";
-import { checkPublication, invalidPublication } from "../../../documentPublication.ts";
+import {
+  type Candidate,
+  checkPublication,
+  invalidPublication,
+} from "../../../documentPublication.ts";
 import { capture } from "./capture.ts";
 import { publications } from "./publications.ts";
 import { type ChatAttachment, MessageId, OrchestratorMcpFailure } from "@seszat/contracts";
@@ -141,7 +145,9 @@ export const layer = McpToolAccess.toLayer(
             "list documents",
           );
           const extension = kind.toLowerCase().replace(/^\./, "");
-          const documents = (yield* publications(thread.threadId)).candidates(extension);
+          const documents: Array<typeof Candidate.Type> = (yield* publications(
+            thread.threadId,
+          )).candidates(extension);
           if (extension === "html")
             documents.push(
               ...(yield* htmlCandidates(thread.threadId).pipe(Effect.mapError(unavailable))),

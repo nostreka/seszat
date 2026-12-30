@@ -7,12 +7,13 @@ export const publicationFields = {
   revisionOf: Schema.optional(
     Schema.NonEmptyString.check(Schema.isMaxLength(512)).annotate({
       description:
-        "Pass 'new' for a separate result or the latest revisionId from seszat_document_list for a correction.",
+        "Pass 'new' for a separate result or the latest revisionId from seszat_document_list with its matching publishTool.",
     }),
   ),
 };
 
 export const Candidate = Schema.Struct({
+  publishTool: Schema.Literals(["seszat_attachment_publish", "html_render"]),
   title: Schema.String,
   scope: Schema.String,
   fileId: Schema.String,

@@ -23,7 +23,8 @@ export function correctionRequest(runId: RunId) {
     detail: [
       "Check the temporary links in your preceding answer. A link alone never authorizes sharing.",
       "For each result you created for the user and may share, check for an existing delivery first.",
-      'If undelivered, call seszat_attachment_publish(path, scope, clientRequestId, revisionOf) with a stable request ID and revisionOf set to "new" or the latest revisionId from seszat_document_list of the document being revised.',
+      "Check seszat_document_list by extension. For an update use the row's publishTool and set revisionOf to its latest revisionId.",
+      'For a separate result use revisionOf "new". Use seszat_attachment_publish for files, including HTML attachments, and html_render for inline pages. Give a short scope and stable clientRequestId.',
       "Otherwise mark the link as a reference. Never upload private originals, secrets, code references or symlinks.",
       "If delivery fails, report the actual local recovery path if returned, otherwise warn that cleanup may remove the original.",
     ].join(" "),
@@ -72,7 +73,7 @@ export function trackTemporaryOutput(messageId: MessageId) {
         return (
           !/[\\\p{Cc}]/u.test(relative) &&
           relative.split("/").every((part) => part && !part.startsWith(".")) &&
-          /\.(?:pdf|docx?|xlsx?|pptx?|od[stp]|rtf|csv|tsv|html?|md|zip|png|jpe?g|webp|gif|svg|mp[34]|mov|webm|wav)$/i.test(
+          /\.(?:pdf|docx?|xlsx?|pptx?|od[stp]|rtf|txt|csv|tsv|html?|md|zip|png|jpe?g|webp|gif|svg|mp[34]|mov|webm|wav)$/i.test(
             relative,
           )
         );

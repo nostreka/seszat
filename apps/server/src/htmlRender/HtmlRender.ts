@@ -583,6 +583,7 @@ function candidates(files: typeof FileIndex.Type.files) {
       title: current.title ?? "HTML",
       scope: current.scope ?? current.title ?? "HTML",
       fileId: file[0].attachmentId,
+      publishTool: "html_render" as const,
       revisionId: current.attachmentId,
       version: file.length,
     };

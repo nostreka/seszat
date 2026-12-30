@@ -56,6 +56,7 @@ export const publications = Effect.fn("publications")(function* (threadId: Threa
         title: file.name,
         scope,
         fileId: file.fileId,
+        publishTool: "seszat_attachment_publish" as const,
         revisionId: file.id,
         version: file.version,
       }));
