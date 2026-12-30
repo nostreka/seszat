@@ -76,6 +76,53 @@ describe("file references in guest text", () => {
     expect(withoutFileRefs(command)).toBe(command);
   });
 
+  // What `read_document` returns.
+  const document = {
+    name: "a.md",
+    itemId: "d1",
+    revisionId: "r1",
+    currentRevisionId: "r2",
+    isCurrent: false,
+    text: 'a "quoted\\" {word}\nnext',
+  };
+  it.each(encodings)("keeps a document's own revision ids in %s JSON", (_, encode) => {
+    const text = `Output:\n${encode(document)}\nDone`;
+    expect(withoutFileRefText(text)).toBe(text);
+    for (const value of [document, [document, document], { revisionId: "r1", document }]) {
+      const row = { type: "dynamic_tool", output: [{ type: "text", text: encode(value) }] };
+      expect(withoutFileRefs(row)).toBe(row);
+    }
+    const whole = encode(document);
+    const start = whole.indexOf("isCurrent");
+    for (let end = start; end < whole.length; end++) {
+      const cut = `${whole.slice(0, end)}\n...[truncated]`;
+      expect(withoutFileRefText(cut), `cut at ${end}`).toBe(cut);
+    }
+  });
+
+  it("keeps a document's revision ids beside a reference", () => {
+    for (const value of [
+      { ...document, fileRef },
+      { fileRef, ...document },
+      { page, document },
+    ]) {
+      const kept = JSON.stringify(withoutFileRefs(value));
+      expect(kept).toContain('"itemId":"d1","revisionId":"r1","currentRevisionId":"r2"');
+      const command = { type: "command_execution", output: JSON.stringify(value) };
+      expect(withoutFileRefs(command).output).toBe(kept);
+      expect(withoutFileRefText(`Output: ${JSON.stringify(value)} done`)).toBe(
+        `Output: ${kept} done`,
+      );
+    }
+    const tail = JSON.stringify(page).slice(JSON.stringify(page).indexOf("space"));
+    const text = withoutFileRefText(`${tail}\n${JSON.stringify(document)}`);
+    expect(text).not.toContain("SECRET");
+    expect(text).toContain(JSON.stringify(document));
+    // A cut reference inside a whole result is still cut.
+    const row = { type: "dynamic_tool", output: [{ type: "text", text: tail }] };
+    expect(JSON.stringify(withoutFileRefs(row))).not.toContain("SECRET");
+  });
+
   it("cleans live output whose reference spans frames", () => {
     const text = `Output:\n${JSON.stringify(page)}\nnext\n`;
     for (const size of [1, 7, 40]) {

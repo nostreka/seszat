@@ -36,26 +36,101 @@ const CUT_REF = new RegExp(
   "gm",
 );
 
-/** Whether these members can only be a reference: other output also has an `itemId` or `origin`. */
-function isCutRef(text: string, startsCut: boolean) {
-  if (text.includes("currentRevisionId")) return true;
-  if (/\b(?:unknown|pending|confirmed|failed)\\*"/.test(text)) {
-    return startsCut || (/"delivery\b/.test(text) && /"(?:origin|projectId)\b/.test(text));
+const TOKEN =
+  /(?:\s|\\+[nrt])*(?:(?<mark>[{}[\],:])|(?<slashes>\\*)"|-?\d[\w.+-]*|true|false|null)/y;
+
+/** Where a string opened before `from` ends, or -1 when it is cut. */
+function stringEnd(text: string, from: number, slashes: number) {
+  const quotes = /(\\*)"|\n/g;
+  quotes.lastIndex = from;
+  for (let match = quotes.exec(text); match !== null; match = quotes.exec(text)) {
+    const extra = (match[1]?.length ?? -1) - slashes;
+    if (extra < 0) return -1;
+    // More backslashes escape the quote, unless they pair up into backslashes of the string.
+    if (extra % (2 * (slashes + 1)) === 0) return quotes.lastIndex;
   }
-  return startsCut && /evisionId/.test(text);
+  return -1;
+}
+
+/** How far the JSON opened at `start` stays well formed. */
+function wellFormedEnd(text: string, start: number, slashes: number) {
+  const open: Array<string> = [];
+  let expected: "key" | ":" | "value" | "," = "value";
+  let end = start;
+  do {
+    TOKEN.lastIndex = end;
+    const token = TOKEN.exec(text);
+    if (token === null) return end;
+    let next = TOKEN.lastIndex;
+    const mark = token.groups!.mark;
+    if (mark === "{" || mark === "[") {
+      if (expected !== "value") return end;
+      open.push(mark);
+      expected = mark === "{" ? "key" : "value";
+    } else if (mark === "}" || mark === "]") {
+      const closes = mark === "}" ? "{" : "[";
+      if (open.at(-1) !== closes || expected === ":" || (mark === "}" && expected === "value")) {
+        return end;
+      }
+      open.pop();
+      expected = ",";
+    } else if (mark !== undefined) {
+      if (expected !== mark) return end;
+      expected = mark === "," && open.at(-1) === "{" ? "key" : "value";
+    } else {
+      const quote = token.groups!.slashes;
+      if (expected !== "value" && (expected !== "key" || quote === undefined)) return end;
+      if (quote !== undefined) {
+        next = quote.length === slashes ? stringEnd(text, next, slashes) : -1;
+        if (next === -1) return end;
+      }
+      expected = expected === "key" ? ":" : ",";
+    }
+    end = next;
+  } while (open.length > 0);
+  return end;
+}
+
+/**
+ * Tells whether a position is inside an object whose start is there, at that escaping. Positions
+ * must ascend, so each part of the text is read once per escaping.
+ */
+function makeIntactCheck(text: string) {
+  const spans = new Map<number, { start: number; end: number }>();
+  return (position: number, slashes: number) => {
+    const span = spans.get(slashes) ?? { start: -1, end: 0 };
+    spans.set(slashes, span);
+    while (span.end <= position) {
+      const start = text.indexOf("{", span.end);
+      if (start === -1 || start >= position) return false;
+      span.start = start;
+      span.end = wellFormedEnd(text, start, slashes);
+    }
+    return span.start < position;
+  };
 }
 
 /** Tool text without its file references; all other text stays exactly as it was. */
 export function withoutFileRefText(text: string): string {
   if (!/fileRef|evisionId|delivery|projectId/.test(text)) return text;
-  return text
-    .replace(NAMED_REF, (...match) => {
-      const { before, after } = match.at(-1) as { before?: string; after?: string };
-      return before !== undefined && after !== undefined ? "," : "";
-    })
-    .replace(CUT_REF, (matched, ...match) =>
-      isCutRef(matched, (match.at(-1) as { cut?: string }).cut !== undefined) ? "" : matched,
-    );
+  const unnamed = text.replace(NAMED_REF, (...match) => {
+    const { before, after } = match.at(-1) as { before?: string; after?: string };
+    return before !== undefined && after !== undefined ? "," : "";
+  });
+  const isIntact = makeIntactCheck(unnamed);
+  return unnamed.replace(CUT_REF, (matched, ...match) => {
+    const { cut, q } = match.at(-1) as { cut?: string; q: string };
+    const delivered = /\b(?:unknown|pending|confirmed|failed)\\*"/.test(matched);
+    // Only a reference has these together.
+    if (delivered && /"delivery\b/.test(matched) && /"(?:origin|projectId)\b/.test(matched)) {
+      return "";
+    }
+    const mayBeCut =
+      matched.includes("currentRevisionId") ||
+      (cut !== undefined && (delivered || matched.includes("evisionId")));
+    // Documents have revision ids of their own, so an object that kept its start keeps them.
+    return mayBeCut && !isIntact(match.at(-3) as number, q.length) ? "" : matched;
+  });
 }
 
 /**
