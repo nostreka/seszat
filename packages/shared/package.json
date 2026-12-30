@@ -151,6 +151,10 @@
       "types": "./src/appLinks.ts",
       "import": "./src/appLinks.ts"
     },
+    "./fileRef": {
+      "types": "./src/fileRef.ts",
+      "import": "./src/fileRef.ts"
+    },
     "./htmlRender": {
       "types": "./src/htmlRender.ts",
       "import": "./src/htmlRender.ts"

@@ -2,6 +2,7 @@ import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 
 import {
+  ForwardCompatibleOptional,
   IsoDateTime,
   MessageId,
   NonNegativeInt,
@@ -10,6 +11,7 @@ import {
   TrimmedNonEmptyString,
   TrimmedString,
 } from "./baseSchemas.ts";
+import { FileRef } from "./fileRef.ts";
 
 export const PROVIDER_SEND_TURN_MAX_INPUT_CHARS = 120_000;
 export const PROVIDER_SEND_TURN_MAX_ATTACHMENTS = 100;
@@ -148,13 +150,20 @@ export const SnapShotSource = Schema.Struct({
 });
 export type SnapShotSource = typeof SnapShotSource.Type;
 
-export const ChatImageAttachment = Schema.Struct({
+/** Stored and sent by the server only. An unreadable reference is dropped, never the attachment. */
+const fileRefField = { fileRef: ForwardCompatibleOptional(FileRef) };
+
+const ChatImageAttachmentInput = Schema.Struct({
   type: Schema.Literal("image"),
   id: ChatAttachmentId,
   name: TrimmedNonEmptyString.check(Schema.isMaxLength(255)),
   mimeType: TrimmedNonEmptyString.check(Schema.isMaxLength(100), Schema.isPattern(/^image\//i)),
   sizeBytes: NonNegativeInt.check(Schema.isLessThanOrEqualTo(PROVIDER_SEND_TURN_MAX_IMAGE_BYTES)),
   source: Schema.optional(SnapShotSource),
+});
+export const ChatImageAttachment = Schema.Struct({
+  ...ChatImageAttachmentInput.fields,
+  ...fileRefField,
 });
 export type ChatImageAttachment = typeof ChatImageAttachment.Type;
 
@@ -184,32 +193,45 @@ const directFileAttachmentFields = chatFileAttachmentFields(
 );
 // Older clients and servers refuse a `sizeBytes` past the usual cap and fail the whole thread, so
 // a larger file is written with `sizeBytes` held at that cap and its real size in `fullSizeBytes`.
-export const ChatFileAttachment = Schema.Struct({
+const fullSizeBytes = Schema.optionalKey(directFileAttachmentFields.sizeBytes);
+const readFullSize = <
+  File extends { readonly sizeBytes: number; readonly fullSizeBytes?: number },
+>({
+  fullSizeBytes,
+  ...file
+}: File) => ({ ...file, sizeBytes: fullSizeBytes ?? file.sizeBytes });
+const writeFullSize = <File extends { readonly sizeBytes: number }>(file: File) =>
+  file.sizeBytes > PROVIDER_SEND_TURN_MAX_FILE_BYTES
+    ? {
+        ...file,
+        sizeBytes: PROVIDER_SEND_TURN_MAX_FILE_BYTES,
+        fullSizeBytes: file.sizeBytes,
+      }
+    : file;
+
+const ChatFileAttachmentInput = Schema.Struct({
   ...directFileAttachmentFields,
-  fullSizeBytes: Schema.optionalKey(directFileAttachmentFields.sizeBytes),
+  fullSizeBytes,
 }).pipe(
   Schema.decodeTo(
     Schema.Struct(directFileAttachmentFields),
-    SchemaTransformation.transform({
-      decode: ({ fullSizeBytes, ...file }) => ({
-        ...file,
-        sizeBytes: fullSizeBytes ?? file.sizeBytes,
-      }),
-      encode: (file) =>
-        file.sizeBytes > PROVIDER_SEND_TURN_MAX_FILE_BYTES
-          ? {
-              ...file,
-              sizeBytes: PROVIDER_SEND_TURN_MAX_FILE_BYTES,
-              fullSizeBytes: file.sizeBytes,
-            }
-          : file,
-    }),
+    SchemaTransformation.transform({ decode: readFullSize, encode: writeFullSize }),
+  ),
+);
+export const ChatFileAttachment = Schema.Struct({
+  ...directFileAttachmentFields,
+  ...fileRefField,
+  fullSizeBytes,
+}).pipe(
+  Schema.decodeTo(
+    Schema.Struct({ ...directFileAttachmentFields, fileRef: Schema.optional(FileRef) }),
+    SchemaTransformation.transform({ decode: readFullSize, encode: writeFullSize }),
   ),
 );
 export type ChatFileAttachment = typeof ChatFileAttachment.Type;
 
 /** Accepts unknown attachment types for older readers; malformed known types must fail their own schema. */
-export const ChatUnknownAttachment = Schema.Struct({
+const ChatUnknownAttachmentInput = Schema.Struct({
   type: TrimmedNonEmptyString.check(
     Schema.isMaxLength(50),
     Schema.isPattern(/^(?!(?:image|file)$)/),
@@ -218,6 +240,10 @@ export const ChatUnknownAttachment = Schema.Struct({
   name: TrimmedNonEmptyString.check(Schema.isMaxLength(255)),
   mimeType: TrimmedNonEmptyString.check(Schema.isMaxLength(100)),
   sizeBytes: NonNegativeInt,
+});
+export const ChatUnknownAttachment = Schema.Struct({
+  ...ChatUnknownAttachmentInput.fields,
+  ...fileRefField,
 });
 export type ChatUnknownAttachment = typeof ChatUnknownAttachment.Type;
 
@@ -240,6 +266,17 @@ export const ChatAttachment = Schema.Union([
   ChatUnknownAttachment,
 ]);
 export type ChatAttachment = typeof ChatAttachment.Type;
+
+/** What a client may send: a `fileRef` in it is dropped, so no client can claim a delivery. */
+export const ChatAttachmentInput = Schema.Union([
+  ChatImageAttachmentInput,
+  ChatFileAttachmentInput,
+  ChatUnknownAttachmentInput,
+]);
+export const ChatKnownAttachmentInput = Schema.Union([
+  ChatImageAttachmentInput,
+  ChatFileAttachmentInput,
+]);
 
 export function getProviderAttachmentLimitError(
   attachments: ReadonlyArray<Pick<ChatAttachment, "type" | "mimeType" | "sizeBytes">>,

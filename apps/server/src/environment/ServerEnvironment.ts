@@ -1,5 +1,6 @@
 import {
   EnvironmentId,
+  FILE_REF_VERSION,
   ORCHESTRATION_PROTOCOL_VERSION,
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
   type ExecutionEnvironmentDescriptor,
@@ -321,6 +322,7 @@ export const make = Effect.gen(function* () {
       ephemeralGeneration: true,
       scheduledSignals: true,
       htmlPreviewTheme: true,
+      fileRefVersion: FILE_REF_VERSION,
       wsAckWindow: MAX_SOCKET_ACK_WINDOW,
     },
   };

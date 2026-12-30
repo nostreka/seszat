@@ -1,6 +1,8 @@
 import {
   isProviderSendTurnSupportedImageMimeType,
   PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
+  readFileRef,
+  type FileRef,
 } from "@seszat/contracts";
 import * as Predicate from "effect/Predicate";
 
@@ -55,7 +57,13 @@ interface CompactToolOutput {
   scheduledTaskId?: string;
   status?: "rolled_back";
   htmlRender?: HtmlRenderReference;
-  publishedFile?: { id: string; name: string; mimeType: string; sizeBytes: number };
+  publishedFile?: {
+    id: string;
+    name: string;
+    mimeType: string;
+    sizeBytes: number;
+    fileRef?: FileRef;
+  };
   [MCP_APP_OUTPUT_KEY]?: McpAppReference;
   thread?: { threadId: string; title?: string; link?: string };
   threads?: Array<{ threadId?: string; status?: "rolled_back" }>;
@@ -212,7 +220,14 @@ export function compactDynamicToolOutput(
         Number.isSafeInteger(sizeBytes) &&
         sizeBytes > 0
       ) {
-        output.publishedFile = { id, name, mimeType, sizeBytes };
+        const fileRef = readFileRef(file.fileRef);
+        output.publishedFile = {
+          id,
+          name,
+          mimeType,
+          sizeBytes,
+          ...(fileRef === undefined ? {} : { fileRef }),
+        };
       }
     }
     // The wire carries this compact form, which clients compact again.

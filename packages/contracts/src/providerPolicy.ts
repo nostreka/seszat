@@ -1,6 +1,7 @@
 import {
   ChatImageAttachment,
   ChatFileAttachment,
+  ChatKnownAttachmentInput,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
 } from "./chatAttachment.ts";
 import * as Schema from "effect/Schema";
@@ -96,6 +97,13 @@ export type ProviderUserInputAnswers = typeof ProviderUserInputAnswers.Type;
 export const UserInputAttachments = Schema.Record(
   Schema.String,
   Schema.Array(Schema.Union([ChatImageAttachment, ChatFileAttachment])).pipe(
+    Schema.check(Schema.isMaxLength(PROVIDER_SEND_TURN_MAX_ATTACHMENTS)),
+  ),
+);
+/** The same as a client sends it, without `fileRef`. */
+export const UserInputAttachmentsInput = Schema.Record(
+  Schema.String,
+  Schema.Array(ChatKnownAttachmentInput).pipe(
     Schema.check(Schema.isMaxLength(PROVIDER_SEND_TURN_MAX_ATTACHMENTS)),
   ),
 );
