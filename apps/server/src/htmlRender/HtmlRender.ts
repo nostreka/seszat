@@ -1,4 +1,4 @@
-import { deliverFile } from "../fileDelivery.ts";
+import { deliverFile, type DeliveryFile } from "../fileDelivery.ts";
 import { checkPublication } from "../documentPublication.ts";
 import { OrchestratorMcpFailure } from "@seszat/contracts";
 import type { ThreadId } from "@seszat/contracts";
@@ -553,6 +553,7 @@ const FileIndex = Schema.fromJsonString(
           scope: Schema.optional(Schema.String),
           requestId: Schema.optional(Schema.String),
           fingerprint: Schema.optional(Schema.String),
+          messageId: Schema.optional(Schema.String),
           sourcePath: Schema.optional(Schema.String),
           heights: Schema.optional(Schema.Array(Schema.Tuple([Schema.Int, Schema.Int]))),
           bootstrapStart: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
@@ -594,6 +595,19 @@ function candidates(files: typeof FileIndex.Type.files) {
     };
   });
 }
+function pageDelivery(versions: (typeof FileIndex.Type.files)[number], n: number): DeliveryFile {
+  const entry = versions[n]!;
+  return {
+    id: entry.attachmentId,
+    name: htmlRenderFileName(entry.title ?? "HTML"),
+    mimeType: "text/html",
+    revisionOf: versions[n - 1]?.attachmentId,
+    previous: () => (n > 0 ? pageDelivery(versions, n - 1) : undefined),
+    sourcePath: entry.sourcePath,
+    messageId: entry.messageId,
+  };
+}
+
 export const htmlDeliveryFile = Effect.fn("HtmlRender.deliveryFile")(function* (
   threadId: ThreadId,
   id: string,
@@ -605,15 +619,7 @@ export const htmlDeliveryFile = Effect.fn("HtmlRender.deliveryFile")(function* (
   );
   for (const versions of (yield* load(threadId)).files) {
     const n = versions.findIndex((v) => v.attachmentId === id);
-    if (n < 0) continue;
-    const entry = versions[n]!;
-    return {
-      id,
-      name: htmlRenderFileName(entry.title ?? "HTML"),
-      mimeType: "text/html",
-      revisionOf: versions[n - 1]?.attachmentId,
-      sourcePath: entry.sourcePath,
-    };
+    if (n >= 0) return pageDelivery(versions, n);
   }
 });
 
@@ -878,7 +884,7 @@ const make = Effect.gen(function* () {
             return {
               ...baseReference,
               attachmentId: saved.attachmentId,
-              sourcePath: saved.sourcePath,
+              deliveryFile: pageDelivery(file, position),
               fileId: file[0].attachmentId,
               version: position + 1,
               ...(revisionOf ? { revisionOf } : {}),
@@ -905,6 +911,7 @@ const make = Effect.gen(function* () {
           title: baseReference.title,
           scope: input.scope,
           requestId: clientRequestId,
+          messageId: input.messageId,
           fingerprint,
           heights,
           sourcePath: "path" in input ? input.path : undefined,
@@ -912,8 +919,9 @@ const make = Effect.gen(function* () {
           bootstrapLength: bootstrap.length,
         };
         const next = [...files];
-        if (previous) next[next.indexOf(previous)] = [...previous, entry];
-        else next.push([entry]);
+        const versions: (typeof files)[number] = previous ? [...previous, entry] : [entry];
+        if (previous) next[next.indexOf(previous)] = versions;
+        else next.push(versions);
         const encoded = yield* encodeIndex({ threadId, files: next });
         yield* fileSystem.makeDirectory(path.dirname(index), { recursive: true });
         yield* fileSystem.writeFileString(filePath, html, { flag: "wx" });
@@ -921,7 +929,7 @@ const make = Effect.gen(function* () {
           Effect.andThen(fileSystem.rename(index + ".tmp", index)),
           Effect.onError(() => fileSystem.remove(filePath, { force: true }).pipe(Effect.ignore)),
         );
-        return { ...reference, sourcePath: entry.sourcePath };
+        return { ...reference, deliveryFile: pageDelivery(versions, versions.length - 1) };
       }).pipe(
         Effect.mapError((cause) =>
           cause instanceof OrchestratorMcpFailure || isHtmlRenderStoreError(cause)
@@ -931,19 +939,11 @@ const make = Effect.gen(function* () {
         Effect.uninterruptible,
       ),
     );
-    const { sourcePath, ...page } = savedPage;
-    const delivered = yield* deliverFile(
-      input,
-      config.attachmentsDir,
-      {
-        id: page.attachmentId,
-        name: htmlRenderFileName(page.title),
-        mimeType: "text/html",
-        revisionOf: page.revisionOf,
-        sourcePath,
-      },
-      true,
-    ).pipe(Effect.provideService(FileSystem.FileSystem, fileSystem));
+    const { deliveryFile, ...page } = savedPage;
+    const delivered = yield* deliverFile(input, config.attachmentsDir, deliveryFile, true).pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.orElseSucceed(() => undefined),
+    );
     const reference = { ...page, ...delivered };
     yield* mcpSessions.recordHtmlRender(
       input.threadId,

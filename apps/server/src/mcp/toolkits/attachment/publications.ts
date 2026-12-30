@@ -9,6 +9,7 @@ import {
 } from "../../../attachmentStore.ts";
 import * as ServerConfig from "../../../config.ts";
 import { publicationResultFields } from "../../../documentPublication.ts";
+import type { DeliveryFile } from "../../../fileDelivery.ts";
 import { unavailable } from "../../threadAccess.ts";
 
 export const Published = Schema.Struct({
@@ -30,6 +31,7 @@ const Index = Schema.fromJsonString(
       Schema.Struct({
         requestId: Schema.optional(Schema.String),
         fingerprint: Schema.String,
+        messageId: Schema.optional(Schema.String),
         sourcePath: Schema.optional(Schema.String),
         scope: Schema.String,
         file: Published,
@@ -86,5 +88,20 @@ export const publications = Effect.fn("publications")(function* (threadId: Threa
       yield* fs.link(source, target);
       return target;
     }).pipe(Effect.orElseSucceed(() => undefined));
-  return { entries: data.entries, candidates, append, retain };
+  const deliveryFile = ({
+    file,
+    sourcePath,
+    messageId,
+  }: (typeof data.entries)[number]): DeliveryFile => ({
+    ...file,
+    sourcePath,
+    messageId,
+    previous: () => {
+      const entry = data.entries.find(
+        ({ file: base }) => base.id === file.revisionOf && base.fileId === file.fileId,
+      );
+      return entry && deliveryFile(entry);
+    },
+  });
+  return { entries: data.entries, candidates, append, retain, deliveryFile };
 }, Effect.mapError(unavailable));

@@ -193,30 +193,28 @@ export const removeAttachmentFiles = Effect.fn("AttachmentStore.removeAttachment
   );
 });
 
+export function* attachmentPathsById(input: {
+  readonly attachmentsDir: string;
+  readonly attachmentId: string;
+}) {
+  const normalizedId = normalizeAttachmentRelativePath(input.attachmentId);
+  if (!normalizedId || normalizedId.includes("/") || normalizedId.includes(".")) return;
+  const suffix = parseAttachmentFileExtension(normalizedId);
+  for (const extension of suffix ? [`.${suffix}`] : ATTACHMENT_FILENAME_EXTENSIONS) {
+    const path = resolveAttachmentRelativePath({
+      attachmentsDir: input.attachmentsDir,
+      relativePath: `${normalizedId}${extension}`,
+    });
+    if (path) yield path;
+  }
+}
+
 export function resolveAttachmentPathById(input: {
   readonly attachmentsDir: string;
   readonly attachmentId: string;
 }): string | null {
-  const normalizedId = normalizeAttachmentRelativePath(input.attachmentId);
-  if (!normalizedId || normalizedId.includes("/") || normalizedId.includes(".")) {
-    return null;
-  }
-  const fileExtension = parseAttachmentFileExtension(normalizedId);
-  if (fileExtension) {
-    const filePath = resolveAttachmentRelativePath({
-      attachmentsDir: input.attachmentsDir,
-      relativePath: `${normalizedId}.${fileExtension.toLowerCase()}`,
-    });
-    return filePath && NodeFS.existsSync(filePath) ? filePath : null;
-  }
-  for (const extension of ATTACHMENT_FILENAME_EXTENSIONS) {
-    const maybePath = resolveAttachmentRelativePath({
-      attachmentsDir: input.attachmentsDir,
-      relativePath: `${normalizedId}${extension}`,
-    });
-    if (maybePath && NodeFS.existsSync(maybePath)) {
-      return maybePath;
-    }
+  for (const path of attachmentPathsById(input)) {
+    if (NodeFS.existsSync(path)) return path;
   }
   return null;
 }

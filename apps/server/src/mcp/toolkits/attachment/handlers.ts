@@ -195,9 +195,10 @@ export const layer = McpToolAccess.toLayer(
                 stableStringify(input),
               )!;
               const context = { threadId: thread.threadId, ...(yield* publicationContext(caller)) };
-              const result = (file: (typeof index.entries)[number]["file"], sourcePath?: string) =>
-                deliverFile(context, attachmentsDir, { ...file, sourcePath }, true).pipe(
-                  Effect.map((delivered) => ({ publishedFile: { ...file, ...delivered } })),
+              const result = (entry: (typeof index.entries)[number]) =>
+                deliverFile(context, attachmentsDir, index.deliveryFile(entry), true).pipe(
+                  Effect.orElseSucceed(() => undefined),
+                  Effect.map((delivered) => ({ publishedFile: { ...entry.file, ...delivered } })),
                 );
               const retry =
                 clientRequestId &&
@@ -207,7 +208,7 @@ export const layer = McpToolAccess.toLayer(
                   return yield* invalidPublication(
                     "clientRequestId already used for a different publication.",
                   );
-                return yield* result(retry.file, retry.sourcePath);
+                return yield* result(retry);
               }
               const candidates = index.candidates(
                 paths
@@ -250,20 +251,20 @@ export const layer = McpToolAccess.toLayer(
                     version: (previous?.version ?? 0) + 1,
                     ...(previous ? { revisionOf: previous.revisionId } : {}),
                   };
-                  yield* index
-                    .append({
-                      requestId: clientRequestId,
-                      fingerprint,
-                      sourcePath: path,
-                      scope: input.scope ?? name,
-                      file,
-                    })
-                    .pipe(
-                      Effect.onError(() => Claims.releaseClaimedAttachments(claimed.claimedPaths)),
-                      Effect.uninterruptible,
-                    );
+                  const entry = {
+                    messageId: context.messageId,
+                    requestId: clientRequestId,
+                    fingerprint,
+                    sourcePath: path,
+                    scope: input.scope ?? name,
+                    file,
+                  };
+                  yield* index.append(entry).pipe(
+                    Effect.onError(() => Claims.releaseClaimedAttachments(claimed.claimedPaths)),
+                    Effect.uninterruptible,
+                  );
                   if (attachment) yield* uploadOwners.forget(attachment.id);
-                  return yield* result(file, path);
+                  return yield* result(entry);
                 });
               if (attachment) return yield* publish(attachment);
               return yield* Effect.acquireUseRelease(

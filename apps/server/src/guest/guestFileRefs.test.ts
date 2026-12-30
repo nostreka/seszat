@@ -37,6 +37,20 @@ const encodings: ReadonlyArray<readonly [string, (value: unknown) => string]> = 
 ];
 
 describe("file references in guest text", () => {
+  it.each(encodings)("hides pending publication paths in wrapped %s JSON", (_, encode) => {
+    for (const key of ["publishedFile", "htmlRender"]) {
+      const data = {
+        [key]: {
+          title: "Report",
+          delivery: { operationId: "op", state: "pending" },
+          sourcePath: "/SECRET/report",
+        },
+      };
+      expect(withoutFileRefs(data)).toEqual({ [key]: { title: "Report" } });
+      expect(withoutFileRefText(`Output: ${encode(data)}`)).not.toContain("SECRET");
+    }
+  });
+
   it.each(encodings)("removes only the reference from wrapped %s JSON", (name, encode) => {
     const text = withoutFileRefText(`Wall time: 1s\nOutput:\n${encode(page)}\nExit "0", {ok}`);
     expect(text).not.toContain("SECRET");

@@ -55,14 +55,19 @@ export const updateDeliveries = Effect.fn("fileDelivery.update")(function* () {
           return { item, message };
         });
         const { item, message } = yield* read;
-        const delivered = new Map<string, DeliveryResult>();
+        const delivered = new Map<string, DeliveryResult | undefined>();
+        let retry = false;
         const transfer = (file: DeliveryFile) =>
           deliverFile(caller, attachmentsDir, file).pipe(
             Effect.tap((result) =>
               Effect.sync(() => {
-                if (result) delivered.set(file.id, result);
+                delivered.set(file.id, result);
               }),
             ),
+            Effect.catch(() => {
+              retry = true;
+              return Effect.succeed(undefined);
+            }),
           );
         const send = (files: readonly ChatAttachment[]) =>
           Effect.forEach(
@@ -81,7 +86,11 @@ export const updateDeliveries = Effect.fn("fileDelivery.update")(function* () {
           );
         const updated = <A extends ChatAttachment>(file: A): A => {
           const result = delivered.get(file.id);
-          if (!result) return file;
+          if (!result) {
+            if (!delivered.has(file.id) || file.delivery?.state !== "pending") return file;
+            const { delivery: _pending, ...rest } = file;
+            return rest as A;
+          }
           const next = { ...file, ...result };
           if (result.delivery.state !== "pending" && "reuse" in next) {
             const { reuse: _selection, ...rest } = next;
@@ -112,19 +121,27 @@ export const updateDeliveries = Effect.fn("fileDelivery.update")(function* () {
           // A provider can echo arbitrary output. Only an authorized publication index supplies
           // the source, name and revision. Never upload anything named by a tool result alone.
           const file = pending.publishedFile;
-          const entry =
-            file && (yield* publications(threadId)).entries.find((e) => e.file.id === file.id);
-          const source = entry
-            ? { ...entry.file, sourcePath: entry.sourcePath }
-            : pending.htmlRender
-              ? yield* htmlDeliveryFile(threadId, pending.htmlRender.attachmentId)
-              : undefined;
+          const index = file && (yield* publications(threadId));
+          const entry = index?.entries.find((e) => e.file.id === file?.id);
+          const source =
+            index && entry
+              ? index.deliveryFile(entry)
+              : pending.htmlRender
+                ? yield* htmlDeliveryFile(threadId, pending.htmlRender.attachmentId)
+                : undefined;
           if (!source) return yield* finish;
           const result = yield* transfer(source);
-          if (!result) return;
+          if (retry) return;
+          const {
+            delivery,
+            sourcePath: _source,
+            fileRef: _ref,
+            ...publication
+          } = file ?? pending.htmlRender!;
+          if (!result && !delivery) return yield* finish;
           const structuredContent = file
-            ? { publishedFile: { ...file, ...result } }
-            : { htmlRender: { ...pending.htmlRender, ...result } };
+            ? { publishedFile: { ...publication, ...result } }
+            : { htmlRender: { ...publication, ...result } };
           const raw = item.output;
           // Keep the original MCP response available in item detail, including text blocks.
           const output =
@@ -165,7 +182,10 @@ export const updateDeliveries = Effect.fn("fileDelivery.update")(function* () {
           });
           if (!written.length) return;
         }
-        if (![...delivered.values()].some((result) => result.delivery.state === "pending"))
+        if (
+          !retry &&
+          ![...delivered.values()].some((result) => result?.delivery.state === "pending")
+        )
           yield* finish;
       },
       Effect.catch(() => Effect.logWarning("Could not update a file delivery. Will retry.")),

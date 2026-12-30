@@ -3,12 +3,13 @@ import { htmlRenderFromToolItem, publishedFileFromToolItem } from "@seszat/share
 import * as Effect from "effect/Effect";
 import type * as SqlClient from "effect/sql/SqlClient";
 
+// A publication may reach the transcript while the host is still unreachable.
 export function pendingPublication(item: OrchestrationV2TurnItem) {
   if (item.type !== "dynamic_tool" || item.status !== "completed") return;
   const file = publishedFileFromToolItem(item);
-  if (file?.delivery?.state === "pending") return { publishedFile: file };
+  if (file && (!file.delivery || file.delivery.state === "pending")) return { publishedFile: file };
   const page = htmlRenderFromToolItem(item);
-  if (page?.delivery?.state === "pending") return { htmlRender: page };
+  if (page && (!page.delivery || page.delivery.state === "pending")) return { htmlRender: page };
 }
 
 // Commit the work with the accepted send. Uploads, drafts, rejected commands, replayed
@@ -37,7 +38,7 @@ export const trackDeliveries = Effect.fnUntraced(function* (
     } else if (event.type === "turn-item.updated") {
       const item = event.payload;
       if (
-        pendingPublication(item) ||
+        (!event.cleanup && pendingPublication(item)) ||
         (command === "runtime-request.respond" &&
           item.type === "user_input_request" &&
           item.questionAnswer &&

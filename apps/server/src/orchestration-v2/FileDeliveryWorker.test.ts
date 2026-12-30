@@ -54,6 +54,184 @@ const layer = Layer.mergeAll(
   ServerConfig.layerTest(process.cwd(), { prefix: "seszat-delivery-" }),
 ).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
 
+const createThread = Effect.gen(function* () {
+  const orchestrator = yield* OrchestratorV2;
+  const threadId = ThreadId.make("files");
+  const messageId = MessageId.make("send");
+  const created = { createdBy: "user", creationSource: "web", threadId } as const;
+  yield* orchestrator.dispatch({
+    ...created,
+    type: "thread.create",
+    commandId: CommandId.make("create"),
+    projectId: null,
+    title: "Deliveries",
+    modelSelection: { instanceId, model: "gpt-5.4" },
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    branch: null,
+    workspaceRoot: null,
+    worktreePath: null,
+  });
+  return { threadId, messageId, created };
+});
+
+const publish = Effect.fnUntraced(function* (threadId: ThreadId, pending: boolean) {
+  const sink = yield* EventSinkV2;
+  const id = createAttachmentId(threadId, "pdf")!;
+  const publishedFile = {
+    id,
+    name: "work.pdf",
+    mimeType: "application/pdf",
+    sizeBytes: 4,
+    version: 1,
+    fileId: id,
+  };
+  yield* (yield* publications(threadId)).append({
+    file: publishedFile,
+    messageId: "original",
+    sourcePath: "/trusted/work.pdf",
+    scope: "work",
+    fingerprint: "request",
+  });
+  const op = operationFor(threadId, id);
+  const itemId = TurnItemId.make("publication");
+  const now = yield* DateTime.now;
+  yield* sink.write({
+    events: [
+      {
+        id: EventId.make("published"),
+        type: "turn-item.updated",
+        threadId,
+        occurredAt: now,
+        payload: {
+          id: itemId,
+          threadId,
+          runId: null,
+          nodeId: null,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 12,
+          status: "completed",
+          title: null,
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+          type: "dynamic_tool",
+          toolName: "seszat_attachment_publish",
+          input: { path: "/untrusted" },
+          output: {
+            publishedFile: {
+              ...publishedFile,
+              ...(pending && { delivery: { operationId: op, state: "pending" } }),
+            },
+          },
+        },
+      },
+    ],
+  });
+  return { op, itemId, id };
+});
+
+for (const mode of ["disabled", "absent", "enabled", "stale"] as const) {
+  it.effect(`reconciles an offline send and publication when the bridge is ${mode}`, () => {
+    let online = false;
+    let stale = mode === "stale";
+    const writes: URL[] = [];
+    const bridge: typeof fetch = async (input, init) => {
+      if (!online && !stale) throw new Error("offline");
+      const url = new URL(String(input));
+      if (url.pathname === "/files/deliveries")
+        return Response.json({ enabled: stale || mode === "enabled" });
+      if (stale) return Response.json({}, { status: 503 });
+      if (init?.method !== "PUT") return Response.json({}, { status: 404 });
+      await new Response(init.body).arrayBuffer();
+      writes.push(url);
+      return Response.json({
+        operationId: url.pathname.split("/").at(-1),
+        state: "confirmed",
+        fileRef: {
+          version: 1,
+          spaceId: "personal",
+          origin: "file",
+          delivery: "confirmed",
+          itemId: "doc",
+          revisionId: "r1",
+          currentRevisionId: "r1",
+        },
+      });
+    };
+    return Effect.gen(function* () {
+      const { threadId, messageId, created } = yield* createThread;
+      const sql = yield* SqlClient.SqlClient;
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const fs = yield* FileSystem.FileSystem;
+      const { attachmentsDir } = yield* ServerConfig;
+      const id = ChatAttachmentId.make(createAttachmentId(threadId, "pdf")!);
+      const doc = {
+        type: "file" as const,
+        id,
+        name: "input.pdf",
+        mimeType: "application/pdf",
+        sizeBytes: 4,
+      };
+      yield* (yield* OrchestratorV2).dispatch({
+        ...created,
+        type: "message.dispatch",
+        commandId: CommandId.make("send"),
+        messageId,
+        text: "doc",
+        attachments: [doc],
+        dispatchMode: { type: "defer_start" },
+      });
+      const publication = yield* publish(threadId, false);
+      yield* fs.makeDirectory(attachmentsDir, { recursive: true });
+      for (const file of [id, publication.id])
+        yield* fs.writeFileString(`${attachmentsDir}/${file}.pdf`, "data");
+      const read = Effect.gen(function* () {
+        const { messages, turnItems } = yield* store.getThreadRecords(threadId, [
+          "messages",
+          "turnItems",
+        ]);
+        const files = turnItems.find((item) => item.type === "user_message")!.attachments;
+        expect(files).toEqual(messages[0]!.attachments);
+        const item = turnItems.find((item) => item.type === "dynamic_tool")!;
+        const output = item.output as {
+          publishedFile: { delivery?: { state: string }; sourcePath?: string };
+        };
+        expect(output.publishedFile.sourcePath).toBe(
+          output.publishedFile.delivery ? "/trusted/work.pdf" : undefined,
+        );
+        return [files[0]!.delivery?.state, output.publishedFile.delivery?.state];
+      });
+      yield* updateDeliveries();
+      expect(yield* read).toEqual(stale ? ["pending", "pending"] : [undefined, undefined]);
+      expect(yield* sql`SELECT * FROM file_delivery_items`).toHaveLength(2);
+      stale = false;
+      online = true;
+      yield* updateDeliveries();
+      expect(yield* sql`SELECT * FROM file_delivery_items`).toHaveLength(0);
+      if (mode === "enabled") {
+        expect(yield* read).toEqual(["confirmed", "confirmed"]);
+        expect(writes.map((url) => url.searchParams.get("messageId")).sort()).toEqual([
+          "original",
+          messageId,
+        ]);
+      } else {
+        expect(yield* read).toEqual([undefined, undefined]);
+        expect(writes).toHaveLength(0);
+      }
+    }).pipe(
+      Effect.provide(layer),
+      Effect.provideService(HostFileService, () =>
+        online && mode === "absent" ? undefined : { url: "http://127.0.0.1:1234", token: "test" },
+      ),
+      Effect.provideService(FetchHttpClient.Fetch, bridge),
+    );
+  });
+}
+
 it.effect(
   "only sends committed files, resumes pending deliveries and updates both transcript records",
   () => {
@@ -80,24 +258,8 @@ it.effect(
     return Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       const orchestrator = yield* OrchestratorV2;
-      const sink = yield* EventSinkV2;
       const store = yield* ProjectionStore.ProjectionStoreV2;
-      const threadId = ThreadId.make("files");
-      const messageId = MessageId.make("send");
-      const created = { createdBy: "user", creationSource: "web", threadId } as const;
-      yield* orchestrator.dispatch({
-        ...created,
-        type: "thread.create",
-        commandId: CommandId.make("create"),
-        projectId: null,
-        title: "Deliveries",
-        modelSelection: { instanceId, model: "gpt-5.4" },
-        runtimeMode: "full-access",
-        interactionMode: "default",
-        branch: null,
-        workspaceRoot: null,
-        worktreePath: null,
-      });
+      const { threadId, messageId, created } = yield* createThread;
       const fs = yield* FileSystem.FileSystem;
       const { attachmentsDir } = yield* ServerConfig;
       yield* fs.makeDirectory(attachmentsDir, { recursive: true });
@@ -172,59 +334,7 @@ it.effect(
       expect(writes).toHaveLength(2);
       expect(yield* sql`SELECT * FROM file_delivery_items`).toHaveLength(0);
 
-      const id = createAttachmentId(threadId, "pdf")!;
-      const publishedFile = {
-        id,
-        name: "work.pdf",
-        mimeType: "application/pdf",
-        sizeBytes: 4,
-        version: 1,
-        fileId: id,
-      };
-      yield* (yield* publications(threadId)).append({
-        file: publishedFile,
-        sourcePath: "/trusted/work.pdf",
-        scope: "work",
-        fingerprint: "request",
-      });
-      const op = operationFor(threadId, id);
-      const itemId = TurnItemId.make("publication");
-      const now = yield* DateTime.now;
-      yield* sink.write({
-        events: [
-          {
-            id: EventId.make("published"),
-            type: "turn-item.updated",
-            threadId,
-            occurredAt: now,
-            payload: {
-              id: itemId,
-              threadId,
-              runId: null,
-              nodeId: null,
-              providerThreadId: null,
-              providerTurnId: null,
-              nativeItemRef: null,
-              parentItemId: null,
-              ordinal: 12,
-              status: "completed",
-              title: null,
-              startedAt: now,
-              completedAt: now,
-              updatedAt: now,
-              type: "dynamic_tool",
-              toolName: "seszat_attachment_publish",
-              input: { path: "/untrusted" },
-              output: {
-                publishedFile: {
-                  ...publishedFile,
-                  delivery: { operationId: op, state: "pending" },
-                },
-              },
-            },
-          },
-        ],
-      });
+      const { op, itemId } = yield* publish(threadId, true);
       states.set(op, { operationId: op, state: "confirmed", fileRef });
       yield* updateDeliveries();
       expect(yield* store.getTurnItem({ threadId, itemId })).toMatchObject({

@@ -55,8 +55,8 @@ export function publicationMetadata(value: {
   return {
     ...(delivery && { delivery }),
     ...(fileRef && { fileRef }),
-    ...(delivery?.state === "confirmed" &&
-      fileRef?.delivery === "confirmed" &&
+    ...((delivery?.state === "pending" ||
+      (delivery?.state === "confirmed" && fileRef?.delivery === "confirmed")) &&
       typeof value.sourcePath === "string" &&
       value.sourcePath.length <= 4096 && { sourcePath: value.sourcePath }),
   };
