@@ -54,6 +54,7 @@ export const migrationEntries = [
   [35, "ActiveShellIndexDelegatedFrom", () => import("./Migrations/035_ActiveShellIndexDelegatedFrom.ts")],
   [36, "ApplicationEventInputs", () => import("./Migrations/036_ApplicationEventInputs.ts")],
   [37, "DevLinks", () => import("./Migrations/037_DevLinks.ts")],
+  [38, "FileDelivery", () => import("./Migrations/038_FileDelivery.ts")],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

@@ -1,3 +1,4 @@
+import { publicationContext } from "../../../documentPublication.ts";
 import { OrchestratorMcpFailure } from "@seszat/contracts";
 import * as Effect from "effect/Effect";
 
@@ -110,6 +111,7 @@ const handlers = {
       const reference = yield* htmlRender
         .publish({
           ...source,
+          ...(yield* publicationContext(yield* loadCaller())),
           threadId: thread.threadId,
           title: input.title,
           height: input.height,

@@ -2,7 +2,8 @@
 import * as NodePath from "node:path";
 
 import {
-  AgentAttachmentCreateUploadUrlInput,
+  AttachmentCreateUploadUrlInput,
+  PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES,
   ATTACHMENT_UPLOAD_URL_TTL_MS,
   type ChatAttachment,
   ChatAttachmentId,
@@ -14,6 +15,7 @@ import {
 import { isSvgAttachment } from "@seszat/shared/image";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import type * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Mime from "effect/http/Mime";
@@ -30,7 +32,7 @@ import { attachmentFileExtension, createPendingAttachmentId } from "../../../att
 const invalid = (message: string) =>
   new OrchestratorMcpFailure({ code: "invalid_request", message });
 const unreadable = () => invalid("The file does not exist or cannot be read.");
-const decodeUpload = Schema.decodeUnknownEffect(AgentAttachmentCreateUploadUrlInput);
+const decodeUpload = Schema.decodeUnknownEffect(AttachmentCreateUploadUrlInput);
 
 function describeFile(path: string, sizeBytes: number) {
   const name = NodePath.basename(path).trim();
@@ -55,7 +57,10 @@ function describeFile(path: string, sizeBytes: number) {
  * Copies a regular file on this host into a new pending upload. The caller must first check that
  * the agent may read any host path, and afterwards record the owner of the returned id.
  */
-export const capture = Effect.fn("mcp.attachment.capture")(function* (path: string) {
+export const capture = Effect.fn("mcp.attachment.capture")(function* (
+  path: string,
+  large: Effect.Effect<boolean, never, FileSystem.FileSystem> = Effect.succeed(false),
+) {
   if (!NodePath.isAbsolute(path) || path.includes("\0")) {
     return yield* invalid("Give the absolute path of a file.");
   }
@@ -64,10 +69,12 @@ export const capture = Effect.fn("mcp.attachment.capture")(function* (path: stri
     return yield* invalid("The path must name a regular file and contain no symbolic links.");
   }
   if (file.info.size === 0n) return yield* invalid("The file is empty.");
-  if (file.info.size > BigInt(PROVIDER_SEND_TURN_MAX_FILE_BYTES)) {
-    return yield* invalid(
-      `The file is larger than ${PROVIDER_SEND_TURN_MAX_FILE_BYTES / 1024 / 1024} MB.`,
-    );
+  const limit =
+    file.info.size > BigInt(PROVIDER_SEND_TURN_MAX_FILE_BYTES) && (yield* large)
+      ? PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES
+      : PROVIDER_SEND_TURN_MAX_FILE_BYTES;
+  if (file.info.size > BigInt(limit)) {
+    return yield* invalid(`The file is larger than ${limit / 1024 / 1024} MB.`);
   }
   const described = describeFile(path, Number(file.info.size));
   yield* decodeUpload(described).pipe(

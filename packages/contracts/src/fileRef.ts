@@ -33,3 +33,31 @@ const decodeFileRef = Schema.decodeUnknownOption(FileRef);
 /** Undefined for a malformed reference or another version; read the legacy id instead. */
 export const readFileRef = (value: unknown): FileRef | undefined =>
   Option.getOrUndefined(decodeFileRef(value));
+
+/** A local handoff can be pending without an assigned document or version. */
+export const FileDelivery = Schema.Struct({
+  operationId: Schema.NonEmptyString.check(Schema.isMaxLength(128)),
+  state: Schema.Literals(["pending", "confirmed", "failed"]),
+  reason: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(128))),
+  message: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(1024))),
+  sent: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
+});
+export type FileDelivery = typeof FileDelivery.Type;
+const decodeDelivery = Schema.decodeUnknownOption(FileDelivery);
+
+export function publicationMetadata(value: {
+  delivery?: unknown;
+  sourcePath?: unknown;
+  fileRef?: unknown;
+}) {
+  const delivery = Option.getOrUndefined(decodeDelivery(value.delivery));
+  const fileRef = readFileRef(value.fileRef);
+  return {
+    ...(delivery && { delivery }),
+    ...(fileRef && { fileRef }),
+    ...((delivery?.state === "pending" ||
+      (delivery?.state === "confirmed" && fileRef?.delivery === "confirmed")) &&
+      typeof value.sourcePath === "string" &&
+      value.sourcePath.length <= 4096 && { sourcePath: value.sourcePath }),
+  };
+}

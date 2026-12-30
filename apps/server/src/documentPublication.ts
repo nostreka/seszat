@@ -1,5 +1,34 @@
-import { OrchestratorMcpClientRequestId, OrchestratorMcpFailure } from "@seszat/contracts";
+import {
+  FileDelivery,
+  FileRef,
+  OrchestratorMcpClientRequestId,
+  OrchestratorMcpFailure,
+} from "@seszat/contracts";
+import { HostFileService } from "./HostExtension.ts";
+import type { Caller } from "./mcp/threadAccess.ts";
+import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+
+export const publicationContext = Effect.fn("publicationContext")(function* ({
+  caller,
+  threads,
+}: Caller) {
+  const parentThreadId = caller?.lineage?.parentThreadId;
+  if (!caller?.activeRunId || !(yield* HostFileService)) return { parentThreadId };
+  const messageId = yield* threads
+    .getThreadRecords(caller.id, ["runs"], { runIds: [caller.activeRunId] })
+    .pipe(
+      Effect.map(({ runs }) => runs[0]?.userMessageId),
+      Effect.orElseSucceed(() => undefined),
+    );
+  return { parentThreadId, messageId };
+});
+
+export const publicationResultFields = {
+  fileRef: Schema.optionalKey(FileRef),
+  delivery: Schema.optionalKey(FileDelivery),
+  sourcePath: Schema.optionalKey(Schema.String),
+};
 
 export const publicationFields = {
   scope: Schema.optional(Schema.Trim.check(Schema.isMinLength(1), Schema.isMaxLength(240))),

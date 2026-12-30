@@ -1,4 +1,4 @@
-import { publicationFields } from "../../../documentPublication.ts";
+import { publicationFields, publicationResultFields } from "../../../documentPublication.ts";
 import { OrchestratorMcpFailure } from "@seszat/contracts";
 import {
   HTML_RENDER_COLUMN_WIDTH,
@@ -91,6 +91,7 @@ const HtmlRenderTool = Tool.make(HTML_RENDER_TOOL_NAME, {
   }),
   success: Schema.Struct({
     htmlRender: Schema.Struct({
+      ...publicationResultFields,
       attachmentId: Schema.String,
       fileId: Schema.String,
       version: Schema.Int,

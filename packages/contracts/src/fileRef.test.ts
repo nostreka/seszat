@@ -75,6 +75,22 @@ describe("fileRef", () => {
     expect(JSON.stringify(command)).not.toContain("fileRef");
   });
 
+  it("keeps a selection apart from the status a client cannot set", () => {
+    const reuse = { itemId: "doc1", revisionId: "r1" };
+    const delivery = { operationId: "operation", state: "pending", sent: 1 };
+    for (const attachment of [file, image]) {
+      expect(
+        Schema.decodeUnknownSync(ChatAttachmentInput)({ ...attachment, forwarded: true }),
+      ).toMatchObject({ forwarded: true });
+      const current = { ...attachment, reuse, delivery };
+      expect(Schema.decodeUnknownSync(ChatAttachmentInput)({ ...current, fileRef })).toEqual({
+        ...attachment,
+        reuse,
+      });
+      expect(encode(decode(current))).toEqual(current);
+    }
+  });
+
   it("advertises its version, and an older server advertises none", () => {
     const capabilities = Schema.decodeUnknownSync(ExecutionEnvironmentCapabilities);
     expect(capabilities({ fileRefVersion: 1 }).fileRefVersion).toBe(1);

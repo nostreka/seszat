@@ -17,6 +17,10 @@ const COLON = `${SPACE}:${SPACE}`;
 const KEYS = "(?:version|spaceId|itemId|revisionId|currentRevisionId|origin|delivery|projectId)";
 const member = (key: string) => `${key}${QUOTE}${COLON}${VALUE}`;
 
+const SOURCE_PATH = new RegExp(
+  String.raw`(?<before>,${SPACE})?(?<!\\)(?<q>\\*)"${member("sourcePath")}(?<after>${SPACE},)?`,
+  "g",
+);
 /** `"fileRef": {…}`, also cut short or with its middle left out. */
 const NAMED_REF = new RegExp(
   String.raw`(?<before>,${SPACE})?(?<!\\)(?<q>\\*)"fileRef${QUOTE}${COLON}\{` +
@@ -112,11 +116,12 @@ function makeIntactCheck(text: string) {
 
 /** Tool text without its file references; all other text stays exactly as it was. */
 export function withoutFileRefText(text: string): string {
-  if (!/fileRef|evisionId|delivery|projectId/.test(text)) return text;
-  const unnamed = text.replace(NAMED_REF, (...match) => {
+  if (!/fileRef|evisionId|delivery|projectId|sourcePath/.test(text)) return text;
+  const removeMember = (...match: unknown[]) => {
     const { before, after } = match.at(-1) as { before?: string; after?: string };
     return before !== undefined && after !== undefined ? "," : "";
-  });
+  };
+  const unnamed = text.replace(SOURCE_PATH, removeMember).replace(NAMED_REF, removeMember);
   const isIntact = makeIntactCheck(unnamed);
   return unnamed.replace(CUT_REF, (matched, ...match) => {
     const { cut, q } = match.at(-1) as { cut?: string; q: string };
@@ -141,7 +146,9 @@ export function withoutFileRefText(text: string): string {
 export function withoutFileRefs<T>(value: T, inTool = false): T {
   if (typeof value === "string") {
     if (!inTool) return value;
-    const parsed = value.includes("fileRef") ? Option.getOrUndefined(decodeJson(value)) : undefined;
+    const parsed = /fileRef|sourcePath|operationId|reuse/.test(value)
+      ? Option.getOrUndefined(decodeJson(value))
+      : undefined;
     if (!Predicate.isObjectOrArray(parsed)) return withoutFileRefText(value) as T;
     const kept = withoutFileRefs(parsed, true);
     return kept === parsed ? value : (JSON.stringify(kept) as T);
@@ -155,7 +162,13 @@ export function withoutFileRefs<T>(value: T, inTool = false): T {
   const tool = inTool || type === "dynamic_tool" || type === "command_execution";
   const entries = Object.entries(value);
   const kept = entries
-    .filter(([key]) => key !== "fileRef")
+    .filter(
+      ([key, entry]) =>
+        key !== "fileRef" &&
+        key !== "reuse" &&
+        key !== "sourcePath" &&
+        !(key === "delivery" && Predicate.isObject(entry) && "operationId" in entry),
+    )
     .map(([key, entry]) => [key, withoutFileRefs(entry, tool)] as const);
   return kept.length < entries.length ||
     kept.some(([key, entry]) => entry !== (value as Record<string, unknown>)[key])
