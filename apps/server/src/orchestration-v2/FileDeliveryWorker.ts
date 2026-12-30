@@ -15,6 +15,7 @@ import { deliverFile, type DeliveryFile, type DeliveryResult } from "../fileDeli
 import { htmlDeliveryFile } from "../htmlRender/HtmlRender.ts";
 import { publications } from "../mcp/toolkits/attachment/publications.ts";
 import { forkParked } from "../serverActivation.ts";
+import { importHistory } from "./FileHistory.ts";
 import { pendingPublication } from "./deliveryItems.ts";
 import { EventSinkV2 } from "./EventSink.ts";
 import { ProjectionStoreV2 } from "./ProjectionStore.ts";
@@ -79,6 +80,10 @@ export const updateDeliveries = Effect.fn("fileDelivery.update")(function* () {
                 id: file.id,
                 name: file.name,
                 mimeType: file.mimeType,
+                messageId:
+                  item?.type === "user_input_request" && item.questionAnswer
+                    ? `async-answer:${item.questionAnswer.requestId}`
+                    : undefined,
                 reuse: "reuse" in file ? file.reuse : undefined,
               }).pipe(Effect.asVoid);
             },
@@ -194,11 +199,24 @@ export const updateDeliveries = Effect.fn("fileDelivery.update")(function* () {
   );
 });
 
-export const startFileDelivery = forkParked(
-  Effect.forever(
-    updateDeliveries().pipe(
-      Effect.catch(() => Effect.logWarning("Could not read file deliveries. Will retry.")),
-      Effect.andThen(Effect.sleep("1 second")),
+export const startFileDelivery = Effect.all(
+  [
+    forkParked(
+      Effect.forever(
+        importHistory().pipe(
+          Effect.catch(() => Effect.succeed(false)),
+          Effect.flatMap((more) => Effect.sleep(more ? "1 second" : "1 minute")),
+        ),
+      ),
     ),
-  ),
+    forkParked(
+      Effect.forever(
+        updateDeliveries().pipe(
+          Effect.catch(() => Effect.logWarning("Could not read file deliveries. Will retry.")),
+          Effect.andThen(Effect.sleep("1 second")),
+        ),
+      ),
+    ),
+  ],
+  { discard: true },
 );

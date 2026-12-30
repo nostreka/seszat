@@ -21,7 +21,7 @@ import { FetchHttpClient } from "effect/http";
 import * as SqlClient from "effect/sql/SqlClient";
 import { layerWithRegistry } from "../../testkit/ProviderReplayHarness.ts";
 import { HostFileService } from "../HostExtension.ts";
-import { createAttachmentId } from "../attachmentStore.ts";
+import { createAttachmentId, createDeterministicAttachmentId } from "../attachmentStore.ts";
 import { operationFor } from "../fileDelivery.ts";
 import { publications } from "../mcp/toolkits/attachment/publications.ts";
 import { ServerConfig } from "../config.ts";
@@ -29,6 +29,7 @@ import { scratchFolders } from "../peer/RemoteDelegation.testkit.ts";
 import { layerMemory } from "../persistence/Sqlite.ts";
 import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
 import { EventSinkV2 } from "./EventSink.ts";
+import { importHistory } from "./FileHistory.ts";
 import { updateDeliveries } from "./FileDeliveryWorker.ts";
 import { OrchestratorV2 } from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -374,4 +375,183 @@ it.effect(
       Effect.provideService(FetchHttpClient.Fetch, bridge),
     );
   },
+);
+
+it.effect(
+  "resumes archived history without editing messages or redelivering refused versions",
+  () => {
+    let phase = 0;
+    const accepted = new Map<string, unknown>();
+    const writes: URLSearchParams[] = [];
+    const bridge: typeof fetch = async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/files/deliveries")
+        return Response.json({ enabled: true, ...(phase && { history: true }) });
+      if (phase === 2) throw new Error("offline");
+      const operationId = url.pathname.split("/").at(-1)!;
+      if (accepted.has(operationId)) return Response.json(accepted.get(operationId));
+      if (init?.method !== "PUT") return new Response(null, { status: 404 });
+      await new Response(init.body).arrayBuffer();
+      writes.push(url.searchParams);
+      const revisionId = "r" + writes.length;
+      const result = {
+        operationId,
+        state: "confirmed",
+        fileRef: {
+          version: 1,
+          spaceId: "personal",
+          origin: "file",
+          delivery: "confirmed",
+          itemId: url.searchParams.get("itemId") ?? "doc" + revisionId,
+          revisionId,
+          currentRevisionId: revisionId,
+        },
+      };
+      accepted.set(operationId, result);
+      if (phase === 1) {
+        phase = 2;
+        throw new Error("lost acknowledgement");
+      }
+      return Response.json(result);
+    };
+    return Effect.gen(function* () {
+      const { threadId, messageId, created } = yield* createThread;
+      const fs = yield* FileSystem.FileSystem;
+      const { attachmentsDir, stateDir } = yield* ServerConfig;
+      const sql = yield* SqlClient.SqlClient;
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const doc = () => ({
+        type: "file" as const,
+        id: ChatAttachmentId.make(createAttachmentId(threadId, "pdf")!),
+        name: "a/b.pdf",
+        mimeType: "application/pdf",
+        sizeBytes: 4,
+      });
+      const pdf = doc(),
+        lost = doc(),
+        denied = doc(),
+        removed = doc(),
+        forwarded = doc();
+      yield* (yield* OrchestratorV2).dispatch({
+        ...created,
+        type: "message.dispatch",
+        commandId: CommandId.make("send"),
+        messageId,
+        text: "https://example.org/other.pdf",
+        attachments: [pdf, lost, denied, removed, { ...forwarded, forwarded: true }],
+        dispatchMode: { type: "defer_start" },
+      });
+      const published = yield* publish(threadId, false);
+      yield* fs.makeDirectory(attachmentsDir, { recursive: true });
+      for (const id of [pdf.id, denied.id, removed.id, forwarded.id, published.id])
+        yield* fs.writeFileString(attachmentsDir + "/" + id + ".pdf", "data");
+      const pages = [1, 2, 3].map(() => ({
+        attachmentId: createAttachmentId(threadId, "html")!,
+        bootstrapStart: 0,
+        bootstrapLength: 1,
+      }));
+      for (const page of [pages[0]!, pages[2]!])
+        yield* fs.writeFileString(attachmentsDir + "/" + page.attachmentId + ".html", "page");
+      yield* fs.makeDirectory(stateDir + "/html-versions", { recursive: true });
+      yield* fs.writeFileString(
+        stateDir +
+          "/html-versions/" +
+          createDeterministicAttachmentId(threadId, threadId) +
+          ".json",
+        JSON.stringify({ threadId, files: [pages] }),
+      );
+      yield* sql`UPDATE orchestration_v2_projection_threads SET archived_at=updated_at`;
+      yield* sql`DELETE FROM file_delivery_items`;
+      const read = store.getThreadRecords(threadId, ["messages", "turnItems"]);
+      const original = yield* read;
+      for (const [file, reason] of [
+        [denied, "access"],
+        [removed, "deleted"],
+      ] as const) {
+        const operationId = operationFor(threadId, file.id);
+        accepted.set(operationId, { operationId, state: "failed", reason });
+      }
+      yield* importHistory(0);
+      expect(writes).toHaveLength(0);
+      phase = 1;
+      yield* sql`UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.ownerSubject','other')`;
+      yield* importHistory(1);
+      expect(writes).toHaveLength(0);
+      yield* sql`UPDATE orchestration_v2_projection_threads SET payload_json=json_remove(payload_json,'$.ownerSubject')`;
+      yield* importHistory(1);
+      expect(writes).toHaveLength(1);
+      yield* importHistory(70000);
+      expect(writes).toHaveLength(1);
+      phase = 3;
+      yield* importHistory(140000);
+      const counts = sql`SELECT imported,pending,unavailable,excluded FROM file_history`;
+      expect(yield* counts).toEqual([{ imported: 3, pending: 1, unavailable: 2, excluded: 2 }]);
+      expect(writes).toHaveLength(3);
+      // Rebuild progress after restart. The middle copy is now available.
+      yield* sql`DELETE FROM file_history`;
+      yield* fs.writeFileString(attachmentsDir + "/" + pages[1]!.attachmentId + ".html", "middle");
+      yield* importHistory(150000);
+      expect(writes.map((q) => q.get("attachmentId"))).toEqual([
+        pdf.id,
+        published.id,
+        ...pages.map((p) => p.attachmentId),
+      ]);
+      expect(writes[0]!.get("history")).toBe("1");
+      expect(writes[0]!.get("name")).toBe("a b.pdf");
+      expect(writes[0]!.get("messageId")).toBe(messageId);
+      expect(writes[3]!.get("baseRevisionId")).toBe("r3");
+      expect(writes[4]!.get("baseRevisionId")).toBe("r4");
+      expect(writes.slice(3).map((q) => q.get("itemId"))).toEqual(["docr3", "docr3"]);
+      expect(accepted.get(operationFor(threadId, pages[2]!.attachmentId))).toMatchObject({
+        fileRef: { itemId: "docr3", currentRevisionId: "r5" },
+      });
+      yield* fs.writeFileString(attachmentsDir + "/" + lost.id + ".pdf", "data");
+      yield* importHistory(4000000);
+      expect(yield* counts).toEqual([{ imported: 6, pending: 0, unavailable: 0, excluded: 2 }]);
+      expect(writes).toHaveLength(6);
+      expect(yield* read).toEqual(original);
+    }).pipe(
+      Effect.provide(layer),
+      Effect.provideService(HostFileService, () => ({
+        url: "http://127.0.0.1:1234",
+        token: "test",
+      })),
+      Effect.provideService(FetchHttpClient.Fetch, bridge),
+    );
+  },
+);
+
+it.effect(
+  "resumes a batch after restart, skips deleted threads and notices older client writes",
+  () =>
+    Effect.gen(function* () {
+      yield* createThread;
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<33)
+      INSERT INTO orchestration_v2_projection_threads
+        (thread_id,title,default_provider,provider_instance_id,runtime_mode,interaction_mode,
+         created_at,updated_at,deleted_at,payload_json)
+      SELECT 'old-'||i,title,default_provider,provider_instance_id,runtime_mode,interaction_mode,
+        created_at,updated_at,CASE WHEN i=33 THEN updated_at END,json_set(payload_json,'$.id','old-'||i)
+      FROM orchestration_v2_projection_threads,n WHERE thread_id='files'`;
+      expect(yield* importHistory(1)).toBe(true);
+      expect(yield* sql`SELECT count(*) n FROM file_history`).toEqual([{ n: 32 }]);
+      expect(yield* importHistory(2)).toBe(false);
+      expect(yield* sql`SELECT count(*) n FROM file_history`).toEqual([{ n: 33 }]);
+      expect(yield* sql`SELECT * FROM file_history WHERE thread_id='old-33'`).toEqual([]);
+      yield* sql`UPDATE orchestration_v2_projection_threads SET updated_at='2026-01-02T00:00:00Z' WHERE thread_id='old-4'`;
+      yield* importHistory(70000);
+      expect(yield* sql`SELECT thread_id FROM file_history WHERE checked=70000`).toEqual([
+        { thread_id: "old-4" },
+      ]);
+    }).pipe(
+      Effect.provide(layer),
+      Effect.provideService(HostFileService, () => ({
+        url: "http://127.0.0.1:1234",
+        token: "test",
+      })),
+      Effect.provideService(FetchHttpClient.Fetch, async () =>
+        Response.json({ enabled: true, history: true }),
+      ),
+    ),
 );

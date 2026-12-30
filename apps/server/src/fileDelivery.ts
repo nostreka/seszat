@@ -15,6 +15,7 @@ import {
 
 export interface DeliveryCaller {
   readonly threadId: ThreadId;
+  readonly history?: boolean;
   readonly messageId?: string | undefined;
   readonly parentThreadId?: string | null | undefined;
 }
@@ -35,7 +36,10 @@ export interface DeliveryResult {
 }
 
 const Answer = Schema.Struct({ ...FileDelivery.fields, fileRef: Schema.optionalKey(FileRef) });
-const Support = Schema.Struct({ enabled: Schema.Boolean });
+const Support = Schema.Struct({
+  enabled: Schema.Boolean,
+  history: Schema.optionalKey(Schema.Boolean),
+});
 
 // The bridge restarts independently. Never carry its credentials across requests or redirects.
 const request = Effect.fn("fileDelivery.request")(
@@ -79,12 +83,14 @@ const request = Effect.fn("fileDelivery.request")(
 
 export const deliveryEnabled = Effect.fn("fileDelivery.support")(function* (
   caller: DeliveryCaller,
+  history = false,
 ) {
   if (!(yield* HostFileService)) return false;
-  const response = yield* request(caller, "");
+  const response = yield* request(caller, history ? "?history=1" : "");
   if (response.status === 404) return false;
   if (response.status !== 200) return yield* Effect.fail("offline");
-  return (yield* HttpClientResponse.schemaBodyJson(Support)(response)).enabled;
+  const support = yield* HttpClientResponse.schemaBodyJson(Support)(response);
+  return support.enabled && (!history || support.history === true);
 });
 
 export const operationFor = (threadId: ThreadId, id: string) =>
@@ -116,7 +122,7 @@ export const deliverFile = Effect.fn("fileDelivery.deliver")(function* (
   file: DeliveryFile,
   wait = false,
 ) {
-  if (!(yield* deliveryEnabled(caller))) return undefined;
+  if (!(yield* deliveryEnabled(caller, caller.history))) return undefined;
   const { threadId } = caller;
   const operationId = operationFor(threadId, file.id);
   const failed = (reason: string): DeliveryResult => ({
@@ -144,14 +150,18 @@ export const deliverFile = Effect.fn("fileDelivery.deliver")(function* (
     FileSystem.FileSystem
   > {
     // Walk only the requested publication's own history. An existing operation is authoritative,
-    // including a refusal or deletion. A missing local copy starts a new document at its successor.
+    // including a refusal or deletion. Only a live publication may start fresh after a gap.
     const missing: Array<{ source: DeliveryFile; path: string }> = [];
     const seen = new Set<string>();
     let source = file;
     let answer = yield* status(operationId);
     while (!answer) {
       const path = yield* retainedPath(attachmentsDir, source.id);
-      if (path === undefined && missing.length) break;
+      if (path === undefined && missing.length) {
+        if (caller.history)
+          return { delivery: { operationId, state: "pending", reason: "waiting_for_base" } };
+        break;
+      }
       if (!path) return failed(missing.length ? "missing_base" : "missing");
       missing.push({ source, path });
       if (!source.revisionOf) break;
@@ -164,8 +174,13 @@ export const deliverFile = Effect.fn("fileDelivery.deliver")(function* (
       source = previous;
     }
     for (const { source, path } of missing.reverse()) {
-      const query: Record<string, string> = { name: source.name, mime: source.mimeType };
+      const query: Record<string, string> = {
+        name: source.name.replace(/[\\/\p{Cc}]+/gu, " ").trim() || "File",
+        mime: source.mimeType,
+        attachmentId: source.id,
+      };
       const messageId = source.messageId ?? (source === file ? caller.messageId : undefined);
+      if (caller.history) query.history = "1";
       if (messageId) query.messageId = messageId;
       if (source.reuse) {
         query.reuseItemId = source.reuse.itemId;
