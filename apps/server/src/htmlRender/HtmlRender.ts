@@ -608,6 +608,17 @@ function pageDelivery(versions: (typeof FileIndex.Type.files)[number], n: number
   };
 }
 
+export const htmlHistory = Effect.fn("HtmlRender.history")(function* (threadId: ThreadId) {
+  const load = makeIndex(
+    (yield* ServerConfig.ServerConfig).stateDir,
+    yield* Path.Path,
+    yield* FileSystem.FileSystem,
+  );
+  return (yield* load(threadId)).files.flatMap((versions) =>
+    versions.map((_, n) => pageDelivery(versions, n)),
+  );
+});
+
 export const htmlDeliveryFile = Effect.fn("HtmlRender.deliveryFile")(function* (
   threadId: ThreadId,
   id: string,
