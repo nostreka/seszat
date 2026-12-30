@@ -13,3 +13,12 @@ it("keeps independent work in scope after PR handoff in both prompt paths", () =
     assert.notMatch(prompt, /otherwise end your turn|watch it: end your turn/i);
   }
 });
+
+it("distinguishes an attachment from confirmed storage with either owner prompt path", () => {
+  for (const sessionCarriesInstructions of [true, false]) {
+    const prompt = buildRuntimeInstructions({ harness: "test", sessionCarriesInstructions });
+    assert.match(prompt, /seszat_document_list.*latest revisionId as revisionOf/);
+    assert.match(prompt, /Only delivery.state confirmed.*temporary local access/);
+    assert.notMatch(prompt, /Link every other file/);
+  }
+});
