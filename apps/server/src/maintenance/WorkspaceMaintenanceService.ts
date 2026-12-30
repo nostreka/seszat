@@ -2,6 +2,7 @@
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
+import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodeTimers from "node:timers/promises";
 import {
@@ -212,6 +213,8 @@ export interface WorkspaceMaintenanceServiceShape {
     readonly apply: boolean;
     /** Background maintenance only owns checkouts inside this Seszat home. */
     readonly managedOnly?: boolean;
+    /** Optional local process reader for the managed CLI dry run only. */
+    readonly previewSocketPath?: string | undefined;
     /** Looks only at the managed folders whose threads all gave their files up. */
     readonly discardedOnly?: boolean;
     readonly retention?: ManagedRetention;
@@ -584,14 +587,78 @@ const scanLinuxProc = (ownUid: number) => {
   });
 };
 
+interface LinuxPreview {
+  readonly socketPath: string;
+  readonly worktrees: string;
+  readonly scratch: string;
+}
+
+interface LinuxScanOptions {
+  readonly uid?: number;
+  readonly directScan?: Effect.Effect<LinuxDirectProcessSnapshot, WorkspaceMaintenanceError>;
+  readonly preview?: LinuxPreview;
+}
+
+const decodePreview = Schema.decodeUnknownSync(
+  Schema.fromJsonString(
+    Schema.Struct({
+      version: Schema.Literal(1),
+      uid: Schema.Number,
+      worktrees: Schema.String,
+      scratch: Schema.String,
+      busy: Schema.Array(Schema.String),
+    }),
+  ),
+  { onExcessProperty: "error" },
+);
+
+const canonical = (path: string) =>
+  path.startsWith("/") && !path.includes("\0") && !UNRESOLVED_PATH.test(path);
+
+// The socket supplements a partial /proc scan with busy managed folders. Never
+// send process information or accept an answer for another UID or Seszat home.
+const readPreview = (preview: LinuxPreview, uid: number) =>
+  Effect.tryPromise(async (signal) => {
+    const { socketPath, worktrees, scratch } = preview;
+    if (![socketPath, worktrees, scratch].every(canonical)) throw new Error("Invalid preview path");
+    const socket = NodeNet.createConnection({
+      path: socketPath,
+      signal: AbortSignal.any([
+        signal,
+        AbortSignal.timeout(Duration.toMillis(PROCESS_SCAN_TIMEOUT)),
+      ]),
+    });
+    try {
+      const chunks: Buffer[] = [];
+      let size = 0;
+      for await (const chunk of socket) {
+        size += chunk.length;
+        if (size > 1024 * 1024) throw new Error("Oversized preview");
+        chunks.push(chunk);
+      }
+      const report = decodePreview(
+        new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)),
+      );
+      if (
+        report.uid !== uid ||
+        report.worktrees !== worktrees ||
+        report.scratch !== scratch ||
+        report.busy.length > MAX_LINUX_OPEN_FILES ||
+        !report.busy.every(
+          (path) =>
+            canonical(path) && (path.startsWith(`${worktrees}/`) || path.startsWith(`${scratch}/`)),
+        )
+      ) {
+        throw new Error("Mismatched preview");
+      }
+      return report.busy;
+    } finally {
+      socket.destroy();
+    }
+  }).pipe(Effect.option);
+
 export const readLinuxProcessCwds = Effect.fn("WorkspaceMaintenance.readLinuxProcessCwds")(
-  function* (
-    runner: ProcessRunner.ProcessRunner["Service"],
-    options?: {
-      readonly uid?: number;
-      readonly directScan?: Effect.Effect<LinuxDirectProcessSnapshot, WorkspaceMaintenanceError>;
-    },
-  ) {
+  function* (runner: ProcessRunner.ProcessRunner["Service"], options?: LinuxScanOptions) {
     const ownUid = options?.uid ?? process.getuid?.();
     if (ownUid === undefined) {
       return {
@@ -614,6 +681,18 @@ export const readLinuxProcessCwds = Effect.fn("WorkspaceMaintenance.readLinuxPro
         cwds: direct.success.paths,
         reason: null,
       } satisfies ProcessCwdSnapshot;
+    }
+
+    if (options?.preview) {
+      const busy = yield* readPreview(options.preview, ownUid);
+      return Option.isSome(busy)
+        ? { available: true, cwds: [...direct.success.paths, ...busy.value], reason: null }
+        : {
+            available: false,
+            cwds: [],
+            reason:
+              "The managed preview process socket was unavailable or returned an invalid scan.",
+          };
     }
 
     const privileged = yield* runner
@@ -722,10 +801,11 @@ const readMacProcessCwds = Effect.fn("WorkspaceMaintenance.readMacProcessCwds")(
 export const readHostProcessCwds = Effect.fn("WorkspaceMaintenance.readHostProcessCwds")(function* (
   platform: NodeJS.Platform,
   runner: ProcessRunner.ProcessRunner["Service"],
+  linux?: LinuxScanOptions,
 ) {
   if (platform === "linux" || platform === "darwin") {
     const snapshot = yield* platform === "linux"
-      ? readLinuxProcessCwds(runner)
+      ? readLinuxProcessCwds(runner, linux)
       : readMacProcessCwds(runner);
     if (!snapshot.available) return snapshot;
     // A nested mount protects its containing workspace just like an open file.
@@ -2424,7 +2504,17 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
         ),
       );
       discovery.warnings.push(...referenceWarnings);
-      const snapshot = yield* input.apply ? processCwds : previewStep(processCwds);
+      const scan =
+        !input.apply && input.managedOnly && input.previewSocketPath
+          ? readHostProcessCwds(platform, processRunner, {
+              preview: {
+                socketPath: input.previewSocketPath,
+                worktrees: managedRoot,
+                scratch: yield* realPathOr(configuredScratchRoot),
+              },
+            })
+          : processCwds;
+      const snapshot = yield* input.apply ? processCwds : previewStep(scan);
       const processes = {
         ...snapshot,
         cwds: [

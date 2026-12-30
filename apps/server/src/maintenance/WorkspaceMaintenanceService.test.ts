@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { link } from "node:fs/promises";
+import * as NodeNet from "node:net";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -1856,4 +1857,107 @@ it.effect("ignores benign Linux FUSE stat warnings in sudo lsof fallback while r
     );
     expect(rejectedNonZero.available).toBe(false);
   }),
+);
+
+it.effect(
+  "reads Linux managed-storage preview socket on incomplete /proc, validates strictly, merges direct paths and preserves mounts",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "wm-sock-" });
+        const socketPath = path.join(dir, "p.sock");
+
+        const directIncomplete = Effect.succeed({
+          paths: ["/direct/cwd"],
+          inaccessibleFiles: ["/proc/999/fd"],
+        });
+        const directComplete = Effect.succeed({
+          paths: ["/direct/only"],
+          inaccessibleFiles: [],
+        });
+
+        const runner: ProcessRunner.ProcessRunner["Service"] = {
+          run: () => Effect.die("Preview must not fall back to sudo"),
+        };
+        const roots = { worktrees: "/managed/worktrees", scratch: "/managed/scratch" };
+        const preview = { socketPath, ...roots };
+        const options = { uid: 1000, directScan: directIncomplete, preview };
+        const valid = {
+          version: 1,
+          uid: 1000,
+          ...roots,
+          busy: ["/managed/worktrees/prepared/a", "/managed/scratch/b"],
+        };
+        let response: string | Buffer = JSON.stringify(valid);
+        let receivedBytes = 0;
+        const server = yield* Effect.acquireRelease(
+          Effect.tryPromise(
+            () =>
+              new Promise<NodeNet.Server>((resolve, reject) => {
+                const srv = NodeNet.createServer((socket) => {
+                  socket.on("data", (chunk) => {
+                    receivedBytes += chunk.length;
+                  });
+                  socket.on("error", () => {});
+                  socket.end(response);
+                });
+                srv.once("error", reject);
+                srv.listen(socketPath, () => resolve(srv));
+              }),
+          ),
+          (srv) =>
+            Effect.promise(
+              () =>
+                new Promise<void>((resolve) => {
+                  srv.close(() => resolve());
+                }),
+            ),
+        );
+        expect(server.listening).toBe(true);
+
+        const complete = yield* WorkspaceMaintenanceService.readLinuxProcessCwds(runner, {
+          ...options,
+          directScan: directComplete,
+          preview: { ...preview, socketPath: "missing" },
+        });
+        expect(complete.cwds).toEqual(["/direct/only"]);
+        const scan = WorkspaceMaintenanceService.readLinuxProcessCwds(runner, options);
+        expect(yield* scan).toEqual({
+          available: true,
+          cwds: ["/direct/cwd", ...valid.busy],
+          reason: null,
+        });
+        if (process.platform === "linux") {
+          const host = yield* WorkspaceMaintenanceService.readHostProcessCwds(
+            "linux",
+            runner,
+            options,
+          );
+          expect(host.cwds).toContain("/");
+          expect(host.cwds).toContain(valid.busy[0]);
+        }
+        response = JSON.stringify({ ...valid, busy: [] });
+        expect((yield* scan).cwds).toEqual(["/direct/cwd"]);
+        for (const invalid of [
+          "",
+          "{",
+          Buffer.from([0xff]),
+          JSON.stringify({ ...valid, version: 2 }),
+          JSON.stringify({ ...valid, uid: 1001 }),
+          JSON.stringify({ ...valid, worktrees: "/other" }),
+          JSON.stringify({ ...valid, scratch: "/other" }),
+          JSON.stringify({ ...valid, extra: true }),
+          JSON.stringify({ ...valid, busy: ["/managed/scratch/../other"] }),
+          JSON.stringify({ ...valid, busy: ["/outside"] }),
+          JSON.stringify({ ...valid, busy: [123] }),
+          JSON.stringify({ ...valid, busy: [`/managed/scratch/${"a".repeat(1024 * 1024)}`] }),
+        ]) {
+          response = invalid;
+          expect(yield* scan).toMatchObject({ available: false, cwds: [] });
+        }
+        expect(receivedBytes).toBe(0);
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
 );

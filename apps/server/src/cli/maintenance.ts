@@ -192,6 +192,7 @@ export const maintenanceCommand = Command.make("maintenance", {
           return yield* (yield* WorkspaceMaintenanceService).run({
             apply: false,
             managedOnly: true,
+            previewSocketPath: process.env.SESZAT_MAINTENANCE_PREVIEW_SOCKET,
             measureGenerated: true,
             measureMs: PROPOSED_MEASURE_MS,
             ...(proposed.managedRetention && { retention: proposed.managedRetention }),
