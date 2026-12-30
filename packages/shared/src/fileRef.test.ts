@@ -35,12 +35,18 @@ describe("file references", () => {
     const keys = [
       legacyFileKey("s1", "attachment", "a"),
       legacyFileKey("s2", "attachment", "a"),
-      legacyFileKey("s1", "saved", "a"),
+      legacyFileKey("s1", "html", "a"),
       legacyFileKey("s1", "attachment", "A"),
       legacyFileKey('s1","attachment', "attachment", "a"),
     ];
     expect(new Set(keys).size).toBe(keys.length);
-    expect(legacyFileRef({ spaceId: "s1", origin: "saved", legacyId: "a" }).itemId).toBe(keys[2]);
+    expect(legacyFileRef({ spaceId: "s1", origin: "html", legacyId: "a" }).itemId).toBe(keys[2]);
+  });
+
+  it.each(["saved", "file"] as const)("keeps the catalog id of a %s item", (origin) => {
+    expect(
+      legacyFileRef({ spaceId: "s1", origin, legacyId: "doc 1", revisionId: "r1" }),
+    ).toMatchObject({ spaceId: "s1", itemId: "doc 1", revisionId: "r1", delivery: "unknown" });
   });
 
   it("groups pages by their explicit chain only", () => {

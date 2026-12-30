@@ -8,13 +8,16 @@ import {
 import type { HtmlRenderReference } from "./htmlRender.ts";
 
 /**
- * Stable key for a file that predates `fileRef`. Only the exact id counts: files with the same
+ * Stable key for an attachment or HTML page that predates `fileRef`. Only the exact id counts: files with the same
  * name or content stay separate, and so does the same id in another Space.
  */
-export const legacyFileKey = (spaceId: string, origin: FileRefOrigin, legacyId: string) =>
+export const legacyFileKey = (spaceId: string, origin: "attachment" | "html", legacyId: string) =>
   `legacy:${JSON.stringify([spaceId, origin, legacyId])}`;
 
-/** Nothing recorded whether a legacy file was delivered, so its delivery stays unknown. */
+/**
+ * Saved and catalog files already have an item id, which stays as it is so reads by it still work.
+ * Nothing recorded whether a legacy file was delivered, so its delivery stays unknown.
+ */
 export function legacyFileRef(input: {
   readonly spaceId: string;
   readonly origin: FileRefOrigin;
@@ -22,14 +25,18 @@ export function legacyFileRef(input: {
   readonly revisionId?: string;
   readonly currentRevisionId?: string;
 }): FileRef {
+  const { origin } = input;
   const revisionId = input.revisionId ?? input.legacyId;
   return {
     version: FILE_REF_VERSION,
     spaceId: input.spaceId,
-    itemId: legacyFileKey(input.spaceId, input.origin, input.legacyId),
+    itemId:
+      origin === "attachment" || origin === "html"
+        ? legacyFileKey(input.spaceId, origin, input.legacyId)
+        : input.legacyId,
     revisionId,
     currentRevisionId: input.currentRevisionId ?? revisionId,
-    origin: input.origin,
+    origin,
     delivery: "unknown",
   };
 }

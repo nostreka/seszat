@@ -493,6 +493,24 @@ it.effect("reads stored file references for the owner and hides them from the gu
     const events = yield* guestShares.stream(session);
     // Claude keeps a result as JSON text.
     const during = yield* tool("item:ref-during", [{ type: "text", text: JSON.stringify(result) }]);
+    const wrapped = `Output:\n${JSON.stringify(result)}\nDone`;
+    const command = yield* writeItem("item:ref-command", {
+      type: "command_execution",
+      status: "completed",
+      input: "show page",
+      output: wrapped,
+    });
+    const cut = yield* tool("item:ref-cut", wrapped.slice(0, wrapped.indexOf("doc1") + 2));
+    const frames = yield* Stream.runCollect(yield* guestShares.commandOutput(session, command));
+    for (const sent of [
+      frames,
+      yield* guestShares.item(session, command),
+      yield* guestShares.item(session, cut),
+    ]) {
+      const shown = JSON.stringify(sent);
+      assert.include(shown, "page-html");
+      assert.notInclude(shown, "private-space");
+    }
     for (const itemId of [before, during]) {
       const stored = yield* orchestrator.getTurnItem({ threadId, itemId });
       assert.isTrue(stored?.type === "dynamic_tool");
