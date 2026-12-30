@@ -1165,6 +1165,10 @@ it.effect("keeps a person who is not the environment owner to their own conversa
     const message = { text: "hi", attachments: [] };
     expect(yield* command("message.dispatch", mine, message)).toBe("ran");
     expect(yield* command("message.dispatch", shared, message)).toBe(threadOwnerOnly);
+    const retry = (threadId: ThreadId) =>
+      call(WS_METHODS.attachmentsRetryDelivery, { threadId, operationId: "operation" });
+    expect(yield* retry(mine)).toBe("ran");
+    expect(yield* retry(shared)).toBe(threadOwnerOnly);
     expect(yield* command("thread.message.react", mine)).toBe("ran");
     expect(yield* command("thread.message.react", shared)).toBe(threadOwnerOnly);
     expect(yield* command("thread.pin", shared)).toBe("ran");

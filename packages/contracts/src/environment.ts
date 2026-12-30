@@ -268,6 +268,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
       absent or another version. */
   fileRefVersion: ForwardCompatibleOptional(PositiveInt),
   fileDeliveryVersion: ForwardCompatibleOptional(PositiveInt),
+  /** Answers `attachments.retryDelivery`; older servers reject the request. */
+  fileDeliveryRetryVersion: ForwardCompatibleOptional(PositiveInt),
   /** Max count-windowed stream chunks a single WebSocket Ack releases when `?ackWindow=<n>` is set. */
   wsAckWindow: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
 });

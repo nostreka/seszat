@@ -7,6 +7,7 @@ import {
   PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
   PROVIDER_SEND_TURN_SUPPORTED_IMAGE_MIME_TYPES,
 } from "./chatAttachment.ts";
+import { FileDelivery } from "./fileRef.ts";
 import { ProjectFaviconPath } from "./project.ts";
 import { ToolActivityNativeAppReference } from "./providerRuntime.ts";
 import { EnvironmentThemeId } from "./server.ts";
@@ -158,6 +159,25 @@ export const AttachmentDeleteInput = Schema.Struct({
   attachmentId: TrimmedNonEmptyString.check(Schema.isMaxLength(256)),
 });
 export type AttachmentDeleteInput = typeof AttachmentDeleteInput.Type;
+
+/** Names a failed delivery by its own operation, never by a path. */
+export const AttachmentRetryDeliveryInput = Schema.Struct({
+  threadId: ThreadId,
+  operationId: FileDelivery.fields.operationId,
+});
+export type AttachmentRetryDeliveryInput = typeof AttachmentRetryDeliveryInput.Type;
+
+/** The delivery is queued again. The thread's records tell how it ends. */
+export const AttachmentRetryDeliveryResult = Schema.Struct({ ok: Schema.Literal(true) });
+export type AttachmentRetryDeliveryResult = typeof AttachmentRetryDeliveryResult.Type;
+
+export class AttachmentRetryDeliveryError extends Schema.TaggedError<AttachmentRetryDeliveryError>()(
+  "AttachmentRetryDeliveryError",
+  {
+    reason: Schema.Literals(["not_found", "not_retryable", "unavailable"]),
+    message: Schema.String,
+  },
+) {}
 
 export class AttachmentUploadSigningKeyError extends Schema.TaggedError<AttachmentUploadSigningKeyError>()(
   "AttachmentUploadSigningKeyError",

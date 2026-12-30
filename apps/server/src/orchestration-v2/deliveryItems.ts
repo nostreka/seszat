@@ -1,15 +1,25 @@
-import type { OrchestrationV2StoredEvent, OrchestrationV2TurnItem } from "@seszat/contracts";
+import type {
+  FileDelivery,
+  OrchestrationV2StoredEvent,
+  OrchestrationV2TurnItem,
+} from "@seszat/contracts";
 import { htmlRenderFromToolItem, publishedFileFromToolItem } from "@seszat/shared/toolOutput";
 import * as Effect from "effect/Effect";
 import type * as SqlClient from "effect/sql/SqlClient";
 
 // A publication may reach the transcript while the host is still unreachable.
-export function pendingPublication(item: OrchestrationV2TurnItem) {
+export const pendingPublication = (item: OrchestrationV2TurnItem) =>
+  publicationWith(item, (delivery) => !delivery || delivery.state === "pending");
+
+export function publicationWith(
+  item: OrchestrationV2TurnItem,
+  matches: (delivery: FileDelivery | undefined, id: string) => boolean,
+) {
   if (item.type !== "dynamic_tool" || item.status !== "completed") return;
   const file = publishedFileFromToolItem(item);
-  if (file && (!file.delivery || file.delivery.state === "pending")) return { publishedFile: file };
+  if (file && matches(file.delivery, file.id)) return { publishedFile: file };
   const page = htmlRenderFromToolItem(item);
-  if (page && (!page.delivery || page.delivery.state === "pending")) return { htmlRender: page };
+  if (page && matches(page.delivery, page.attachmentId)) return { htmlRender: page };
 }
 
 // Commit the work with the accepted send. Uploads, drafts, rejected commands, replayed
@@ -18,6 +28,7 @@ export const trackDeliveries = Effect.fnUntraced(function* (
   sql: SqlClient.SqlClient,
   stored: readonly OrchestrationV2StoredEvent[],
   command?: string,
+  retry = false,
 ) {
   for (const { event, sequence } of stored) {
     const { threadId } = event;
@@ -28,6 +39,7 @@ export const trackDeliveries = Effect.fnUntraced(function* (
         message.createdBy !== "user" ||
         !message.attachments.length ||
         !(
+          retry ||
           command === "thread.create" ||
           command === "message.dispatch" ||
           command === "queued-run.edit"
@@ -38,8 +50,8 @@ export const trackDeliveries = Effect.fnUntraced(function* (
     } else if (event.type === "turn-item.updated") {
       const item = event.payload;
       if (
-        (!event.cleanup && pendingPublication(item)) ||
-        (command === "runtime-request.respond" &&
+        ((retry || !event.cleanup) && pendingPublication(item)) ||
+        ((retry || command === "runtime-request.respond") &&
           item.type === "user_input_request" &&
           item.questionAnswer &&
           Object.values(item.questionAnswer.attachmentsByQuestionId).some((files) => files.length))
