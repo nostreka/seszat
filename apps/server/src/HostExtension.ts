@@ -31,7 +31,7 @@ export class HostPeerLinks extends Context.Reference<() => ReadonlyArray<HostPee
   { defaultValue: () => () => [] },
 ) {}
 
-/** Private loopback endpoint. Its token must not outlive the service. */
+/** Private loopback endpoint for preferences, attachment retention or file deliveries. Its token must not outlive the service. */
 export interface HostSettingsService {
   /** An http://127.0.0.1 origin. */
   readonly url: string;
@@ -46,6 +46,18 @@ export class HostFileService extends Context.Reference<
 export class HostSettingsServiceReader extends Context.Reference<
   () => HostSettingsService | undefined
 >("seszat/HostSettingsServiceReader", { defaultValue: () => () => undefined }) {}
+
+/**
+ * Set while the embedding application keeps files from threads. A deleted thread's files then wait
+ * until it has them. `service` is missing while it cannot take any.
+ */
+export interface HostAttachmentKeeper {
+  readonly service: HostSettingsService | undefined;
+}
+
+export class HostAttachmentKeeperReader extends Context.Reference<
+  () => HostAttachmentKeeper | undefined
+>("seszat/HostAttachmentKeeperReader", { defaultValue: () => () => undefined }) {}
 
 /** One public link to a development server on this machine. `label` is its only secret; never log it. */
 export interface HostDevLink {
@@ -89,6 +101,8 @@ export interface HostLayers {
   readonly fileService?: () => HostSettingsService | undefined;
   /** Used only after the owner runs `settings-sync connect --host`. */
   readonly settingsService?: () => HostSettingsService | undefined;
+  /** Read before a deleted thread's files are removed. */
+  readonly attachmentKeeper?: () => HostAttachmentKeeper | undefined;
   /** Finish locally recorded revocations before recovery starts. Return the shutdown hook. */
   readonly peerSessions?: (sessions: HostPeerSessions) => Promise<() => void>;
   /** Called once per server start. Without it, public links to development servers are unavailable. */
