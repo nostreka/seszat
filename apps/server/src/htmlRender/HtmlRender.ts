@@ -1,3 +1,5 @@
+import { checkPublication } from "../documentPublication.ts";
+import { OrchestratorMcpFailure } from "@seszat/contracts";
 import type { ThreadId } from "@seszat/contracts";
 import * as McpProviderSessions from "@seszat/provider-core/server/McpProviderSessions";
 import * as HostProcess from "@seszat/shared/HostProcess";
@@ -245,6 +247,8 @@ export class HtmlRender extends Context.Service<
         readonly threadId: ThreadId;
         readonly title: string;
         readonly revisionOf?: string | undefined;
+        readonly scope?: string | undefined;
+        readonly clientRequestId?: string | undefined;
         readonly height: number;
         readonly localImages: boolean;
       },
@@ -255,6 +259,7 @@ export class HtmlRender extends Context.Service<
       | HtmlRenderFileTooLargeError
       | HtmlRenderPrepareError
       | HtmlRenderStoreError
+      | OrchestratorMcpFailure
     >;
     readonly preview: (
       input: HtmlRenderSource & {
@@ -540,6 +545,11 @@ const FileIndex = Schema.fromJsonString(
       Schema.NonEmptyArray(
         Schema.Struct({
           attachmentId: Schema.String.check(Schema.isPattern(/^[a-z0-9_-]+-html$/)),
+          title: Schema.optional(Schema.String),
+          scope: Schema.optional(Schema.String),
+          requestId: Schema.optional(Schema.String),
+          fingerprint: Schema.optional(Schema.String),
+          heights: Schema.optional(Schema.Array(Schema.Tuple([Schema.Int, Schema.Int]))),
           bootstrapStart: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
           bootstrapLength: Schema.Int.check(Schema.isGreaterThan(0)),
         }),
@@ -549,6 +559,44 @@ const FileIndex = Schema.fromJsonString(
 );
 const decodeIndex = Schema.decodeEffect(FileIndex);
 const encodeIndex = Schema.encodeEffect(FileIndex);
+
+const makeIndex = (stateDir: string, path: Path.Path, fileSystem: FileSystem.FileSystem) => {
+  const directory = path.join(stateDir, "html-versions");
+  const loadIndex = Effect.fn("HtmlRender.loadIndex")(function* (threadId: ThreadId) {
+    const key = createDeterministicAttachmentId(threadId, threadId);
+    if (!key) return yield* new HtmlRenderStoreError({ cause: new Error("Invalid thread id.") });
+    const index = path.join(directory, `${key}.json`);
+    if (!(yield* fileSystem.exists(index))) return { index, files: [] };
+    const entry = yield* decodeIndex(yield* fileSystem.readFileString(index));
+    if (entry.threadId !== threadId)
+      return yield* new HtmlRenderStoreError({ cause: new Error("Invalid version index.") });
+    return { index, files: entry.files };
+  });
+
+  return loadIndex;
+};
+
+function candidates(files: typeof FileIndex.Type.files) {
+  return files.map((file) => {
+    const current = file.at(-1)!;
+    return {
+      title: current.title ?? "HTML",
+      scope: current.scope ?? current.title ?? "HTML",
+      fileId: file[0].attachmentId,
+      publishTool: "html_render" as const,
+      revisionId: current.attachmentId,
+      version: file.length,
+    };
+  });
+}
+export const htmlCandidates = Effect.fn("HtmlRender.candidates")(function* (threadId: ThreadId) {
+  const load = makeIndex(
+    (yield* ServerConfig.ServerConfig).stateDir,
+    yield* Path.Path,
+    yield* FileSystem.FileSystem,
+  );
+  return candidates((yield* load(threadId)).files);
+});
 
 const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
@@ -690,18 +738,7 @@ const make = Effect.gen(function* () {
   });
 
   const writes = yield* Semaphore.make(1);
-  const directory = path.join(config.stateDir, "html-versions");
-  const loadIndex = Effect.fn("HtmlRender.loadIndex")(function* (threadId: ThreadId) {
-    const key = createDeterministicAttachmentId(threadId, threadId);
-    if (!key) return yield* new HtmlRenderStoreError({ cause: new Error("Invalid thread id.") });
-    const index = path.join(directory, `${key}.json`);
-    if (!(yield* fileSystem.exists(index))) return { index, files: [] };
-    const entry = yield* decodeIndex(yield* fileSystem.readFileString(index));
-    if (entry.threadId !== threadId)
-      return yield* new HtmlRenderStoreError({ cause: new Error("Invalid version index.") });
-    return { index, files: entry.files };
-  });
-
+  const loadIndex = makeIndex(config.stateDir, path, fileSystem);
   const readVersion = Effect.fn("HtmlRender.readVersion")(
     function* (threadId: ThreadId, attachmentId: string, offset: number) {
       const { files } = yield* loadIndex(threadId);
@@ -762,6 +799,8 @@ const make = Effect.gen(function* () {
       readonly threadId: ThreadId;
       readonly title: string;
       readonly revisionOf?: string | undefined;
+      readonly scope?: string | undefined;
+      readonly clientRequestId?: string | undefined;
       readonly height: number;
       readonly localImages: boolean;
     },
@@ -789,18 +828,40 @@ const make = Effect.gen(function* () {
     // Only the index commit is serialized. Concurrent updates cannot both extend the same version.
     return yield* writes.withPermits(1)(
       Effect.gen(function* () {
-        const { threadId, revisionOf } = input;
+        const { threadId, clientRequestId } = input;
+        const revisionOf = input.revisionOf === "new" ? undefined : input.revisionOf;
         const { index, files } = yield* loadIndex(threadId);
-        const previous =
-          revisionOf === undefined
-            ? undefined
-            : files.find((file) => file.at(-1)?.attachmentId === revisionOf);
-        if (revisionOf !== undefined && !previous) {
-          return yield* new HtmlRenderStoreError({
-            cause: new Error("Missing or stale revision"),
-            conflict: true,
-          });
+        const fingerprint = createDeterministicAttachmentId(
+          threadId,
+          JSON.stringify([source, input.title, input.height, input.scope, input.revisionOf]),
+        )!;
+        if (clientRequestId) {
+          for (const file of files) {
+            const position = file.findIndex((entry) => entry.requestId === clientRequestId);
+            if (position < 0) continue;
+            const saved = file[position]!;
+            if (saved.fingerprint !== fingerprint)
+              return yield* new OrchestratorMcpFailure({
+                code: "invalid_request",
+                message: "clientRequestId already used for a different publication.",
+              });
+            return {
+              ...baseReference,
+              attachmentId: saved.attachmentId,
+              fileId: file[0].attachmentId,
+              version: position + 1,
+              ...(revisionOf ? { revisionOf } : {}),
+              ...(saved.heights ? { heights: saved.heights } : {}),
+            };
+          }
         }
+        const error = checkPublication(
+          input,
+          candidates(files),
+          !clientRequestId && !input.scope && input.revisionOf !== "new",
+        );
+        if (error) return yield* error;
+        const previous = files.find((file) => file.at(-1)?.attachmentId === revisionOf);
         const reference = {
           ...baseReference,
           fileId: previous?.[0].attachmentId ?? attachmentId,
@@ -810,6 +871,11 @@ const make = Effect.gen(function* () {
         };
         const entry = {
           attachmentId,
+          title: baseReference.title,
+          scope: input.scope,
+          requestId: clientRequestId,
+          fingerprint,
+          heights,
           bootstrapStart: html.indexOf(bootstrap),
           bootstrapLength: bootstrap.length,
         };
@@ -817,26 +883,30 @@ const make = Effect.gen(function* () {
         if (previous) next[next.indexOf(previous)] = [...previous, entry];
         else next.push([entry]);
         const encoded = yield* encodeIndex({ threadId, files: next });
-        yield* fileSystem.makeDirectory(directory, { recursive: true });
+        yield* fileSystem.makeDirectory(path.dirname(index), { recursive: true });
         yield* fileSystem.writeFileString(filePath, html, { flag: "wx" });
         yield* fileSystem.writeFileString(index + ".tmp", encoded).pipe(
           Effect.andThen(fileSystem.rename(index + ".tmp", index)),
           Effect.onError(() => fileSystem.remove(filePath, { force: true }).pipe(Effect.ignore)),
         );
-        yield* mcpSessions.recordHtmlRender(
-          threadId,
-          {
-            html: source,
-            path: "path" in input ? input.path : undefined,
-            title: input.title,
-            height: input.height,
-          },
-          reference,
-        );
         return reference;
       }).pipe(
+        Effect.tap((reference) =>
+          mcpSessions.recordHtmlRender(
+            input.threadId,
+            {
+              html: source,
+              path: "path" in input ? input.path : undefined,
+              title: input.title,
+              height: input.height,
+            },
+            reference,
+          ),
+        ),
         Effect.mapError((cause) =>
-          isHtmlRenderStoreError(cause) ? cause : new HtmlRenderStoreError({ cause }),
+          cause instanceof OrchestratorMcpFailure || isHtmlRenderStoreError(cause)
+            ? cause
+            : new HtmlRenderStoreError({ cause }),
         ),
         Effect.uninterruptible,
       ),

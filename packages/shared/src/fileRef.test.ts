@@ -31,6 +31,27 @@ describe("file references", () => {
     });
   });
 
+  it("keeps the original and the current revision through repeated tool compaction", () => {
+    const first = {
+      id: "a1",
+      name: "list.pdf",
+      mimeType: "application/pdf",
+      sizeBytes: 4,
+      fileId: "a1",
+      version: 1,
+    };
+    const revision = { ...first, id: "a2", name: "final.pdf", revisionOf: "a1", version: 2 };
+    const output = compactDynamicToolOutput(compactDynamicToolOutput({ publishedFile: revision }));
+    expect(output?.publishedFile).toEqual(revision);
+    const known = [first, output!.publishedFile!, { ...first, fileId: "b", id: "b" }];
+    expect(attachmentFileRef("s1", first, known)).toMatchObject({
+      itemId: attachmentFileRef("s1", revision).itemId,
+      revisionId: "a1",
+      currentRevisionId: "a2",
+      delivery: "unknown",
+    });
+  });
+
   it("separates legacy keys by Space, origin and exact id", () => {
     const keys = [
       legacyFileKey("s1", "attachment", "a"),

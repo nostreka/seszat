@@ -114,8 +114,14 @@ const handlers = {
           title: input.title,
           height: input.height,
           revisionOf: input.revisionOf,
+          scope: input.scope,
+          clientRequestId: input.clientRequestId,
         })
-        .pipe(Effect.mapError(toFailure));
+        .pipe(
+          Effect.mapError((error) =>
+            error instanceof OrchestratorMcpFailure ? error : toFailure(error),
+          ),
+        );
       return {
         htmlRender: reference,
         message:

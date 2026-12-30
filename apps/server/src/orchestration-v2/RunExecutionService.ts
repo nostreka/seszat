@@ -2,6 +2,13 @@ import {
   SourceRecordingService,
   SourceRecordingError,
 } from "../sourceRecording/SourceRecordingService.ts";
+import { ManagedProjectFolders } from "../project/ManagedProjectFolders.ts";
+import { ProviderContinuationRequests } from "@seszat/provider-core/server/ProviderContinuationRequests";
+import {
+  correctionRequest,
+  temporaryOutputWarning,
+  trackTemporaryOutput,
+} from "./temporaryOutputCorrection.ts";
 import { makeAssistantStreamingFilter } from "./assistantStreaming.ts";
 import { resolveProjectSettings } from "@seszat/shared/projectSettings";
 import {
@@ -836,6 +843,8 @@ export const layer: Layer.Layer<
     );
     const previewAgentActivity = yield* PreviewAgentActivity.PreviewAgentActivity;
     const turnItemPositions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
+    const continuations = yield* ProviderContinuationRequests;
+    const folders = yield* Effect.serviceOption(ManagedProjectFolders);
     const finalizationObserver = yield* RunFinalizationService.RunFinalizationObserver;
     const threadCommands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
     const path = yield* Path.Path;
@@ -879,6 +888,7 @@ export const layer: Layer.Layer<
         readonly restoredHandoffs?: ReadonlyArray<OrchestrationV2ContextHandoff>;
         readonly terminal: ProviderTerminalEvent;
         readonly completedAt?: DateTime.Utc;
+        readonly temporaryOutput?: boolean;
         readonly failureItemPersisted: boolean;
         readonly failureTitle?: string | undefined;
         readonly refreshAfterTurn: Effect.Effect<void>;
@@ -1023,6 +1033,51 @@ export const layer: Layer.Layer<
         const checkpointCaptureCommandId = CommandId.make(
           `command:effect:checkpoint.capture:${input.run.id}`,
         );
+        const notices: OrchestrationV2DomainEvent[] = [];
+        if (input.terminal.status === "completed") {
+          // Codex reports a hook that stops the turn as completed. Keep its reason visible.
+          for (const [signal, title, message] of [
+            [PROVIDER_STOP_REASON_SIGNAL, "Stopped by the provider", input.terminal.reason],
+            [
+              "temporary-output",
+              "Temporary link at the end of this answer",
+              input.temporaryOutput ? temporaryOutputWarning : undefined,
+            ],
+          ] as const) {
+            if (message === undefined) continue;
+            notices.push({
+              id: yield* allocateEventId(),
+              type: "turn-item.updated" as const,
+              threadId: input.run.threadId,
+              runId: input.run.id,
+              nodeId: input.rootNode.id,
+              providerInstanceId: input.run.providerInstanceId,
+              occurredAt: completedAt,
+              payload: {
+                id: idAllocator.derive.runSignalTurnItem({
+                  runId: input.run.id,
+                  signal,
+                }),
+                threadId: input.run.threadId,
+                runId: input.run.id,
+                nodeId: input.rootNode.id,
+                providerThreadId: input.providerThread.id,
+                providerTurnId: input.rootNode.providerTurnId,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: input.run.ordinal * 100 + 98 - notices.length,
+                status: "completed" as const,
+                title,
+                startedAt: completedAt,
+                completedAt,
+                updatedAt: completedAt,
+                type: "system_notice" as const,
+                level: "warning" as const,
+                message,
+              },
+            });
+          }
+        }
         // Every settled run, failed or stopped included, captures a rollback point for the next message; enqueue before later starts on this effect lane.
         const finalization = {
           // Stored usage is never older than this run's snapshot, and a report that arrived
@@ -1093,42 +1148,7 @@ export const layer: Layer.Layer<
                   },
                 ]
               : []),
-            // Codex reports a hook that stops the turn as completed; keep its reason visible.
-            ...(input.terminal.status === "completed" && input.terminal.reason !== undefined
-              ? [
-                  {
-                    id: yield* allocateEventId(),
-                    type: "turn-item.updated" as const,
-                    threadId: input.run.threadId,
-                    runId: input.run.id,
-                    nodeId: input.rootNode.id,
-                    providerInstanceId: input.run.providerInstanceId,
-                    occurredAt: completedAt,
-                    payload: {
-                      id: idAllocator.derive.runSignalTurnItem({
-                        runId: input.run.id,
-                        signal: PROVIDER_STOP_REASON_SIGNAL,
-                      }),
-                      threadId: input.run.threadId,
-                      runId: input.run.id,
-                      nodeId: input.rootNode.id,
-                      providerThreadId: input.providerThread.id,
-                      providerTurnId: input.rootNode.providerTurnId,
-                      nativeItemRef: null,
-                      parentItemId: null,
-                      ordinal: input.run.ordinal * 100 + 98,
-                      status: "completed" as const,
-                      title: "Stopped by the provider",
-                      startedAt: completedAt,
-                      completedAt,
-                      updatedAt: completedAt,
-                      type: "system_notice" as const,
-                      level: "warning" as const,
-                      message: input.terminal.reason,
-                    },
-                  },
-                ]
-              : []),
+            ...notices,
             ...(input.terminal.status === "failed" && !input.failureItemPersisted
               ? [
                   {
@@ -1423,6 +1443,12 @@ export const layer: Layer.Layer<
           }),
         );
         const rootTerminalSeen = yield* Ref.make(false);
+        const output =
+          (input.message.createdBy === "user" || input.message.creationSource === "mcp") &&
+          !input.application &&
+          !isDelegatedAppThread(input.appThread)
+            ? trackTemporaryOutput(input.message.messageId)
+            : undefined;
         const rootRunFinalized = yield* Ref.make(false);
         const providerThreadOwnerLost = yield* Ref.make(false);
         const pendingBackgroundProviderTurns = new Set<ProviderTurnId>();
@@ -1461,6 +1487,18 @@ export const layer: Layer.Layer<
           }
           const providerThread = yield* Ref.get(latestProviderThread);
           const openSubagents = yield* Ref.get(openRunOwnedSubagents);
+          const { tempDir, cwd } = input.runtimePolicy;
+          const temporaryOutput =
+            terminal.status === "completed" &&
+            terminal.reason === undefined &&
+            output !== undefined &&
+            (output.needsCorrection(tempDir) ||
+              (cwd !== null &&
+                output.needsCorrection(cwd) &&
+                Option.isSome(folders) &&
+                (yield* folders.value
+                  .isThreadScratchFolder(cwd, input.appThread.ownerSubject)
+                  .pipe(Effect.orElseSucceed(() => false)))));
           const writeTerminal = Effect.fnUntraced(
             function* (settledTerminal: ProviderTerminalEvent) {
               const restoredHandoffs =
@@ -1498,6 +1536,7 @@ export const layer: Layer.Layer<
                 openRunOwnedSubagentsTerminal: terminal,
                 ...(abandonedProviderTurn === undefined ? {} : { abandonedProviderTurn }),
                 ...(restoredHandoffs === undefined ? {} : { restoredHandoffs }),
+                temporaryOutput,
                 terminal: settledTerminal,
                 failureItemPersisted: settledTerminal.status === "failed",
                 refreshAfterTurn,
@@ -1516,7 +1555,15 @@ export const layer: Layer.Layer<
           // as a stored Stop request, so a racing Stop stays authoritative.
           const handedOff = terminal.status === "interrupted" && (yield* workspaceHandedOff);
           if (!handedOff || !(yield* writeTerminal({ ...terminal, status: "completed" }))) {
-            yield* writeTerminal(terminal);
+            const committed = yield* writeTerminal(terminal);
+            if (committed && temporaryOutput) {
+              yield* continuations.offer({
+                threadId: input.run.threadId,
+                providerThreadId: providerThread.id,
+                driver: providerThread.driver,
+                ...correctionRequest(input.run.id),
+              });
+            }
           }
           if (isRunOwnedSubagentTerminalStatus(terminal.status) && !childTurnsContinue(terminal)) {
             yield* Ref.set(openRunOwnedSubagents, emptyOpenRunOwnedSubagentProjection());
@@ -2273,6 +2320,12 @@ export const layer: Layer.Layer<
             event.type === "turn_item.updated" &&
             event.turnItem.providerTurnId === (yield* Ref.get(eventRouting)).rootProviderTurnId
           ) {
+            if (
+              event.turnItem.type === "assistant_message" ||
+              event.turnItem.type === "dynamic_tool"
+            ) {
+              output?.observe(event.turnItem);
+            }
             yield* Ref.update(latestTurnItemOrdinal, (current) =>
               Math.max(current, event.turnItem.ordinal),
             );
