@@ -2,6 +2,7 @@
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
+import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodeTimers from "node:timers/promises";
 import {
@@ -59,6 +60,9 @@ const SUBAGENT_IDLE_MS = Duration.toMillis(Duration.hours(48));
 const SOFT_PRESSURE = 0.75;
 const HARD_PRESSURE = 0.85;
 const PROCESS_SCAN_TIMEOUT = Duration.seconds(10);
+export const MAINTENANCE_PREVIEW_SOCKET_ENV = "SESZAT_MAINTENANCE_PREVIEW_SOCKET";
+const PREVIEW_SOCKET_TIMEOUT_MS = Duration.toMillis(PROCESS_SCAN_TIMEOUT);
+const PREVIEW_SOCKET_MAX_BYTES = 1024 * 1024;
 // Busy Linux desktops exceed 1 MiB of lsof output.
 const PRIVILEGED_PROCESS_SCAN_MAX_BYTES = 32 * 1024 * 1024;
 // Busy Macs exceed 5 MiB of lsof output.
@@ -465,8 +469,7 @@ export function processUsesWorkspace(
   );
 }
 
-const LINUX_FUSE_LSOF_WARNING =
-  /^lsof: WARNING: can't stat\(\) fuse(?:\.\S+)? file system \/.*$/u;
+const LINUX_FUSE_LSOF_WARNING = /^lsof: WARNING: can't stat\(\) fuse(?:\.\S+)? file system \/.*$/u;
 const LSOF_INCOMPLETE_CONTINUATION = /^\s+Output information may be incomplete\.$/u;
 
 // Root cannot stat() unprivileged user FUSE mounts (e.g. gvfs, xdg-document-portal).
@@ -584,12 +587,211 @@ const scanLinuxProc = (ownUid: number) => {
   });
 };
 
+export interface LinuxPreviewRoots {
+  readonly worktrees: string;
+  readonly scratch: string;
+}
+
+const isCanonicalAbsolutePath = (value: string) =>
+  value.startsWith("/") && !value.includes("\0") && !UNRESOLVED_PATH.test(value);
+
+const readLinuxPreviewSocket = (
+  socketPath: string,
+  ownUid: number,
+  expectedRoots: LinuxPreviewRoots | undefined,
+  options?: {
+    readonly timeoutMs?: number;
+    readonly maxBytes?: number;
+  },
+) =>
+  Effect.gen(function* () {
+    if (!isCanonicalAbsolutePath(socketPath)) {
+      return {
+        available: false,
+        cwds: [],
+        reason: `${MAINTENANCE_PREVIEW_SOCKET_ENV} must be a canonical absolute socket path.`,
+      } satisfies ProcessCwdSnapshot;
+    }
+    if (
+      expectedRoots === undefined ||
+      !isCanonicalAbsolutePath(expectedRoots.worktrees) ||
+      !isCanonicalAbsolutePath(expectedRoots.scratch)
+    ) {
+      return {
+        available: false,
+        cwds: [],
+        reason: "Managed preview roots could not be resolved.",
+      } satisfies ProcessCwdSnapshot;
+    }
+    const timeoutMs = options?.timeoutMs ?? PREVIEW_SOCKET_TIMEOUT_MS;
+    const maxBytes = options?.maxBytes ?? PREVIEW_SOCKET_MAX_BYTES;
+    const raw = yield* Effect.callback<Buffer, Error>((resume) => {
+      const socket = NodeNet.createConnection({ path: socketPath });
+      const chunks: Array<Buffer> = [];
+      let totalBytes = 0;
+      let ended = false;
+      let settled = false;
+      const finish = (
+        result:
+          | { readonly ok: true; readonly data: Buffer }
+          | { readonly ok: false; readonly error: Error },
+      ) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        socket.destroy();
+        if (result.ok) resume(Effect.succeed(result.data));
+        else resume(Effect.fail(result.error));
+      };
+      const timer = setTimeout(() => {
+        finish({
+          ok: false,
+          error: new Error("Maintenance preview socket timed out."),
+        });
+      }, timeoutMs);
+      socket.on("data", (chunk) => {
+        const buffer = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+        totalBytes += buffer.length;
+        if (totalBytes > maxBytes) {
+          finish({
+            ok: false,
+            error: new Error("Maintenance preview socket response exceeded its size limit."),
+          });
+          return;
+        }
+        chunks.push(buffer);
+      });
+      socket.on("end", () => {
+        ended = true;
+        finish({ ok: true, data: Buffer.concat(chunks) });
+      });
+      socket.on("error", (error) => {
+        finish({ ok: false, error });
+      });
+      socket.on("close", () => {
+        if (!ended) {
+          finish({
+            ok: false,
+            error: new Error("Maintenance preview socket closed before EOF."),
+          });
+        }
+      });
+      return Effect.sync(() => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        socket.destroy();
+      });
+    }).pipe(Effect.result);
+    if (raw._tag === "Failure") {
+      return {
+        available: false,
+        cwds: [],
+        reason: `Maintenance preview socket failed: ${raw.failure.message}`,
+      } satisfies ProcessCwdSnapshot;
+    }
+    let parsed: unknown;
+    try {
+      const text = new TextDecoder("utf-8", { fatal: true }).decode(raw.success);
+      parsed = JSON.parse(text);
+    } catch {
+      return {
+        available: false,
+        cwds: [],
+        reason: "Maintenance preview socket returned invalid UTF-8 or JSON.",
+      } satisfies ProcessCwdSnapshot;
+    }
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return {
+        available: false,
+        cwds: [],
+        reason: "Maintenance preview socket returned a malformed response.",
+      } satisfies ProcessCwdSnapshot;
+    }
+    const record = parsed as Record<string, unknown>;
+    const keys = Object.keys(record);
+    if (
+      keys.length !== 5 ||
+      !Object.hasOwn(record, "version") ||
+      !Object.hasOwn(record, "uid") ||
+      !Object.hasOwn(record, "worktrees") ||
+      !Object.hasOwn(record, "scratch") ||
+      !Object.hasOwn(record, "busy")
+    ) {
+      return {
+        available: false,
+        cwds: [],
+        reason: "Maintenance preview socket returned unexpected response fields.",
+      } satisfies ProcessCwdSnapshot;
+    }
+    if (record.version !== 1) {
+      return {
+        available: false,
+        cwds: [],
+        reason: "Maintenance preview socket returned an unsupported response version.",
+      } satisfies ProcessCwdSnapshot;
+    }
+    if (typeof record.uid !== "number" || !Number.isInteger(record.uid) || record.uid !== ownUid) {
+      return {
+        available: false,
+        cwds: [],
+        reason: "Maintenance preview socket returned a mismatched UID.",
+      } satisfies ProcessCwdSnapshot;
+    }
+    if (
+      typeof record.worktrees !== "string" ||
+      typeof record.scratch !== "string" ||
+      !isCanonicalAbsolutePath(record.worktrees) ||
+      !isCanonicalAbsolutePath(record.scratch)
+    ) {
+      return {
+        available: false,
+        cwds: [],
+        reason: "Maintenance preview socket returned invalid managed root paths.",
+      } satisfies ProcessCwdSnapshot;
+    }
+    if (record.worktrees !== expectedRoots.worktrees || record.scratch !== expectedRoots.scratch) {
+      return {
+        available: false,
+        cwds: [],
+        reason: "Maintenance preview socket roots do not match this preview's managed roots.",
+      } satisfies ProcessCwdSnapshot;
+    }
+    if (!Array.isArray(record.busy) || record.busy.length > MAX_LINUX_OPEN_FILES) {
+      return {
+        available: false,
+        cwds: [],
+        reason: "Maintenance preview socket returned an invalid busy path list.",
+      } satisfies ProcessCwdSnapshot;
+    }
+    const busy: Array<string> = [];
+    for (const entry of record.busy) {
+      if (typeof entry !== "string" || !isCanonicalAbsolutePath(entry)) {
+        return {
+          available: false,
+          cwds: [],
+          reason: "Maintenance preview socket returned a non-absolute or invalid busy path.",
+        } satisfies ProcessCwdSnapshot;
+      }
+      busy.push(entry);
+    }
+    return {
+      available: true,
+      cwds: busy,
+      reason: null,
+    } satisfies ProcessCwdSnapshot;
+  });
+
 export const readLinuxProcessCwds = Effect.fn("WorkspaceMaintenance.readLinuxProcessCwds")(
   function* (
     runner: ProcessRunner.ProcessRunner["Service"],
     options?: {
       readonly uid?: number;
       readonly directScan?: Effect.Effect<LinuxDirectProcessSnapshot, WorkspaceMaintenanceError>;
+      readonly previewSocketPath?: string;
+      readonly previewRoots?: LinuxPreviewRoots;
+      readonly previewSocketTimeoutMs?: number;
+      readonly previewSocketMaxBytes?: number;
     },
   ) {
     const ownUid = options?.uid ?? process.getuid?.();
@@ -612,6 +814,28 @@ export const readLinuxProcessCwds = Effect.fn("WorkspaceMaintenance.readLinuxPro
       return {
         available: true,
         cwds: direct.success.paths,
+        reason: null,
+      } satisfies ProcessCwdSnapshot;
+    }
+
+    if (options?.previewSocketPath !== undefined) {
+      const preview = yield* readLinuxPreviewSocket(
+        options.previewSocketPath,
+        ownUid,
+        options.previewRoots,
+        {
+          ...(options.previewSocketTimeoutMs !== undefined
+            ? { timeoutMs: options.previewSocketTimeoutMs }
+            : {}),
+          ...(options.previewSocketMaxBytes !== undefined
+            ? { maxBytes: options.previewSocketMaxBytes }
+            : {}),
+        },
+      );
+      if (!preview.available) return preview;
+      return {
+        available: true,
+        cwds: [...direct.success.paths, ...preview.cwds],
         reason: null,
       } satisfies ProcessCwdSnapshot;
     }
@@ -722,10 +946,26 @@ const readMacProcessCwds = Effect.fn("WorkspaceMaintenance.readMacProcessCwds")(
 export const readHostProcessCwds = Effect.fn("WorkspaceMaintenance.readHostProcessCwds")(function* (
   platform: NodeJS.Platform,
   runner: ProcessRunner.ProcessRunner["Service"],
+  options?: {
+    readonly previewSocketPath?: string;
+    readonly previewRoots?: LinuxPreviewRoots;
+    readonly linuxOptions?: {
+      readonly uid?: number;
+      readonly directScan?: Effect.Effect<LinuxDirectProcessSnapshot, WorkspaceMaintenanceError>;
+      readonly previewSocketTimeoutMs?: number;
+      readonly previewSocketMaxBytes?: number;
+    };
+  },
 ) {
   if (platform === "linux" || platform === "darwin") {
     const snapshot = yield* platform === "linux"
-      ? readLinuxProcessCwds(runner)
+      ? readLinuxProcessCwds(runner, {
+          ...options?.linuxOptions,
+          ...(options?.previewSocketPath !== undefined
+            ? { previewSocketPath: options.previewSocketPath }
+            : {}),
+          ...(options?.previewRoots !== undefined ? { previewRoots: options.previewRoots } : {}),
+        })
       : readMacProcessCwds(runner);
     if (!snapshot.available) return snapshot;
     // A nested mount protects its containing workspace just like an open file.
@@ -779,6 +1019,7 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
   readonly homeDir?: string;
   readonly nowMs?: Effect.Effect<number>;
   readonly processCwds?: Effect.Effect<ProcessCwdSnapshot>;
+  readonly previewSocketPath?: string;
   readonly disk?: ReturnType<typeof worktreeDisk>;
 }) {
   const sql = yield* SqlClient.SqlClient;
@@ -799,6 +1040,20 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
   // Git and processes name the real folder, which a symlink may keep on another disk.
   const managedRoot = yield* realPathOr(config.worktreesDir);
   const configuredRoot = path.resolve(config.worktreesDir);
+  const configuredScratchRoot = scratchFolderRoot(config.baseDir, path);
+  const previewProcessCwds =
+    options?.processCwds ??
+    (options?.previewSocketPath !== undefined
+      ? Effect.flatMap(realPathOr(configuredScratchRoot), (scratchRoot) =>
+          readHostProcessCwds(platform, processRunner, {
+            previewSocketPath: options.previewSocketPath!,
+            previewRoots: {
+              worktrees: managedRoot,
+              scratch: scratchRoot,
+            },
+          }),
+        )
+      : processCwds);
   const views = managedViewRoot(managedRoot);
   const stores = managedStoreRoot(yield* realPathOr(config.baseDir));
   const isReferencePath = (folder: string) =>
@@ -872,7 +1127,6 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
     return checkouts;
   });
 
-  const configuredScratchRoot = scratchFolderRoot(config.baseDir, path);
   const readProjectRoots = Effect.fn("WorkspaceMaintenance.readProjectRoots")(function* () {
     const rows = yield* sql<ProjectRootRow>`
       SELECT workspace_root
@@ -2424,7 +2678,9 @@ export const make = Effect.fn("WorkspaceMaintenanceService.make")(function* (opt
         ),
       );
       discovery.warnings.push(...referenceWarnings);
-      const snapshot = yield* input.apply ? processCwds : previewStep(processCwds);
+      const snapshot = yield* input.apply
+        ? processCwds
+        : previewStep(input.managedOnly ? previewProcessCwds : processCwds);
       const processes = {
         ...snapshot,
         cwds: [

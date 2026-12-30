@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { link } from "node:fs/promises";
+import * as NodeNet from "node:net";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -1770,90 +1771,375 @@ it.effect("protects a worktree behind a symlink under its real path as well", ()
   }).pipe(Effect.scoped, Effect.provide(retentionLayer)),
 );
 
-it.effect("ignores benign Linux FUSE stat warnings in sudo lsof fallback while rejecting other stderr", () =>
-  Effect.gen(function* () {
-    const directScan = Effect.succeed({
-      paths: ["/direct/cwd"],
-      inaccessibleFiles: ["/proc/42/fd"],
-    });
-    const makeRunner = (
-      stderr: string,
-      overrides?: Partial<ProcessRunner.ProcessRunOutput>,
-    ): {
-      runner: ProcessRunner.ProcessRunner["Service"];
-      calls: Array<ProcessRunner.ProcessRunInput>;
-    } => {
-      const calls: Array<ProcessRunner.ProcessRunInput> = [];
-      return {
-        calls,
-        runner: {
-          run: (input) => {
-            calls.push(input);
+it.effect(
+  "ignores benign Linux FUSE stat warnings in sudo lsof fallback while rejecting other stderr",
+  () =>
+    Effect.gen(function* () {
+      const directScan = Effect.succeed({
+        paths: ["/direct/cwd"],
+        inaccessibleFiles: ["/proc/42/fd"],
+      });
+      const makeRunner = (
+        stderr: string,
+        overrides?: Partial<ProcessRunner.ProcessRunOutput>,
+      ): {
+        runner: ProcessRunner.ProcessRunner["Service"];
+        calls: Array<ProcessRunner.ProcessRunInput>;
+      } => {
+        const calls: Array<ProcessRunner.ProcessRunInput> = [];
+        return {
+          calls,
+          runner: {
+            run: (input) => {
+              calls.push(input);
+              return Effect.succeed({
+                code: 0 as ProcessRunner.ProcessRunOutput["code"],
+                signal: null,
+                stdout: "p42\nfcwd\nn/privileged/worktree\n",
+                stderr,
+                timedOut: false,
+                stdoutTruncated: false,
+                stderrTruncated: false,
+                stdoutInvalidUtf8: false,
+                stderrInvalidUtf8: false,
+                ...overrides,
+              });
+            },
+          },
+        };
+      };
+
+      const fuseStderr = [
+        "lsof: WARNING: can't stat() fuse.gvfsd-fuse file system /run/user/1000/gvfs",
+        "      Output information may be incomplete.",
+        "lsof: WARNING: can't stat() fuse.portal file system /run/user/1000/doc",
+        "      Output information may be incomplete.",
+        "lsof: WARNING: can't stat() fuse file system /run/user/1000/app",
+        "      Output information may be incomplete.",
+      ].join("\n");
+      const ok = makeRunner(fuseStderr);
+      const snapshot = yield* WorkspaceMaintenanceService.readLinuxProcessCwds(ok.runner, {
+        uid: 1000,
+        directScan,
+      });
+      expect(snapshot).toEqual({
+        available: true,
+        cwds: ["/direct/cwd", "/privileged/worktree"],
+        reason: null,
+      });
+      expect(ok.calls).toHaveLength(1);
+      expect(ok.calls[0]?.command).toBe("sudo");
+      expect(ok.calls[0]?.args).toEqual(["-n", "lsof", "-n", "-P", "-a", "-u", "1000", "-Fn"]);
+      expect(ok.calls[0]?.maxOutputBytes).toBe(32 * 1024 * 1024);
+
+      for (const badStderr of [
+        "lsof: WARNING: can't stat() ext4 file system /work\n      Output information may be incomplete.\n",
+        "      Output information may be incomplete.\n",
+        `${fuseStderr}\nlsof: WARNING: output may be incomplete\n`,
+        "sudo: a password is required\n",
+      ]) {
+        const bad = makeRunner(badStderr);
+        const rejected = yield* WorkspaceMaintenanceService.readLinuxProcessCwds(bad.runner, {
+          uid: 1000,
+          directScan,
+        });
+        expect(rejected.available).toBe(false);
+        expect(rejected.cwds).toEqual([]);
+      }
+
+      const nonZero = makeRunner(fuseStderr, {
+        code: 1 as ProcessRunner.ProcessRunOutput["code"],
+      });
+      const rejectedNonZero = yield* WorkspaceMaintenanceService.readLinuxProcessCwds(
+        nonZero.runner,
+        {
+          uid: 1000,
+          directScan,
+        },
+      );
+      expect(rejectedNonZero.available).toBe(false);
+    }),
+);
+
+it.effect(
+  "reads Linux managed-storage preview socket on incomplete /proc, validates strictly, merges direct paths and preserves mounts",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "wm-sock-" });
+        const socketPath = path.join(dir, "p.sock");
+
+        const directIncomplete = Effect.succeed({
+          paths: ["/direct/cwd"],
+          inaccessibleFiles: ["/proc/999/fd"],
+        });
+        const directComplete = Effect.succeed({
+          paths: ["/direct/only"],
+          inaccessibleFiles: [],
+        });
+
+        const calls: Array<Parameters<ProcessRunner.ProcessRunner["Service"]["run"]>[0]> = [];
+        const previewRoots = {
+          worktrees: "/managed/worktrees",
+          scratch: "/managed/scratch",
+        } as const;
+        const runner: ProcessRunner.ProcessRunner["Service"] = {
+          run: (request) => {
+            calls.push(request);
             return Effect.succeed({
-              code: 0 as ProcessRunner.ProcessRunOutput["code"],
+              code: 1 as ProcessRunner.ProcessRunOutput["code"],
               signal: null,
-              stdout: "p42\nfcwd\nn/privileged/worktree\n",
-              stderr,
+              stdout: "",
+              stderr: "sudo should not be called",
               timedOut: false,
               stdoutTruncated: false,
               stderrTruncated: false,
               stdoutInvalidUtf8: false,
               stderrInvalidUtf8: false,
-              ...overrides,
             });
           },
-        },
-      };
-    };
+        };
 
-    const fuseStderr = [
-      "lsof: WARNING: can't stat() fuse.gvfsd-fuse file system /run/user/1000/gvfs",
-      "      Output information may be incomplete.",
-      "lsof: WARNING: can't stat() fuse.portal file system /run/user/1000/doc",
-      "      Output information may be incomplete.",
-      "lsof: WARNING: can't stat() fuse file system /run/user/1000/app",
-      "      Output information may be incomplete.",
-    ].join("\n");
-    const ok = makeRunner(fuseStderr);
-    const snapshot = yield* WorkspaceMaintenanceService.readLinuxProcessCwds(ok.runner, {
-      uid: 1000,
-      directScan,
-    });
-    expect(snapshot).toEqual({
-      available: true,
-      cwds: ["/direct/cwd", "/privileged/worktree"],
-      reason: null,
-    });
-    expect(ok.calls).toHaveLength(1);
-    expect(ok.calls[0]?.command).toBe("sudo");
-    expect(ok.calls[0]?.args).toEqual(["-n", "lsof", "-n", "-P", "-a", "-u", "1000", "-Fn"]);
-    expect(ok.calls[0]?.maxOutputBytes).toBe(32 * 1024 * 1024);
+        let receivedBytes = 0;
+        let handler: (socket: NodeNet.Socket) => void = (socket) => {
+          socket.end(
+            JSON.stringify({
+              version: 1,
+              uid: 1000,
+              worktrees: previewRoots.worktrees,
+              scratch: previewRoots.scratch,
+              busy: ["/managed/worktrees/prepared/a", "/managed/scratch/b"],
+            }),
+          );
+        };
 
-    for (const badStderr of [
-      "lsof: WARNING: can't stat() ext4 file system /work\n      Output information may be incomplete.\n",
-      "      Output information may be incomplete.\n",
-      `${fuseStderr}\nlsof: WARNING: output may be incomplete\n`,
-      "sudo: a password is required\n",
-    ]) {
-      const bad = makeRunner(badStderr);
-      const rejected = yield* WorkspaceMaintenanceService.readLinuxProcessCwds(bad.runner, {
-        uid: 1000,
-        directScan,
-      });
-      expect(rejected.available).toBe(false);
-      expect(rejected.cwds).toEqual([]);
-    }
+        const server = yield* Effect.acquireRelease(
+          Effect.tryPromise(
+            () =>
+              new Promise<NodeNet.Server>((resolve, reject) => {
+                const srv = NodeNet.createServer((socket) => {
+                  socket.on("data", (chunk) => {
+                    receivedBytes += chunk.length;
+                  });
+                  handler(socket);
+                });
+                srv.once("error", reject);
+                srv.listen(socketPath, () => resolve(srv));
+              }),
+          ),
+          (srv) =>
+            Effect.promise(
+              () =>
+                new Promise<void>((resolve) => {
+                  srv.close(() => resolve());
+                }),
+            ),
+        );
+        expect(server.listening).toBe(true);
 
-    const nonZero = makeRunner(fuseStderr, {
-      code: 1 as ProcessRunner.ProcessRunOutput["code"],
-    });
-    const rejectedNonZero = yield* WorkspaceMaintenanceService.readLinuxProcessCwds(
-      nonZero.runner,
-      {
-        uid: 1000,
-        directScan,
-      },
-    );
-    expect(rejectedNonZero.available).toBe(false);
-  }),
+        // Complete direct /proc skips the preview socket altogether.
+        const complete = yield* WorkspaceMaintenanceService.readLinuxProcessCwds(runner, {
+          uid: 1000,
+          directScan: directComplete,
+          previewSocketPath: path.join(dir, "missing.sock"),
+          previewRoots,
+        });
+        expect(complete).toEqual({
+          available: true,
+          cwds: ["/direct/only"],
+          reason: null,
+        });
+
+        // Incomplete direct /proc uses the preview socket, sends nothing, and merges paths.
+        const ok = yield* WorkspaceMaintenanceService.readLinuxProcessCwds(runner, {
+          uid: 1000,
+          directScan: directIncomplete,
+          previewSocketPath: socketPath,
+          previewRoots,
+        });
+        expect(ok).toEqual({
+          available: true,
+          cwds: ["/direct/cwd", "/managed/worktrees/prepared/a", "/managed/scratch/b"],
+          reason: null,
+        });
+        expect(receivedBytes).toBe(0);
+        expect(calls).toHaveLength(0);
+
+        // Empty busy list is valid.
+        handler = (socket) => {
+          socket.end(
+            JSON.stringify({
+              version: 1,
+              uid: 1000,
+              worktrees: previewRoots.worktrees,
+              scratch: previewRoots.scratch,
+              busy: [],
+            }),
+          );
+        };
+        const emptyBusy = yield* WorkspaceMaintenanceService.readLinuxProcessCwds(runner, {
+          uid: 1000,
+          directScan: directIncomplete,
+          previewSocketPath: socketPath,
+          previewRoots,
+        });
+        expect(emptyBusy).toEqual({
+          available: true,
+          cwds: ["/direct/cwd"],
+          reason: null,
+        });
+
+        // Preserves mountinfo paths via readHostProcessCwds on Linux.
+        if (process.platform === "linux") {
+          handler = (socket) => {
+            socket.end(
+              JSON.stringify({
+                version: 1,
+                uid: 1000,
+                worktrees: previewRoots.worktrees,
+                scratch: previewRoots.scratch,
+                busy: ["/managed/worktrees/mounted"],
+              }),
+            );
+          };
+          const withMounts = yield* WorkspaceMaintenanceService.readHostProcessCwds(
+            "linux",
+            runner,
+            {
+              previewSocketPath: socketPath,
+              previewRoots,
+              linuxOptions: {
+                uid: 1000,
+                directScan: directIncomplete,
+              },
+            },
+          );
+          expect(withMounts.available).toBe(true);
+          expect(withMounts.cwds).toContain("/direct/cwd");
+          expect(withMounts.cwds).toContain("/managed/worktrees/mounted");
+          expect(withMounts.cwds).toContain("/");
+        }
+
+        // Fails closed when expected previewRoots are absent or mismatched (e.g. alternate --base-dir).
+        const missingExpectedRoots = yield* WorkspaceMaintenanceService.readLinuxProcessCwds(
+          runner,
+          {
+            uid: 1000,
+            directScan: directIncomplete,
+            previewSocketPath: socketPath,
+          },
+        );
+        expect(missingExpectedRoots.available).toBe(false);
+        expect(missingExpectedRoots.cwds).toEqual([]);
+
+        // Rejects non-canonical / relative / missing socket paths.
+        for (const badSocketPath of [
+          "relative.sock",
+          "/",
+          path.join(dir, "..", "bad.sock"),
+          `${socketPath}\0`,
+          path.join(dir, "does-not-exist.sock"),
+        ]) {
+          const rejected = yield* WorkspaceMaintenanceService.readLinuxProcessCwds(runner, {
+            uid: 1000,
+            directScan: directIncomplete,
+            previewSocketPath: badSocketPath,
+            previewRoots,
+          });
+          expect(rejected.available).toBe(false);
+          expect(rejected.cwds).toEqual([]);
+        }
+
+        // Strictly rejects malformed, mismatched, extra-field, or non-absolute responses.
+        const validBase = {
+          version: 1,
+          uid: 1000,
+          worktrees: previewRoots.worktrees,
+          scratch: previewRoots.scratch,
+          busy: [] as ReadonlyArray<unknown>,
+        };
+        const badPayloads: ReadonlyArray<string | Buffer> = [
+          "",
+          "not-json",
+          Buffer.from([0xff, 0xfe, 0xfd]),
+          "null",
+          "[]",
+          JSON.stringify({ ...validBase, version: 2 }),
+          JSON.stringify({ ...validBase, version: "1" }),
+          JSON.stringify({ ...validBase, uid: 1001 }),
+          JSON.stringify({ ...validBase, uid: "1000" }),
+          JSON.stringify({ ...validBase, uid: 1000.5 }),
+          JSON.stringify({ version: 1, uid: 1000, busy: [] }),
+          JSON.stringify({ version: 1, uid: 1000, worktrees: previewRoots.worktrees, busy: [] }),
+          JSON.stringify({ version: 1, uid: 1000, scratch: previewRoots.scratch, busy: [] }),
+          JSON.stringify({ ...validBase, worktrees: "/other/worktrees" }),
+          JSON.stringify({ ...validBase, scratch: "/other/scratch" }),
+          JSON.stringify({ ...validBase, worktrees: "relative/worktrees" }),
+          JSON.stringify({ ...validBase, scratch: "/managed/scratch/" }),
+          JSON.stringify({ ...validBase, extra: true }),
+          `${JSON.stringify(validBase)}{}`,
+          JSON.stringify({ ...validBase, busy: "not-array" }),
+          JSON.stringify({ ...validBase, busy: [123] }),
+          JSON.stringify({ ...validBase, busy: ["relative/path"] }),
+          JSON.stringify({ ...validBase, busy: ["/"] }),
+          JSON.stringify({ ...validBase, busy: ["/managed/trailing/"] }),
+          JSON.stringify({ ...validBase, busy: ["/managed/../escape"] }),
+          JSON.stringify({ ...validBase, busy: ["/managed//double"] }),
+          JSON.stringify({ ...validBase, busy: ["/managed/nul\0byte"] }),
+        ];
+        for (const payload of badPayloads) {
+          handler = (socket) => {
+            socket.end(payload);
+          };
+          const rejected = yield* WorkspaceMaintenanceService.readLinuxProcessCwds(runner, {
+            uid: 1000,
+            directScan: directIncomplete,
+            previewSocketPath: socketPath,
+            previewRoots,
+          });
+          expect(rejected.available).toBe(false);
+          expect(rejected.cwds).toEqual([]);
+        }
+
+        // Fails closed when response exceeds byte limit.
+        handler = (socket) => {
+          socket.end(
+            JSON.stringify({
+              ...validBase,
+              busy: [`/managed/${"a".repeat(256)}`],
+            }),
+          );
+        };
+        const oversized = yield* WorkspaceMaintenanceService.readLinuxProcessCwds(runner, {
+          uid: 1000,
+          directScan: directIncomplete,
+          previewSocketPath: socketPath,
+          previewRoots,
+          previewSocketMaxBytes: 64,
+        });
+        expect(oversized.available).toBe(false);
+        expect(oversized.cwds).toEqual([]);
+
+        // Fails closed on timeout when server never closes EOF.
+        const openSockets: Array<NodeNet.Socket> = [];
+        handler = (socket) => {
+          openSockets.push(socket);
+        };
+        const timedOut = yield* WorkspaceMaintenanceService.readLinuxProcessCwds(runner, {
+          uid: 1000,
+          directScan: directIncomplete,
+          previewSocketPath: socketPath,
+          previewRoots,
+          previewSocketTimeoutMs: 50,
+        });
+        for (const socket of openSockets) socket.destroy();
+        expect(timedOut.available).toBe(false);
+        expect(timedOut.cwds).toEqual([]);
+
+        // Never falls back to sudo when previewSocketPath was explicitly opted in.
+        expect(calls).toHaveLength(0);
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
 );

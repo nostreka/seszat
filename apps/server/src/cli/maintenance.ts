@@ -151,7 +151,13 @@ export const maintenanceCommand = Command.make("maintenance", {
         NodeSqliteClient,
         { ProviderHistoryMaintenanceLive },
         { reclaimSqliteSpace },
-        { WorkspaceMaintenanceService, layer: workspaceMaintenanceLayer },
+        {
+          MAINTENANCE_PREVIEW_SOCKET_ENV,
+          WorkspaceMaintenanceService,
+          layer: workspaceMaintenanceLayer,
+          make: makeWorkspaceMaintenance,
+        },
+        ProcessRunner,
         { ProviderHistoryMaintenance },
         GitVcsDriver,
       ] = yield* Effect.promise(() =>
@@ -163,6 +169,7 @@ export const maintenanceCommand = Command.make("maintenance", {
           import("../maintenance/ProviderHistoryRuntime.ts"),
           import("../maintenance/SqliteMaintenance.ts"),
           import("../maintenance/WorkspaceMaintenanceService.ts"),
+          import("../processRunner.ts"),
           import("../provider/NativeHistory/ProviderHistoryMaintenance.ts"),
           import("../vcs/GitVcsDriver.ts"),
         ]),
@@ -188,6 +195,15 @@ export const maintenanceCommand = Command.make("maintenance", {
       const history = ProviderHistoryMaintenanceLive.pipe(Layer.provide(configLayer));
       const maintenanceLayer = Layer.mergeAll(configLayer, workspace, history);
       if (proposed !== null) {
+        const previewSocketPath = process.env[MAINTENANCE_PREVIEW_SOCKET_ENV] || undefined;
+        const previewWorkspace = (
+          previewSocketPath !== undefined
+            ? Layer.effect(
+                WorkspaceMaintenanceService,
+                makeWorkspaceMaintenance({ previewSocketPath }),
+              ).pipe(Layer.provide(ProcessRunner.layer))
+            : workspaceMaintenanceLayer
+        ).pipe(Layer.provide(Layer.mergeAll(configLayer, persistence, git, sources)));
         const report = yield* Effect.gen(function* () {
           return yield* (yield* WorkspaceMaintenanceService).run({
             apply: false,
@@ -197,7 +213,7 @@ export const maintenanceCommand = Command.make("maintenance", {
             ...(proposed.managedRetention && { retention: proposed.managedRetention }),
             budgetGiB: proposed.managedBudgetGiB,
           });
-        }).pipe(Effect.provide(workspace), Effect.scoped);
+        }).pipe(Effect.provide(previewWorkspace), Effect.scoped);
         yield* Console.log(flags.json ? encodeJson(report) : formatRemovals(report));
         return;
       }
