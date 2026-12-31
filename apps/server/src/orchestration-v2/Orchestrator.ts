@@ -7952,9 +7952,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ...thread,
             providerInstanceId: command.modelSelection.instanceId,
             modelSelection: command.modelSelection,
-            autoModelTier: modelSelectionsEqual(thread.modelSelection, command.modelSelection)
-              ? thread.autoModelTier
-              : undefined,
+            // Also for the model Auto is on: these commands are only sent for a choice.
+            autoModelTier: undefined,
             updatedAt: now,
           };
       }

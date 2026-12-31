@@ -221,6 +221,29 @@ it.live("keeps the model a person chose", () =>
   ),
 );
 
+it.live("keeps the model a person chose when Auto was already on it", () =>
+  scenario(
+    { independent: () => Effect.die("a chosen model must not be replaced") },
+    ({ create, send, wait, o }) =>
+      Effect.gen(function* () {
+        yield* create(spent, true);
+        yield* o.dispatch({
+          type: "thread.model-selection.set",
+          commandId: CommandId.make("pick"),
+          threadId,
+          modelSelection: spent,
+        });
+        yield* send("on my model", spent);
+        const { thread } = yield* wait(threadId, (p) => p.runs[0]?.status === "failed");
+        assert.isUndefined(thread.autoModelTier);
+        yield* Effect.sleep("500 millis");
+        const after = yield* o.getThreadProjection(threadId);
+        assert.lengthOf(after.runs, 1);
+        assert.deepEqual(after.thread.modelSelection, spent);
+      }),
+  ),
+);
+
 it.live("keeps a model a person switched to during a running turn", () =>
   scenario(
     { independent: () => Effect.die("a chosen model must not be replaced") },
