@@ -112,3 +112,42 @@ it.effect("restores a chain in order and starts fresh only for an absent retaine
     Effect.provideService(FetchHttpClient.Fetch, bridge),
   );
 });
+
+it.effect("accepts a regrouped attachment only for the selected revision", () => {
+  const threadId = ThreadId.make("local");
+  const id = createAttachmentId(threadId, "txt")!;
+  const bridge: typeof fetch = async (input) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/files/deliveries") return Response.json({ enabled: true });
+    return Response.json({
+      operationId: operationFor(threadId, id),
+      state: "confirmed",
+      fileRef: {
+        version: 1,
+        spaceId: "personal",
+        origin: "file",
+        delivery: "confirmed",
+        itemId: "separated",
+        revisionId: "selected",
+        currentRevisionId: "newer",
+      },
+    });
+  };
+  return Effect.gen(function* () {
+    const { attachmentsDir } = yield* ServerConfig;
+    const send = (revisionId: string) =>
+      deliverFile({ threadId }, attachmentsDir, {
+        id,
+        name: "note.txt",
+        mimeType: "text/plain",
+        reuse: { itemId: "original", revisionId },
+      });
+    expect((yield* send("selected"))?.fileRef?.itemId).toBe("separated");
+    expect((yield* send("other"))?.delivery).toMatchObject({ state: "failed", reason: "invalid" });
+  }).pipe(
+    Effect.provide(ServerConfig.layerTest(process.cwd(), { prefix: "seszat-reuse-" })),
+    Effect.provide(NodeServices.layer),
+    Effect.provideService(HostFileService, () => ({ url: "http://127.0.0.1:1234", token: "test" })),
+    Effect.provideService(FetchHttpClient.Fetch, bridge),
+  );
+});
