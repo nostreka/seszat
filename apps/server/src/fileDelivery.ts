@@ -222,10 +222,10 @@ export const deliverFile = Effect.fn("fileDelivery.deliver")(function* (
       }
     const { fileRef, ...delivery } = answer;
     if (delivery.state !== "confirmed") return { delivery };
+    // Splitting or merging documents can move the selected revision to another item.
     if (
       fileRef?.delivery !== "confirmed" ||
-      (file.reuse &&
-        (fileRef.itemId !== file.reuse.itemId || fileRef.revisionId !== file.reuse.revisionId))
+      (file.reuse && fileRef.revisionId !== file.reuse.revisionId)
     )
       return failed("invalid");
     return { delivery, fileRef };
