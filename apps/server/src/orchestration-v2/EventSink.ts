@@ -1,5 +1,6 @@
 import {
   CommandId,
+  EventId,
   type OrchestrationV2Run,
   OrchestrationV2DomainEvent,
   type OrchestrationV2ProviderThread,
@@ -670,6 +671,64 @@ const layerBase: Layer.Layer<
       });
     });
 
+    // Requests can come from an adapter or a command (including browser takeover).
+    // Commit the return with the request so answering it cannot hide the thread again.
+    const surfaceRequests = Effect.fnUntraced(function* (
+      events: ReadonlyArray<OrchestrationV2DomainEvent>,
+    ) {
+      let result = events;
+      for (const event of events) {
+        const request =
+          event.type === "runtime-request.updated" &&
+          event.payload.status === "pending" &&
+          event.payload.kind !== "auth_refresh" &&
+          event.payload.kind !== "dynamic_tool_call";
+        const card =
+          event.type === "turn-item.updated" &&
+          event.payload.status === "waiting" &&
+          (event.payload.type === "secret_request" || event.payload.type === "link_request");
+        const userWait =
+          event.type === "provider-thread.updated" &&
+          event.payload.pendingBackgroundTasks?.some((task) => task.needsUserAction);
+        if (!request && !card && !userWait) continue;
+
+        let thread = yield* projectionStore.findThread(event.threadId);
+        if (thread?.lineage.relationshipToParent === "subagent") {
+          // A normal child question is for the coordinator. Approvals and user-only
+          // cards (including takeover) need the person on the root conversation.
+          if (request && event.payload.kind === "user_input" && !event.payload.userOnly) continue;
+          thread = yield* projectionStore.findThread(thread.lineage.rootThreadId);
+        }
+        if (!thread?.background) continue;
+        const id = thread.id;
+        // A command may already be replacing the thread. Keep that snapshot and any
+        // provider-thread updates in their original order.
+        if (result.some((e) => e.threadId === id && "lineage" in e.payload)) {
+          result = result.map((e) =>
+            e.threadId === id && "lineage" in e.payload
+              ? ({
+                  ...e,
+                  payload: { ...e.payload, background: false },
+                } as OrchestrationV2DomainEvent)
+              : e,
+          );
+        } else {
+          result = [
+            {
+              id: EventId.make(`surface:${event.id}`),
+              type: "thread.metadata-updated",
+              threadId: id,
+              occurredAt: event.occurredAt,
+              providerInstanceId: thread.providerInstanceId,
+              payload: { ...thread, background: false, updatedAt: event.occurredAt },
+            },
+            ...result,
+          ];
+        }
+      }
+      return result;
+    });
+
     const normalizeEvents = (
       input: ReadonlyArray<OrchestrationV2DomainEvent>,
       moveTurnItemToEnd?: OrchestrationV2TurnItem["id"],
@@ -677,7 +736,9 @@ const layerBase: Layer.Layer<
       guardRunId?: RunId,
     ) =>
       Effect.flatMap(quietSilentEventRuns(input, guardRunId), (events) =>
-        normalizeQuietEvents(events, moveTurnItemToEnd, keepStoredContextUsage),
+        normalizeQuietEvents(events, moveTurnItemToEnd, keepStoredContextUsage).pipe(
+          Effect.flatMap(surfaceRequests),
+        ),
       );
 
     const normalizeQuietEvents = (

@@ -575,6 +575,7 @@ it.effect.each(
           : null;
       const { task } = yield* tasks.upsert({
         id: ScheduledTaskId.make("scheduled-task:attribution"),
+        background: true,
         title: "Daily audit",
         prompt: "Audit performance and crashes.",
         enabled: false,
@@ -606,6 +607,9 @@ it.effect.each(
         projectThreads[0];
       assert.isDefined(thread);
       assert.equal(result.threadId, thread!.id);
+      // An existing open conversation belongs to the person even before its first message.
+      assert.equal((yield* threads.getThreadShell(thread!.id))?.background === true, target === "new");
+      if (target === "new") assert.equal((yield* tasks.list()).tasks[0]?.lastRunThreadId, thread!.id);
       const projection = yield* threads.getThreadProjection(thread!.id);
       const wire = yield* encodeThreadProjection(projection);
       assert.deepEqual(projection.thread.modelSelection, modelSelection);
@@ -1145,6 +1149,92 @@ it.effect("runs a thread-bound automation on the provider the thread uses now", 
     assert.deepStrictEqual(projection.thread.modelSelection, claudeModelSelection);
   }).pipe(Effect.provide(Layer.mergeAll(harness.layer, layerScheduledTasks)));
 });
+
+it.effect.each(["question", "message", "unsettle", "ordinary"] as const)(
+  "a background schedule stays open for a week and surfaces until closed (%s)",
+  (trigger) => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const sink = yield* EventSink.EventSinkV2;
+      const scheduledTaskId = ScheduledTaskId.make("scheduled-task:quiet");
+      const { threadId } = yield* launches.launch({
+        ...launchInput({ command: "start", thread: "thread:quiet" }),
+        background: true,
+        initialMessage: { text: "Audit", attachments: [], scheduledTaskId },
+      });
+      let step = 0;
+      const commandId = () => CommandId.make(`command:quiet:${++step}`);
+      const send = (kind: "background" | "ordinary" | "message" | "agent") =>
+        threads.sendToThread({
+          scope: { person: null, purpose: "control" },
+          threadId,
+          commandId: commandId(),
+          messageId: MessageId.make(`message:quiet:${step}`),
+          text: "Continue",
+          attachments: [],
+          mode: "queue",
+          createdBy: kind === "agent" ? "agent" : "user",
+          creationSource: kind === "agent" ? "mcp" : "web",
+          ...(kind === "agent" || kind === "message"
+            ? {}
+            : { scheduledTaskId, background: kind === "background" }),
+        });
+      const quiet = threads.getThreadShell(threadId).pipe(
+        Effect.map((shell) => {
+          assert.isNotNull(shell);
+          assert.isNull(shell!.settledAt);
+          return shell!.background === true;
+        }),
+      );
+      assert.isTrue(yield* quiet);
+      yield* TestClock.adjust("7 days");
+      yield* send("background");
+      yield* send("agent");
+      assert.isTrue(yield* quiet);
+      if (trigger === "question") {
+        const now = yield* DateTime.now;
+        for (const status of ["pending", "cancelled"] as const) {
+          yield* sink.write({
+            events: [
+              {
+                id: EventId.make(`question:${status}`),
+                threadId,
+                occurredAt: now,
+                type: "runtime-request.updated",
+                payload: {
+                  id: RuntimeRequestId.make("question"),
+                  nodeId: NodeId.make("node"),
+                  kind: "user_input",
+                  status,
+                  nativeRequestRef: null,
+                  providerTurnId: null,
+                  responseCapability: { type: "message" },
+                  createdAt: now,
+                  resolvedAt: status === "pending" ? null : now,
+                },
+              },
+            ],
+          });
+          assert.isFalse(yield* quiet);
+        }
+      } else if (trigger === "unsettle") {
+        yield* threads.dispatch({
+          type: "thread.unsettle",
+          threadId,
+          commandId: commandId(),
+          reason: "user",
+        });
+      } else {
+        yield* send(trigger);
+      }
+      assert.isFalse(yield* quiet);
+      yield* send("background");
+      assert.isFalse(yield* quiet);
+    }).pipe(Effect.provide(harness.layer));
+  },
+);
 
 it.effect("retains automation and sender attribution while a message waits in the queue", () => {
   const harness = makeHarness({ runSetup: () => Effect.never });

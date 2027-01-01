@@ -38,6 +38,7 @@ import {
   type RemoteBrowserDescriptor,
   type RunId,
   RuntimeRequestId,
+  ScheduledTaskId,
   ThreadId,
 } from "@seszat/contracts";
 import * as DateTime from "effect/DateTime";
@@ -69,6 +70,7 @@ const restartedServer = Effect.fn(function* (
   heldTurns = 1,
   databaseLayer?: ProviderReplayHarness.ProviderReplayLayerOptions["databaseLayer"],
   firstOutputSchema?: Readonly<Record<string, Schema.Json>>,
+  background = false,
 ) {
   const release = yield* Deferred.make<void>();
   let releaseNext = yield* Deferred.make<void>();
@@ -136,6 +138,13 @@ const restartedServer = Effect.fn(function* (
       createdBy: "user",
       creationSource: "web",
     });
+    if (background && id === threadId) {
+      yield* orchestrator.dispatch({
+        type: "thread.settle",
+        threadId: id,
+        commandId: CommandId.make("close"),
+      });
+    }
   });
   const send = Effect.fn(function* (
     id: ThreadId,
@@ -150,6 +159,9 @@ const restartedServer = Effect.fn(function* (
       threadId: id,
       messageId: MessageId.make(`message:${text}`),
       ...(outputSchema && { outputSchema }),
+      ...(background && id === threadId && text === "first"
+        ? { background: true, scheduledTaskId: ScheduledTaskId.make("audit") }
+        : {}),
       text,
       attachments: [],
       dispatchMode: { type: "queue_after_active" },
@@ -258,6 +270,32 @@ const restartedServer = Effect.fn(function* (
     restart,
   };
 });
+
+it.live.each(["restart", "approval", "takeover"] as const)(
+  "a scheduled thread reopens quietly and only surfaces for the person (%s)",
+  (trigger) =>
+    Effect.gen(function* () {
+      const server = yield* restartedServer(1, undefined, undefined, true);
+      yield* Effect.gen(function* () {
+        const engine = yield* Orchestrator.OrchestratorV2;
+        const { thread, runs } = yield* server.cutFirstTurn;
+        assert.isTrue(thread.background);
+        assert.isNull(thread.settledAt);
+        if (trigger === "approval") yield* server.openApproval(threadId);
+        if (trigger === "takeover") yield* askForPage(threadId, runs[0]!.id);
+        if (trigger === "restart") {
+          yield* server.restart;
+          yield* server.received(threadId, "Continue where you left off");
+          yield* server.eventually(
+            engine.getThreadProjection(threadId),
+            (p) => p.runs[1]?.checkpointId != null,
+          );
+        }
+        assert.equal((yield* engine.getThreadShell(threadId))?.background, trigger === "restart");
+      }).pipe(Effect.scoped, Effect.provide(server.layer));
+    }),
+  30000,
+);
 
 // regression: recovery cancelled every unsettled start once it was done, including the start of a
 // turn sent while it ran, so that turn stayed `starting` for good.
@@ -1454,13 +1492,15 @@ it.live(
   "task_status tells the parent only that the child awaits the person",
   () =>
     Effect.gen(function* () {
-      const server = yield* restartedServer(2);
+      const server = yield* restartedServer(2, undefined, undefined, true);
       yield* Effect.gen(function* () {
         const engine = yield* Orchestrator.OrchestratorV2;
         const mcp = yield* OrchestratorMcp.OrchestratorMcpService;
         yield* EffectWorker.runDaemon.pipe(Effect.forkScoped);
         const { childThreadId, childRun } = yield* delegate(server);
+        assert.isTrue((yield* engine.getThreadShell(threadId))?.background);
         const { ask } = yield* askForPage(childThreadId, childRun.id);
+        assert.isFalse((yield* engine.getThreadShell(threadId))?.background);
         yield* server.release;
         yield* server.eventually(
           engine.getThreadProjection(childThreadId),
@@ -1902,7 +1942,7 @@ it.live(
   "delegated continuation exposes CodexAppServerRequestError in task_status and timeline and retries on the same child",
   () =>
     Effect.gen(function* () {
-      const server = yield* restartedServer(1);
+      const server = yield* restartedServer(1, undefined, undefined, true);
       yield* Effect.gen(function* () {
         const engine = yield* Orchestrator.OrchestratorV2;
         const mcp = yield* OrchestratorMcp.OrchestratorMcpService;
@@ -1929,6 +1969,7 @@ it.live(
           parent,
           (projection) => projection.providerTurns[1]?.status === "running",
         );
+        assert.isTrue(activeParent.thread.background);
         const taskId = activeParent.subagents[0]!.id;
         const initialProviderThreadId = initialChild.runs[0]!.providerThreadId;
 

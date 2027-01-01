@@ -1311,6 +1311,74 @@ it.effect("a fresh-session task launches one thread, then starts each later run 
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
+it.effect("background runs say so on launch and send, and a stale save keeps the setting", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const projectId = ProjectId.make("project:background");
+    const threadId = ThreadId.make("thread:background");
+    const dispatched = yield* Ref.make<
+      Array<{ via: "launch" | "send"; background: boolean | undefined }>
+    >([]);
+    const layer = makeScheduledTaskServiceLayer({
+      sql,
+      scheduler: { register: () => Effect.void },
+      decorateLaunch: (real) => ({
+        ...real,
+        launch: (input) =>
+          Ref.update(dispatched, (all) => [
+            ...all,
+            { via: "launch" as const, background: input.background },
+          ]).pipe(Effect.as(makeStubLaunchResult(threadId, input))),
+      }),
+      decorateThreadManagement: (real) => ({
+        ...real,
+        sendToThread: (input) =>
+          Ref.update(dispatched, (all) => [
+            ...all,
+            { via: "send" as const, background: input.background },
+          ]).pipe(Effect.andThen(real.sendToThread(input))),
+      }),
+    });
+    yield* Effect.gen(function* () {
+      yield* seedThread(threadId, projectId);
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      const launching: ScheduledTaskUpsertInput = {
+        id: ScheduledTaskId.make("task:background-launch"),
+        title: "Nightly tests",
+        prompt: "Run the nightly tests",
+        enabled: true,
+        schedule: { type: "interval", everyMs: 60_000 },
+        projectId,
+        workspaceStrategy: { type: "root" },
+        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+      };
+      const bound = { ...launching, id: ScheduledTaskId.make("task:background-bound"), threadId };
+
+      assert.isFalse((yield* service.upsert(launching)).task.background);
+      yield* service.runNow({ id: launching.id! });
+      yield* service.upsert({ ...launching, background: true });
+      // A client that predates the setting omits it.
+      assert.isTrue((yield* service.upsert(launching)).task.background);
+      yield* service.runNow({ id: launching.id! });
+
+      const [listed] = (yield* service.list()).tasks;
+      assert.equal(listed?.lastRunThreadId, threadId);
+      assert.isNull(listed?.threadId);
+      assert.isTrue((yield* service.upsert({ ...bound, background: true })).task.background);
+      yield* service.runNow({ id: bound.id });
+      assert.deepEqual(yield* Ref.get(dispatched), [
+        { via: "launch", background: undefined },
+        { via: "launch", background: true },
+        { via: "send", background: true },
+      ]);
+
+      assert.isFalse((yield* service.upsert({ ...bound, background: false })).task.background);
+    }).pipe(Effect.provide(layer));
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
 it.effect("a launch that fails because the project is gone records that reason", () =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
