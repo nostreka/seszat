@@ -364,6 +364,7 @@ const layerScheduledTaskProvided = ScheduledTaskService.layer.pipe(
       layerThreadManagementProvided,
       layerSecretRequestsProvided,
       ProcessRunner.layer,
+      ProjectionStore.layer,
     ),
   ),
 );

@@ -271,6 +271,20 @@ export function scheduledTaskEffectiveSendMode(
   return scheduledTaskThreadMode(task) === "continue" ? task.sendMode : "queue";
 }
 
+/**
+ * An occurrence whose work is not done and that nothing will retry. A person's Stop is never one.
+ * - `missed`: its time passed while the server was not running. `at` is the slot.
+ * - `dispatch`: it never reached an agent. `at` is the slot or the start.
+ * - `failed`: its run ended unsuccessfully after every automatic resume. `at` is the start.
+ */
+export const ScheduledTaskFailure = Schema.Struct({
+  at: IsoDateTime,
+  /** The thread the occurrence ran in; null if it never reached one. */
+  threadId: Schema.NullOr(ThreadId),
+  kind: Schema.Literals(["missed", "dispatch", "failed"]),
+});
+export type ScheduledTaskFailure = typeof ScheduledTaskFailure.Type;
+
 export const ScheduledTask = Schema.Struct({
   id: ScheduledTaskId,
   title: TrimmedNonEmptyString,
@@ -311,6 +325,12 @@ export const ScheduledTask = Schema.Struct({
   /** The last run was sent and its turn has not ended, so its status is not final yet. */
   lastRunInProgress: Schema.optional(Schema.Boolean),
   runCount: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  /**
+   * The latest failures of a background task, newest first, kept through later successes until its
+   * prompt, destination or `background` changes. Present only for subscribers that set
+   * `includeFailures`, and absent from older servers.
+   */
+  failures: Schema.optionalKey(ForwardCompatibleArray(ScheduledTaskFailure)),
   /** Shell command run before each scheduled run; the run starts only if it exits 0. */
   gateScript: Schema.optional(TrimmedNonEmptyString),
   webhook: Schema.optional(ScheduledTaskWebhookEndpoint),
@@ -333,6 +353,7 @@ export const reportedScheduledRunStatus = (
 
 export const ScheduledTaskListInput = Schema.Struct({
   includeSignals: Schema.optionalKey(Schema.Boolean),
+  includeFailures: Schema.optionalKey(Schema.Boolean),
 });
 export type ScheduledTaskListInput = typeof ScheduledTaskListInput.Type;
 

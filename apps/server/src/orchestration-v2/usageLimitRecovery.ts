@@ -4,6 +4,9 @@ import type * as ProjectionStore from "./ProjectionStore.ts";
 
 export const MAX_OVERDUE_ARM_MS = 24 * 60 * 60 * 1000;
 
+/** Marks a recovery that settings armed, not a person's choice. */
+export const LIMIT_ARM_PREFIX = "limit-arm:";
+
 export function limitRecoveryCommand(
   thread: ProjectionStore.ProjectionLimitRecoveryCandidate,
   autoResume: boolean,
@@ -34,7 +37,7 @@ export function limitRecoveryCommand(
     if (!autoResume && (!snooze || resetMs <= nowMs)) return null;
     return {
       type: "thread.metadata.update",
-      commandId: CommandId.make(`limit-arm:${identity}`),
+      commandId: CommandId.make(`${LIMIT_ARM_PREFIX}${identity}`),
       threadId: thread.id,
       limitRecovery: {
         runId: thread.latestRunId,
