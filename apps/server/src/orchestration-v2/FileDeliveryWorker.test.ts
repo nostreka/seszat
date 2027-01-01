@@ -522,6 +522,109 @@ it.effect(
   },
 );
 
+it.effect("files imported earlier get the day of their message and the title of their page", () => {
+  let describes = false;
+  const day = "2026-10-03T08:00:00.000Z";
+  const imported = "2027-01-01T11:20:00.000Z";
+  const known = new Map<string, { name: string; createdAt: string }>();
+  const patches: Array<Record<string, string>> = [];
+  const bridge: typeof fetch = async (input, init) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/files/deliveries")
+      return Response.json({ enabled: true, history: true, ...(describes && { describes }) });
+    const operationId = url.pathname.split("/").at(-1)!;
+    const query = Object.fromEntries(url.searchParams);
+    if (init?.method === "PUT") {
+      await new Response(init.body).arrayBuffer();
+      known.set(operationId, { name: query.name!, createdAt: imported });
+    }
+    if (init?.method === "PATCH") {
+      patches.push(query);
+      known.set(operationId, { ...known.get(operationId)!, ...query });
+    }
+    const entry = known.get(operationId);
+    if (!entry) return new Response(null, { status: 404 });
+    return Response.json({
+      operationId,
+      state: "confirmed",
+      fileRef: {
+        version: 1,
+        spaceId: "personal",
+        origin: "file",
+        delivery: "confirmed",
+        itemId: operationId,
+        revisionId: "r1",
+        currentRevisionId: "r1",
+      },
+      ...(describes && entry),
+    });
+  };
+  return Effect.gen(function* () {
+    const { threadId, messageId, created } = yield* createThread;
+    const fs = yield* FileSystem.FileSystem;
+    const { attachmentsDir, stateDir } = yield* ServerConfig;
+    const sql = yield* SqlClient.SqlClient;
+    const photo = {
+      type: "file" as const,
+      id: ChatAttachmentId.make(createAttachmentId(threadId, "pdf")!),
+      name: "scan.pdf",
+      mimeType: "application/pdf",
+      sizeBytes: 4,
+    };
+    yield* (yield* OrchestratorV2).dispatch({
+      ...created,
+      type: "message.dispatch",
+      commandId: CommandId.make("send"),
+      messageId,
+      text: "Scan",
+      attachments: [photo],
+      dispatchMode: { type: "defer_start" },
+    });
+    const { itemId } = yield* publish(threadId, false);
+    const page = createAttachmentId(threadId, "html")!;
+    yield* fs.makeDirectory(attachmentsDir, { recursive: true });
+    yield* fs.writeFileString(attachmentsDir + "/" + photo.id + ".pdf", "data");
+    yield* fs.writeFileString(attachmentsDir + "/" + page + ".html", "page");
+    yield* fs.makeDirectory(stateDir + "/html-versions", { recursive: true });
+    yield* fs.writeFileString(
+      `${stateDir}/html-versions/${createDeterministicAttachmentId(threadId, threadId)}.json`,
+      JSON.stringify({
+        threadId,
+        files: [[{ attachmentId: page, bootstrapStart: 0, bootstrapLength: 1 }]],
+      }),
+    );
+    // The page's own result is the only place that has its title.
+    const result = JSON.stringify({
+      htmlRender: { attachmentId: page, title: "Wiata", height: 300 },
+    });
+    yield* sql`UPDATE orchestration_v2_projection_turn_items SET payload_json=json_set(payload_json,
+      '$.toolName','html_render','$.completedAt',${day},'$.output',json(${result})) WHERE turn_item_id=${itemId}`;
+    yield* sql`UPDATE orchestration_v2_projection_messages SET created_at=${day}`;
+    // Before this, the same page arrived without a title and on the day of the import.
+    known.set(operationFor(threadId, page), { name: "HTML.html", createdAt: imported });
+    yield* importHistory(1);
+    expect(patches).toEqual([]);
+    describes = true;
+    yield* importHistory(2);
+    expect(patches).toHaveLength(2);
+    expect(known.get(operationFor(threadId, photo.id))).toEqual({
+      name: "scan.pdf",
+      createdAt: day,
+    });
+    expect(known.get(operationFor(threadId, page))).toEqual({ name: "Wiata.html", createdAt: day });
+    yield* sql`DELETE FROM file_history_described`;
+    yield* importHistory(3);
+    expect(patches).toHaveLength(2);
+  }).pipe(
+    Effect.provide(layer),
+    Effect.provideService(HostFileService, () => ({
+      url: "http://127.0.0.1:1234",
+      token: "test",
+    })),
+    Effect.provideService(FetchHttpClient.Fetch, bridge),
+  );
+});
+
 it.effect(
   "resumes a batch after restart, skips deleted threads and notices older client writes",
   () =>

@@ -24,6 +24,8 @@ export interface DeliveryFile {
   readonly name: string;
   readonly mimeType: string;
   readonly messageId?: string | undefined;
+  /** When the conversation got the file. Only a history import knows it. */
+  readonly createdAt?: string | undefined;
   readonly previous?: () => DeliveryFile | undefined;
   readonly revisionOf?: string | undefined;
   readonly sourcePath?: string | undefined;
@@ -36,11 +38,21 @@ export interface DeliveryResult {
   readonly sourcePath?: string;
 }
 
-const Answer = Schema.Struct({ ...FileDelivery.fields, fileRef: Schema.optionalKey(FileRef) });
+const Answer = Schema.Struct({
+  ...FileDelivery.fields,
+  fileRef: Schema.optionalKey(FileRef),
+  name: Schema.optionalKey(Schema.String),
+  createdAt: Schema.optionalKey(Schema.String),
+});
 const Support = Schema.Struct({
   enabled: Schema.Boolean,
   history: Schema.optionalKey(Schema.Boolean),
+  describes: Schema.optionalKey(Schema.Boolean),
 });
+
+/** What a page is called while no title is known. The home replaces only this name. */
+export const UNTITLED_PAGE = "HTML.html";
+const deliveryName = (name: string) => name.replace(/[\\/\p{Cc}]+/gu, " ").trim() || "File";
 
 // The bridge restarts independently. Never carry its credentials across requests or redirects.
 const request = Effect.fn("fileDelivery.request")(
@@ -48,14 +60,14 @@ const request = Effect.fn("fileDelivery.request")(
     caller: DeliveryCaller,
     suffix: string,
     upload?: { path: string; query: Record<string, string> },
-    post = false,
+    method: "GET" | "POST" | "PATCH" = "GET",
   ) {
     const endpoint = (yield* HostFileService)?.();
     if (!endpoint || !/^http:\/\/127\.0\.0\.1:\d+$/.test(endpoint.url) || !endpoint.token)
       return yield* Effect.fail("offline");
     const url = `${endpoint.url}/files/deliveries${suffix}`;
     const http = yield* HttpClient.HttpClient;
-    let req = post ? HttpClientRequest.post(url) : HttpClientRequest.get(url);
+    let req = HttpClientRequest.make(method)(url);
     if (upload) {
       const file = yield* openMediaFile(upload.path).pipe(Effect.mapError(() => "invalid"));
       if (!file) return yield* Effect.fail("invalid");
@@ -83,17 +95,23 @@ const request = Effect.fn("fileDelivery.request")(
   Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
 );
 
-export const deliveryEnabled = Effect.fn("fileDelivery.support")(function* (
-  caller: DeliveryCaller,
-  history = false,
-) {
-  if (!(yield* HostFileService)) return false;
-  const response = yield* request(caller, history ? "?history=1" : "");
-  if (response.status === 404) return false;
+const support = Effect.fn("fileDelivery.support")(function* (caller: DeliveryCaller, query = "") {
+  if (!(yield* HostFileService)) return { enabled: false };
+  const response = yield* request(caller, query);
+  if (response.status === 404) return { enabled: false };
   if (response.status !== 200) return yield* Effect.fail("offline");
-  const support = yield* HttpClientResponse.schemaBodyJson(Support)(response);
-  return support.enabled && (!history || support.history === true);
+  return yield* HttpClientResponse.schemaBodyJson(Support)(response);
 });
+export const deliveryEnabled = (caller: DeliveryCaller) =>
+  support(caller).pipe(Effect.map(({ enabled }) => enabled));
+/** `describes` tells that the home also corrects the date and title of files it already has. */
+export const historySupport = (caller: DeliveryCaller) =>
+  support(caller, "?history=1").pipe(
+    Effect.map(({ enabled, history, describes }) => ({
+      enabled: enabled && history === true,
+      describes: describes === true,
+    })),
+  );
 
 /** Only an existing operation can recover a selection discarded by an older server. */
 export const retryOnHost = Effect.fn("fileDelivery.retry")(function* (
@@ -101,7 +119,7 @@ export const retryOnHost = Effect.fn("fileDelivery.retry")(function* (
   operationId: string,
 ) {
   if (!(yield* deliveryEnabled(caller))) return yield* Effect.fail("offline");
-  const { status } = yield* request(caller, `/${operationId}/retry`, undefined, true);
+  const { status } = yield* request(caller, `/${operationId}/retry`, undefined, "POST");
   if (status !== 200 && status !== 404) return yield* Effect.fail("offline");
   return status === 200;
 });
@@ -135,7 +153,10 @@ export const deliverFile = Effect.fn("fileDelivery.deliver")(function* (
   file: DeliveryFile,
   wait = false,
 ) {
-  if (!(yield* deliveryEnabled(caller, caller.history))) return undefined;
+  const { enabled } = caller.history
+    ? yield* historySupport(caller)
+    : { enabled: yield* deliveryEnabled(caller) };
+  if (!enabled) return undefined;
   const { threadId } = caller;
   const operationId = operationFor(threadId, file.id);
   const failed = (reason: string): DeliveryResult => ({
@@ -156,6 +177,23 @@ export const deliverFile = Effect.fn("fileDelivery.deliver")(function* (
       const answer = yield* HttpClientResponse.schemaBodyJson(Answer)(response);
       if (answer.operationId !== id) return yield* Effect.fail("invalid");
       return answer;
+    });
+  // An import, also one from before this existed, files the version under its day and a page
+  // without a title. An earlier home leaves the date out of its answer and is not asked.
+  const describe = (id: string, known: typeof Answer.Type) =>
+    Effect.gen(function* () {
+      if (!known.createdAt) return;
+      const earlier =
+        file.createdAt && Date.parse(file.createdAt) < Date.parse(known.createdAt)
+          ? { createdAt: file.createdAt }
+          : undefined;
+      const name = deliveryName(file.name);
+      const named = known.name === UNTITLED_PAGE && name !== UNTITLED_PAGE ? { name } : undefined;
+      if (!earlier && !named) return;
+      const query = new URLSearchParams({ ...earlier, ...named });
+      const { status } = yield* request(caller, `/${id}?${query}`, undefined, "PATCH");
+      // The bridge on this computer can be older than the home.
+      if (status !== 200 && status !== 405) return yield* Effect.fail("offline");
     });
   return yield* Effect.gen(function* (): Effect.fn.Return<
     DeliveryResult,
@@ -190,7 +228,7 @@ export const deliverFile = Effect.fn("fileDelivery.deliver")(function* (
     }
     for (const { source, path } of missing.reverse()) {
       const query: Record<string, string> = {
-        name: source.name.replace(/[\\/\p{Cc}]+/gu, " ").trim() || "File",
+        name: deliveryName(source.name),
         mime: source.mimeType,
         attachmentId: source.id,
       };
@@ -220,7 +258,8 @@ export const deliverFile = Effect.fn("fileDelivery.deliver")(function* (
         yield* Effect.sleep(delay);
         answer = (yield* status(operationId)) ?? answer;
       }
-    const { fileRef, ...delivery } = answer;
+    if (caller.history && answer.state === "confirmed") yield* describe(operationId, answer);
+    const { fileRef, name: _name, createdAt: _createdAt, ...delivery } = answer;
     if (delivery.state !== "confirmed") return { delivery };
     // Splitting or merging documents can move the selected revision to another item.
     if (
