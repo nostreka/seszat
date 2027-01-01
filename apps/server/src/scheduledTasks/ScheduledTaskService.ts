@@ -115,8 +115,7 @@ const isThreadLaunchError = Schema.is(ThreadLaunchService.ThreadLaunchError);
 const isOrchestratorThreadMovedError = Schema.is(OrchestratorThreadMovedError);
 const PROMPT_TOO_LONG = "The filled-in prompt is too long.";
 const GATE_TIMEOUT = "60 seconds";
-/** Per task, for failures and separately for runs whose outcome is still open. */
-const OCCURRENCE_RETENTION = 20;
+const FAILURE_RETENTION = 20;
 const WEBHOOK_DELIVERY_RETENTION = 50;
 const WEBHOOK_DEDUPE_DELIVERY_RETENTION = 20;
 const WEBHOOK_FILTERED_DELIVERY_RETENTION = 20;
@@ -981,27 +980,16 @@ export const layer = Layer.effect(
             ON CONFLICT (task_id, occurrence_id) DO UPDATE SET
               at = excluded.at, thread_id = NULL, failure = NULL,
               reports = MIN(reports, excluded.reports)
-          `.pipe(Effect.andThen(pruneOccurrences(task.id)));
+          `;
 
-    const pruneOccurrences = Effect.fnUntraced(function* (taskId: ScheduledTaskId) {
-      const removed = yield* sql<{ occurrence_id: MessageId }>`
-        DELETE FROM scheduled_task_occurrences
-        WHERE task_id = ${taskId} AND occurrence_id IN (
-          SELECT occurrence_id FROM (
-            SELECT occurrence_id, ROW_NUMBER() OVER (
-              PARTITION BY failure IS NULL ORDER BY at DESC, rowid DESC
-            ) AS position
-            FROM scheduled_task_occurrences WHERE task_id = ${taskId}
-          ) WHERE position > ${OCCURRENCE_RETENTION}
+    const pruneFailures = (taskId: ScheduledTaskId) =>
+      sql`
+        DELETE FROM scheduled_task_occurrences WHERE rowid IN (
+          SELECT rowid FROM scheduled_task_occurrences
+          WHERE task_id = ${taskId} AND failure IS NOT NULL
+          ORDER BY at DESC, rowid DESC LIMIT -1 OFFSET ${FAILURE_RETENTION}
         )
-        RETURNING occurrence_id
-      `;
-      yield* Effect.forEach(
-        removed,
-        ({ occurrence_id }) => FiberMap.remove(outcomeWatches, occurrence_id),
-        { discard: true },
-      );
-    });
+      `.pipe(Effect.asVoid);
 
     /** Ends an open occurrence: recorded if it failed and reports, gone otherwise. */
     const settleOccurrence = Effect.fn("ScheduledTaskService.settleOccurrence")(function* (
@@ -1018,7 +1006,7 @@ export const layer = Layer.effect(
                 AND failure IS NULL AND reports = 1
               RETURNING task_id
             `;
-      if (recorded.length > 0) return yield* pruneOccurrences(taskId);
+      if (recorded.length > 0) return yield* pruneFailures(taskId);
       yield* sql`
         DELETE FROM scheduled_task_occurrences
         WHERE task_id = ${taskId} AND occurrence_id = ${messageId} AND failure IS NULL
@@ -1633,6 +1621,7 @@ export const layer = Layer.effect(
               "gate script did not pass",
               gate === "skipped" ? undefined : gate,
               gate === "skipped" ? undefined : "dispatch",
+              slot,
             );
             return { task: active, threadId: null, dispatchFailed: false };
           }
@@ -1897,12 +1886,14 @@ export const layer = Layer.effect(
       reason = "missed",
       runError?: string,
       failure?: ScheduledTaskFailure["kind"],
+      slot?: DateTime.DateTime,
     ) {
+      const missedRunAt = slot === undefined ? task.nextRunAt : iso(slot);
       const next = nextRunAt(task, now, task.nextRunAt);
       yield* Effect.logInfo("Skipping schedule task run", {
         taskId: task.id,
         reason,
-        missedRunAt: task.nextRunAt,
+        missedRunAt,
         rescheduledTo: next,
       });
       // `task` can be a stale batch snapshot; a run or edit since then already moved the row on.
@@ -1930,7 +1921,8 @@ export const layer = Layer.effect(
         .withTransaction(
           Effect.gen(function* () {
             const rows = yield* reschedule;
-            if (rows.length > 0 && failure !== undefined) yield* trackSlotFailure(task, failure);
+            if (rows.length > 0 && failure !== undefined)
+              yield* trackSlotFailure(task, failure, missedRunAt);
             return rows;
           }),
         )
@@ -1943,13 +1935,17 @@ export const layer = Layer.effect(
     });
 
     /** The slot `task` was due for never started. */
-    const trackSlotFailure = (task: ScheduledTask, failure: ScheduledTaskFailure["kind"]) =>
+    const trackSlotFailure = (
+      task: ScheduledTask,
+      failure: ScheduledTaskFailure["kind"],
+      at = task.nextRunAt,
+    ) =>
       sql`
         INSERT INTO scheduled_task_occurrences (task_id, occurrence_id, at, reports, failure)
-        SELECT task_id, ${`slot:${task.nextRunAt}`}, ${task.nextRunAt}, 1, ${failure}
+        SELECT task_id, ${`slot:${at}`}, ${at}, 1, ${failure}
         FROM scheduled_tasks WHERE task_id = ${task.id} AND background = 1
         ON CONFLICT DO NOTHING
-      `.pipe(Effect.andThen(pruneOccurrences(task.id)));
+      `.pipe(Effect.andThen(pruneFailures(task.id)));
 
     /** A slot missed just before one the server is back in time for, which then runs as usual. */
     const trackOvertakenSlot = Effect.fn("ScheduledTaskService.trackOvertakenSlot")(function* (

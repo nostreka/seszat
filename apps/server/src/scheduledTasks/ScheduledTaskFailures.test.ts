@@ -339,14 +339,82 @@ it.effect.each([
   ).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
+const local = (day: number, hour: number, minute = 0) =>
+  DateTime.makeZonedUnsafe(
+    { year: 2026, month: 9, day, hour, minute, second: 0, millisecond: 0 },
+    { timeZone: DateTime.zoneMakeLocal(), adjustForTimeZone: true },
+  );
+
+it.effect(
+  "a failed gate after downtime records the current slot separately from the missed one",
+  () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(DateTime.toEpochMillis(local(6, 12)));
+      yield* withService(
+        Effect.gen(function* () {
+          yield* seedThread();
+          const service = yield* ScheduledTaskService.ScheduledTaskService;
+          yield* service.upsert({
+            ...input,
+            schedule: { type: "fixed_time", timeOfDay: "09:00" },
+            gateScript: "check",
+          });
+        }),
+        idle,
+      );
+      yield* TestClock.setTime(DateTime.toEpochMillis(local(8, 9, 5)));
+      // No process runner is installed, so today's gate cannot start.
+      yield* withService(
+        Effect.gen(function* () {
+          const service = yield* ScheduledTaskService.ScheduledTaskService;
+          yield* TestClock.adjust("6 seconds");
+          const { tasks } = yield* until(
+            service.list(),
+            (list) => list.tasks[0]?.lastRunStatus === "failed",
+          );
+          assert.equal(tasks[0]?.nextRunAt, DateTime.formatIso(DateTime.toUtc(local(9, 9))));
+          assert.deepEqual(yield* failures, [
+            {
+              at: DateTime.formatIso(DateTime.toUtc(local(8, 9))),
+              threadId: null,
+              kind: "dispatch",
+            },
+            { at: DateTime.formatIso(DateTime.toUtc(local(7, 9))), threadId: null, kind: "missed" },
+          ]);
+        }),
+      );
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect("the oldest of 21 open runs can still report a failure after a restart", () =>
+  Effect.gen(function* () {
+    const oldest = yield* withService(
+      Effect.gen(function* () {
+        yield* setUp;
+        const first = yield* startRun;
+        for (let i = 0; i < 20; i++) {
+          yield* TestClock.adjust("1 second");
+          yield* startRun;
+        }
+        assert.equal(yield* openCount, 21);
+        return first;
+      }),
+      idle,
+    );
+    yield* withService(
+      Effect.gen(function* () {
+        yield* endRun(oldest, { status: "failed" });
+        yield* until(openCount, (count) => count === 20);
+        assert.deepEqual(yield* failures, [{ at: START, threadId, kind: "failed" }]);
+      }),
+      idle,
+    );
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
 it.effect("a slot missed while the host was down is recorded for background tasks only", () =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
-    const local = (day: number, hour: number, minute = 0) =>
-      DateTime.makeZonedUnsafe(
-        { year: 2026, month: 9, day, hour, minute, second: 0, millisecond: 0 },
-        { timeZone: DateTime.zoneMakeLocal(), adjustForTimeZone: true },
-      );
     const slot = DateTime.formatIso(DateTime.toUtc(local(7, 9)));
     yield* TestClock.setTime(DateTime.toEpochMillis(local(6, 12)));
     yield* withService(
