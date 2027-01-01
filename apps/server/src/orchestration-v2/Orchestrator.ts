@@ -7211,6 +7211,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return {
             ...thread,
             archivedAt: now,
+            backgroundReturnId: undefined,
             titleRegeneration: null,
             guestShare: null,
             pullRequests: thread.pullRequests?.map((link) => withPullRequestWatch(link, undefined)),
@@ -7241,6 +7242,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return {
             ...thread,
             ...(thread.background ? { background: false } : {}),
+            backgroundReturnId: undefined,
             settledOverride: "settled",
             settledAt: alreadySettled ? thread.settledAt : now,
             settledByUser: true,
@@ -7273,7 +7275,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           const alreadyPinnedActive = thread.settledOverride === "active";
           return {
             ...thread,
-            ...(thread.background ? { background: false } : {}),
+            ...(thread.background ? { background: false, backgroundReturnId: command.commandId } : {}),
             settledOverride: "active",
             settledAt: null,
             unsettledAt: alreadyPinnedActive
@@ -10554,6 +10556,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const thread: OrchestrationV2AppThread = {
         ...projection.thread,
         ...(background || projection.thread.background ? { background } : {}),
+        ...(projection.thread.background && !background ? { backgroundReturnId: command.commandId } : {}),
         settledOverride: null,
         settledAt: null,
         unsettledAt:

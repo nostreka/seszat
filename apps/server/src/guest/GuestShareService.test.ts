@@ -837,6 +837,8 @@ it.effect("keeps a background thread visible after a guest message, even once di
     const [message] = yield* waitingMessages;
     assert.equal(message?.status, "pending");
     assert.isFalse((yield* currentThread).background);
+    const returned = (yield* currentThread).backgroundReturnId;
+    assert.isString(returned);
 
     yield* orchestrator.dispatch({
       type: "thread.guest-message.dismiss",
@@ -846,6 +848,7 @@ it.effect("keeps a background thread visible after a guest message, even once di
     });
     assert.equal((yield* waitingMessages)[0]?.status, "dismissed");
     assert.isFalse((yield* currentThread).background);
+    assert.equal((yield* currentThread).backgroundReturnId, returned);
   }).pipe(Effect.scoped, Effect.provide(layerTest)),
 );
 

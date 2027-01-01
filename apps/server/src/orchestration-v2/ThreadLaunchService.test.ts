@@ -1230,8 +1230,11 @@ it.effect.each(["question", "message", "unsettle", "ordinary"] as const)(
         yield* send(trigger);
       }
       assert.isFalse(yield* quiet);
+      const returned = (yield* threads.getThreadShell(threadId))?.backgroundReturnId;
+      assert.isString(returned);
       yield* send("background");
       assert.isFalse(yield* quiet);
+      assert.equal((yield* threads.getThreadShell(threadId))?.backgroundReturnId, returned);
     }).pipe(Effect.provide(harness.layer));
   },
 );

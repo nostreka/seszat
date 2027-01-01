@@ -475,6 +475,57 @@ const delegateFrom = Effect.fn(function* (
   return { parentRun, childThreadId, childRun };
 });
 
+it.live("a snapshot identifies each finished background return until the next close", () =>
+  Effect.gen(function* () {
+    const server = yield* restartedServer(0, undefined, undefined, true);
+    yield* Effect.gen(function* () {
+      const engine = yield* Orchestrator.OrchestratorV2;
+      yield* EffectWorker.runDaemon.pipe(Effect.forkScoped);
+      yield* server.create(threadId);
+      const read = engine.getThreadShell(threadId);
+      let previous: string | undefined;
+      for (const id of ["one", "two"]) {
+        assert.isUndefined((yield* read)?.backgroundReturnId);
+        yield* engine.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`run:${id}`),
+          threadId,
+          messageId: MessageId.make(id),
+          text: id,
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "agent",
+          creationSource: "mcp",
+          scheduledTaskId: ScheduledTaskId.make("nightly"),
+          background: true,
+        });
+        assert.isUndefined((yield* read)?.backgroundReturnId);
+        yield* engine.dispatch({
+          type: "thread.unsettle",
+          commandId: CommandId.make(`return:${id}`),
+          threadId,
+          reason: "user",
+        });
+        yield* server.eventually(
+          engine.getThreadProjection(threadId),
+          (p) => p.runs.at(-1)?.checkpointId != null,
+        );
+        const snapshot = yield* read;
+        assert.isFalse(snapshot?.background);
+        assert.isString(snapshot?.backgroundReturnId);
+        assert.notEqual(snapshot?.backgroundReturnId, previous);
+        previous = snapshot?.backgroundReturnId;
+        yield* engine.dispatch({
+          type: "thread.settle",
+          commandId: CommandId.make(`close:${id}`),
+          threadId,
+        });
+      }
+      assert.isUndefined((yield* read)?.backgroundReturnId);
+    }).pipe(Effect.scoped, Effect.provide(server.layer));
+  }),
+);
+
 it.live(
   "a fork starts visible and its subagent brings back only that fork",
   () =>
