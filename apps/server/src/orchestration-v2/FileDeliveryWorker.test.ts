@@ -485,11 +485,11 @@ it.effect(
       expect(writes).toHaveLength(1);
       phase = 3;
       yield* importHistory(140000);
-      const counts = sql`SELECT imported,pending,unavailable,excluded FROM file_history`;
+      const counts = sql`SELECT imported,pending,unavailable,excluded FROM file_history_2`;
       expect(yield* counts).toEqual([{ imported: 3, pending: 1, unavailable: 2, excluded: 2 }]);
       expect(writes).toHaveLength(3);
       // Rebuild progress after restart. The middle copy is now available.
-      yield* sql`DELETE FROM file_history`;
+      yield* sql`DELETE FROM file_history_2`;
       yield* fs.writeFileString(attachmentsDir + "/" + pages[1]!.attachmentId + ".html", "middle");
       yield* importHistory(150000);
       expect(writes.map((q) => q.get("attachmentId"))).toEqual([
@@ -612,7 +612,7 @@ it.effect("files imported earlier get the day of their message and the title of 
       createdAt: day,
     });
     expect(known.get(operationFor(threadId, page))).toEqual({ name: "Wiata.html", createdAt: day });
-    yield* sql`DELETE FROM file_history_described`;
+    yield* sql`DELETE FROM file_history_2_described`;
     yield* importHistory(3);
     expect(patches).toHaveLength(2);
   }).pipe(
@@ -624,6 +624,122 @@ it.effect("files imported earlier get the day of their message and the title of 
     Effect.provideService(FetchHttpClient.Fetch, bridge),
   );
 });
+
+it.effect(
+  "imports publications from before the version indexes, and nothing else they name",
+  () => {
+    const day = "2026-12-12T08:00:00.000Z";
+    const writes: Array<Record<string, string>> = [];
+    const accepted = new Map<string, unknown>();
+    const bridge: typeof fetch = async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/files/deliveries")
+        return Response.json({ enabled: true, history: true });
+      const operationId = url.pathname.split("/").at(-1)!;
+      if (init?.method === "PUT") {
+        await new Response(init.body).arrayBuffer();
+        writes.push(Object.fromEntries(url.searchParams));
+        accepted.set(operationId, {
+          operationId,
+          state: "confirmed",
+          fileRef: {
+            version: 1,
+            spaceId: "personal",
+            origin: "file",
+            delivery: "confirmed",
+            itemId: operationId,
+            revisionId: "r1",
+            currentRevisionId: "r1",
+          },
+        });
+      }
+      const answer = accepted.get(operationId);
+      return answer ? Response.json(answer) : new Response(null, { status: 404 });
+    };
+    return Effect.gen(function* () {
+      const { threadId, messageId, created } = yield* createThread;
+      const fs = yield* FileSystem.FileSystem;
+      const { attachmentsDir } = yield* ServerConfig;
+      const sql = yield* SqlClient.SqlClient;
+      const sent = {
+        type: "file" as const,
+        id: ChatAttachmentId.make(createAttachmentId(threadId, "pdf")!),
+        name: "guest.pdf",
+        mimeType: "application/pdf",
+        sizeBytes: 4,
+      };
+      yield* (yield* OrchestratorV2).dispatch({
+        ...created,
+        type: "message.dispatch",
+        commandId: CommandId.make("send"),
+        messageId,
+        text: "From somebody else",
+        attachments: [sent],
+        dispatchMode: { type: "defer_start" },
+      });
+      yield* sql`UPDATE orchestration_v2_projection_messages SET payload_json=json_set(payload_json,'$.senderSubject','guest')`;
+      const { itemId } = yield* publish(threadId, false);
+      yield* fs.remove((yield* ServerConfig).stateDir + "/attachment-versions", {
+        recursive: true,
+      });
+      const report = createAttachmentId(threadId, "pdf")!;
+      const page = createAttachmentId(threadId, "html")!;
+      const source = createAttachmentId(ThreadId.make("source"), "pdf")!;
+      const indexed = createAttachmentId(threadId, "pdf")!;
+      yield* fs.makeDirectory(attachmentsDir, { recursive: true });
+      for (const id of [sent.id, report, source, indexed])
+        yield* fs.writeFileString(`${attachmentsDir}/${id}.pdf`, "data");
+      yield* fs.writeFileString(`${attachmentsDir}/${page}.html`, "page");
+      const file = (id: string) => ({
+        publishedFile: { id, name: "report.pdf", mimeType: "application/pdf", sizeBytes: 4 },
+      });
+      const results = [
+        ["seszat_attachment_publish", file(report)],
+        ["html_render", { htmlRender: { attachmentId: page, title: "Wiata", height: 300 } }],
+        ["seszat_attachment_publish", file(sent.id)],
+        ["seszat_attachment_publish", file(source)],
+        [
+          "seszat_attachment_publish",
+          { publishedFile: { ...file(indexed).publishedFile, fileId: indexed, version: 1 } },
+        ],
+        ["other_tool", file(indexed)],
+      ] as const;
+      for (const [n, [toolName, output]] of results.entries())
+        yield* sql`INSERT INTO orchestration_v2_projection_turn_items
+        (turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json)
+        SELECT ${"old-" + n}, thread_id, 'run', ${100 + n}, type, status, updated_at,
+          json_set(payload_json, '$.toolName', ${toolName}, '$.completedAt', ${day},
+            '$.output', json(${JSON.stringify(output)}))
+        FROM orchestration_v2_projection_turn_items WHERE turn_item_id=${itemId}`;
+      yield* sql`DELETE FROM orchestration_v2_projection_turn_items WHERE turn_item_id=${itemId}`;
+      yield* sql`INSERT INTO orchestration_v2_projection_runs
+      (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+      VALUES ('run', ${threadId}, 99, 'codex', 'completed', ${day},
+        ${JSON.stringify({ userMessageId: messageId })})`;
+      yield* importHistory(1);
+      expect(writes.map((w) => [w.attachmentId, w.name, w.messageId]).sort()).toEqual(
+        [
+          [report, "report.pdf", messageId],
+          [page, "Wiata.html", messageId],
+        ].sort(),
+      );
+      // Nothing is sent twice, also when the local progress is gone.
+      yield* sql`DELETE FROM file_history_2`;
+      yield* importHistory(2);
+      expect(writes).toHaveLength(2);
+      expect(yield* sql`SELECT imported,pending,unavailable,excluded FROM file_history_2`).toEqual([
+        { imported: 2, pending: 0, unavailable: 0, excluded: 0 },
+      ]);
+    }).pipe(
+      Effect.provide(layer),
+      Effect.provideService(HostFileService, () => ({
+        url: "http://127.0.0.1:1234",
+        token: "test",
+      })),
+      Effect.provideService(FetchHttpClient.Fetch, bridge),
+    );
+  },
+);
 
 it.effect(
   "resumes a batch after restart, skips deleted threads and notices older client writes",
@@ -639,13 +755,13 @@ it.effect(
         created_at,updated_at,CASE WHEN i=33 THEN updated_at END,json_set(payload_json,'$.id','old-'||i)
       FROM orchestration_v2_projection_threads,n WHERE thread_id='files'`;
       expect(yield* importHistory(1)).toBe(true);
-      expect(yield* sql`SELECT count(*) n FROM file_history`).toEqual([{ n: 32 }]);
+      expect(yield* sql`SELECT count(*) n FROM file_history_2`).toEqual([{ n: 32 }]);
       expect(yield* importHistory(2)).toBe(false);
-      expect(yield* sql`SELECT count(*) n FROM file_history`).toEqual([{ n: 33 }]);
-      expect(yield* sql`SELECT * FROM file_history WHERE thread_id='old-33'`).toEqual([]);
+      expect(yield* sql`SELECT count(*) n FROM file_history_2`).toEqual([{ n: 33 }]);
+      expect(yield* sql`SELECT * FROM file_history_2 WHERE thread_id='old-33'`).toEqual([]);
       yield* sql`UPDATE orchestration_v2_projection_threads SET updated_at='2026-01-02T00:00:00Z' WHERE thread_id='old-4'`;
       yield* importHistory(70000);
-      expect(yield* sql`SELECT thread_id FROM file_history WHERE checked=70000`).toEqual([
+      expect(yield* sql`SELECT thread_id FROM file_history_2 WHERE checked=70000`).toEqual([
         { thread_id: "old-4" },
       ]);
     }).pipe(
