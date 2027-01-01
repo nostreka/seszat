@@ -9,6 +9,10 @@ import { ServerConfig } from "../config.ts";
 import { deliverFile, historySupport, UNTITLED_PAGE, type DeliveryFile } from "../fileDelivery.ts";
 import { htmlHistory } from "../htmlRender/HtmlRender.ts";
 import { publications } from "../mcp/toolkits/attachment/publications.ts";
+import {
+  parseThreadSegmentFromAttachmentId,
+  toSafeThreadAttachmentSegment,
+} from "../attachmentStore.ts";
 import { ProjectionStoreV2 } from "./ProjectionStore.ts";
 
 const decode = Schema.decodeUnknownOption(Schema.fromJsonString(ChatAttachment));
@@ -23,29 +27,53 @@ const decodeTool = Schema.decodeUnknownOption(
 const batchSize = 32;
 
 // The publication indexes know neither the time nor, before they kept it, the title of a page.
-// The tool result in the conversation has both.
+// The tool result in the conversation has both. Results from before the indexes name no document.
+// Each of those is a separate file that only the conversation still records.
 const published = Effect.fnUntraced(function* (threadId: ThreadId) {
   const sql = yield* SqlClient.SqlClient;
-  const rows = yield* sql<{ item: string; at: string }>`
-    SELECT payload_json item, coalesce(payload_json->>'completedAt', updated_at) at
-    FROM orchestration_v2_projection_turn_items
-    WHERE thread_id=${threadId} AND type='dynamic_tool' AND status='completed'
-      AND (payload_json LIKE '%htmlRender%' OR payload_json LIKE '%publishedFile%')
-    ORDER BY ordinal DESC`;
-  const known = new Map<string, { createdAt: string; title?: string }>();
-  for (const { item, at } of rows) {
+  const rows = yield* sql<{ item: string; at: string; message_id: string | null }>`
+    SELECT i.payload_json item, coalesce(i.payload_json->>'completedAt', i.updated_at) at,
+      r.payload_json->>'userMessageId' message_id
+    FROM orchestration_v2_projection_turn_items i
+    LEFT JOIN orchestration_v2_projection_runs r ON r.run_id=i.run_id
+    WHERE i.thread_id=${threadId} AND i.type='dynamic_tool' AND i.status='completed'
+      AND (i.payload_json LIKE '%htmlRender%' OR i.payload_json LIKE '%publishedFile%')
+    ORDER BY i.ordinal DESC`;
+  const known = new Map<string, { createdAt: string; title?: string; unindexed?: DeliveryFile }>();
+  for (const { item, at, message_id } of rows) {
+    const source = { createdAt: at, messageId: message_id ?? undefined };
     const tool = decodeTool(item);
     if (tool._tag === "None") continue;
     const page = htmlRenderFromToolItem(tool.value);
-    if (page) known.set(page.attachmentId, { createdAt: at, title: page.title });
+    if (page)
+      known.set(page.attachmentId, {
+        createdAt: at,
+        title: page.title,
+        ...(!page.fileId && {
+          unindexed: {
+            ...source,
+            id: page.attachmentId,
+            name: htmlRenderFileName(page.title),
+            mimeType: "text/html",
+          },
+        }),
+      });
     const file = publishedFileFromToolItem(tool.value);
-    if (file) known.set(file.id, { createdAt: at });
+    if (file)
+      known.set(file.id, {
+        createdAt: at,
+        ...(!file.fileId && {
+          unindexed: { ...source, id: file.id, name: file.name, mimeType: file.mimeType },
+        }),
+      });
   }
   return known;
 });
 
-// Read only committed sends and replies. Neither text, tool output nor the directory of
-// pending uploads is evidence of a publication. The two publication indexes are authoritative.
+// Read only committed sends and replies. Neither text nor the directory of pending uploads is
+// evidence of a publication. The two publication indexes are authoritative. A tool result counts
+// only without a document identity, which every indexed publication has, and never for a file
+// that came with a message, since those have their own rules above.
 const collect = Effect.fnUntraced(function* (threadId: ThreadId) {
   const sql = yield* SqlClient.SqlClient;
   const rows = yield* sql<{ file: string; message_id: string | null; at: string }>`
@@ -101,6 +129,20 @@ const collect = Effect.fnUntraced(function* (threadId: ThreadId) {
       });
     }
   } else unavailable++;
+  const sent = yield* sql<{ id: string }>`
+    SELECT a.value->>'id' id FROM orchestration_v2_projection_messages m,
+      json_each(m.payload_json, '$.attachments') a WHERE m.thread_id=${threadId}`;
+  const attached = new Set(sent.map(({ id }) => id));
+  const segment = toSafeThreadAttachmentSegment(threadId);
+  for (const [id, { unindexed }] of known)
+    // A fork repeats the results of its source. The source delivers those files.
+    if (
+      unindexed &&
+      !files.has(id) &&
+      !attached.has(id) &&
+      parseThreadSegmentFromAttachmentId(id) === segment
+    )
+      files.set(id, unindexed);
   return { files, unavailable };
 });
 
@@ -137,8 +179,9 @@ export const importHistory = Effect.fn("fileHistory.batch")(function* (now = Dat
   if (!first) return false;
   const { enabled, describes } = yield* historySupport({ threadId: first.thread_id });
   if (!enabled) return false;
-  // Once the home can correct dates and titles, every conversation is read once more.
-  const progress = sql(describes ? "file_history_described" : "file_history");
+  // A new name reads every conversation once more: when the import covers more files, and once
+  // the home can correct dates and titles.
+  const progress = sql(describes ? "file_history_2_described" : "file_history_2");
   yield* sql`CREATE TABLE IF NOT EXISTS ${progress} (
     thread_id TEXT PRIMARY KEY, updated_at TEXT, checked INTEGER, retry INTEGER,
     imported INTEGER, pending INTEGER, unavailable INTEGER, excluded INTEGER)`;
