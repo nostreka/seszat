@@ -56,6 +56,7 @@ export const migrationEntries = [
   [37, "DevLinks", () => import("./Migrations/037_DevLinks.ts")],
   [38, "FileDelivery", () => import("./Migrations/038_FileDelivery.ts")],
   [39, "ScheduledTaskBackground", () => import("./Migrations/039_ScheduledTaskBackground.ts")],
+  [40, "ScheduledTaskOccurrences", () => import("./Migrations/040_ScheduledTaskOccurrences.ts")],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

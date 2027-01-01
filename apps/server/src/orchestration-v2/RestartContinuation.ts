@@ -45,7 +45,7 @@ export const OVERTAKEN_CONTINUATION_NOTE = `Note: once you have handled the mess
 const MAX_CONTINUATION_CHAIN = 3;
 const CONTINUATION_LOOP_WINDOW_MS = 5 * 60 * 1_000;
 
-function restartContinuationBlockReason(
+export function restartContinuationBlockReason(
   projection: Pick<
     ProjectionRuntimeRecoveryState,
     "thread" | "runs" | "runtimeRequests" | "providerTurns" | "turnItems"

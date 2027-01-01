@@ -241,6 +241,52 @@ describe("runMigrations", () => {
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 
+  it.effect("keeps following the scheduled runs an older build left open", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* runMigrations({ toMigrationInclusive: 39 });
+      for (const [id, message] of [
+        ["open", "message:open"],
+        ["ended", null],
+      ] as const)
+        yield* sql`INSERT INTO scheduled_tasks ${sql.insert({
+          task_id: id,
+          title: "task",
+          prompt: "Run task",
+          enabled: 1,
+          background: 1,
+          schedule_json: '{"type":"interval","everyMs":60000}',
+          workspace_strategy_json: '{"type":"root"}',
+          model_selection_json: '{"instanceId":"codex","model":"gpt-5"}',
+          runtime_mode: "full-access",
+          interaction_mode: "default",
+          created_by: "user",
+          creation_source: "web",
+          created_at: "2026-01-01",
+          updated_at: "2026-01-01",
+          last_run_at: "2026-01-02",
+          last_run_status: "succeeded",
+          run_count: 1,
+          pending_outcome_thread_id: message === null ? null : "thread:open",
+          pending_outcome_message_id: message,
+        })}`;
+      yield* runMigrations();
+      assert.deepEqual(
+        (yield* sql`SELECT * FROM scheduled_task_occurrences`).map((row) => ({ ...row })),
+        [
+          {
+            task_id: "open",
+            occurrence_id: "message:open",
+            at: "2026-01-02",
+            thread_id: "thread:open",
+            reports: 1,
+            failure: null,
+          },
+        ],
+      );
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
   it.effect("seeks the provider thread that owns a native id, past malformed payloads", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;

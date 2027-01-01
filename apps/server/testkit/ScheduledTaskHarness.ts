@@ -84,6 +84,7 @@ export interface ScheduledTaskDepsOptions {
   readonly processRunner?: ProcessRunner.ProcessRunner["Service"];
   /** Storage admission for automatic work; admitted (`null`) unless a test supplies a reason. */
   readonly blockedReason?: Effect.Effect<string | null>;
+  readonly settings?: Parameters<typeof ServerSettings.layerTest>[0];
   /** Public origin that turns webhook paths into externally usable URLs. */
   readonly origin?: string;
   readonly decorateLaunch?: (
@@ -111,7 +112,7 @@ function makeScheduledTaskDepsLayer(options: ScheduledTaskDepsOptions = {}) {
   const layerConfig = ServerConfig.layerTest("/repo", {
     prefix: "t3-sched-test-",
   }).pipe(Layer.provide(layerNode));
-  const layerServerSettings = ServerSettings.layerTest();
+  const layerServerSettings = ServerSettings.layerTest(options.settings);
   const layerWorkspacePaths = WorkspacePaths.layer.pipe(Layer.provide(NodeServices.layer));
   const layerVcsProcess = VcsProcess.layer.pipe(Layer.provide(layerNode));
   const layerGit = GitVcsDriver.layer.pipe(
@@ -418,6 +419,8 @@ function makeScheduledTaskDepsLayer(options: ScheduledTaskDepsOptions = {}) {
     layerSecretRequests,
     layerSecretStore,
     layerProjectService,
+    layerServerSettings,
+    ProjectionStore.layer.pipe(Layer.provide(layerDatabase)),
     Layer.succeed(ScheduledTaskService.ScheduledTaskWebhookOrigin, options.origin ?? null),
   ).pipe(
     Layer.provide(layerStorageReservations),
