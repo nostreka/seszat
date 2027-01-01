@@ -115,6 +115,7 @@ export const THREAD_SHELL_WIRE_POLICY = {
   settledAt: "null",
   unsettledAt: "null",
   background: "keep",
+  backgroundReturnId: "keep",
   snoozedUntil: "null",
   snoozedAt: "null",
   limitRecovery: "null",

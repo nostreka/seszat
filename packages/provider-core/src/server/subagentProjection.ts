@@ -72,6 +72,7 @@ export function makeSubagentChildThread(input: {
     personalStates: _parentViews,
     // Notifications consult the parent’s current visibility when a child needs the person.
     background: _parentBackground,
+    backgroundReturnId: _backgroundReturnId,
     delegatedFrom: _delegatedFrom,
     handoff: _handoff,
     group: _group,

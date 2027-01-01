@@ -182,7 +182,7 @@ export function decideGuestShareCommand(input: {
       return Result.succeed({
         ...thread,
         guestShare,
-        ...(thread.background ? { background: false } : {}),
+        ...(thread.background ? { background: false, backgroundReturnId: command.commandId } : {}),
         ...(thread.settledOverride === "settled"
           ? { settledOverride: null, settledAt: null, unsettledAt: now }
           : {}),

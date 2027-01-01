@@ -714,7 +714,7 @@ const layerBase: Layer.Layer<
             e.threadId === id && "lineage" in e.payload
               ? ({
                   ...e,
-                  payload: { ...e.payload, background: false },
+                  payload: { ...e.payload, background: false, backgroundReturnId: event.id },
                 } as OrchestrationV2DomainEvent)
               : e,
           );
@@ -726,7 +726,12 @@ const layerBase: Layer.Layer<
               threadId: id,
               occurredAt: event.occurredAt,
               providerInstanceId: thread.providerInstanceId,
-              payload: { ...thread, background: false, updatedAt: event.occurredAt },
+              payload: {
+                ...thread,
+                background: false,
+                backgroundReturnId: event.id,
+                updatedAt: event.occurredAt,
+              },
             },
             ...result,
           ];
