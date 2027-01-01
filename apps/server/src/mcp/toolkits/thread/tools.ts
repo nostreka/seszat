@@ -41,7 +41,7 @@ import * as McpInvocationContext from "../../McpInvocationContext.ts";
 
 const ThreadOrganizeTool = Tool.make("t3_thread_organize", {
   description:
-    "Pin, snooze, un-settle, archive, share, or mark a thread unread. Omit `threadId` for this thread, `snoozedUntil` to never wake. Use `share` or `unshare` with an admitted person’s `subject` to grant or revoke read access. The environment owner retains access. Pin, snooze and unread act for your thread’s owner.",
+    "Pin, snooze, un-settle, archive, share, or mark a thread unread. Use `unsettle` to bring a background thread back to the user's list. Omit `threadId` for this thread, `snoozedUntil` to never wake. Use `share` or `unshare` with an admitted person’s `subject` to grant or revoke read access. The environment owner retains access. Pin, snooze and unread act for your thread’s owner.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     threadId: Schema.optional(ThreadId),

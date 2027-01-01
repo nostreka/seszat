@@ -231,6 +231,8 @@ interface ScheduledTaskRow {
   readonly thread_id: string | null;
   readonly thread_mode: string;
   readonly send_mode: string;
+  readonly background: number;
+  readonly last_run_thread_id: string | null;
   readonly workspace_strategy_json: string;
   readonly model_selection_json: string;
   readonly runtime_mode: string;
@@ -463,6 +465,10 @@ const decodeRow = Effect.fnUntraced(
       threadId: row.thread_id,
       threadMode: row.thread_mode,
       sendMode: row.send_mode,
+      background: row.background === 1,
+      ...(row.thread_mode === "new_thread" && row.last_run_thread_id !== null
+        ? { lastRunThreadId: row.last_run_thread_id }
+        : {}),
       workspaceStrategy,
       modelSelection,
       runtimeMode: row.runtime_mode,
@@ -615,6 +621,8 @@ export const layer = Layer.effect(
         thread_id,
         thread_mode,
         send_mode,
+        background,
+        last_run_thread_id,
         workspace_strategy_json,
         model_selection_json,
         runtime_mode,
@@ -661,6 +669,8 @@ export const layer = Layer.effect(
         thread_id,
         thread_mode,
         send_mode,
+        background,
+        last_run_thread_id,
         workspace_strategy_json,
         model_selection_json,
         runtime_mode,
@@ -746,7 +756,8 @@ export const layer = Layer.effect(
     const saveTask = (
       task: ScheduledTask,
       requireExisting: boolean,
-      sendMode: ScheduledTaskUpsertInput["sendMode"],
+      /** As given in the save: an omitted setting keeps the stored one. */
+      input: Pick<ScheduledTaskUpsertInput, "sendMode" | "background">,
       /** The schedule this save read, when it left the schedule unchanged. */
       keptSchedule: ScheduledTask["schedule"] | null,
       /** The thread this save unbinds; any other stored thread is kept. */
@@ -768,6 +779,7 @@ export const layer = Layer.effect(
           thread_id,
           thread_mode,
           send_mode,
+          background,
           workspace_strategy_json,
           model_selection_json,
           runtime_mode,
@@ -796,6 +808,7 @@ export const layer = Layer.effect(
           ${task.threadId},
           ${scheduledTaskMode(task)},
           ${task.sendMode},
+          ${task.background === true ? 1 : 0},
           ${JSON.stringify(task.workspaceStrategy)},
           ${JSON.stringify(task.modelSelection)},
           ${task.runtimeMode},
@@ -830,7 +843,11 @@ export const layer = Layer.effect(
             ELSE COALESCE(excluded.thread_id, NULLIF(scheduled_tasks.thread_id, ${unboundThreadId}))
           END,
           thread_mode = excluded.thread_mode,
-          send_mode = COALESCE(${sendMode ?? null}, scheduled_tasks.send_mode),
+          send_mode = COALESCE(${input.sendMode ?? null}, scheduled_tasks.send_mode),
+          background = COALESCE(
+            ${input.background === undefined ? null : input.background ? 1 : 0},
+            scheduled_tasks.background
+          ),
           workspace_strategy_json = excluded.workspace_strategy_json,
           model_selection_json = excluded.model_selection_json,
           runtime_mode = excluded.runtime_mode,
@@ -929,6 +946,8 @@ export const layer = Layer.effect(
             last_run_status = ${input.status},
             last_run_error = ${input.error},
             last_run_queued = ${input.queued ? 1 : 0},
+            last_run_thread_id = CASE WHEN background = 1 AND thread_mode = 'new_thread'
+              THEN COALESCE(${input.pendingOutcome?.threadId ?? null}, last_run_thread_id) END,
             pending_outcome_thread_id = ${input.pendingOutcome?.threadId ?? null},
             pending_outcome_message_id = ${input.pendingOutcome?.messageId ?? null},
             run_count = run_count + 1
@@ -1533,6 +1552,7 @@ export const layer = Layer.effect(
             // The orchestrator queues a steer-or-start prompt that would not join the running turn as is.
             mode: scheduledTaskEffectiveSendMode(active),
             ...(threadMode === "fresh_session" ? { freshContext: true } : {}),
+            ...(active.background ? { background: true } : {}),
             createdBy: active.createdBy,
             creationSource: active.creationSource,
             ...(active.ownerSubject == null ? {} : { personSubject: active.ownerSubject }),
@@ -1556,6 +1576,7 @@ export const layer = Layer.effect(
                             ? { complexity: active.modelSelection.complexity }
                             : active.modelSelection,
                         admission: "scheduled",
+                        ...(active.background ? { background: true } : {}),
                         runtimeMode: active.runtimeMode,
                         interactionMode: active.interactionMode,
                         workspaceStrategy,
@@ -2194,6 +2215,7 @@ export const layer = Layer.effect(
         threadMode,
         // Omitted keeps the stored mode, so clients and tools that predate it keep it on re-save.
         sendMode: input.sendMode ?? existingTask?.sendMode ?? "queue",
+        background: input.background ?? existingTask?.background ?? false,
         workspaceStrategy,
         modelSelection: input.modelSelection,
         runtimeMode: input.runtimeMode,
@@ -2218,7 +2240,7 @@ export const layer = Layer.effect(
       yield* saveTask(
         task,
         input.requireExisting === true,
-        input.sendMode,
+        input,
         scheduleUnchanged ? existingTask.schedule : null,
         threadId === null && input.unbindThread === true ? (existingTask?.threadId ?? null) : null,
         webhook,

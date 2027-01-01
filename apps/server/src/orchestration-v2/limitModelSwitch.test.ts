@@ -6,6 +6,7 @@ import {
   type OrchestrationV2ThreadProjection,
   ProviderDriverKind,
   ProviderInstanceId,
+  ScheduledTaskId,
   ThreadId,
 } from "@seszat/contracts";
 import { makeProviderFailure } from "@seszat/provider-core/server/failure";
@@ -201,6 +202,31 @@ it.live("continues an Auto thread and its queue on another model after a usage l
       }),
   );
 });
+
+it.live("keeps a scheduled turn in the background after a usage limit", () =>
+  scenario({ independent: () => Effect.succeed(chosen) }, ({ create, o, wait }) =>
+    Effect.gen(function* () {
+      yield* create(spent, true);
+      yield* o.dispatch({ type: "thread.settle", commandId: CommandId.make("close"), threadId });
+      yield* o.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("audit"),
+        threadId,
+        messageId: MessageId.make("audit"),
+        text: "Audit",
+        attachments: [],
+        background: true,
+        scheduledTaskId: ScheduledTaskId.make("audit"),
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const { thread } = yield* wait(threadId, done);
+      assert.deepEqual(thread.modelSelection, free);
+      assert.isTrue(thread.background);
+    }),
+  ),
+);
 
 it.live("keeps the model a person chose", () =>
   scenario(

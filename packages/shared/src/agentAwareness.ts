@@ -114,6 +114,7 @@ export interface ProjectThreadAwarenessV2Input {
   readonly thread: Pick<
     OrchestrationV2ThreadShell,
     | "activityRunStatus"
+    | "background"
     | "delegatedFrom"
     | "id"
     | "lineage"
@@ -136,7 +137,8 @@ export function projectThreadAwarenessV2(
   input: ProjectThreadAwarenessV2Input,
 ): AgentAwarenessState | null {
   const { environmentId, project, thread } = input;
-  if (!isListedThreadLineage(thread.lineage) || isMaintenanceThread(thread)) return null;
+  if (thread.background || !isListedThreadLineage(thread.lineage) || isMaintenanceThread(thread))
+    return null;
   const subagentRequest = input.pendingSubagentRequest ?? null;
   const phase = resolveThreadAwarenessPhaseV2(thread, subagentRequest);
   if (phase === null) {

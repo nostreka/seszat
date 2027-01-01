@@ -5733,6 +5733,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       createdAt: now,
       updatedAt: now,
       archivedAt: null,
+      ...(command.initialMessage?.scheduledTaskId !== undefined && command.initialMessage.background
+        ? { background: true }
+        : {}),
       settledOverride: null,
       settledAt: null,
       snoozedUntil: null,
@@ -7237,6 +7240,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             !wasPinned;
           return {
             ...thread,
+            ...(thread.background ? { background: false } : {}),
             settledOverride: "settled",
             settledAt: alreadySettled ? thread.settledAt : now,
             settledByUser: true,
@@ -7269,6 +7273,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           const alreadyPinnedActive = thread.settledOverride === "active";
           return {
             ...thread,
+            ...(thread.background ? { background: false } : {}),
             settledOverride: "active",
             settledAt: null,
             unsettledAt: alreadyPinnedActive
@@ -10521,10 +10526,34 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         : run.id === taskSourceRunId,
     )?.delegatedTaskId;
 
-    if (projection.thread.settledOverride !== null && applicationEvent === undefined) {
+    // Only a new or explicitly closed thread can enter the background. Once surfaced,
+    // a thread is an ordinary open conversation until the person closes it again.
+    const automaticWake =
+      command.notification !== undefined ||
+      command.delegatedCompletion !== undefined ||
+      command.scheduledTaskId !== undefined ||
+      applicationEvent !== undefined;
+    const personSent =
+      command.createdBy === "user" &&
+      !automaticWake &&
+      command.restartContinuationOfRunId === undefined &&
+      command.usageLimitContinuationOfRunId === undefined &&
+      command.idleCompaction === undefined;
+    const background =
+      command.scheduledTaskId === undefined
+        ? projection.thread.background === true && !personSent
+        : command.background === true &&
+          (projection.thread.background === true ||
+            projection.thread.settledOverride === "settled");
+    if (
+      (projection.thread.settledOverride !== null ||
+        background !== (projection.thread.background === true)) &&
+      applicationEvent === undefined
+    ) {
       const now = yield* DateTime.now;
       const thread: OrchestrationV2AppThread = {
         ...projection.thread,
+        ...(background || projection.thread.background ? { background } : {}),
         settledOverride: null,
         settledAt: null,
         unsettledAt:
@@ -10547,11 +10576,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     // Background wakes, delegated completions and scheduled-task runs continue work the user
     // already snoozed, so only a message someone actually sent ends the snooze.
-    const automaticWake =
-      command.notification !== undefined ||
-      command.delegatedCompletion !== undefined ||
-      command.scheduledTaskId !== undefined ||
-      applicationEvent !== undefined;
     if (projection.thread.snoozedUntil != null && !automaticWake) {
       const now = yield* DateTime.now;
       const thread: OrchestrationV2AppThread = {
