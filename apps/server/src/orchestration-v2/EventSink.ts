@@ -694,10 +694,16 @@ const layerBase: Layer.Layer<
 
         let thread = yield* projectionStore.findThread(event.threadId);
         if (thread?.lineage.relationshipToParent === "subagent") {
-          // A normal child question is for the coordinator. Approvals and user-only
-          // cards (including takeover) need the person on the root conversation.
+          // A normal child question is for the coordinator. Follow delegation only:
+          // the lineage root can be the source of a fork, a different conversation.
           if (request && event.payload.kind === "user_input" && !event.payload.userOnly) continue;
-          thread = yield* projectionStore.findThread(thread.lineage.rootThreadId);
+          const seen = new Set<ThreadId>();
+          while (thread?.lineage.relationshipToParent === "subagent") {
+            const parent: ThreadId | null = thread.lineage.parentThreadId;
+            if (parent === null || seen.has(parent)) break;
+            seen.add(parent);
+            thread = yield* projectionStore.findThread(parent);
+          }
         }
         if (!thread?.background) continue;
         const id = thread.id;

@@ -440,20 +440,27 @@ it.live.each(["cannot be planned", "is given up"] as const)(
 
 /** A parent in the middle of a turn that delegated a task, whose subagent is working on it. */
 const delegate = Effect.fn(function* (server: Effect.Success<ReturnType<typeof restartedServer>>) {
+  yield* server.create(threadId);
+  yield* server.send(threadId, "first", "user");
+  return yield* delegateFrom(server, threadId);
+});
+
+const delegateFrom = Effect.fn(function* (
+  server: Effect.Success<ReturnType<typeof restartedServer>>,
+  parentThreadId: ThreadId,
+) {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const working = (id: ThreadId) =>
     server.eventually(orchestrator.getThreadProjection(id), (projection) =>
       projection.providerTurns.some((turn) => turn.status === "running"),
     );
-  yield* server.create(threadId);
-  yield* server.send(threadId, "first", "user");
-  const parentRun = (yield* working(threadId)).runs[0]!;
+  const parentRun = (yield* working(parentThreadId)).runs.at(-1)!;
   yield* orchestrator.dispatch({
     type: "delegated_task.request",
     createdBy: "agent",
     creationSource: "mcp",
     commandId: CommandId.make("delegate"),
-    parentThreadId: threadId,
+    parentThreadId,
     parentRunId: parentRun.id,
     parentNodeId: parentRun.rootNodeId!,
     task: "delegated work",
@@ -462,11 +469,69 @@ const delegate = Effect.fn(function* (server: Effect.Success<ReturnType<typeof r
     interactionMode: "default",
     completionWake: "always",
   });
-  const childThreadId = (yield* orchestrator.getThreadProjection(threadId)).subagents[0]!
+  const childThreadId = (yield* orchestrator.getThreadProjection(parentThreadId)).subagents[0]!
     .childThreadId!;
   const childRun = (yield* working(childThreadId)).runs[0]!;
   return { parentRun, childThreadId, childRun };
 });
+
+it.live(
+  "a fork starts visible and its subagent brings back only that fork",
+  () =>
+    Effect.gen(function* () {
+      const server = yield* restartedServer(0, undefined, undefined, true);
+      yield* Effect.gen(function* () {
+        const engine = yield* Orchestrator.OrchestratorV2;
+        yield* EffectWorker.runDaemon.pipe(Effect.forkScoped);
+        yield* server.create(threadId);
+        yield* server.send(threadId, "first", "user");
+        yield* server.eventually(
+          engine.getThreadProjection(threadId),
+          (p) => p.runs[0]?.checkpointId != null,
+        );
+        const fork = ThreadId.make("fork");
+        yield* engine.dispatch({
+          type: "thread.fork",
+          commandId: CommandId.make("fork"),
+          sourceThreadId: threadId,
+          targetThreadId: fork,
+          sourcePoint: { type: "latest_stable" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        assert.isTrue((yield* engine.getThreadShell(threadId))?.background);
+        assert.notEqual((yield* engine.getThreadProjection(fork)).thread.background, true);
+        yield* engine.dispatch({
+          type: "thread.settle",
+          commandId: CommandId.make("close-fork"),
+          threadId: fork,
+        });
+        yield* server.holdNext;
+        yield* engine.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("schedule-fork"),
+          threadId: fork,
+          messageId: MessageId.make("scheduled"),
+          text: "Check",
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "user",
+          creationSource: "web",
+          scheduledTaskId: ScheduledTaskId.make("scheduled"),
+          background: true,
+        });
+        yield* server.received(fork, "Check");
+        yield* server.holdNext;
+        const { childThreadId } = yield* delegateFrom(server, fork);
+        assert.isTrue((yield* engine.getThreadShell(fork))?.background);
+        yield* server.openApproval(childThreadId);
+        assert.notEqual((yield* engine.getThreadProjection(childThreadId)).thread.background, true);
+        assert.isFalse((yield* engine.getThreadShell(fork))?.background);
+        assert.isTrue((yield* engine.getThreadShell(threadId))?.background);
+      }).pipe(Effect.scoped, Effect.provide(server.layer));
+    }),
+  30000,
+);
 
 const askForPage = Effect.fn(function* (id: ThreadId, runId: RunId) {
   const engine = yield* Orchestrator.OrchestratorV2;

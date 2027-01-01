@@ -178,17 +178,16 @@ export function decideGuestShareCommand(input: {
           },
         ]),
       };
-      // A request needs the owner, so a settled thread comes back as a new message brings it.
-      return thread.settledOverride === "settled"
-        ? Result.succeed({
-            ...thread,
-            guestShare,
-            settledOverride: null,
-            settledAt: null,
-            unsettledAt: now,
-            updatedAt: now,
-          })
-        : withShare(guestShare);
+      // A request needs the owner, so it brings back a background or settled thread.
+      return Result.succeed({
+        ...thread,
+        guestShare,
+        ...(thread.background ? { background: false } : {}),
+        ...(thread.settledOverride === "settled"
+          ? { settledOverride: null, settledAt: null, unsettledAt: now }
+          : {}),
+        updatedAt: now,
+      });
     }
     case "thread.guest-message.dismiss": {
       if (share === null) return Result.fail("This thread has no guest link.");

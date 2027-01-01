@@ -810,6 +810,45 @@ it.effect("refuses too many files, too many bytes, and images that are not what 
   }).pipe(Effect.scoped, Effect.provide(layerTest)),
 );
 
+it.effect("keeps a background thread visible after a guest message, even once dismissed", () =>
+  Effect.gen(function* () {
+    const { orchestrator, guestShares, session, shareId } = yield* joinedGuest;
+    const eventSink = yield* EventSink.EventSinkV2;
+    const currentThread = orchestrator
+      .getThreadRecords(threadId, [])
+      .pipe(Effect.map(({ thread }) => thread));
+    const thread = yield* currentThread;
+    const now = yield* DateTime.now;
+    yield* eventSink.write({
+      events: [
+        {
+          id: EventId.make("event:background-thread"),
+          type: "thread.metadata-updated",
+          threadId,
+          providerInstanceId: instanceId,
+          occurredAt: now,
+          payload: { ...thread, background: true, updatedAt: now },
+        },
+      ],
+    });
+    assert.isTrue((yield* currentThread).background);
+
+    yield* guestShares.submit(session, { shareId, text: "Can you check this?" }, []);
+    const [message] = yield* waitingMessages;
+    assert.equal(message?.status, "pending");
+    assert.isFalse((yield* currentThread).background);
+
+    yield* orchestrator.dispatch({
+      type: "thread.guest-message.dismiss",
+      commandId: CommandId.make("dismiss-background-message"),
+      threadId,
+      guestMessageId: message!.id,
+    });
+    assert.equal((yield* waitingMessages)[0]?.status, "dismissed");
+    assert.isFalse((yield* currentThread).background);
+  }).pipe(Effect.scoped, Effect.provide(layerTest)),
+);
+
 it.effect("deletes a waiting message's files when the owner dismisses it or stops sharing", () =>
   Effect.gen(function* () {
     const { orchestrator, guestShares, session, shareId } = yield* joinedGuest;

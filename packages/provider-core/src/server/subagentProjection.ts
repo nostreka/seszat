@@ -70,6 +70,8 @@ export function makeSubagentChildThread(input: {
   // Its task's allocation, not the parent's tier, decides what it switches to.
   const {
     personalStates: _parentViews,
+    // Notifications consult the parent’s current visibility when a child needs the person.
+    background: _parentBackground,
     delegatedFrom: _delegatedFrom,
     handoff: _handoff,
     group: _group,

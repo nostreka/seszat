@@ -279,7 +279,17 @@ export const makeCapturingCodexAdapter = (
           readThreadSnapshot: () => unimplemented("readThreadSnapshot unused in this test"),
           rollbackThread: ({ providerThread }) =>
             Effect.succeed({ providerThread, messages: [], runtimeRequests: [] }),
-          forkThread: () => unimplemented("forkThread unused in this test"),
+          forkThread: ({ sourceProviderThread, targetThreadId }) =>
+            Effect.succeed({
+              ...sourceProviderThread,
+              id: ProviderThreadId.make(`provider-thread:${instanceId}:${targetThreadId}`),
+              appThreadId: targetThreadId,
+              nativeThreadRef: {
+                driver,
+                nativeId: `${instanceId}:${targetThreadId}`,
+                strength: "strong" as const,
+              },
+            }),
         };
       }),
   } satisfies ProviderAdapter.ProviderAdapter["Service"];
